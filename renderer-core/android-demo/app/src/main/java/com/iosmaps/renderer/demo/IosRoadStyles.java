@@ -14,7 +14,7 @@ import java.util.Map;
  * IosRoadStyles — Apple's road styling from the native iOS stylesheet (Claude 2026-11-30, plan B2/B4).
  *
  * What it is: the style lookup for road widths and switchable native colors of roads, surfaces and polygons.
- * Data: assets/ios_road_styles.bin (IRS2), ios_palette_conditions.bin (IPC2), and ios_label_visibility.bin
+ * Data: assets/ios_road_styles.bin (IRS2), ios_palette_conditions.bin (IPC2/IPC3), and ios_label_visibility.bin
  * (ILV1), derived from native-default-58552.styl; renderer-core/generate_palette_conditions.py emits the latter two using
  * the existing compile_styles.py port. Nothing is hand-picked: the matching graph is
  * STYL chapter 30, the scores chapter 21, and the per-zoom values are chapter 20 sets resolved with a port of
@@ -211,15 +211,27 @@ final class IosRoadStyles {
     }
 
     /** md::getRoadWidths: out[0] inner width, out[1] casing width (0 = none), in Apple points. False = not drawn. */
-    boolean widths(int style, float zoom, float[] out) {
+    boolean widths(int style, float zoom, float[] out) { return widths(style, null, zoom, out); }
+
+    // Purpose: sample feature-specific native width curves behind the iOS appearance switch.
+    // Invocation: NativeGpuRenderer's road pass; null preserves the exact prior width branch.
+    // Contract: worker-owned immutable arrays; interpolate native points without allocations or IO.
+    // Visual: matching road conditions change inner/casing widths; switching off restores base widths.
+    // Verification: binary/source checks and Actions compile; real switch/pixels tested separately.
+    boolean widths(int style, Variant variant, float zoom, float[] out) {
+        boolean conditional = variant != null && variant.inner != null;
+        float[] innerCurve = conditional ? variant.inner : w94;
+        float[] halfCurve = conditional ? variant.half : w97;
+        byte[] oneCurve = conditional ? variant.onePoint : b105;
         float z = Math.max(0f, Math.min(23f, zoom));
         int z0 = Math.min(22, (int) z), z1 = z0 + 1; float f = z - z0;
-        int i0 = style * 24 + z0, i1 = style * 24 + z1;
-        float inner = lerp(w94[i0], w94[i1], f);
+        int offset = conditional ? 0 : style * 24;
+        int i0 = offset + z0, i1 = offset + z1;
+        float inner = lerp(innerCurve[i0], innerCurve[i1], f);
         if (!(inner > 0f)) return false;
-        float casingHalf = lerp(w97[i0], w97[i1], f);
+        float casingHalf = lerp(halfCurve[i0], halfCurve[i1], f);
         float casing = casingHalf > 0f ? inner + casingHalf * 2f : 0f;
-        if (b105[i0] == 1) { inner = 1f; casing = 0f; }
+        if (oneCurve[i0] == 1) { inner = 1f; casing = 0f; }
         out[0] = inner; out[1] = casing;
         return true;
     }
@@ -227,13 +239,17 @@ final class IosRoadStyles {
     int fill(int style, float zoom) { return sampleColor(c92, style, zoom); }
     // Purpose: retain the exact feature's conditional fill/casing/order through tile grouping and disk cache.
     // Invocation: NativeMapGeometry on the tile worker after matching the style and full feature attrs.
-    // Contract: arrays are immutable after publication; null means the native sheet has no matching override.
+    // Contract: arrays are immutable after publication; null means no matching override; width arrays
+    // are allocated only for matching IPC3 width conditions and are ignored by the OFF rendering branch.
     // Verification: real VMP4 attr-set comparison with decoded STYL; Android pixels pending.
     static final class Variant {
         final int[] fill, casing;
         final byte[] order;
-        Variant(int[] fill, int[] casing, byte[] order) {
+        final float[] inner, half;
+        final byte[] onePoint;
+        Variant(int[] fill, int[] casing, byte[] order, float[] inner, float[] half, byte[] onePoint) {
             this.fill = fill; this.casing = casing; this.order = order;
+            this.inner = inner; this.half = half; this.onePoint = onePoint;
         }
     }
     int styleCount() { return score.length; }
@@ -258,7 +274,17 @@ final class IosRoadStyles {
         int[] fill = java.util.Arrays.copyOfRange(c92, first, first + 24);
         int[] casing = java.util.Arrays.copyOfRange(c93, first, first + 24);
         byte[] order = java.util.Arrays.copyOfRange(b104, first, first + 24);
-        return palette.apply(style, attrs, fill, casing, order) ? new Variant(fill, casing, order) : null;
+        boolean matched = palette.apply(style, attrs, fill, casing, order);
+        float[] inner = null, half = null;
+        byte[] onePoint = null;
+        if (palette.hasWidthOverrides(style, attrs)) {
+            inner = java.util.Arrays.copyOfRange(w94, first, first + 24);
+            half = java.util.Arrays.copyOfRange(w97, first, first + 24);
+            onePoint = java.util.Arrays.copyOfRange(b105, first, first + 24);
+            palette.applyWidths(style, attrs, inner, half, onePoint);
+            matched = true;
+        }
+        return matched ? new Variant(fill, casing, order, inner, half, onePoint) : null;
     }
     int appleFill(int style, Variant variant, float zoom) {
         return sampleAppleColor(variant == null ? c92 : variant.fill, variant == null ? style * 24 : 0, zoom);
