@@ -382,12 +382,24 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         if (styles != null) {
             // Apple mode uses native conditional color/order for each full road attribute set.
             // Current mode retains feature-group order and the prior base IRS2 color sampler.
-            for (int pass = 0; pass < 2; pass++) for (int i = 0; i < g.roads.length; i++) {
+            // Purpose: draw PID403/404 outer strokes before casing and fill.
+            // Invocation: existing appearance switch; OFF retains its exact two-pass path.
+            // Contract: reuse retained geometry and translucent stencil union; no engine replacement.
+            // Visual: outer-only trails and native halos remain visible at their source zoom widths.
+            // Verification: native style/source checks; actual UI comparison pending.
+            for (int pass = s.appleColors ? -1 : 0; pass < 2; pass++) for (int i = 0; i < g.roads.length; i++) {
                 NativeMapGeometry.RoadGroup road = g.roads[s.appleColors ? item.roads[i] : i];
                 // Purpose: include conditional native road widths in the same appearance choice as colors.
                 // Invocation: both casing/fill passes. Contract: OFF passes null and preserves prior widths;
                 // ON samples the worker-created variant. No geometry rebuild, cache clear or engine swap.
                 // Visual: one persisted switch controls the newly integrated road styling. UI check pending.
+                if (pass == -1) {
+                    float outer = styles.outerWidth(road.style, road.variant, z);
+                    int outerColor = styles.appleOuter(road.style, road.variant, z);
+                    if (outer > 0f && (outerColor >>> 24) != 0) path(item, road.path, tile, tx, ty, unit,
+                            outer * s.density / (2 * unit), outerColor, 0, 0, 0, 0);
+                    continue;
+                }
                 if (!styles.widths(road.style, s.appleColors ? road.variant : null, z, widths)) continue;
                 float w = pass == 0 ? widths[1] : widths[0];
                 int color = s.appleColors

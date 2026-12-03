@@ -1,4 +1,4 @@
-"""Generate IPC3 conditional colors/widths/road-label eligibility and sibling ILV1 base values.
+"""Generate IPC4 conditional colors/widths/road-label eligibility and sibling ILV1 base values.
 
 Invocation: python3 generate_palette_conditions.py DECODER_DIR STYL IRS2 OUTPUT.
 Contract: reuses compile_styles.py's native matching/precedence port; writes the
@@ -11,6 +11,7 @@ Invocation: existing palette generation command; ILV1 is written beside OUTPUT.
 Contract: native defaults are visible=true, text visibility=1, rank=0; rank is zoom invariant.
 Verification: native range predicates/getLabelKnobs and source defaults; device UI unverified.
 """
+import gzip
 import hashlib
 import math
 import struct
@@ -31,7 +32,7 @@ def main(decoder_dir, styl_path, road_asset_path, output_path):
     relevant = [(i, j) for i, style in enumerate(S)
                 for j in range(len(style["conditional"]))
                 if any(pid in compiler.conditional_values((i, j), z)
-                       for z in range(24) for pid in (92, 93, 104, 91, 123, 120, 94, 97, 105, 404))]
+                       for z in range(24) for pid in (92, 93, 104, 91, 123, 120, 94, 97, 105, 404, 403))]
     identifiers = {item: index for index, item in enumerate(relevant)}
     references = []
     starts = [0]
@@ -41,9 +42,16 @@ def main(decoder_dir, styl_path, road_asset_path, output_path):
         starts.append(len(references))
     if len(S) != 11572 or len(relevant) > 65535 or len(references) >= (1 << 20):
         raise ValueError("Unexpected native style counts")
-    result = bytearray(b"IPC3")
+    result = bytearray(b"IPC4")
     result += struct.pack("<III", len(S), len(relevant), len(references))
     result += hashlib.sha256(Path(road_asset_path).read_bytes()).digest()
+    # Purpose: retain PID403 outer colors, including outer-only trails.
+    # Invocation: IPC4 loader on the existing worker; absent colors stay transparent.
+    # Contract: one base ARGB value per style/zoom precedes ordered conditional references.
+    # Verification: complete native-style export; device pixels remain unverified.
+    for i in range(len(S)):
+        for z in range(24):
+            result += struct.pack("<I", color(compiler.resolve(i, z).get(403)))
     result += struct.pack("<%dI" % len(starts), *starts)
     result += struct.pack("<%dH" % len(references), *references)
     for item in relevant:
@@ -63,7 +71,7 @@ def main(decoder_dir, styl_path, road_asset_path, output_path):
             row = compiler.conditional_values(item, z)
             mask = sum(bit for bit, pid in ((1, 92), (2, 93), (4, 104),
                                           (8, 91), (16, 123), (32, 120),
-                                          (64, 94), (128, 97), (256, 105), (512, 404)) if pid in row)
+                                          (64, 94), (128, 97), (256, 105), (512, 404), (1024, 403)) if pid in row)
 
             def argb(pid):
                 raw = row.get(pid)
@@ -87,8 +95,10 @@ def main(decoder_dir, styl_path, road_asset_path, output_path):
                     result += struct.pack("<f", value)
             if 105 in row:
                 result += struct.pack("<B", integer(row[105], 0) != 0)
-    if len(result) >= (1 << 20):
-        raise ValueError("Conditional palette exceeds 1 MiB")
+            if 403 in row:
+                result += struct.pack("<I", color(row[403]))
+    if len(result) >= (2 << 20):
+        raise ValueError("Conditional palette exceeds 2 MiB")
     base = bytearray(b"ILV1") + struct.pack("<I", len(S))
     base += hashlib.sha256(Path(road_asset_path).read_bytes()).digest()
     for i in range(len(S)):
@@ -99,12 +109,24 @@ def main(decoder_dir, styl_path, road_asset_path, output_path):
         text = sum((integer(row.get(123), 1) != 0) << z for z, row in enumerate(rows))
         base += struct.pack("<IIf", visible, text, rank(rows[0].get(120)))
     label_path = Path(output_path).with_name("ios_label_visibility.bin")
-    Path(output_path).write_bytes(result)
+    # Purpose: keep the complete palette below the repository generated-file limit.
+    # Invocation: worker GZIPInputStream reads this exact IPC4 payload before parsing.
+    # Contract: deterministic gzip metadata; decoded bytes and all style IDs are unchanged.
+    # Verification: gzip roundtrip plus complete record/source comparison.
+    Path(output_path).write_bytes(gzip.compress(result, mtime=0))
     label_path.write_bytes(base)
     print("ILV1", len(base), "bytes", hashlib.sha256(base).hexdigest())
-    print("IPC3", len(result), "bytes", len(S), "styles", len(relevant),
+    print("IPC4", len(result), "bytes", len(S), "styles", len(relevant),
           "conditionals", len(references), "references",
           hashlib.sha256(result).hexdigest())
+
+
+def color(raw):
+    if raw is None:
+        return 0
+    if not isinstance(raw, bytes) or len(raw) != 4:
+        raise ValueError("Invalid native outer color")
+    return (raw[0] << 24) | (raw[3] << 16) | (raw[2] << 8) | raw[1]
 
 
 def integer(raw, default):
