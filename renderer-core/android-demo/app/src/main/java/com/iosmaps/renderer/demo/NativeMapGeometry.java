@@ -60,7 +60,47 @@ public final class NativeMapGeometry {
      *  uploaded to the GPU as is and drawn by NativeGpuRenderer's building pass. Empty when the tile has none. */
     final byte[] buildings;
     /** Worker-packed flat roofs/outlines; original 3D mesh and metadata-only sharing remain intact. */
-    final BuildingFootprints buildingFootprints;
+    // Purpose: flat-map building fill/outline, built LAZILY off the tile-load path.
+    // Why: phone log 2026-12-03 22:43 (build e724a84) — building them in the constructor made every saved-tile reload
+    // take ~87 ms instead of ~13 ms (fromMesh up to 270 ms/tile) and doubled tile size (2.2 -> 4.0 MB), so the 64 MB tile
+    // cache evicted/reloaded visible tiles (660 reloads in 27 s) and tiles kept popping in.
+    // Invocation: NativeGpuRenderer asks for them only for tiles it draws in Map mode with the iOS look ON; one
+    // background thread builds them; the renderer takes them once, uploads them and frees the Java arrays.
+    // Contract: not part of byteSize()/disk cache; a stale request (tile no longer drawn for 2 s) is skipped.
+    private volatile BuildingFootprints footprintsReady;
+    private volatile long footprintsWantedAt;
+    private final java.util.concurrent.atomic.AtomicBoolean footprintsQueued = new java.util.concurrent.atomic.AtomicBoolean();
+    private static final java.util.concurrent.ExecutorService FOOTPRINTS = java.util.concurrent.Executors.newFixedThreadPool(2, r -> {   // 2 of the 8 cores, background priority
+        Thread t = new Thread(() -> {
+            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
+            r.run();
+        }, "building-footprints");
+        t.setDaemon(true);
+        return t;
+    });
+
+    BuildingFootprints takeFootprints() {
+        BuildingFootprints f = footprintsReady;
+        if (f != null) footprintsReady = null;
+        return f;
+    }
+
+    void requestFootprints(Runnable wake) {
+        if (buildings.length == 0) return;
+        footprintsWantedAt = System.nanoTime();
+        if (footprintsReady != null || !footprintsQueued.compareAndSet(false, true)) return;
+        FOOTPRINTS.execute(() -> {
+            try {
+                if (System.nanoTime() - footprintsWantedAt > 2_000_000_000L) return;   // tile left the screen
+                footprintsReady = BuildingFootprints.fromMesh(buildings);
+                if (wake != null) wake.run();
+            } catch (RuntimeException bad) {
+                DiagLog.log("footprints failed " + bad);
+            } finally {
+                footprintsQueued.set(false);
+            }
+        });
+    }
     private static final byte[] NO_BUILDINGS = new byte[0];
     // Purpose: identify this decoded tile in the GPU LRU without retaining its Java vertex arrays.
     // Invocation: NativeGpuRenderer uses this identity for Map, 3D and Flyover tile uploads.
@@ -191,7 +231,6 @@ public final class NativeMapGeometry {
         this.pointPath = new TilePath();
         this.lanes = lanes;
         this.buildings = buildings;
-        this.buildingFootprints = BuildingFootprints.fromMesh(buildings);
         this.crosswalks = crosswalks;
         this.surfaces = surfaces;
         this.lines = lines;
@@ -216,7 +255,7 @@ public final class NativeMapGeometry {
         water = source.water; polygons = source.polygons; roads = source.roads;
         labels = source.labels; places = names; unmatchedRoads = source.unmatchedRoads;
         crosswalks = source.crosswalks; surfaces = source.surfaces; lanes = source.lanes;
-        buildings = source.buildings; buildingFootprints = source.buildingFootprints;
+        buildings = source.buildings;
         sourceVersion = source.sourceVersion;
         placeSourcesComplete = source.placeSourcesComplete;
         pointPath = source.pointPath;
@@ -782,7 +821,7 @@ public final class NativeMapGeometry {
 
     // Bytes held by the prepared vertex arrays (TileStore sizes its LRU by this; Claude 2026-12-01).
     long byteSize() {
-        long total = water.byteSize() + pointPath.byteSize() + buildings.length + buildingFootprints.byteSize();
+        long total = water.byteSize() + pointPath.byteSize() + buildings.length;   // footprints are transient (see requestFootprints)
         for (PolygonGroup group : polygons) total += group.path.byteSize();
         java.util.IdentityHashMap<RoadLabelGroup, Boolean> appearanceGroups = new java.util.IdentityHashMap<>();
         for (RoadGroup group : roads) {

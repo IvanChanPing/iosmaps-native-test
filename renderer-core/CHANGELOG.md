@@ -1,5 +1,10 @@
 # Changelog
 
+## 2026-12-03 tiles no longer reload slowly because of building outlines
+- Phone log 2026-12-03 22:43 (build e724a84): the 64 MB tile memory cache evicted and reloaded visible tiles 660 times in 27 s; each reload took ~87 ms (was ~13 ms) because building outlines were rebuilt inside every tile load (up to 270 ms per tile), and tiles grew from ~2.2 MB to ~4.0 MB, so fewer fit. Tiles kept popping in.
+- Outlines are now built only for tiles drawn in Map mode with the iOS look ON, on 2 background-priority threads, after the tile is already shown; the GPU copy is kept and the Java copy freed right after upload. They are no longer part of tile size, tile loading or the disk cache. Outlines can appear a moment after their tile.
+- Phone smoothness not yet checked.
+
 ## 2026-12-03 house numbers on main + lag/out-of-memory fixes for numbers and building outlines
 - Merged codex/building-address-appearance-20261203 (fc6a8cb: OSM house numbers drawn as iOS building numbers, flat building fill/outline, iOS appearance switch). Decoded-tile cache format -> 10 (both sides had used 9); old caches re-decode once.
 - Phone log 2026-12-03 22:29 (outlines build): frames 20-31 ms avg / up to 116 ms, label pass up to 104 ms, heap 145->218 MB, then OutOfMemoryError x3 in BuildingFootprints.fromMesh (via saved-tile load) and NativeGpuRenderer.path.

@@ -56,6 +56,8 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         long bytes;         // vertex+index bytes this tile holds on the GPU (cache budget)
         boolean uploaded;   // every path of this tile has been sent to the GPU once
         long buildingsId;   // retained 3D building mesh (0 = none / not uploaded yet)
+        BuildingFootprints footprints;   // flat-map fill/outline taken from the geometry once built (Java arrays freed after upload)
+        boolean footprintsUploaded;
         IosRoadStyles orderStyles;
         float orderZoom = Float.NaN;
         int[] polygons, roads, surfaces;
@@ -384,10 +386,22 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         // Contract: immutable palette and geometry only; no decoding or allocation on the GL thread.
         // Visual: pale building roof fills with a thin zoom-scaled outline. Device pixels pending.
         IosBuildingAppearance buildings = IosBuildingAppearance.loaded();
-        if (s.mode == NativeMapView.MODE_MAP && s.appleColors && buildings != null) {
-            path(item, g.buildingFootprints.fill, tile, tx, ty, unit, 0, buildings.fill(z), 0, 0, 0, 0);
-            path(item, g.buildingFootprints.outline, tile, tx, ty, unit,
-                    buildings.width(z) * s.density / (2 * unit), buildings.outline(z), 0, 0, 0, 0);
+        // Lazy (2026-12-03): the tile itself never waits for footprints; they are requested here, built on a
+        // background thread, uploaded within the frame upload budget, then their Java arrays are freed.
+        if (s.mode == NativeMapView.MODE_MAP && s.appleColors && buildings != null && g.buildings.length > 0) {
+            BuildingFootprints f = item.footprints;
+            if (f == null) {
+                f = g.takeFootprints();
+                if (f != null) item.footprints = f; else g.requestFootprints(renderAgain);
+            }
+            if (f != null) {
+                if (upload(item, f.fill) && upload(item, f.outline)) {
+                    if (!item.footprintsUploaded) { item.footprintsUploaded = true; f.fill.releasePacked(); f.outline.releasePacked(); }
+                    path(item, f.fill, tile, tx, ty, unit, 0, buildings.fill(z), 0, 0, 0, 0);
+                    path(item, f.outline, tile, tx, ty, unit,
+                            buildings.width(z) * s.density / (2 * unit), buildings.outline(z), 0, 0, 0, 0);
+                } else deferredThisFrame++;   // upload budget spent this frame: draw them next frame
+            }
         }
         if (styles != null) {
             // Apple mode uses native conditional color/order for each full road attribute set.
@@ -435,8 +449,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         return true;
     }
     private boolean uploadSome(Cached item, NativeMapGeometry g) {
-        boolean done = upload(item, g.water) && upload(item, g.pointPath)
-                && upload(item, g.buildingFootprints.fill) && upload(item, g.buildingFootprints.outline);
+        boolean done = upload(item, g.water) && upload(item, g.pointPath);
         for (NativeMapGeometry.PolygonGroup x : g.polygons) done = done && upload(item, x.path);
         for (NativeMapGeometry.RoadGroup x : g.roads) done = done && upload(item, x.path);
         for (NativeMapGeometry.SurfaceGroup x : g.surfaces) done = done && upload(item, x.path);
@@ -507,7 +520,8 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
                       float radius, int color, float a, float b, float c, float stripe) {
         if (path.vertexCount() == 0) return;
         long id = item.paths.get(path.gpuId);
-        if (id == LongLongMap.MISSING) {   // should not happen any more: uploadSome sends every path first (counted as "late")
+        if (id == LongLongMap.MISSING) {
+            if (path.vertexBytes() == null) return;   // released footprint whose GPU copy is gone: rebuilt via its tile   // should not happen any more: uploadSome sends every path first (counted as "late")
             long t = System.nanoTime();
             id = add(owner, path.vertexBytes(), path.indexBytes(), path.wideIndices(), path.isStroke());
             uploadNanosFrame += System.nanoTime() - t; perfLate++;

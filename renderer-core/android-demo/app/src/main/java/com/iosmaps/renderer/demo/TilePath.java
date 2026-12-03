@@ -197,12 +197,20 @@ final class TilePath {
         if (m >= 0) { packedIndices = new byte[m]; in.readFully(packedIndices); }
         contours = null; current = null; prepared = true;
     }
+    // Purpose: drop the Java copy once this path lives on the GPU (BuildingFootprints only).
+    // Contract: counts/flags stay valid for drawing; vertexBytes() becomes null, so it can never be re-uploaded.
+    private long releasedBytes = -1;
+    void releasePacked() {
+        if (!prepared || releasedBytes >= 0) return;
+        releasedBytes = byteSize(); packedVertices = null; packedIndices = null;
+    }
     boolean isStroke() { return stroke; }
     /** True when this fill is only separate triangles (surface/crosswalk meshes), so it can be drawn
      *  directly without the stencil winding pass (Claude 2026-12-01 perf). Polygon fans (water) are false. */
     boolean isTriangles() { return triangles; }
     /** GPU/heap bytes of the packed vertices (5 floats each); 0 before prepare. */
     long byteSize() {
+        if (releasedBytes >= 0) return releasedBytes;
         return prepared ? packedVertices.length + (packedIndices == null ? 0 : packedIndices.length) : 0;
     }
 }
