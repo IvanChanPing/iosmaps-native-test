@@ -17,7 +17,8 @@ public final class BuildingFootprintsHostTest {
             byte[] mesh = mesh(r, tris);
             BuildingFootprints now = BuildingFootprints.fromMesh(mesh);
             TilePath[] old = legacy(mesh);
-            same("fill", old[0], now.fill); same("outline", old[1], now.outline);
+            same("fill", old[0], now.fill);
+            capless(old[1], now.outline);
         }
         LongLongMap m = new LongLongMap();
         java.util.HashMap<Long, Long> ref = new java.util.HashMap<>();
@@ -31,7 +32,7 @@ public final class BuildingFootprintsHostTest {
         long[] sum = {0}; m.forEachValue(v -> sum[0] += v);
         long refSum = 0; for (long v : ref.values()) refSum += v;
         if (m.size() != ref.size() || sum[0] != refSum) throw new AssertionError("map size/values");
-        System.out.println("PASS footprints 40 meshes byte-identical; LongLongMap 200k ops");
+        System.out.println("PASS footprints 40 meshes: fill byte-identical, outline = legacy segment quads (caps dropped); LongLongMap 200k ops");
     }
     static byte[] mesh(Random r, int tris) {
         ByteBuffer b = ByteBuffer.allocate(tris * 36).order(ByteOrder.LITTLE_ENDIAN);
@@ -77,6 +78,21 @@ public final class BuildingFootprintsHostTest {
     static int point(ByteBuffer in, int at) { return ((in.getShort(at) & 65535) << 16) | (in.getShort(at + 2) & 65535); }
     static float x(int p) { return (short) (p >>> 16) / 16384f; }
     static float y(int p) { return (short) p / 16384f; }
+    // Outline is now the legacy stroke's middle (segment) group per edge, without the two cap-disk groups.
+    static void capless(TilePath legacy, TilePath now) {
+        int edges = legacy.vertexCount() / 12;
+        if (now.vertexCount() != edges * 4 || now.isStroke() != true || now.wideIndices() != (edges * 4 > 65536))
+            throw new AssertionError("outline counts " + legacy.vertexCount() + "/" + now.vertexCount());
+        byte[] lv = legacy.vertexBytes(), nv = now.vertexBytes();
+        for (int e = 0; e < edges; e++)
+            if (!Arrays.equals(Arrays.copyOfRange(lv, (e * 12 + 4) * 12, (e * 12 + 8) * 12), Arrays.copyOfRange(nv, e * 48, e * 48 + 48)))
+                throw new AssertionError("outline edge " + e + " differs");
+        java.nio.ByteBuffer ix = java.nio.ByteBuffer.wrap(now.indexBytes()).order(java.nio.ByteOrder.nativeOrder());
+        for (int e = 0; e < edges; e++) {
+            int b = e * 4; int[] want = {b, b + 1, b + 2, b + 2, b + 1, b + 3};
+            for (int w : want) { int got = now.wideIndices() ? ix.getInt() : (ix.getShort() & 0xffff); if (got != w) throw new AssertionError("index " + e); }
+        }
+    }
     static void same(String what, TilePath a, TilePath b) {
         if (a.isStroke() != b.isStroke() || a.isTriangles() != b.isTriangles() || a.wideIndices() != b.wideIndices()
                 || a.vertexCount() != b.vertexCount() || !Arrays.equals(a.vertexBytes(), b.vertexBytes())

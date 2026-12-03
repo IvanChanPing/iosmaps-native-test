@@ -69,10 +69,17 @@ public final class NativeMapGeometry {
     // Contract: not part of byteSize()/disk cache; a stale request (tile no longer drawn for 2 s) is skipped.
     private volatile BuildingFootprints footprintsReady;
     private volatile long footprintsWantedAt;
+    private volatile long footprintsFirstAsked;   // when the renderer first wanted them (0 = not yet)
     private volatile boolean footprintsFailed;   // bad mesh: the renderer draws this tile without footprints
     boolean footprintsFailed() { return footprintsFailed; }
+    /** True once a tile has waited longer than {@code maxNs} for its footprints (it is then drawn without them). */
+    boolean footprintsOverdue(long now, long maxNs) { long t = footprintsFirstAsked; return t != 0 && now - t > maxNs; }
     private final java.util.concurrent.atomic.AtomicBoolean footprintsQueued = new java.util.concurrent.atomic.AtomicBoolean();
-    private static final java.util.concurrent.ExecutorService FOOTPRINTS = java.util.concurrent.Executors.newFixedThreadPool(2, r -> {   // 2 of the 8 cores, background priority
+    // Newest request first (2026-12-03): tiles on screen now are built before tiles already panned past.
+    private static final java.util.concurrent.ExecutorService FOOTPRINTS = new java.util.concurrent.ThreadPoolExecutor(2, 2, 0L,
+            java.util.concurrent.TimeUnit.MILLISECONDS, new java.util.concurrent.LinkedBlockingDeque<Runnable>() {
+                @Override public boolean offer(Runnable task) { return offerFirst(task); }
+            }, r -> {
         Thread t = new Thread(() -> {
             android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DEFAULT);   // tiles now wait for this
             r.run();
@@ -90,6 +97,7 @@ public final class NativeMapGeometry {
     void requestFootprints(Runnable wake) {
         if (buildings.length == 0) return;
         footprintsWantedAt = System.nanoTime();
+        if (footprintsFirstAsked == 0) footprintsFirstAsked = footprintsWantedAt;
         if (footprintsReady != null || !footprintsQueued.compareAndSet(false, true)) return;
         FOOTPRINTS.execute(() -> {
             try {

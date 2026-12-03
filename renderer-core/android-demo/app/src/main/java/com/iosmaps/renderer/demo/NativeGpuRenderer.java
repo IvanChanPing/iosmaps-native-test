@@ -371,13 +371,25 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         BuildingFootprints footprints = null;
         IosBuildingAppearance buildingLook = IosBuildingAppearance.loaded();
         if (s.mode == NativeMapView.MODE_MAP && s.appleColors && buildingLook != null && g.buildings.length > 0) {
+            // Wait at most TESTAPP_FOOTPRINT_WAIT_MS (default 300, live key) so a tile is never left blank; after that it
+            // is drawn without buildings and they join as soon as they are built and uploaded.
+            long waitNs = (long) (Math.max(0d, com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_FOOTPRINT_WAIT_MS", 300d)) * 1_000_000d);
+            boolean mayWait = !g.footprintsOverdue(System.nanoTime(), waitNs);
             footprints = item.footprints;
             if (footprints == null) {
                 footprints = g.takeFootprints();
-                if (footprints == null && !g.footprintsFailed()) { g.requestFootprints(renderAgain); deferredThisFrame++; return false; }
+                if (footprints == null && !g.footprintsFailed()) {
+                    g.requestFootprints(renderAgain);
+                    deferredThisFrame++;
+                    if (mayWait) return false;
+                }
                 item.footprints = footprints;
             }
-            if (footprints != null && !(upload(item, footprints.fill) && upload(item, footprints.outline))) { deferredThisFrame++; return false; }
+            if (footprints != null && !(upload(item, footprints.fill) && upload(item, footprints.outline))) {
+                deferredThisFrame++;
+                if (mayWait) return false;
+                footprints = null;   // already waited long enough: draw the tile now, buildings next frame
+            }
             if (footprints != null && !item.footprintsUploaded) {
                 item.footprintsUploaded = true;
                 footprints.fill.releasePacked(); footprints.outline.releasePacked();

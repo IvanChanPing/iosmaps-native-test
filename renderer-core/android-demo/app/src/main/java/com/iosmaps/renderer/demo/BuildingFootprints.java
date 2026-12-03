@@ -54,25 +54,23 @@ final class BuildingFootprints {
             putFlat(fill, a); putFlat(fill, b); putFlat(fill, c);
         }
         result.fill.adoptPacked(false, true, false, roofs * 3, fill.array(), null);
-        // Outline: per edge = start cap disk, segment quad, end cap disk (4 corners + 6 indices each).
-        int count = edges.size(), vertexCount = Math.multiplyExact(count, 12);
+        // Outline: per edge one segment quad (4 corners + 6 indices). The round cap disks the generic stroke adds at
+        // both ends were dropped 2026-12-03: phone log showed 145-290 ms per tile and tiles waiting on it; caps were
+        // 2/3 of the vertices and are sub-pixel at this ~1 px outline width. Same bytes as the stroke's segment group.
+        int count = edges.size(), vertexCount = Math.multiplyExact(count, 4);
         boolean wide = vertexCount > 65536;
         ByteBuffer v = ByteBuffer.allocate(Math.multiplyExact(vertexCount, 12)).order(order);
-        ByteBuffer ix = ByteBuffer.allocate(Math.multiplyExact(count * 18, wide ? 4 : 2)).order(order);
+        ByteBuffer ix = ByteBuffer.allocate(Math.multiplyExact(count * 6, wide ? 4 : 2)).order(order);
         for (int i = 0; i < count; i++) {
             long key = edges.at(i);
             float x = x((int) (key >>> 32)), y = y((int) (key >>> 32)), bx = x((int) key), by = y((int) key);
             double length = Math.hypot(bx - x, by - y);
             float nx = length == 0 ? 0 : (float) ((y - by) / length);
             float ny = length == 0 ? 0 : (float) ((bx - x) / length);
-            disk(v, x, y);
             put(v, x, y, nx, ny, 0); put(v, x, y, -nx, -ny, 0); put(v, bx, by, nx, ny, 0); put(v, bx, by, -nx, -ny, 0);
-            disk(v, bx, by);
-            for (int g = 0; g < 3; g++) {
-                int base = (i * 3 + g) * 4;
-                int[] tri = {base, base + 1, base + 2, base + 2, base + 1, base + 3};
-                for (int t : tri) { if (wide) ix.putInt(t); else ix.putShort((short) t); }
-            }
+            int base = i * 4;
+            int[] tri = {base, base + 1, base + 2, base + 2, base + 1, base + 3};
+            for (int t : tri) { if (wide) ix.putInt(t); else ix.putShort((short) t); }
         }
         result.outline.adoptPacked(true, false, wide, vertexCount, v.array(), ix.array());
         long nanos = System.nanoTime() - started;
@@ -81,9 +79,6 @@ final class BuildingFootprints {
     }
 
     private static void putFlat(ByteBuffer out, int point) { put(out, x(point), y(point), 0, 0, 0); }
-    private static void disk(ByteBuffer out, float x, float y) {
-        put(out, x, y, -1, -1, 1); put(out, x, y, 1, -1, 1); put(out, x, y, -1, 1, 1); put(out, x, y, 1, 1, 1);
-    }
     // Same byte layout as TilePath.putPacked: XY float32, offsets as signed normalized bytes, disk flag, pad.
     private static void put(ByteBuffer out, float x, float y, float dx, float dy, float disk) {
         out.putFloat(x); out.putFloat(y);

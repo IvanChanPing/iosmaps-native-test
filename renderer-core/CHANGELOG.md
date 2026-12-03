@@ -1,5 +1,10 @@
 # Changelog
 
+## 2026-12-03 no blank tiles while buildings are built
+- Phone log (build 496ff26): building outlines took 145-290 ms per tile with up to 20 tiles/s needing them on 2 threads, so the queue kept growing and tiles waiting for their buildings stayed blank (held up to 155 tiles/s); GPU evictions (20-30/s) also forced rebuilds.
+- Outlines are 3x lighter: one segment quad per wall edge, without the round cap disks (sub-pixel at ~1 px width). Build queue now does the newest request first. A tile waits at most 300 ms for its buildings (live key TESTAPP_FOOTPRINT_WAIT_MS), then is drawn and the buildings join when ready.
+- Host check BuildingFootprintsHostTest: fill byte-identical, outline equals the old stroke's segment quads. Phone not yet checked.
+
 ## 2026-12-03 house numbers use iOS's narrow SF, not squeezed letters
 - User: the house numbers looked like an OpenStreetMap font (the street/place words are fine).
 - iOS reads "width=60" from the number style as SF's width axis ('wdth' = 60) — VectorKit esl::FontKey::initialize (+0x14) -> grl::FontManager::fontForKey. The app instead drew a full-width SF cut squeezed to 60% (setTextScaleX 0.6).
