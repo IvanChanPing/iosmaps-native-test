@@ -25,7 +25,8 @@ import java.util.Map;
  * are reused across gestures; CPU raster completion wakes the existing on-demand renderer.
  * Native begin() resets GL state next frame. Abandon only after context loss or render-thread join.
  * Visual: place names stay screen-horizontal; street names rotate along the road tangent;
- * this provisional typography is not a claim of exact Apple label layout.
+ * recovered text/halo colors, width and weight use platform font substitutes.
+ * Appearance changes keep the existing engine, placement, occlusion, atlas and raster budgets.
  * Verification: Java parsing and source/projection checks; Android GL/presentation remains UNVERIFIED.
  */
 final class MapRoadLabels {
@@ -33,6 +34,7 @@ final class MapRoadLabels {
     private final Paint halo = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint placeFill = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint placeHalo = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final IosLabelAppearance.Profile legacyRoad, legacyPlace;
     private final LabelCollisionGrid occupied = new LabelCollisionGrid();
     private final float[] anchor = new float[2], tangent = new float[2];
     private final LinkedHashMap<String, Glyph> glyphs = new LinkedHashMap<>(32, 0.75f, true);
@@ -73,6 +75,15 @@ final class MapRoadLabels {
         placeHalo.set(halo);
         placeHalo.setColor(0xfff2f3f0);
         placeHalo.setStrokeWidth(density);
+        // Purpose: retain the previous typography before source profiles mutate measurement Paint.
+        // Invocation: one renderer construction. Contract: immutable profiles, reserved legacy cache IDs,
+        // exact initial colors/typeface/width and nominal height10; no worker shares mutable Paint.
+        // Visual: appearance OFF restores previous road/place lettering and halos.
+        // Verification: syntax and source-flow checks; Android build and real taps remain pending.
+        legacyRoad = new IosLabelAppearance.Profile(-2, fill.getColor(), halo.getColor(),
+                10f, fill.getTypeface(), fill.getTextScaleX());
+        legacyPlace = new IosLabelAppearance.Profile(-3, placeFill.getColor(), placeHalo.getColor(),
+                10f, placeFill.getTypeface(), placeFill.getTextScaleX());
         rasters = new LabelRasterQueue(fill, halo, placeFill, placeHalo);
     }
 
@@ -97,12 +108,16 @@ final class MapRoadLabels {
                  float[] camera, long depthVersion) {
         if (width <= 0 || height <= 0) return false;
         this.width = width; this.height = height;
+        IosRoadStyles sheet = IosRoadStyles.loaded();
+        if (sheet == null) return false;
+        IosLabelAppearance appearance = sheet.labelAppearance;
+        final boolean iosAppearance = snapshot.appleColors;
         wanted.clear();
         for (NativeGpuRenderer.Tile tile : tiles)
-            for (NativeMapGeometry.RoadLabel label : tile.geometry.labels) wanted.add(label.text);
+            for (NativeMapGeometry.RoadLabel label : tile.geometry.labels) wanted.add(roadLook(appearance, label, zoom, iosAppearance).key(label.text, false));
         for (NativeGpuRenderer.Tile tile : tiles)
             for (NativeMapGeometry.PlaceLabel place : tile.geometry.places)
-                wanted.add(placeKey(place.text.toUpperCase(java.util.Locale.ROOT)));
+                wanted.add(placeLook(appearance, place, zoom, iosAppearance).key(placeText(place, iosAppearance), true));
         rasters.retain(wanted);
         if (wanted.isEmpty() && fades.isEmpty() && placeFades.isEmpty() && occlusion.isEmpty()) { trim(); return false; }
         initialize();
@@ -142,7 +157,8 @@ final class MapRoadLabels {
         // Purpose: source-anchored settlement names use Positron's point-class zoom hierarchy.
         // Invocation: before road candidates so a city/state can reserve its screen footprint.
         // Contract: Apple text/XY stay authoritative; OpenMapTiles rules control class, size,
-        // uppercase and collision. Separate fade keys avoid road-name identity collisions.
+        // capitalization and collision. Source appearance selects font/color/size; only country/state names
+        // are uppercased. Appearance-qualified fade keys avoid road/place and same-name style collisions.
         // Visual: names stay horizontal while the map pans, rotates and tilts; both fades track world anchors.
         // Verification: source tile classification/host decode and Java parse; phone pixels pending.
         ArrayList<PlaceCandidate> placeCandidates = new ArrayList<>();
@@ -162,23 +178,27 @@ final class MapRoadLabels {
             float down = 1f - place.y;
             if (place.x < tile.left || place.x > tile.right || down < tile.top || down > tile.bottom
                     || !project(snapshot, tile, place.x, place.y, distance, cb, sb, cp, sp, anchor)) continue;
-            String text = place.text.toUpperCase(java.util.Locale.ROOT);
-            float boxWidth = placeFill.measureText(text) * Math.max(1f, placeScale);
-            float boxHeight = placeFill.getTextSize() * Math.max(1f, placeScale);
+            IosLabelAppearance.Profile look = placeLook(appearance, place, zoom, iosAppearance);
+            if (look.height <= 0f) continue;
+            IosLabelAppearance.apply(placeFill, null, look);
+            String text = placeText(place, iosAppearance), key = look.key(text, true);
+            float labelScale = placeScale * look.height / 10f;
+            float boxWidth = placeFill.measureText(text) * Math.max(1f, labelScale);
+            float boxHeight = placeFill.getTextSize() * Math.max(1f, labelScale);
             RectF box = new RectF(anchor[0] - boxWidth / 2 - 3, anchor[1] - boxHeight / 2 - 3,
                     anchor[0] + boxWidth / 2 + 3, anchor[1] + boxHeight / 2 + 3);
             if (box.right < 0 || box.left > width || box.bottom < 0 || box.top > height) continue;
             if (occupied.intersects(box.left, box.top, box.right, box.bottom)) continue;
-            Glyph glyph = glyph(text, true);
+            Glyph glyph = glyph(key, text, true, look);
             if (glyph == null) continue; // completion or deferred upload requests its own frame
             double wx = tile.x + place.x * tile.span, wy = tile.y + tile.span - place.y * tile.span;
             double lat = Math.atan(Math.sinh(Math.PI * (1 - 2 * (tile.y + tile.span / 2) / 4096.0)));
             double ppm = snapshot.unit * 4096.0 / (40075016.686 * Math.cos(lat));
-            if (!occlusion.visible(placeKey(text), wx, wy, ppm)) continue;
+            if (!occlusion.visible(key, wx, wy, ppm)) continue;
             occupied.insert(box.left, box.top, box.right, box.bottom);
-            float opacity = placeFades.opacity(text, wx, wy, 0, 0);
+            float opacity = placeFades.opacity(key, wx, wy, 0, 0);
             if (opacity < 1f) deferred = true;
-            drawGlyph(glyph, 0f, opacity, placeScale);
+            drawGlyph(glyph, 0f, opacity, labelScale);
         }
         for (NativeGpuRenderer.Tile tile : tiles) {
             for (NativeMapGeometry.RoadLabel label : tile.geometry.labels) {
@@ -192,7 +212,12 @@ final class MapRoadLabels {
                 float vx = tangent[0] - anchor[0], vy = tangent[1] - anchor[1];
                 if (vx * vx + vy * vy < 1f) continue;
                 float angle = (float) Math.toDegrees(Math.atan2(vy, vx));
-                float spacingScale = Math.max(1f, textScale);
+                IosLabelAppearance.Profile look = roadLook(appearance, label, zoom, iosAppearance);
+                if (look.height <= 0f) continue;
+                IosLabelAppearance.apply(fill, null, look);
+                String key = look.key(label.text, false);
+                float labelScale = textScale * look.height / 10f;
+                float spacingScale = Math.max(1f, labelScale);
                 float textWidth = fill.measureText(label.text) * spacingScale;
                 float textHeight = fill.getTextSize() * spacingScale;
                 // Purpose: withhold crowded diagonal words at overview until zoom gives their segment room.
@@ -201,7 +226,7 @@ final class MapRoadLabels {
                 // policy. Live axis tolerance and segment/text fit ratio apply to every road, never a name.
                 // Visual: diagonal names appear road-aligned only once their projected segment fits the word.
                 // Verification: host fit/axis/zoom cases; exact bridge screenshots and Android UI untested.
-                if (!RoadLabelReadability.visible(vx, vy, fill.measureText(label.text) * textScale,
+                if (!RoadLabelReadability.visible(vx, vy, fill.measureText(label.text) * labelScale,
                         axisTolerance, diagonalFit)) continue;
                 double radians = Math.toRadians(angle);
                 float boxWidth = (float) (Math.abs(Math.cos(radians)) * textWidth + Math.abs(Math.sin(radians)) * textHeight);
@@ -210,31 +235,31 @@ final class MapRoadLabels {
                         anchor[0] + boxWidth / 2 + 3, anchor[1] + boxHeight / 2 + 3);
                 if (box.right < 0 || box.left > width || box.bottom < 0 || box.top > height) continue;
                 if (occupied.intersects(box.left, box.top, box.right, box.bottom)) continue;
-                Glyph glyph = glyph(label.text);
+                Glyph glyph = glyph(key, label.text, false, look);
                 if (glyph == null) continue; // completion or deferred upload requests its own frame
                 double wx = tile.x + label.x * tile.span, wy = tile.y + tile.span - label.y * tile.span;
                 double lat = Math.atan(Math.sinh(Math.PI * (1 - 2 * (tile.y + tile.span / 2) / 4096.0)));
                 double ppm = snapshot.unit * 4096.0 / (40075016.686 * Math.cos(lat));
                 // Native antenna admission tests shared mesh depth, with color/depth writes disabled.
                 // Unknown first results wait; occluded placements use the existing fade-out path.
-                boolean visible = occlusion.visible(label.text, wx, wy, ppm);
+                boolean visible = occlusion.visible(key, wx, wy, ppm);
                 if (!visible) continue;
                 occupied.insert(box.left, box.top, box.right, box.bottom);
-                float opacity = fades.opacity(label.text, tile.x + label.x * tile.span,
+                float opacity = fades.opacity(key, tile.x + label.x * tile.span,
                         tile.y + tile.span - label.y * tile.span, label.dx * tile.span, -label.dy * tile.span);
                 if (opacity < 1f) deferred = true;
-                angle = fades.angle(label.text, wx, wy, angle,
+                angle = fades.angle(key, wx, wy, angle,
                         (cb * label.dx - sb * label.dy) / Math.hypot(label.dx, label.dy), deadband);
-                drawGlyph(glyph, angle, opacity);
+                drawGlyph(glyph, angle, opacity, labelScale);
             }
         }
         for (RoadLabelFade.Placement place : placeFades.endFrame()) {
-            wanted.add(placeKey(place.text));
+            wanted.add(place.text);
             deferred = true;
-            Glyph glyph = glyphs.get(placeKey(place.text));
+            Glyph glyph = glyphs.get(place.text);
             if (glyph == null) throw new IllegalStateException("Missing fading place texture");
             if (projectWorld(snapshot, place.x, place.y, distance, cb, sb, cp, sp, anchor))
-                drawGlyph(glyph, 0f, place.opacity, placeScale);
+                drawGlyph(glyph, 0f, place.opacity, placeScale * glyph.sourceHeight / 10f);
         }
         for (RoadLabelFade.Placement label : fades.endFrame()) {
             wanted.add(label.text); // pin the existing word texture until the exit completes
@@ -257,15 +282,40 @@ final class MapRoadLabels {
         return deferred;
     }
 
+    // Purpose: select road typography before admission, measurement, raster lookup and fade keys.
+    // Invocation: both wanted and drawing passes of the same captured Scene.
+    // Contract: ON uses existing source profiles; OFF uses the immutable constructor profile.
+    // Verification: all road request/admission callsites share this selector; real UI pending.
+    private IosLabelAppearance.Profile roadLook(IosLabelAppearance appearance,
+            NativeMapGeometry.RoadLabel label, float zoom, boolean enabled) {
+        return enabled ? appearance.road(label, zoom) : legacyRoad;
+    }
+
+    // Purpose: select place typography consistently for queued words and drawn names.
+    // Invocation: both place passes. Contract: legacy cache namespace differs from every source font ID;
+    // existing atlas, worker budgets and captured outgoing glyph appearance remain unchanged.
+    // Verification: both place callsites checked; Android rendering remains untested.
+    private IosLabelAppearance.Profile placeLook(IosLabelAppearance appearance,
+            NativeMapGeometry.PlaceLabel place, float zoom, boolean enabled) {
+        return enabled ? appearance.place(place, zoom) : legacyPlace;
+    }
+
+    // Purpose: restore the previous all-uppercase place display when new appearance is OFF.
+    // Invocation: wanted-key construction and place admission use exactly the same text.
+    // Contract: ON preserves existing source casing policy; original geographic text is never mutated.
+    // Visual: city casing follows the chosen appearance. Verification: paired callsites checked, UI pending.
+    private static String placeText(NativeMapGeometry.PlaceLabel place, boolean enabled) {
+        return enabled ? IosLabelAppearance.placeText(place)
+                : place.text.toUpperCase(java.util.Locale.ROOT);
+    }
+
     // Purpose: reuse complete shaped words, including fallback-font glyphs, without rasterizing on each pan.
     // Invocation: road/place candidates poll one bounded CPU queue using their existing style-qualified keys.
-    // Contract: unchanged complete-word shaping; at least one ready upload per frame within budget. Hardware
+    // Contract: cache/fade key contains source appearance and text; canonical complete-word shaping and
+    // source-height quad scaling preserve the same incoming/outgoing appearance. At least one ready upload per frame within budget. Hardware
     // texture limits fail through the existing map status/error uploader rather than silently dropping text.
     // Verification: API signatures and cache/source checks; actual texture uploads pending Android build.
-    private static String placeKey(String text) { return "place:" + text; }
-    private Glyph glyph(String text) { return glyph(text, false); }
-    private Glyph glyph(String text, boolean place) {
-        String key = place ? placeKey(text) : text;
+    private Glyph glyph(String key, String text, boolean place, IosLabelAppearance.Profile look) {
         Glyph cached = glyphs.get(key);
         if (cached != null) return cached;
         if (rasterCount > 0 && System.nanoTime() - rasterStarted >= RASTER_BUDGET_NS) {
@@ -273,7 +323,7 @@ final class MapRoadLabels {
             if (callback != null) callback.run();
             return null;
         }
-        LabelRasterQueue.Raster raster = rasters.poll(key, text, place, maxTexture);
+        LabelRasterQueue.Raster raster = rasters.poll(key, text, place, maxTexture, look);
         if (raster == null) return null;
         Bitmap bitmap = raster.bitmap;
         int w = bitmap.getWidth(), h = bitmap.getHeight();
@@ -290,7 +340,7 @@ final class MapRoadLabels {
             }
             GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, page.texture);
             GLUtils.texSubImage2D(GLES30.GL_TEXTURE_2D, 0, slot[0], slot[1], bitmap);
-            Glyph value = new Glyph(page, slot[0], slot[1], w, h, raster.left, raster.top);
+            Glyph value = new Glyph(page, slot[0], slot[1], w, h, raster.left, raster.top, look.height);
             glyphs.put(key, value); rasterCount++;
             return value;
         } finally { bitmap.recycle(); }
@@ -333,7 +383,7 @@ final class MapRoadLabels {
     // Visual: frame-wide textScale reduces the complete word/halo about its road anchor; the same
     // transform applies to incoming and outgoing words without restarting opacity. Phone pixels unverified.
     private void drawGlyph(Glyph glyph, float angle, float opacity) {
-        drawGlyph(glyph, angle, opacity, textScale);
+        drawGlyph(glyph, angle, opacity, textScale * glyph.sourceHeight / 10f);
     }
     private void drawGlyph(Glyph glyph, float angle, float opacity, float scale) {
         double radians = Math.toRadians(angle), c = Math.cos(radians), s = Math.sin(radians);
@@ -456,9 +506,10 @@ final class MapRoadLabels {
     private static final class Glyph {
         final Page page;
         final int x, y, width, height;
-        final float left, top;
-        Glyph(Page page, int x, int y, int width, int height, float left, float top) {
+        final float left, top, sourceHeight;
+        Glyph(Page page, int x, int y, int width, int height, float left, float top, float sourceHeight) {
             this.page = page; this.x = x; this.y = y; this.width = width; this.height = height; this.left = left; this.top = top;
+            this.sourceHeight = sourceHeight;
         }
     }
 
