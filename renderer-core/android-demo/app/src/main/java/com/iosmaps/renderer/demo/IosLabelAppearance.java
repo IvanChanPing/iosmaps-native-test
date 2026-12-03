@@ -116,7 +116,9 @@ final class IosLabelAppearance {
             JSONArray parents = root.getJSONArray("style_parents"), own = root.getJSONArray("style_conditions");
             if (parents.length() != styleCount || own.length() != styleCount) throw new IOException("Invalid label inheritance");
             inheritedConditions = new int[styleCount][];
-            for (int i = 0; i < styleCount; i++) flatten(i, parents, own, new boolean[styleCount]);
+            // One reusable recursion guard; allocating one per style caused quadratic scratch churn.
+            boolean[] active = new boolean[styleCount];
+            for (int i = 0; i < styleCount; i++) flatten(i, parents, own, active);
             Map<Integer, Integer> attrs = new HashMap<>();
             for (int[] client : IosRoadStyles.CLIENT) attrs.put(client[0], client[1]);
             attrs.put(5, 3); attrs.put(65573, 0); attrs.put(65671, 0);
