@@ -1,0 +1,106 @@
+#include "tile_wire.hpp"
+#include "coverage_plan.hpp"
+#include "bldg142.hpp"
+#include <jni.h>
+#include <exception>
+#include <limits>
+
+// Purpose: one owned byte-array boundary between native decoding and Android view.
+// Invocation: NativeTileClient.decode on its worker, never the UI thread.
+// Contract: no retained JNI references or pinned arrays; exceptions become IOException.
+// Verification: underlying C++ host tests; JNI/Android build not yet authorized.
+extern "C" JNIEXPORT jbyteArray JNICALL
+Java_com_iosmaps_renderer_demo_NativeTileClient_decode(JNIEnv* env, jclass, jbyteArray input, jint zoom) {
+    try {
+        if (input == nullptr) return nullptr;
+        std::vector<std::uint8_t> bytes(env->GetArrayLength(input));
+        env->GetByteArrayRegion(input, 0, static_cast<jsize>(bytes.size()),
+                               reinterpret_cast<jbyte*>(bytes.data()));
+        if (env->ExceptionCheck()) return nullptr;
+        auto decoded = iosmaps::tile_geometry(bytes, zoom < 0 ? 0U : static_cast<unsigned>(zoom));
+        auto output = env->NewByteArray(static_cast<jsize>(decoded.size()));
+        if (output == nullptr) return nullptr;
+        env->SetByteArrayRegion(output, 0, static_cast<jsize>(decoded.size()),
+                               reinterpret_cast<const jbyte*>(decoded.data()));
+        return output;
+    } catch (const std::exception& error) {
+        auto type = env->FindClass("java/io/IOException");
+        if (type != nullptr) env->ThrowNew(type, error.what());
+        return nullptr;
+    }
+}
+
+// Apple 3D buildings (Claude 2026-12-01): style-73 VMP4 tiles -> one 12-byte-vertex triangle list (bldg142.hpp).
+// tiles[i] is placed by placement[3i..3i+2] = scale, offsetX, offsetY into the map tile's units. Worker thread only.
+extern "C" JNIEXPORT jbyteArray JNICALL
+Java_com_iosmaps_renderer_demo_NativeTileClient_decodeBuildings(JNIEnv* env, jclass, jobjectArray tiles, jdoubleArray placement) {
+    try {
+        if (tiles == nullptr || placement == nullptr) throw std::invalid_argument("Missing building tiles");
+        const jsize n = env->GetArrayLength(tiles);
+        if (env->GetArrayLength(placement) != 3 * n) throw std::invalid_argument("Building placement size");
+        std::vector<jdouble> place(static_cast<std::size_t>(3 * n));
+        if (n > 0) env->GetDoubleArrayRegion(placement, 0, 3 * n, place.data());
+        std::vector<std::uint8_t> mesh;
+        for (jsize i = 0; i < n; ++i) {
+            auto array = static_cast<jbyteArray>(env->GetObjectArrayElement(tiles, i));
+            if (array == nullptr) continue;
+            std::vector<std::uint8_t> bytes(static_cast<std::size_t>(env->GetArrayLength(array)));
+            env->GetByteArrayRegion(array, 0, static_cast<jsize>(bytes.size()), reinterpret_cast<jbyte*>(bytes.data()));
+            env->DeleteLocalRef(array);
+            if (env->ExceptionCheck()) return nullptr;
+            iosmaps::building_mesh(bytes, {place[3 * i], place[3 * i + 1], place[3 * i + 2]}, mesh);
+        }
+        auto output = env->NewByteArray(static_cast<jsize>(mesh.size()));
+        if (output != nullptr && !mesh.empty())
+            env->SetByteArrayRegion(output, 0, static_cast<jsize>(mesh.size()), reinterpret_cast<const jbyte*>(mesh.data()));
+        return output;
+    } catch (const std::exception& error) {
+        auto type = env->FindClass("java/io/IOException");
+        if (type != nullptr) env->ThrowNew(type, error.what());
+        return nullptr;
+    }
+}
+
+// Purpose: connect the test viewport to the host-tested native coverage adapter.
+// Invocation: NativeCoverage.select on UI scene updates, never during drawing.
+// Contract: bounded by caller snapshot sizes; copies only XYZ/clip integers. No I/O
+// or retained Java references; invalid input throws, allocation failures propagate.
+// Verification: adapter host tests; Android linking/runtime awaits build permission.
+extern "C" JNIEXPORT jintArray JNICALL
+Java_com_iosmaps_renderer_demo_NativeCoverage_select(JNIEnv* env, jclass,
+                                                     jintArray requested, jintArray resident) {
+    try {
+        auto read = [&](jintArray input) {
+            if (input == nullptr) throw std::invalid_argument("Missing coverage keys");
+            const jsize size = env->GetArrayLength(input);
+            if (size % 3 != 0) throw std::invalid_argument("Coverage keys require XYZ triples");
+            std::vector<jint> words(size);
+            if (size != 0) env->GetIntArrayRegion(input, 0, size, words.data());
+            std::vector<iosmaps::CoverageKey> keys;
+            if (env->ExceptionCheck()) return keys;
+            for (jsize i = 0; i < size; i += 3) {
+                if (words[i] < 0 || words[i + 1] < 0 || words[i + 2] < 0)
+                    throw std::invalid_argument("Negative coverage coordinate");
+                keys.push_back({static_cast<unsigned>(words[i]),
+                                static_cast<std::uint32_t>(words[i + 1]),
+                                static_cast<std::uint32_t>(words[i + 2])});
+            }
+            return keys;
+        };
+        const auto wanted = read(requested);
+        if (env->ExceptionCheck()) return nullptr;
+        const auto ready = read(resident);
+        if (env->ExceptionCheck()) return nullptr;
+        const auto plan = iosmaps::coverage_plan(wanted, ready);
+        if (plan.size() > static_cast<std::size_t>(std::numeric_limits<jsize>::max()))
+            throw std::length_error("Coverage plan exceeds Java array range");
+        auto output = env->NewIntArray(static_cast<jsize>(plan.size()));
+        if (output != nullptr && !plan.empty())
+            env->SetIntArrayRegion(output, 0, static_cast<jsize>(plan.size()), plan.data());
+        return output;
+    } catch (const std::exception& error) {
+        auto type = env->FindClass("java/lang/IllegalArgumentException");
+        if (type != nullptr) env->ThrowNew(type, error.what());
+        return nullptr;
+    }
+}

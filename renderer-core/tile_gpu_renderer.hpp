@@ -1,0 +1,610 @@
+#pragma once
+
+#include "retained_gpu_buffer.hpp"
+#include "flyover_scene.hpp"
+#include "live_flyover.hpp"
+#include <array>
+#include <cmath>
+#include <cstring>
+#include <memory>
+#include <unordered_map>
+
+namespace iosmaps {
+
+// Purpose: draw retained linear tile paths through GLES without replaying Canvas.
+// Invocation: NativeGpuRenderer JNI calls on its GLSurfaceView render thread.
+// Contract: tile coordinates/styles are supplied by the existing Java owners.
+// Fill uses nonzero stencil winding; strokes union rectangles/analytic round disks.
+// Clip, camera, width, colour and crosswalk mapping are uniforms, never vertex edits.
+// This is an Android submission adapter, not a claim of Apple's shader parity.
+// Verification: same owner is exercised by host EGL real-tile rendering tests;
+// Android UI/seams/frame pacing remain subject to APK/Redroid acceptance.
+class TileGpuRenderer {
+public:
+    TileGpuRenderer() : cover_(GL_ARRAY_BUFFER) {
+        GLint stencil = 0;
+        glGetIntegerv(GL_STENCIL_BITS, &stencil);
+        if (stencil < 8) throw std::runtime_error("Tile renderer requires an eight-bit stencil buffer");
+        const char* vertex = R"(#version 300 es
+layout(location=0) in vec2 aPosition;
+layout(location=1) in vec2 aOffset;
+layout(location=2) in float aDisk;
+uniform vec4 uTransform;
+uniform float uRadius;
+uniform mat4 uMVP;   // map camera (Claude 2026-12-01 pitch); at pitch 0 it reproduces the flat mapping exactly
+out highp vec2 vTile;
+out highp vec2 vOffset;
+out highp float vDisk;
+void main() {
+    vTile = aPosition + aOffset * uRadius;
+    vOffset = aOffset; vDisk = aDisk;
+    gl_Position = uMVP * vec4(vTile * uTransform.xy + uTransform.zw, 0.0, 1.0);
+})";
+        const char* fragment = R"(#version 300 es
+precision highp float;
+in vec2 vTile;
+in vec2 vOffset;
+in float vDisk;
+uniform vec4 uClip;
+uniform vec4 uColour;
+uniform vec4 uStripe;
+uniform int uCover;
+out vec4 colour;
+void main() {
+    if (vTile.x < uClip.x || vTile.y < uClip.y || vTile.x >= uClip.z || vTile.y >= uClip.w) discard;
+    if (vDisk > 0.5 && dot(vOffset, vOffset) > 1.0) discard;
+    if (uCover != 0 && uStripe.w != 0.0 && fract(dot(vTile, uStripe.xy) + uStripe.z) >= 0.5) discard;
+    colour = uColour;
+})";
+        GLuint vs = shader(GL_VERTEX_SHADER, vertex);
+        GLuint fs = 0;
+        try {
+            fs = shader(GL_FRAGMENT_SHADER, fragment);
+            program_ = glCreateProgram();
+            glAttachShader(program_, vs); glAttachShader(program_, fs); glLinkProgram(program_);
+            GLint linked = 0; glGetProgramiv(program_, GL_LINK_STATUS, &linked);
+            if (!linked) {
+                std::array<char, 4096> log{}; glGetProgramInfoLog(program_, log.size(), nullptr, log.data());
+                throw std::runtime_error(std::string("Tile program link: ") + log.data());
+            }
+            glDeleteShader(vs); vs = 0; glDeleteShader(fs); fs = 0;
+            transform_ = location("uTransform"); radius_ = location("uRadius"); clip_ = location("uClip");
+            colour_ = location("uColour"); stripe_ = location("uStripe"); coverMode_ = location("uCover");
+            mvpLoc_ = location("uMVP");
+            const float quad[] = {0,0, 1,0, 0,1, 1,1};
+            std::vector<std::uint8_t> bytes(4 * kStride, 0);
+            for (int v = 0; v < 4; ++v) std::memcpy(bytes.data() + v * kStride, quad + 2 * v, 2 * sizeof(float));
+            cover_.replace(std::move(bytes)); cover_.upload();
+            glGenVertexArrays(1, &vao_); check("Tile renderer initialization");
+        } catch (...) {
+            if (vs) glDeleteShader(vs);
+            if (fs) glDeleteShader(fs);
+            if (program_) glDeleteProgram(program_);
+            cover_.release();
+            throw;
+        }
+    }
+    TileGpuRenderer(const TileGpuRenderer&) = delete;
+    TileGpuRenderer& operator=(const TileGpuRenderer&) = delete;
+
+    // Purpose: retain one prepared path, uploading only on its first draw.
+    // Invocation: renderer sees a new TilePath identity; native copies immutable bytes.
+    // Contract: unique monotonically increasing IDs; stride/count checked before insert.
+    // Verification: host driver rendering/reuse; JNI conversion checked source-side.
+    // Legacy 5-float (20-byte) vertices, kept for the host verifiers: converted to the compact layout, not indexed.
+    std::uint64_t add(std::vector<std::uint8_t> bytes, bool stroke) {
+        if (bytes.size() % (5 * sizeof(float)) != 0) throw std::invalid_argument("Invalid retained tile vertex stride/count");
+        const std::size_t n = bytes.size() / (5 * sizeof(float));
+        std::vector<std::uint8_t> packed(n * kStride, 0);
+        for (std::size_t i = 0; i < n; ++i) {
+            float v[5]; std::memcpy(v, bytes.data() + i * 5 * sizeof(float), sizeof(v));
+            std::uint8_t* out = packed.data() + i * kStride;
+            std::memcpy(out, v, 2 * sizeof(float));
+            out[8] = static_cast<std::uint8_t>(static_cast<std::int8_t>(std::lround(std::max(-1.f, std::min(1.f, v[2])) * 127)));
+            out[9] = static_cast<std::uint8_t>(static_cast<std::int8_t>(std::lround(std::max(-1.f, std::min(1.f, v[3])) * 127)));
+            out[10] = v[4] > 0.5f ? 1 : 0;
+        }
+        return add(std::move(packed), {}, false, stroke);
+    }
+
+    // Compact layout (Claude 2026-12-01, MapLibre-style: its LineLayoutVertex is 8 bytes + a triangle index buffer):
+    // 12-byte vertex = float x, float y, int8 offset x/y (normalized), uint8 disk flag, pad. Strokes come indexed
+    // (4 shared corners per quad instead of 6 copies) with 16- or 32-bit indices; fills are plain triangle lists.
+    std::uint64_t add(std::vector<std::uint8_t> vertices, std::vector<std::uint8_t> indices, bool wideIndices, bool stroke) {
+        if (vertices.size() % kStride != 0) throw std::invalid_argument("Invalid compact tile vertex stride");
+        const std::size_t indexSize = wideIndices ? 4 : 2;
+        if (indices.size() % indexSize != 0) throw std::invalid_argument("Invalid tile index stride");
+        const std::size_t count = indices.empty() ? vertices.size() / kStride : indices.size() / indexSize;
+        if (count > static_cast<std::size_t>(std::numeric_limits<GLsizei>::max())) throw std::invalid_argument("Tile too large");
+        auto item = std::make_unique<Item>(stroke);
+        item->count = static_cast<GLsizei>(count);
+        item->buffer.replace(std::move(vertices));
+        if (!indices.empty()) {
+            item->indexed = true;
+            item->indexType = wideIndices ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT;
+            item->indices.replace(std::move(indices));
+        }
+        const auto id = ++next_;
+        items_.emplace(id, std::move(item)); return id;
+    }
+
+    // Purpose: evict only resources no longer retained by the Java tile LRU/scene.
+    // Invocation: render thread after all draws for the current scene.
+    // Contract: driver handles prior in-flight references; no forced glFinish/wait.
+    // Verification: host eviction tests and caller lifetime review.
+    // Claude 2026-12-01: transfer an item now instead of on its first draw. Before, add() only copied bytes and
+    // glBufferData ran inside draw(), so pieces first drawn at a later zoom uploaded during "resident" frames.
+    std::size_t uploadNow(std::uint64_t id) {
+        auto it = items_.find(id);
+        if (it == items_.end()) throw std::invalid_argument("Missing retained tile resource");
+        std::size_t sent = it->second->buffer.upload();
+        if (it->second->indexed) sent += it->second->indices.upload();
+        uploadedBytes += sent; return sent;
+    }
+    void remove(std::uint64_t id) {
+        auto it = items_.find(id);
+        if (it == items_.end()) throw std::invalid_argument("Unknown tile resource");
+        if (it->second->vao) glDeleteVertexArrays(1, &it->second->vao);
+        it->second->buffer.release(); it->second->indices.release(); items_.erase(it);
+    }
+
+    // Purpose: start an on-demand frame without changing any tile vertex buffer.
+    // Invocation: GLSurfaceView onDrawFrame, once per latest immutable scene.
+    // Contract: clear opaque land and stencil; expose actual upload bytes for host checks.
+    // Verification: shifted real-data framebuffer comparison in host acceptance.
+    void begin(int width, int height) {
+        if (width <= 0 || height <= 0) throw std::invalid_argument("Invalid tile viewport");
+        width_ = width; height_ = height; uploadedBytes = 0; directDraws = 0; stencilDraws = 0; buildingDraws = 0;
+        glViewport(0, 0, width, height); glDisable(GL_SCISSOR_TEST); glDisable(GL_DEPTH_TEST);
+        glDisable(GL_CULL_FACE); glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        glStencilMask(0xff); glClearStencil(0); glClearColor(249.f/255, 245.f/255, 237.f/255, 1);
+        glDepthMask(GL_TRUE); glClearDepthf(1.f);   // depth is used only by the 3D buildings pass
+        glClear(GL_COLOR_BUFFER_BIT | GL_STENCIL_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        glEnable(GL_STENCIL_TEST); glUseProgram(program_); glBindVertexArray(vao_);
+        buildCamera(width, height);
+        glUniformMatrix4fv(mvpLoc_, 1, GL_FALSE, mvpNdc_);
+        stencilOn_ = true; maskOn_ = true; coverShadow_ = -1;
+        // Also surfaces any GL error left by the previous frame's draws (they no longer glGetError per draw).
+        check("Begin tile frame");
+    }
+
+    // Purpose: apply frame uniforms and draw one retained path in existing layer order.
+    // Invocation: water, road casing/fill, surface, lane, crosswalk, then points.
+    // Contract: parameters are source-local XY-up clips and screen-space bottom-left
+    // origin with Y-down pixels. Radius is tile-space; stripe is affine phase plus flag.
+    // Stencil coverage unions strokes before blending, avoiding dark overlapping joins.
+    // Verification: host real-data pan/reuse tests; Android pixel parity remains pending.
+    // Direct mode (Claude 2026-12-01, perf): for an OPAQUE stroke or a plain triangle mesh the stencil
+    // union adds nothing visible — every covered sample gets the same opaque colour either way — so the
+    // geometry is drawn straight to colour with no full-screen stencil clear and no tile-sized cover quad.
+    // Stripe/clip/disk discards still apply (uCover=1 enables the stripe test in the geometry pass).
+    // Only difference vs stencil mode: a triangle mesh whose overlapping triangles have opposite winding
+    // is filled instead of cancelled. Translucent colours and polygon fans (water) keep the stencil path.
+    void draw(std::uint64_t id, float tx, float ty, float unit, const float* clip,
+              float radius, std::uint32_t argb, const float* stripe, bool direct = false) {
+        auto it = items_.find(id);
+        if (it == items_.end()) throw std::invalid_argument("Missing retained tile resource");
+        Item& item = *it->second;
+        if (item.count == 0 || (argb >> 24) == 0) return;
+        uploadedBytes += item.buffer.upload();
+        if (item.indexed) uploadedBytes += item.indices.upload();
+        glUniform4f(transform_, 2 * unit / width_, 2 * unit / height_, 2 * tx / width_ - 1, 1 - 2 * ty / height_);
+        glUniform4fv(clip_, 1, clip); glUniform1f(radius_, radius);
+        glUniform4f(colour_, ((argb >> 16) & 255) / 255.f, ((argb >> 8) & 255) / 255.f,
+                    (argb & 255) / 255.f, (argb >> 24) / 255.f);
+        // Per-draw CPU cost (Claude 2026-12-01; build-12 log: resident frames up to 21 ms with ~230 draws):
+        // no glGetError per draw (begin() checks once per frame) and stencil enable / colour mask / cover mode
+        // are shadowed so unchanged state is not re-sent (vendor guidance: NVIDIA GLES tips, Samsung GL guide).
+        if (direct && (argb >> 24) == 255) {
+            glUniform4fv(stripe_, 1, stripe); setCover(1);
+            setStencil(false); setMask(true);
+            geometry(item);
+            directDraws++;
+            return;
+        }
+        stencilDraws++;
+        glUniform4fv(stripe_, 1, stripe); setCover(0); setStencil(true);
+        // Scissored clear (Claude 2026-12-01 perf): only this draw's clip rectangle on screen (+2 px for MSAA edge
+        // samples) can hold stencil from it, so clear that, not the whole framebuffer, before each stencil draw.
+        // Screen mapping is the vertex shader's: x = tx + tileX*unit, y-from-bottom = height - ty + tileY*unit.
+        {
+            float x0 = tx + clip[0] * unit, x1 = tx + clip[2] * unit;
+            float y0 = height_ - ty + clip[1] * unit, y1 = height_ - ty + clip[3] * unit;
+            // Pitched camera (Claude 2026-12-01): the clip rectangle is a quad on screen; use its projected bounds,
+            // or the whole screen if any corner is behind the camera. Pitch 0 keeps the exact flat rectangle above.
+            if ((pitch_ != 0.f || bearing_ != 0.f) && !projectedBounds(tx, ty, unit, clip, x0, y0, x1, y1)) {
+                x0 = 0; y0 = 0; x1 = static_cast<float>(width_); y1 = static_cast<float>(height_);
+            }
+            const int sx = std::max(0, static_cast<int>(std::floor(std::min(x0, x1))) - 2);
+            const int sy = std::max(0, static_cast<int>(std::floor(std::min(y0, y1))) - 2);
+            const int ex = std::min(width_, static_cast<int>(std::ceil(std::max(x0, x1))) + 2);
+            const int ey = std::min(height_, static_cast<int>(std::ceil(std::max(y0, y1))) + 2);
+            glStencilMask(0xff);
+            if (ex <= sx || ey <= sy) return;      // clip is entirely off screen: nothing of this draw is visible
+            glEnable(GL_SCISSOR_TEST); glScissor(sx, sy, ex - sx, ey - sy);
+            glClear(GL_STENCIL_BUFFER_BIT);
+            glDisable(GL_SCISSOR_TEST);
+        }
+        setMask(false);
+        glStencilFunc(GL_ALWAYS, 1, 0xff);
+        if (item.stroke) glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
+        else {
+            glStencilOpSeparate(GL_FRONT, GL_KEEP, GL_KEEP, GL_INCR_WRAP);
+            glStencilOpSeparate(GL_BACK, GL_KEEP, GL_KEEP, GL_DECR_WRAP);
+        }
+        geometry(item);
+        setMask(true);
+        glStencilFunc(GL_NOTEQUAL, 0, 0xff); glStencilOp(GL_ZERO, GL_ZERO, GL_ZERO);
+        setCover(1); glUniform1f(radius_, 0);
+        drawCover();
+    }
+
+    // 3D buildings (Claude 2026-12-01). Apple style-73 building meshes from bldg142.cpp: opaque triangles drawn after
+    // every 2D layer of every tile, with depth test, so walls/roofs of neighbouring tiles occlude each other right.
+    // Camera = Apple-like perspective at pitch 0 (the map stays top-down; a point h metres up is pushed away from the
+    // screen centre by D/(D - h_px)). D (camera distance) comes from NativeGpuRenderer.BUILDING_FOV_DEG - our value,
+    // NOT read from VectorKit. Not clipped to the tile: Apple stores each border building whole in every tile it
+    // touches, so neighbours draw identical copies that the depth test (GL_LESS) collapses.
+    std::uint64_t addBuildings(std::vector<std::uint8_t> vertices) {
+        if (vertices.size() % kBuildingStride != 0) throw std::invalid_argument("Invalid building vertex stride");
+        ensureBuildingProgram();
+        auto item = std::make_unique<Item>(false);
+        item->building = true;
+        item->count = static_cast<GLsizei>(vertices.size() / kBuildingStride);
+        item->buffer.replace(std::move(vertices));
+        const auto id = ++next_;
+        items_.emplace(id, std::move(item)); return id;
+    }
+    // lift = screen-pixels-per-metre / camera distance in pixels (k = height * lift, clamped to 0.9).
+    void drawBuildings(std::uint64_t id, float tx, float ty, float unit, float lift) {
+        auto it = items_.find(id);
+        if (it == items_.end() || !it->second->building) throw std::invalid_argument("Missing building resource");
+        Item& item = *it->second;
+        if (item.count == 0) return;
+        uploadedBytes += item.buffer.upload();
+        if (!buildingsOn_) {
+            setStencil(false); setMask(true);
+            glEnable(GL_DEPTH_TEST); glDepthFunc(GL_LESS); glDepthMask(GL_TRUE);
+            glUseProgram(buildingProgram_); buildingsOn_ = true;
+            glUniformMatrix4fv(buildingMVP_, 1, GL_FALSE, mvpNdc_);
+            glUniform1f(buildingDist_, distance_);
+        }
+        glUniform4f(buildingTransform_, 2 * unit / width_, 2 * unit / height_, 2 * tx / width_ - 1, 1 - 2 * ty / height_);
+        glUniform1f(buildingLift_, lift / 10.f);   // vertices carry decimetres
+        geometry(item);
+        buildingDraws++;
+    }
+    void endBuildings() {
+        if (!buildingsOn_) return;
+        glDisable(GL_DEPTH_TEST); glUseProgram(program_); buildingsOn_ = false;
+        check("Draw buildings");
+    }
+    std::size_t buildingDraws = 0;
+
+    // Map camera pitch (Claude 2026-12-01; user: "allow it to be tilted but do not always have tilt"). Radians, 0 = flat
+    // top-down (the default, identical to the renderer before pitch existed). Takes effect at the next begin().
+    // Camera = perspective(FOV) * translate(0,0,-distance) * rotateX(-pitch) about the screen-centre ground point, in
+    // "flat pixel" world space: origin screen centre, x right, y up, z towards the viewer, 1 unit = 1 flat screen px.
+    // distance = (height/2)/tan(FOV/2) - the same camera NativeGpuRenderer.BUILDING_FOV_DEG uses for building lift.
+    static constexpr float kFovDeg = 30.f;
+    void setPitch(float radians) { pitch_ = std::isfinite(radians) ? std::max(0.f, std::min(1.2f, radians)) : 0.f; }
+    // Camera bearing (Claude 5zer 2026-12-02; user: "the ability to spin the camera with fingers"). Radians; the map
+    // turns about the screen-centre ground point: view = translate(0,0,-D) * rotateX(-pitch) * rotateZ(bearing).
+    void setBearing(float radians) { bearing_ = std::isfinite(radians) ? radians : 0.f; }
+    float pitch() const { return pitch_; }
+    const float* cameraPx() const { return mvp_; }   // flat-pixel world -> clip (for the Flyover layer)
+    float cameraDistance() const { return distance_; }
+
+    // Authentic iOS Flyover (Claude 2026-12-01; user: a 3D button that shows the photo buildings ON TOP OF the map,
+    // tilted with it). One prebaked scene (flyover_scene.hpp) owned here so context loss releases it with the rest.
+    // drawFlyover runs after every tile's 2D layers, in the same frame and with the same camera (mvp_ = flat px ->
+    // clip), so the photo mesh stays glued to the iOS streets at any pan/zoom/pitch. tx/ty = scene origin in flat px
+    // from screen centre (y up), ppm = screen px per ground metre, ground = scene "up" value drawn at map level.
+    void loadFlyover(const std::vector<std::uint8_t>& mesh, const std::vector<std::uint8_t>& splats, std::vector<FlyoverAtlas> atlases) {
+        if (flyover_) { flyover_->release(true); flyover_.reset(); }
+        flyover_ = std::make_unique<FlyoverScene>(mesh, splats, std::move(atlases));
+        glUseProgram(program_); glBindVertexArray(vao_);
+    }
+    bool hasFlyover() const { return flyover_ != nullptr; }
+    void drawFlyover(float tx, float ty, float ppm, float ground) {
+        if (!flyover_) return;
+        setStencil(false); setMask(true);
+        glEnable(GL_DEPTH_TEST); glDepthFunc(GL_LESS); glDepthMask(GL_TRUE);
+        flyover_->draw(mvp_, tx, ty, ppm, ground);
+        glDisable(GL_DEPTH_TEST);
+        glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        glUseProgram(program_); glBindVertexArray(vao_);
+        check("Draw flyover");
+    }
+
+    // LIVE iOS Flyover (Claude 5zer 2026-12-02; "Flyover" mode button): streamed tiles owned by live_ (live_flyover.hpp),
+    // drawn after the 2D tiles with the same camera; see LiveFlyover::draw for the params layout. Restores the 2D state.
+    std::uint64_t addLive(std::vector<LiveFlyoverPart> parts, const std::vector<std::uint8_t>& splats, int splatVerts,
+                          const std::vector<float>& groups) {
+        const auto id = live_.add(std::move(parts), splats, splatVerts, groups);
+        glUseProgram(program_); glBindVertexArray(vao_);
+        return id;
+    }
+    void removeLive(std::uint64_t id) { live_.remove(id); }
+    std::size_t liveBytes(std::uint64_t id) const { return live_.bytes(id); }
+    int liveSorts() const { return live_.lastSorts; }
+    int drawLive(const std::uint64_t* ids, const float* params, int n, float sortRel, double sortBudgetMs) {
+        setStencil(false); setMask(true);
+        glEnable(GL_DEPTH_TEST); glDepthFunc(GL_LESS); glDepthMask(GL_TRUE);
+        // Eye in flat px: rotateZ(-bearing) of (0, -D sin p, D cos p) (see buildCamera).
+        const float ey = -distance_ * std::sin(pitch_), cb = std::cos(bearing_), sb = std::sin(bearing_);
+        const float eye[3] = {sb * ey, cb * ey, distance_ * std::cos(pitch_)};
+        const int pending = live_.draw(mvp_, eye, ids, params, n, sortRel, sortBudgetMs);
+        glDisable(GL_DEPTH_TEST);
+        glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        glUseProgram(program_); glBindVertexArray(vao_);
+        check("Draw live flyover");
+        return pending;
+    }
+
+    // Tile cross-fade layer (restored 2026-12-01 from docs/parked/TILE_CROSSFADE_PARKED.md; used only when
+    // NativeGpuRenderer.TILE_FADE is true — default off).
+    void beginLayer(int width, int height) {
+        ensureLayer(width, height);
+        glBindFramebuffer(GL_FRAMEBUFFER, layerFbo_);
+        begin(width, height);
+    }
+    void endLayer() { glBindFramebuffer(GL_FRAMEBUFFER, 0); }
+    void composite(float alpha, int x, int y, int w, int h) {
+        if (layerTex_ == 0 || w <= 0 || h <= 0) return;
+        glDisable(GL_STENCIL_TEST); glEnable(GL_SCISSOR_TEST); glScissor(x, y, w, h);
+        glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        glUseProgram(compositeProgram_);
+        glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, layerTex_);
+        glUniform1i(compositeLayer_, 0); glUniform1f(compositeAlpha_, alpha);
+        drawCover();
+        glDisable(GL_SCISSOR_TEST); glEnable(GL_STENCIL_TEST); glUseProgram(program_); stencilOn_ = true;
+        check("Composite fading tile");
+    }
+
+    // Purpose: distinguish live-context deletion from confirmed context loss.
+    // Invocation: GL-thread eviction/teardown, or after GLSurfaceView has joined on detach.
+    // Contract: false makes no GL calls and must follow actual old-context destruction.
+    // Verification: context recreation uses the previously host-tested buffer owner.
+    void release(bool current) {
+        if (current && coverVao_) glDeleteVertexArrays(1, &coverVao_);
+        coverVao_ = coverVaoBuffer_ = 0;
+        for (auto& pair : items_) {
+            if (current && pair.second->vao) glDeleteVertexArrays(1, &pair.second->vao);
+            pair.second->vao = 0;
+            if (current) { pair.second->buffer.release(); pair.second->indices.release(); }
+            else { pair.second->buffer.contextLost(); pair.second->indices.contextLost(); }
+        }
+        items_.clear();
+        if (current) { releaseLayer(); if (compositeProgram_) glDeleteProgram(compositeProgram_); }
+        layerFbo_ = layerTex_ = layerDepth_ = compositeProgram_ = 0; layerWidth_ = layerHeight_ = 0;
+        if (flyover_) { flyover_->release(current); flyover_.reset(); }
+        live_.release(current);
+        if (current && buildingProgram_) glDeleteProgram(buildingProgram_);
+        buildingProgram_ = 0; buildingsOn_ = false;
+        if (current) { cover_.release(); glDeleteVertexArrays(1, &vao_); glDeleteProgram(program_); }
+        else cover_.contextLost();
+        vao_ = program_ = 0;
+    }
+    std::size_t uploadedBytes = 0;
+    std::size_t directDraws = 0, stencilDraws = 0;   // per frame, reset in begin (perf trace)
+
+private:
+    float pitch_ = 0.f, bearing_ = 0.f, distance_ = 1.f, mvp_[16] = {}, mvpNdc_[16] = {};
+    std::unique_ptr<FlyoverScene> flyover_;
+    LiveFlyover live_;
+    GLint mvpLoc_ = -1;
+    // Builds mvp_ (flat px -> clip) and mvpNdc_ = mvp_ * scale(w/2, h/2, 1) (flat NDC + px height -> clip).
+    void buildCamera(int width, int height) {
+        const float half = 0.5f * kFovDeg * 3.14159265f / 180.f, t = 1.f / std::tan(half);
+        distance_ = (height * 0.5f) / std::tan(half);
+        const float aspect = static_cast<float>(width) / height, n = distance_ * 0.02f, f = distance_ * 12.f;
+        float P[16] = {}; P[0] = t / aspect; P[5] = t; P[10] = (f + n) / (n - f); P[11] = -1.f; P[14] = 2.f * f * n / (n - f);
+        const float c = std::cos(pitch_), s = std::sin(pitch_);
+        // view = translate(0,0,-D) * rotateX(-pitch): y' = y c + z s, z' = -y s + z c - D
+        float T[16] = {1,0,0,0, 0,c,-s,0, 0,s,c,0, 0,0,-distance_,1};
+        const float cb = std::cos(bearing_), sb = std::sin(bearing_);
+        const float Rz[16] = {cb,sb,0,0, -sb,cb,0,0, 0,0,1,0, 0,0,0,1};   // rotateZ(bearing), column-major
+        float V[16]; multiply(T, Rz, V);
+        multiply(P, V, mvp_);
+        float S[16] = {width * 0.5f,0,0,0, 0,height * 0.5f,0,0, 0,0,1,0, 0,0,0,1};
+        multiply(mvp_, S, mvpNdc_);
+    }
+    static void multiply(const float* a, const float* b, float* o) {   // column-major o = a * b
+        for (int col = 0; col < 4; ++col) for (int row = 0; row < 4; ++row) {
+            float sum = 0; for (int k = 0; k < 4; ++k) sum += a[k * 4 + row] * b[col * 4 + k];
+            o[col * 4 + row] = sum;
+        }
+    }
+    // Screen-space (bottom-left origin) bounds of a tile clip rectangle under the pitched camera; false if any corner
+    // is at/behind the camera plane.
+    bool projectedBounds(float tx, float ty, float unit, const float* clip, float& x0, float& y0, float& x1, float& y1) const {
+        float mnx = 1e30f, mny = 1e30f, mxx = -1e30f, mxy = -1e30f;
+        for (int i = 0; i < 4; ++i) {
+            const float u = (i & 1) ? clip[2] : clip[0], v = (i & 2) ? clip[3] : clip[1];
+            const float nx = u * 2 * unit / width_ + 2 * tx / width_ - 1, ny = v * 2 * unit / height_ + 1 - 2 * ty / height_;
+            const float cx = mvpNdc_[0] * nx + mvpNdc_[4] * ny + mvpNdc_[12];
+            const float cy = mvpNdc_[1] * nx + mvpNdc_[5] * ny + mvpNdc_[13];
+            const float cw = mvpNdc_[3] * nx + mvpNdc_[7] * ny + mvpNdc_[15];
+            if (cw <= 1e-4f) return false;
+            const float sx = (cx / cw * 0.5f + 0.5f) * width_, sy = (cy / cw * 0.5f + 0.5f) * height_;
+            mnx = std::min(mnx, sx); mxx = std::max(mxx, sx); mny = std::min(mny, sy); mxy = std::max(mxy, sy);
+        }
+        x0 = mnx; y0 = mny; x1 = mxx; y1 = mxy; return true;
+    }
+    static constexpr std::size_t kStride = 12;
+    struct Item {
+        explicit Item(bool value) : buffer(GL_ARRAY_BUFFER), indices(GL_ELEMENT_ARRAY_BUFFER), stroke(value) {}
+        RetainedGpuBuffer buffer; RetainedGpuBuffer indices; bool stroke; bool indexed = false;
+        bool building = false;   // 12-byte building vertices (bldg142.hpp), drawn only by drawBuildings
+        GLenum indexType = 0; GLsizei count = 0;
+        GLuint vao = 0, vaoBuffer = 0, vaoIndices = 0;   // per-mesh vertex array (perf, 2026-12-01)
+    };
+    // Per-mesh VAO (Claude 2026-12-01, perf): the vertex layout (3 attribute enables + 3 attribute pointers + 2 buffer
+    // binds) used to be re-specified on EVERY draw (~170 draws/frame). Now it is recorded once per mesh and each draw
+    // binds one VAO. Rebuilt if the retained buffer name changes (context recreation). Every raw bind() must run with
+    // the VAO it is meant to modify bound, hence drawCover() for the shared quad.
+    void geometry(Item& item) {
+        const GLuint buffer = item.buffer.name(), indices = item.indexed ? item.indices.name() : 0;
+        if (item.vao == 0 || item.vaoBuffer != buffer || item.vaoIndices != indices) {
+            if (item.vao == 0) glGenVertexArrays(1, &item.vao);
+            glBindVertexArray(item.vao);
+            if (item.building) bindBuilding(buffer); else bind(buffer);
+            if (item.indexed) glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, indices);
+            item.vaoBuffer = buffer; item.vaoIndices = indices;
+        } else glBindVertexArray(item.vao);
+        if (item.indexed) glDrawElements(GL_TRIANGLES, item.count, item.indexType, nullptr);
+        else glDrawArrays(GL_TRIANGLES, 0, item.count);
+    }
+    void drawCover() {
+        const GLuint buffer = cover_.name();
+        if (coverVao_ == 0 || coverVaoBuffer_ != buffer) {
+            if (coverVao_ == 0) glGenVertexArrays(1, &coverVao_);
+            glBindVertexArray(coverVao_);
+            bind(buffer);
+            coverVaoBuffer_ = buffer;
+        } else glBindVertexArray(coverVao_);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    }
+    GLuint coverVao_ = 0, coverVaoBuffer_ = 0;
+    static constexpr std::size_t kBuildingStride = 12;
+    GLuint buildingProgram_ = 0; GLint buildingTransform_ = -1, buildingLift_ = -1, buildingMVP_ = -1, buildingDist_ = -1;
+    bool buildingsOn_ = false;
+    void ensureBuildingProgram() {
+        if (buildingProgram_) return;
+        const char* vertex = R"(#version 300 es
+layout(location=0) in vec2 aPosition;   // int16, tile units * 16384, y up
+layout(location=1) in float aHeight;    // uint16 decimetres
+layout(location=2) in vec4 aColour;     // unorm8 rgb + pad
+uniform vec4 uTransform;
+uniform float uLift;
+uniform mat4 uMVP;    // map camera (Claude 2026-12-01 pitch)
+uniform float uDist;  // camera distance in px; height px = k * uDist (k = old lift, still clamped to 0.9)
+out vec3 vColour;
+void main() {
+    vec2 ndc = (aPosition / 16384.0) * uTransform.xy + uTransform.zw;
+    float k = min(aHeight * uLift, 0.9);
+    vColour = aColour.rgb;
+    gl_Position = uMVP * vec4(ndc, k * uDist, 1.0);   // pitch 0: = (ndc, ., 1-k) like the old pitch-0 lift
+})";
+        const char* fragment = R"(#version 300 es
+precision mediump float;
+in vec3 vColour;
+out vec4 colour;
+void main() { colour = vec4(vColour, 1.0); })";
+        GLuint vs = shader(GL_VERTEX_SHADER, vertex), fs = 0;
+        try { fs = shader(GL_FRAGMENT_SHADER, fragment); } catch (...) { glDeleteShader(vs); throw; }
+        buildingProgram_ = glCreateProgram();
+        glAttachShader(buildingProgram_, vs); glAttachShader(buildingProgram_, fs); glLinkProgram(buildingProgram_);
+        glDeleteShader(vs); glDeleteShader(fs);
+        GLint linked = 0; glGetProgramiv(buildingProgram_, GL_LINK_STATUS, &linked);
+        if (!linked) {
+            std::array<char, 4096> log{}; glGetProgramInfoLog(buildingProgram_, log.size(), nullptr, log.data());
+            glDeleteProgram(buildingProgram_); buildingProgram_ = 0;
+            throw std::runtime_error(std::string("Building program link: ") + log.data());
+        }
+        buildingTransform_ = glGetUniformLocation(buildingProgram_, "uTransform");
+        buildingLift_ = glGetUniformLocation(buildingProgram_, "uLift");
+        buildingMVP_ = glGetUniformLocation(buildingProgram_, "uMVP");
+        buildingDist_ = glGetUniformLocation(buildingProgram_, "uDist");
+        if (buildingTransform_ < 0 || buildingLift_ < 0 || buildingMVP_ < 0 || buildingDist_ < 0)
+            throw std::runtime_error("Missing building uniform");
+    }
+    static void bindBuilding(GLuint name) {
+        glBindBuffer(GL_ARRAY_BUFFER, name);
+        glEnableVertexAttribArray(0); glEnableVertexAttribArray(1); glEnableVertexAttribArray(2);
+        glVertexAttribPointer(0, 2, GL_SHORT, GL_FALSE, kBuildingStride, nullptr);
+        glVertexAttribPointer(1, 1, GL_UNSIGNED_SHORT, GL_FALSE, kBuildingStride, reinterpret_cast<void*>(4));
+        glVertexAttribPointer(2, 4, GL_UNSIGNED_BYTE, GL_TRUE, kBuildingStride, reinterpret_cast<void*>(8));
+    }
+    static void check(const char* operation) {
+        auto error = glGetError();
+        if (error != GL_NO_ERROR) throw std::runtime_error(std::string(operation) + ": " + std::to_string(error));
+    }
+    static GLuint shader(GLenum type, const char* source) {
+        GLuint name = glCreateShader(type); glShaderSource(name, 1, &source, nullptr); glCompileShader(name);
+        GLint compiled = 0; glGetShaderiv(name, GL_COMPILE_STATUS, &compiled);
+        if (!compiled) {
+            std::array<char, 4096> log{}; glGetShaderInfoLog(name, log.size(), nullptr, log.data());
+            glDeleteShader(name); throw std::runtime_error(std::string("Tile shader: ") + log.data());
+        }
+        return name;
+    }
+    GLint location(const char* name) {
+        GLint value = glGetUniformLocation(program_, name);
+        if (value < 0) throw std::runtime_error(std::string("Missing tile uniform ") + name);
+        return value;
+    }
+    void releaseLayer() {
+        if (layerFbo_) glDeleteFramebuffers(1, &layerFbo_);
+        if (layerTex_) glDeleteTextures(1, &layerTex_);
+        if (layerDepth_) glDeleteRenderbuffers(1, &layerDepth_);
+        layerFbo_ = layerTex_ = layerDepth_ = 0;
+    }
+    void ensureLayer(int width, int height) {
+        if (compositeProgram_ == 0) {
+            const char* vertex = R"(#version 300 es
+layout(location=0) in vec2 aPosition;
+out vec2 vUv;
+void main() { vUv = aPosition; gl_Position = vec4(aPosition * 2.0 - 1.0, 0.0, 1.0); })";
+            const char* fragment = R"(#version 300 es
+precision mediump float;
+in vec2 vUv;
+uniform sampler2D uLayer;
+uniform float uAlpha;
+out vec4 colour;
+void main() { colour = vec4(texture(uLayer, vUv).rgb, uAlpha); })";
+            GLuint vs = shader(GL_VERTEX_SHADER, vertex), fs = shader(GL_FRAGMENT_SHADER, fragment);
+            compositeProgram_ = glCreateProgram();
+            glAttachShader(compositeProgram_, vs); glAttachShader(compositeProgram_, fs); glLinkProgram(compositeProgram_);
+            glDeleteShader(vs); glDeleteShader(fs);
+            GLint linked = 0; glGetProgramiv(compositeProgram_, GL_LINK_STATUS, &linked);
+            if (!linked) { glDeleteProgram(compositeProgram_); compositeProgram_ = 0; throw std::runtime_error("Fade program link failed"); }
+            compositeLayer_ = glGetUniformLocation(compositeProgram_, "uLayer");
+            compositeAlpha_ = glGetUniformLocation(compositeProgram_, "uAlpha");
+            if (compositeLayer_ < 0 || compositeAlpha_ < 0) throw std::runtime_error("Missing fade uniform");
+        }
+        if (layerFbo_ != 0 && width == layerWidth_ && height == layerHeight_) return;
+        releaseLayer();
+        glGenTextures(1, &layerTex_); glBindTexture(GL_TEXTURE_2D, layerTex_);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glGenRenderbuffers(1, &layerDepth_); glBindRenderbuffer(GL_RENDERBUFFER, layerDepth_);
+        glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, width, height);
+        glGenFramebuffers(1, &layerFbo_); glBindFramebuffer(GL_FRAMEBUFFER, layerFbo_);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, layerTex_, 0);
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, layerDepth_);
+        const GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        if (status != GL_FRAMEBUFFER_COMPLETE) {
+            releaseLayer(); throw std::runtime_error("Fade layer incomplete: " + std::to_string(status));
+        }
+        layerWidth_ = width; layerHeight_ = height;
+        check("Create fade layer");
+    }
+    GLuint layerFbo_ = 0, layerTex_ = 0, layerDepth_ = 0, compositeProgram_ = 0;
+    GLint compositeLayer_ = -1, compositeAlpha_ = -1;
+    int layerWidth_ = 0, layerHeight_ = 0;
+    bool stencilOn_ = true, maskOn_ = true; int coverShadow_ = -1;
+    void setStencil(bool on) { if (on != stencilOn_) { if (on) glEnable(GL_STENCIL_TEST); else glDisable(GL_STENCIL_TEST); stencilOn_ = on; } }
+    void setMask(bool on) { if (on != maskOn_) { const GLboolean v = on ? GL_TRUE : GL_FALSE; glColorMask(v, v, v, v); maskOn_ = on; } }
+    void setCover(int mode) { if (mode != coverShadow_) { glUniform1i(coverMode_, mode); coverShadow_ = mode; } }
+    static void bind(GLuint name) {
+        glBindBuffer(GL_ARRAY_BUFFER, name);
+        glEnableVertexAttribArray(0); glEnableVertexAttribArray(1); glEnableVertexAttribArray(2);
+        glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, kStride, nullptr);
+        glVertexAttribPointer(1, 2, GL_BYTE, GL_TRUE, kStride, reinterpret_cast<void*>(8));
+        glVertexAttribPointer(2, 1, GL_UNSIGNED_BYTE, GL_FALSE, kStride, reinterpret_cast<void*>(10));
+    }
+    GLuint program_ = 0, vao_ = 0;
+    GLint transform_ = -1, radius_ = -1, clip_ = -1, colour_ = -1, stripe_ = -1, coverMode_ = -1;
+    int width_ = 1, height_ = 1;
+    RetainedGpuBuffer cover_;
+    std::unordered_map<std::uint64_t, std::unique_ptr<Item>> items_;
+    std::uint64_t next_ = 0;
+};
+}  // namespace iosmaps

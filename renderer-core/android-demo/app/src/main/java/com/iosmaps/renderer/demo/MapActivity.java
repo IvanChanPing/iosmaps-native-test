@@ -1,0 +1,197 @@
+package com.iosmaps.renderer.demo;
+
+import android.app.Activity;
+import android.os.Bundle;
+import android.view.Gravity;
+import android.widget.Button;
+import android.widget.FrameLayout;
+import android.widget.LinearLayout;
+import android.widget.Switch;
+import android.widget.TextView;
+
+/**
+ * Purpose: app host for the reusable native map view with live native iOS tiles.
+ * Invocation: launcher activity in the independent com.iosmaps.renderer.demo app.
+ * Contract: TileStore owns network/decoding worker; destruction cancels it and
+ * prevents late UI publication. Camera survives recreation. No bundled map area.
+ * Visual: full-screen map, top area/status label, bottom palette, mode and zoom controls.
+ * Verification: Java syntax parsing and real asset validation only; APK/UI unbuilt.
+ */
+public final class MapActivity extends Activity {
+    private TileStore tiles;
+    private NativeMapView map;
+
+    @Override public void onCreate(Bundle state) {
+        super.onCreate(state);
+        DiagLog.init(this);   // DEBUG perf trace upload (Claude 2026-12-01)
+        FrameLayout root = new FrameLayout(this);
+        map = new NativeMapView(this);
+        // Reopen where the user left off (Claude 2026-12-01): saved-instance state first, else the last camera
+        // stored on pause (Apple Maps / Google Maps reopen at the last place).
+        if (state != null) map.restoreCamera(state);
+        else {
+            android.content.SharedPreferences p = getSharedPreferences("camera", MODE_PRIVATE);
+            if (p.contains("x")) {
+                Bundle last = new Bundle();
+                last.putDouble("map.centerX", Double.longBitsToDouble(p.getLong("x", 0)));
+                last.putDouble("map.centerY", Double.longBitsToDouble(p.getLong("y", 0)));
+                last.putFloat("map.zoom", p.getFloat("zoom", 1f));
+                map.restoreCamera(last);
+            }
+        }
+        root.addView(map, new FrameLayout.LayoutParams(-1, -1));
+        // Road names belong to NativeGpuRenderer's final GL pass, below these UI controls.
+        // The map and its names share one frame; no independently presented Canvas sibling.
+        TextView status = new TextView(this);
+        map.setRenderErrorListener(status::setText);
+        status.setText("Loading native map…");
+        status.setTextColor(0xff17202a);
+        status.setBackgroundColor(0xeefafafa);
+        status.setPadding(20, 14, 20, 14);
+        root.addView(status, new FrameLayout.LayoutParams(-1, -2, Gravity.TOP));
+        LinearLayout controls = new LinearLayout(this);
+        controls.setOrientation(LinearLayout.VERTICAL);   // palette switch, mode buttons, then zoom/reset
+        LinearLayout zoomRow = new LinearLayout(this), modeRow = new LinearLayout(this);
+        // Purpose: keep every mode and zoom button inside the available screen width.
+        // Invocation: bottom Map / 3D / Flyover and + / − / Reset rows on activity creation.
+        // Contract: explicit horizontal rows and equal-width children; existing callbacks stay unchanged.
+        // Visual: two complete three-button rows below the centered palette switch.
+        // Verification: Java parsing and source sizing checks; phone layout awaits an authorized APK build.
+        zoomRow.setOrientation(LinearLayout.HORIZONTAL); modeRow.setOrientation(LinearLayout.HORIZONTAL);
+        zoomRow.setGravity(Gravity.CENTER_HORIZONTAL); modeRow.setGravity(Gravity.CENTER_HORIZONTAL);
+        // Purpose: let the user restore the prior map palette after selecting Apple's colors.
+        // Invocation: the bottom iOS colors / Current colors switch, above mode and zoom buttons.
+        // Contract: save the choice only after a tap; the view republishes the same tile geometry.
+        // Visual: centered system switch whose label names the active color mode.
+        // Verification: source/Java parsing; Android tap and persistence remain device-UNVERIFIED.
+        android.content.SharedPreferences palettePrefs = getSharedPreferences("palette", MODE_PRIVATE);
+        Switch paletteToggle = new Switch(this);
+        paletteToggle.setChecked(palettePrefs.getBoolean("appleColors", true));
+        showPalette(paletteToggle, paletteToggle.isChecked());
+        map.setAppleColors(paletteToggle.isChecked());
+        paletteToggle.setOnCheckedChangeListener((button, checked) -> {
+            map.setAppleColors(checked);
+            palettePrefs.edit().putBoolean("appleColors", checked).apply();
+            showPalette(paletteToggle, checked);
+        });
+        LinearLayout.LayoutParams paletteLayout = new LinearLayout.LayoutParams(-2, -2);
+        paletteLayout.gravity = Gravity.CENTER_HORIZONTAL;
+        controls.addView(paletteToggle, paletteLayout);
+        // Purpose: A/B test Current FIFO against the recovered iOS-style resource-queue subset.
+        // Invocation: centered loader switch immediately below the palette switch.
+        // Contract: persist user taps; TESTAPP_RESOURCE_LOADER is the first-use flag only;
+        // camera/GPU/cache stay resident and running jobs finish in their captured mode.
+        // Visual: system switch reads Current Flyover loader or iOS-style queue (experimental).
+        // Verification: Java parsing/host queue tests; APK and real switch taps unbuilt.
+        android.content.SharedPreferences loaderPrefs = getSharedPreferences("flyover-loader", MODE_PRIVATE);
+        Switch loaderToggle = new Switch(this);
+        loaderToggle.setChecked(loaderPrefs.getBoolean("resourceQueue",
+                com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_RESOURCE_LOADER", 0d) == 1d));
+        showLoader(loaderToggle, loaderToggle.isChecked());
+        map.setResourceLoading(loaderToggle.isChecked());
+        loaderToggle.setOnCheckedChangeListener((button, checked) -> {
+            map.setResourceLoading(checked);
+            loaderPrefs.edit().putBoolean("resourceQueue", checked).apply();
+            showLoader(loaderToggle, checked);
+            DiagLog.log("flyover loader switch=" + (checked ? "ios-style-queue" : "current"));
+        });
+        LinearLayout.LayoutParams loaderLayout = new LinearLayout.LayoutParams(-2, -2);
+        loaderLayout.gravity = Gravity.CENTER_HORIZONTAL;
+        controls.addView(loaderToggle, loaderLayout);
+        controls.addView(modeRow, new LinearLayout.LayoutParams(-1, -2));
+        controls.addView(zoomRow, new LinearLayout.LayoutParams(-1, -2));
+        // Bottom row (Claude 5zer 2026-12-02): "+", "−", "Reset", then the three map mode buttons "Map", "3D", "Flyover"
+        // (user: one for the regular map, one for 3D, one for Flyover). The active mode button is shown bold and fully
+        // opaque, the other two dimmed; tapping one switches NativeMapView.setMode.
+        String[] names = {"+", "−", "Reset", "Map", "3D", "Flyover"};
+        Button[] modeButtons = new Button[3];
+        for (int i = 0; i < names.length; i++) {
+            final int action = i;
+            Button button = new Button(this);
+            button.setText(names[i]);
+            button.setContentDescription(i == 0 ? "Zoom in" : i == 1 ? "Zoom out" : i == 2 ? "Reset map"
+                    : i == 3 ? "Regular map" : i == 4 ? "3D map" : "iOS Flyover 3D");
+            if (i >= 3) modeButtons[i - 3] = button;
+            button.setOnClickListener(view -> {
+                if (action >= 3) { map.setMode(action - 3); showMode(modeButtons, map.mode()); }
+                else if (action == 2) map.resetCamera();
+                else map.zoomAt(action == 0 ? 2f : 0.5f, map.getWidth() / 2f, map.getHeight() / 2f);
+            });
+            (i >= 3 ? modeRow : zoomRow).addView(button, new LinearLayout.LayoutParams(0, -2, 1f));
+        }
+        showMode(modeButtons, map.mode());
+        root.addView(controls, new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL));
+        root.setOnApplyWindowInsetsListener((view, insets) -> {
+            view.setPadding(insets.getSystemWindowInsetLeft(), insets.getSystemWindowInsetTop(),
+                    insets.getSystemWindowInsetRight(), insets.getSystemWindowInsetBottom());
+            return insets;
+        });
+        setContentView(root);
+        root.requestApplyInsets();
+        tiles = new TileStore(getAssets(), new java.io.File(getFilesDir(), "native-tiles"), message -> {   // filesDir: permanent, the OS never clears it
+            if (message != null || map.renderFailure() != null)   // null = offscreen/fallback tile arrived: redraw only
+                status.setText(map.renderFailure() == null ? message : map.renderFailure());
+            map.refreshVisible();
+        });
+        map.setTileStore(tiles);
+    }
+
+    // Purpose: name the active color mode for sighted users and accessibility services.
+    // Invocation: palette preference restore and every bottom-switch tap.
+    // Contract: the label mirrors the checked state; color changes are owned by NativeMapView.
+    // Visual: bottom switch reads iOS colors when on, Current colors when off.
+    // Verification: source/Java parsing; device presentation remains UNVERIFIED.
+    private static void showPalette(Switch toggle, boolean apple) {
+        toggle.setText(apple ? "iOS colors" : "Current colors");
+        toggle.setContentDescription(apple ? "iOS colors; switch to current colors"
+                : "Current colors; switch to iOS colors");
+    }
+
+    // Purpose/Visual: centered bottom switch names the selected loading policy.
+    // Invocation: restore or tap. Contract: label/accessibility mirror state; no full iOS parity claim.
+    // Verification: Java parse; actual screen/tap path unbuilt.
+    private static void showLoader(Switch toggle, boolean resource) {
+        toggle.setText(resource ? "iOS-style queue (experimental)" : "Current Flyover loader");
+        toggle.setContentDescription(resource ? "iOS-style resource queue; switch to current loader"
+                : "Current Flyover loader; switch to experimental iOS-style resource queue");
+    }
+
+    // Mode buttons look: the active one bold + opaque, the others normal + 55% opaque.
+    private static void showMode(Button[] buttons, int mode) {
+        for (int i = 0; i < buttons.length; i++) {
+            boolean on = i == mode;
+            buttons[i].setTypeface(null, on ? android.graphics.Typeface.BOLD : android.graphics.Typeface.NORMAL);
+            buttons[i].setAlpha(on ? 1f : 0.55f);
+        }
+    }
+
+    // Purpose: bind on-demand GL work to the existing activity lifecycle.
+    // Invocation: Android pause/resume; rendering resources rebuild on a new context.
+    // Contract: preserve camera/TileStore; GLSurfaceView owns its thread/context waits.
+    // Visual: returning to the map redraws current resident coverage and controls.
+    // Verification: AOSP contract/source checks; Android lifecycle execution pending.
+    @Override protected void onPause() {
+        Bundle now = new Bundle();
+        map.saveCamera(now);
+        getSharedPreferences("camera", MODE_PRIVATE).edit()
+                .putLong("x", Double.doubleToLongBits(now.getDouble("map.centerX")))
+                .putLong("y", Double.doubleToLongBits(now.getDouble("map.centerY")))
+                .putFloat("zoom", now.getFloat("map.zoom")).apply();
+        map.onPause();
+        super.onPause();
+    }
+    @Override protected void onResume() {
+        super.onResume();
+        map.onResume();
+        map.refreshVisible();
+    }
+
+    @Override protected void onSaveInstanceState(Bundle state) {
+        map.saveCamera(state);
+        super.onSaveInstanceState(state);
+    }
+    @Override protected void onDestroy() {
+        if (tiles != null) tiles.close();
+        super.onDestroy();
+    }
+}

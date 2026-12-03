@@ -1,0 +1,4 @@
+baseline-before-live-tiles/
+android-demo/.gradle/
+android-demo/local.properties
+android-demo/app/build/

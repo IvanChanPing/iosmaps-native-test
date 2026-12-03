@@ -1,0 +1,22 @@
+{
+  "tiles": 8,
+  "polygonTriangles": 27256,
+  "splatTriangles": 14838,
+  "splatAttributesPerRecord": 8,
+  "origin": [
+    36.1147,
+    -115.1728,
+    0
+  ],
+  "outputs": {
+    "scene.glb": {
+      "bytes": 3510404,
+      "sha256": "9a0858c3cea85c7339e669e0c1f35c670ac5fd564900ef45a28d9bac01de3e9d"
+    },
+    "splats.ply": {
+      "bytes": 2330158,
+      "sha256": "3cc63d1ce05d1a30a3623a4f94bb0e2c0b05211b905483ffc123ceec885cdc27"
+    }
+  },
+  "nativeGoldenInput": false
+}

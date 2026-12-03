@@ -1,0 +1,2174 @@
+{
+  "boundary": "Original snapshot plus bounded HTTP diagnostics and64KiB automatic-upload batches. No tile scheduling/rendering fix. Source/type and retained-real-data helper checks passed; diagnostic APK and phone capture not built/tested.",
+  "diagnostic_base_commit": "9867223cfd71ac0e18609b7ba615142cf6522ca0",
+  "diagnostic_changes": [
+    "renderer-core/android-demo/app/src/main/java/com/iosmaps/renderer/demo/NativeTileClient.java",
+    "renderer-core/android-demo/app/src/main/java/com/iosmaps/renderer/demo/DiagLog.java"
+  ],
+  "excluded": [
+    {
+      "bytes": 8282,
+      "git_blob_sha1": "1c860b725ed5aa53c4603bc0708bd6c30cfd8c18",
+      "mode": "100644",
+      "path": "CHANGELOG.md",
+      "reason": "preserve existing remote root CHANGELOG",
+      "sha256": "4b2017cc2bd86d82d84e3d53f6be8a0d1e3bb1634ce1e8cc97c525b9768e97f2"
+    },
+    {
+      "bytes": 0,
+      "git_blob_sha1": "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/arm64-v8a/.cmake/api/v1/query/client-agp/cache-v2",
+      "reason": "generated build or cache data",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "bytes": 0,
+      "git_blob_sha1": "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/arm64-v8a/.cmake/api/v1/query/client-agp/cmakeFiles-v1",
+      "reason": "generated build or cache data",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "bytes": 0,
+      "git_blob_sha1": "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/arm64-v8a/.cmake/api/v1/query/client-agp/codemodel-v2",
+      "reason": "generated build or cache data",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "bytes": 24196,
+      "git_blob_sha1": "57be520509dcdae3fa59becc2bf7b5187af088c7",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/arm64-v8a/.cmake/api/v1/reply/cache-v2-5655e654edb70899c0a3.json",
+      "reason": "generated build or cache data",
+      "sha256": "a248db572964032a1893943a3f68b9847cce2df524dc0ba2c0854c4228e677b4"
+    },
+    {
+      "bytes": 16094,
+      "git_blob_sha1": "aa5cca6d4580264e95d423a4ff38a4bc525ce6f7",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/arm64-v8a/.cmake/api/v1/reply/cmakeFiles-v1-0ced5b9bfbf97ac4c2a7.json",
+      "reason": "generated build or cache data",
+      "sha256": "3b84fbc950dbbe52657c6e7c9f8d4eaf74a2cc6d59baad61bf38f0e7258fbf2e"
+    },
+    {
+      "bytes": 1123,
+      "git_blob_sha1": "ef32df0ee869406a50d411964727449a4adf3a22",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/arm64-v8a/.cmake/api/v1/reply/codemodel-v2-423213872f38d8f8028c.json",
+      "reason": "generated build or cache data",
+      "sha256": "9049c50d023a51235b3633bc6c86d347e15bb1a36b24f4118c2703eec6c86e7d"
+    },
+    {
+      "bytes": 154,
+      "git_blob_sha1": "3a67af9c39f7b7a29e77e875a97aa69603d1b72c",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/arm64-v8a/.cmake/api/v1/reply/directory-.-Debug-f5ebdc15457944623624.json",
+      "reason": "generated build or cache data",
+      "sha256": "86e7a30b8b63ba3392582621985aeef407bddffc28967e4e9f1ebcf80cb8b8a0"
+    },
+    {
+      "bytes": 1622,
+      "git_blob_sha1": "26e29ca737e1cfaf94d656523829b23f121ebfa2",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/arm64-v8a/.cmake/api/v1/reply/index-2026-12-02T14-57-37-0770.json",
+      "reason": "generated build or cache data",
+      "sha256": "0d7c059a1cbb322a6777cbc69c7bdb2d5a1bee9b18b18b2ac1a6257a6e0f7cf2"
+    },
+    {
+      "bytes": 3152,
+      "git_blob_sha1": "60de1d77cba6b54e41628ab10d928fc5a65bb480",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/arm64-v8a/.cmake/api/v1/reply/target-iosmaps_renderer-Debug-bde0446559e8f575407b.json",
+      "reason": "generated build or cache data",
+      "sha256": "3534c11f337d9b26547942af2b2dc8ad8a8d55704f7a3cff39d3b6867eeeb9ec"
+    },
+    {
+      "bytes": 142868,
+      "git_blob_sha1": "36321abc5aef2e6e1beada13fb6e5add628baf58",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/arm64-v8a/.ninja_deps",
+      "reason": "generated build or cache data",
+      "sha256": "352f99146eff7103f0d0ebd32816e7c2620e0039c4d0f44eb34bffd16b7ab9d1"
+    },
+    {
+      "bytes": 802,
+      "git_blob_sha1": "c58196b369bd86921bf8ff77fa22e6422e1968cf",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/arm64-v8a/.ninja_log",
+      "reason": "generated build or cache data",
+      "sha256": "55633938740aed22d58c2860e6f6b73bdf678c20730c22d61e54acfdc3cd546f"
+    },
+    {
+      "bytes": 15087,
+      "git_blob_sha1": "f7f626dd3fa8a49c9b0bfce6b013cebbbbb055e1",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/arm64-v8a/CMakeCache.txt",
+      "reason": "generated build or cache data",
+      "sha256": "22a0b192709b1d9272eebdd4e646a5df6e42f99c166165af530522ced844c1e9"
+    },
+    {
+      "bytes": 6423,
+      "git_blob_sha1": "78c85c4d779fdb553966d84cb40762afeac42c0a",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/arm64-v8a/CMakeFiles/3.22.1-g37088a8/CMakeCXXCompiler.cmake",
+      "reason": "generated build or cache data",
+      "sha256": "23289d3100329c819a4b9dde07b3dcd45195de5fd738d7019ef4974e6cd28039"
+    },
+    {
+      "bytes": 8048,
+      "git_blob_sha1": "811e17b95863357c2b8072b04830c1c8f520bf7e",
+      "mode": "100755",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/arm64-v8a/CMakeFiles/3.22.1-g37088a8/CMakeDetermineCompilerABI_CXX.bin",
+      "reason": "generated build or cache data",
+      "sha256": "0cf359657117dfac46b15e192af39d2fee5594c7fe0a651862ca342955aa9f1f"
+    },
+    {
+      "bytes": 455,
+      "git_blob_sha1": "45ba3d854ff07fdc049f6c4ea65c8f6b05d8692a",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/arm64-v8a/CMakeFiles/3.22.1-g37088a8/CMakeSystem.cmake",
+      "reason": "generated build or cache data",
+      "sha256": "a394660c43311e65aef971bd46109f340ee52394d0f07b67575e47ef002765d2"
+    },
+    {
+      "bytes": 24597,
+      "git_blob_sha1": "25c62a8c3cb40764ac539370df9ec347bdd99b79",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/arm64-v8a/CMakeFiles/3.22.1-g37088a8/CompilerIdCXX/CMakeCXXCompilerId.cpp",
+      "reason": "generated build or cache data",
+      "sha256": "bd1f2250416e16ed26d6db1890f822a01d487df29d20e87407ef4ce72c314ba0"
+    },
+    {
+      "bytes": 6120,
+      "git_blob_sha1": "faecc8aefe548b043cf258732cfdd27718da7438",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/arm64-v8a/CMakeFiles/3.22.1-g37088a8/CompilerIdCXX/CMakeCXXCompilerId.o",
+      "reason": "generated build or cache data",
+      "sha256": "a2b6533a6793ba747c464082a458583fced81b35f66118274c8dd21f02ada1ef"
+    },
+    {
+      "bytes": 20836,
+      "git_blob_sha1": "ee215105e171f938a227d549847163e4e030b595",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/arm64-v8a/CMakeFiles/CMakeOutput.log",
+      "reason": "generated build or cache data",
+      "sha256": "f9b9e43f69254c1f3f6247f76553f68d434f5202195a2dadefae4a59072e65e4"
+    },
+    {
+      "bytes": 495,
+      "git_blob_sha1": "df1d58cbf9d185458358cb710aec888dd1565d39",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/arm64-v8a/CMakeFiles/TargetDirectories.txt",
+      "reason": "generated build or cache data",
+      "sha256": "3687ecbd43c15aea1e1dcd04050b3216849e1f70027f9d8e6c25b3fd1481e7db"
+    },
+    {
+      "bytes": 85,
+      "git_blob_sha1": "3dccd731726d7faa8b29d8d7dba3b981a53ca497",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/arm64-v8a/CMakeFiles/cmake.check_cache",
+      "reason": "generated build or cache data",
+      "sha256": "a26189e394421da57f45706a07713c5720acd200a41711b0c0c590c3c63371c4"
+    },
+    {
+      "bytes": 802144,
+      "git_blob_sha1": "32aa8d9edb7e35c79896c85bfe2b7aecb6daf64b",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/arm64-v8a/CMakeFiles/iosmaps_renderer.dir/bldg142.cpp.o",
+      "reason": "generated build or cache data",
+      "sha256": "cfddda0069909c21cbf125cfa2b8be276ed08790aa193ee86d7c543be85cc354"
+    },
+    {
+      "bytes": 1095592,
+      "git_blob_sha1": "ccf2dd23fcdf93040a7bc06f5928d02cb6ecf27c",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/arm64-v8a/CMakeFiles/iosmaps_renderer.dir/dv3d.cpp.o",
+      "reason": "generated build or cache data",
+      "sha256": "b04d481fab13a49a3bde7a8c523992e44974e24d1f771b77af9e46e2eae7c4f4"
+    },
+    {
+      "bytes": 725648,
+      "git_blob_sha1": "bf1a5131681934d792221fb8c1c2aaab0a187db1",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/arm64-v8a/CMakeFiles/iosmaps_renderer.dir/native_jni.cpp.o",
+      "reason": "generated build or cache data",
+      "sha256": "ea3b3f12685332e71be2807dbe9ac6ceb6d0ea22ad306e0a058cadff523284dd"
+    },
+    {
+      "bytes": 401072,
+      "git_blob_sha1": "d548447a42f336099534f9e1d99effccde191cff",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/arm64-v8a/CMakeFiles/iosmaps_renderer.dir/native_tile.cpp.o",
+      "reason": "generated build or cache data",
+      "sha256": "1f3b3ce0ecc00c065f7cb04495c17130665578bb50fa2994f532feeeeb0a9826"
+    },
+    {
+      "bytes": 1892384,
+      "git_blob_sha1": "3414337332b638449b9f6abb34f51a92821307a1",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/arm64-v8a/CMakeFiles/iosmaps_renderer.dir/tile_gpu_jni.cpp.o",
+      "reason": "generated build or cache data",
+      "sha256": "f517842aa451b2ac2c7f39754470dbfc7c85f956f170b8b1395db08ffafb9cc1"
+    },
+    {
+      "bytes": 1314504,
+      "git_blob_sha1": "80701fc113b5fdc958e6bfb10d75d9be2cc288b4",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/arm64-v8a/CMakeFiles/iosmaps_renderer.dir/tile_wire.cpp.o",
+      "reason": "generated build or cache data",
+      "sha256": "4d85e9e99b2e1326f62f6e473f9e87fcbc61a408b6c0a0a2bc5aaf1e0fa43715"
+    },
+    {
+      "bytes": 585064,
+      "git_blob_sha1": "2efacae1091597f2db2236df46ee167dc5af85ff",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/arm64-v8a/CMakeFiles/iosmaps_renderer.dir/tmesh.cpp.o",
+      "reason": "generated build or cache data",
+      "sha256": "52ae4d0b0fd223a182ddeeb25d0b0dab15a8ccd16bf3cd81f62e946111ce4757"
+    },
+    {
+      "bytes": 2720,
+      "git_blob_sha1": "16c3b16799a9be25d0555ada79a78e727cefae6e",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/arm64-v8a/CMakeFiles/rules.ninja",
+      "reason": "generated build or cache data",
+      "sha256": "407f0ea87c81fb90cc12414979822902a5064e2662214710f37ed29497eaa9d6"
+    },
+    {
+      "bytes": 0,
+      "git_blob_sha1": "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/arm64-v8a/additional_project_files.txt",
+      "reason": "generated build or cache data",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "bytes": 1475,
+      "git_blob_sha1": "7663a69843b5970846ee1c333a4b7b2c3506bc12",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/arm64-v8a/android_gradle_build.json",
+      "reason": "generated build or cache data",
+      "sha256": "d9df3677e59643370dba794a119651619aa9b308c6db0e702ccde7ef8d0cd114"
+    },
+    {
+      "bytes": 1089,
+      "git_blob_sha1": "699c32260dc9b35fe43dc0e0f179c5ed358ce3c4",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/arm64-v8a/android_gradle_build_mini.json",
+      "reason": "generated build or cache data",
+      "sha256": "6d4e0e494ffb2cdca5471254edc9faa87e8f2e367401468e716126a01417c42a"
+    },
+    {
+      "bytes": 29560,
+      "git_blob_sha1": "43f2bd3b9d819640b73deebbf523ef7715700463",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/arm64-v8a/build.ninja",
+      "reason": "generated build or cache data",
+      "sha256": "33f3558c5c927bf3e13d9fbedd7d77479c7c05cffbb8dba398ad82743a0a2f29"
+    },
+    {
+      "bytes": 103,
+      "git_blob_sha1": "5293e1b7b48ae7732be4f52233ceec0073d72c58",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/arm64-v8a/build_file_index.txt",
+      "reason": "generated build or cache data",
+      "sha256": "cb6ec47095a94590b4017cf32175ed9779976e021b197d3802ac83c9228bb04e"
+    },
+    {
+      "bytes": 1870,
+      "git_blob_sha1": "60fa57abcdf56e421dd8afb6875cc9f9e849b8af",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/arm64-v8a/cmake_install.cmake",
+      "reason": "generated build or cache data",
+      "sha256": "f99d26c8a376717090dd24cfe314fe571ea20bba2fe58b3e02bcf84a0ce2f72d"
+    },
+    {
+      "bytes": 6280,
+      "git_blob_sha1": "53fa746cb17850be8c90ccacad854c8b2f19fc3a",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/arm64-v8a/compile_commands.json",
+      "reason": "generated build or cache data",
+      "sha256": "41e1468dd4d471388e56cb2238c89725f73669bf0fcde08e1a451ef168b17979"
+    },
+    {
+      "bytes": 1985,
+      "git_blob_sha1": "52e3eea4b99d0b6ec7f1b2f731aff8ebfd078c11",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/arm64-v8a/compile_commands.json.bin",
+      "reason": "generated build or cache data",
+      "sha256": "5153e5bc6ad58d60035c0801c805ddb4a52e2217a228a517b6601a0261e72e1d"
+    },
+    {
+      "bytes": 2336,
+      "git_blob_sha1": "d32ce70bc7a45355940f40a91db01537751cb3df",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/arm64-v8a/configure_fingerprint.bin",
+      "reason": "generated build or cache data",
+      "sha256": "ef05faa00a120f67a54352625bbcc682408c4a047f0e76ad540997d3ea9651c4"
+    },
+    {
+      "bytes": 1237,
+      "git_blob_sha1": "4f30f9210cdf31d949587e5b7a25da8a76f7ba75",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/arm64-v8a/metadata_generation_command.txt",
+      "reason": "generated build or cache data",
+      "sha256": "5dfecff11eead1a2684a9df88a33193ebea24a5b9de854dfd4b040e04d729aa8"
+    },
+    {
+      "bytes": 40,
+      "git_blob_sha1": "e799de86ab6b3aae548cde2049444bf5f1aa338d",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/arm64-v8a/prefab_config.json",
+      "reason": "generated build or cache data",
+      "sha256": "49d9b46541d1200043f62d4db4020feed6336d9c0778630f5e33a0c260206a5e"
+    },
+    {
+      "bytes": 158,
+      "git_blob_sha1": "07e06d6dd29ea08756bdb36657bb8dcb1e790ebc",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/arm64-v8a/symbol_folder_index.txt",
+      "reason": "generated build or cache data",
+      "sha256": "6f519f5628727eddc06b8530c943f1b31e254b02ead4db3341813b8ffd0064f2"
+    },
+    {
+      "bytes": 0,
+      "git_blob_sha1": "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/armeabi-v7a/.cmake/api/v1/query/client-agp/cache-v2",
+      "reason": "generated build or cache data",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "bytes": 0,
+      "git_blob_sha1": "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/armeabi-v7a/.cmake/api/v1/query/client-agp/cmakeFiles-v1",
+      "reason": "generated build or cache data",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "bytes": 0,
+      "git_blob_sha1": "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/armeabi-v7a/.cmake/api/v1/query/client-agp/codemodel-v2",
+      "reason": "generated build or cache data",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "bytes": 24208,
+      "git_blob_sha1": "8bcd2c61db721bf5c968658e5f6fe66d922f1e0f",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/armeabi-v7a/.cmake/api/v1/reply/cache-v2-da4b6e8a34966e3c42c3.json",
+      "reason": "generated build or cache data",
+      "sha256": "5c7910a6b675dc148d559f6ffd4262de6cb23be2238951600637ad2444e7a52d"
+    },
+    {
+      "bytes": 16102,
+      "git_blob_sha1": "26d972d439507bd772eefd2665e805e3111e4389",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/armeabi-v7a/.cmake/api/v1/reply/cmakeFiles-v1-3dfd0227012f7d819598.json",
+      "reason": "generated build or cache data",
+      "sha256": "622d84590d16561e5ac49b412d5674e1ad8d5b9494fcd8c024972feb2f5699f7"
+    },
+    {
+      "bytes": 1125,
+      "git_blob_sha1": "3acd7f710c7fa06de47d0f7b9b6e1e5ae72af905",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/armeabi-v7a/.cmake/api/v1/reply/codemodel-v2-8c579169375ddb450f69.json",
+      "reason": "generated build or cache data",
+      "sha256": "b394277f68ffc4c810dae6de5c9b380a0ad5070aa7cadc1cb37208fd9f9a5fac"
+    },
+    {
+      "bytes": 154,
+      "git_blob_sha1": "3a67af9c39f7b7a29e77e875a97aa69603d1b72c",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/armeabi-v7a/.cmake/api/v1/reply/directory-.-Debug-f5ebdc15457944623624.json",
+      "reason": "generated build or cache data",
+      "sha256": "86e7a30b8b63ba3392582621985aeef407bddffc28967e4e9f1ebcf80cb8b8a0"
+    },
+    {
+      "bytes": 1622,
+      "git_blob_sha1": "664a775f8347cd181f3e371cfccac9d959945d52",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/armeabi-v7a/.cmake/api/v1/reply/index-2026-12-02T14-57-52-0656.json",
+      "reason": "generated build or cache data",
+      "sha256": "2da0cc48d70886a5eecf5e8da90d46f1371c2a06efca1c5ffebdc65ad88a3662"
+    },
+    {
+      "bytes": 3177,
+      "git_blob_sha1": "cf61bd0b6a796a569616ef4fe1129f2bf7ff07b5",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/armeabi-v7a/.cmake/api/v1/reply/target-iosmaps_renderer-Debug-93fc3ff8843878b0a435.json",
+      "reason": "generated build or cache data",
+      "sha256": "da0f6b206ca4d17642f780648eb780f2ee4b5adb664f2369d5d86105be4319aa"
+    },
+    {
+      "bytes": 142400,
+      "git_blob_sha1": "0696e5e245f6e2ffad3b5d249f15ae3e44c6d3d0",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/armeabi-v7a/.ninja_deps",
+      "reason": "generated build or cache data",
+      "sha256": "cabc25a3c6355765815a5fd1055d999ccb48b45d33f34a8a5caec9615e30033c"
+    },
+    {
+      "bytes": 795,
+      "git_blob_sha1": "a8bcc3adc1947169b05d25063097ef39fe8a6ef4",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/armeabi-v7a/.ninja_log",
+      "reason": "generated build or cache data",
+      "sha256": "bab847523bfe11557e138c9f6c97d913d2f86278d200b3341fa3494e9986207a"
+    },
+    {
+      "bytes": 15101,
+      "git_blob_sha1": "fd55aab50574cffcd81992bae640714876b11d68",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/armeabi-v7a/CMakeCache.txt",
+      "reason": "generated build or cache data",
+      "sha256": "116fc348575f0709e216dc922c31ab5741461b0fedce43119500aa2ec3ecd194"
+    },
+    {
+      "bytes": 6419,
+      "git_blob_sha1": "df8a34b05b81d1ec2627e75301a497e131224a40",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/armeabi-v7a/CMakeFiles/3.22.1-g37088a8/CMakeCXXCompiler.cmake",
+      "reason": "generated build or cache data",
+      "sha256": "8be825c85cbd57f1382cad29dbaa06edfd7aa6af2737321e2623afa33ff56715"
+    },
+    {
+      "bytes": 6148,
+      "git_blob_sha1": "5540755a74ccdd55a9b9d89f185c8e3cf0614ce8",
+      "mode": "100755",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/armeabi-v7a/CMakeFiles/3.22.1-g37088a8/CMakeDetermineCompilerABI_CXX.bin",
+      "reason": "generated build or cache data",
+      "sha256": "3e54d80246dbc3cf6497606287b8748d565a9843f3b53999b97a9e74bbab5476"
+    },
+    {
+      "bytes": 455,
+      "git_blob_sha1": "28ddf896eb3c4ae0cd3f1ada1045034f214c2889",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/armeabi-v7a/CMakeFiles/3.22.1-g37088a8/CMakeSystem.cmake",
+      "reason": "generated build or cache data",
+      "sha256": "7b1abb6ea016cc101b15476dcec6be779e5757bb6eadfaf2c08eb78b15416944"
+    },
+    {
+      "bytes": 24597,
+      "git_blob_sha1": "25c62a8c3cb40764ac539370df9ec347bdd99b79",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/armeabi-v7a/CMakeFiles/3.22.1-g37088a8/CompilerIdCXX/CMakeCXXCompilerId.cpp",
+      "reason": "generated build or cache data",
+      "sha256": "bd1f2250416e16ed26d6db1890f822a01d487df29d20e87407ef4ce72c314ba0"
+    },
+    {
+      "bytes": 4240,
+      "git_blob_sha1": "79e5f5bd71727a8f6a7e8842b6c54970092eb270",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/armeabi-v7a/CMakeFiles/3.22.1-g37088a8/CompilerIdCXX/CMakeCXXCompilerId.o",
+      "reason": "generated build or cache data",
+      "sha256": "675c853b9f85c19198dbdc0b238df2c81865defb78db4866e4cbb6eb64f585f9"
+    },
+    {
+      "bytes": 22260,
+      "git_blob_sha1": "e9596b82c4c13652a5d01d2a61d8c30e5f0f5056",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/armeabi-v7a/CMakeFiles/CMakeOutput.log",
+      "reason": "generated build or cache data",
+      "sha256": "93f9437a601c220bbdf6df81b1b573f7b7533fa1a300593a7b1e34eef7ea2e39"
+    },
+    {
+      "bytes": 501,
+      "git_blob_sha1": "e5b5bb2bd5ba226735e48169874dd4080372c071",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/armeabi-v7a/CMakeFiles/TargetDirectories.txt",
+      "reason": "generated build or cache data",
+      "sha256": "fe87fb2d8486a64042e5e692656073d2965cee2835cb7af7fbb96a8f727d7104"
+    },
+    {
+      "bytes": 85,
+      "git_blob_sha1": "3dccd731726d7faa8b29d8d7dba3b981a53ca497",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/armeabi-v7a/CMakeFiles/cmake.check_cache",
+      "reason": "generated build or cache data",
+      "sha256": "a26189e394421da57f45706a07713c5720acd200a41711b0c0c590c3c63371c4"
+    },
+    {
+      "bytes": 552596,
+      "git_blob_sha1": "c8f507e72c6e64312893793b0378aa41c7ff7bfd",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/armeabi-v7a/CMakeFiles/iosmaps_renderer.dir/bldg142.cpp.o",
+      "reason": "generated build or cache data",
+      "sha256": "f372b3af2e7c361475d5d2bbe5508f41d89cfc5feb661bbcacc47e5252a78220"
+    },
+    {
+      "bytes": 753632,
+      "git_blob_sha1": "d9df0c5b6df6b893a119d3345ebe86a8512b25e2",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/armeabi-v7a/CMakeFiles/iosmaps_renderer.dir/dv3d.cpp.o",
+      "reason": "generated build or cache data",
+      "sha256": "342210ce972be994b43d8aa022ef89166fa12c7f3ae3f57895cf226bfece8ebc"
+    },
+    {
+      "bytes": 514640,
+      "git_blob_sha1": "73ede204974d1c00b125ed75cf893a413faefb71",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/armeabi-v7a/CMakeFiles/iosmaps_renderer.dir/native_jni.cpp.o",
+      "reason": "generated build or cache data",
+      "sha256": "bec821b2db9cd0247eb6d8ab9b15459a1c4efe7315e166f30224442a449bfce6"
+    },
+    {
+      "bytes": 283052,
+      "git_blob_sha1": "151da13eb383b6e09bd652264fcffb6b37ae9469",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/armeabi-v7a/CMakeFiles/iosmaps_renderer.dir/native_tile.cpp.o",
+      "reason": "generated build or cache data",
+      "sha256": "f4a62797cb3413c0ee1cbd9de55746db308dfa1256d6b0fec43b5f5fab53c1d9"
+    },
+    {
+      "bytes": 1327208,
+      "git_blob_sha1": "6b0a33f78a5c27315bac029ca944de493b173925",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/armeabi-v7a/CMakeFiles/iosmaps_renderer.dir/tile_gpu_jni.cpp.o",
+      "reason": "generated build or cache data",
+      "sha256": "de95372acf81c2883242973d81abaac25899b7e63406d1fc42edac79bbcf25c6"
+    },
+    {
+      "bytes": 635972,
+      "git_blob_sha1": "23e43ad7c7ac8ef75a778bb744ba39e0788805da",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/armeabi-v7a/CMakeFiles/iosmaps_renderer.dir/tile_wire.cpp.o",
+      "reason": "generated build or cache data",
+      "sha256": "d4a87a6e219ce9b02a87904a310d7eadf7fefd47ab63bf0cc2f73893a8b792ba"
+    },
+    {
+      "bytes": 399676,
+      "git_blob_sha1": "f6d119ab53a74c9058242e6413d4fb19de04977d",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/armeabi-v7a/CMakeFiles/iosmaps_renderer.dir/tmesh.cpp.o",
+      "reason": "generated build or cache data",
+      "sha256": "4ba5b1be46492cb7877892303a804ffd2184fc8e3bb6e4d66a466f2ce003017d"
+    },
+    {
+      "bytes": 2726,
+      "git_blob_sha1": "5d883b732c063c62de2e457f869ced223bf185d8",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/armeabi-v7a/CMakeFiles/rules.ninja",
+      "reason": "generated build or cache data",
+      "sha256": "8d2c06b0bcadc5800e864f794b837fc77d7957e3901c1494b2e3aa8b6daf0c3a"
+    },
+    {
+      "bytes": 0,
+      "git_blob_sha1": "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/armeabi-v7a/additional_project_files.txt",
+      "reason": "generated build or cache data",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "bytes": 1483,
+      "git_blob_sha1": "4bdcad91807c89aad86bd132090ad005ebb7cdd7",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/armeabi-v7a/android_gradle_build.json",
+      "reason": "generated build or cache data",
+      "sha256": "3f4a2850a8c54b34b7fe31a9154c5543e82616bc6de422626a2c3321fd5c6a17"
+    },
+    {
+      "bytes": 1097,
+      "git_blob_sha1": "f1e9472dcc3b1009e240a774704b595cbddcb30d",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/armeabi-v7a/android_gradle_build_mini.json",
+      "reason": "generated build or cache data",
+      "sha256": "206b21ccff2f0f68908ee2b248dd4b7d97279fab8de7b75cfa7b4c188e10f8a5"
+    },
+    {
+      "bytes": 29782,
+      "git_blob_sha1": "210d7220cb5f8a9c52ee4b7e4aab941e1f0020d1",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/armeabi-v7a/build.ninja",
+      "reason": "generated build or cache data",
+      "sha256": "3dab0776f2f8ba15b119d2b9c947653df6511ea704475f43ab65cec3ba568f47"
+    },
+    {
+      "bytes": 103,
+      "git_blob_sha1": "5293e1b7b48ae7732be4f52233ceec0073d72c58",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/armeabi-v7a/build_file_index.txt",
+      "reason": "generated build or cache data",
+      "sha256": "cb6ec47095a94590b4017cf32175ed9779976e021b197d3802ac83c9228bb04e"
+    },
+    {
+      "bytes": 1872,
+      "git_blob_sha1": "caa84716f8bf545d0cc3dddb79425f4c62ac2e18",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/armeabi-v7a/cmake_install.cmake",
+      "reason": "generated build or cache data",
+      "sha256": "4c4df5a7d22c0a65e9aed0e0d4d96805c67e471759ca72316a746f87ef3bd21f"
+    },
+    {
+      "bytes": 6469,
+      "git_blob_sha1": "94a15190287aab34d1808199e5533283b161f6b5",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/armeabi-v7a/compile_commands.json",
+      "reason": "generated build or cache data",
+      "sha256": "24ea8f48bc8308f7e73802345ce31d94ec3d59ed6e93cd3d2a861a395391cfe9"
+    },
+    {
+      "bytes": 2026,
+      "git_blob_sha1": "37fdc6396924c1accbae7a17d008bb49e6a03730",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/armeabi-v7a/compile_commands.json.bin",
+      "reason": "generated build or cache data",
+      "sha256": "edc1c4206bbc3530ce36eb6657a217587a13796595522ebf02594c5b61c40718"
+    },
+    {
+      "bytes": 2358,
+      "git_blob_sha1": "6a68d8ca9e7808fb7a3d5c40b5e7a4fb2d678c23",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/armeabi-v7a/configure_fingerprint.bin",
+      "reason": "generated build or cache data",
+      "sha256": "97dfcb08b8a062abe8e6ae0beaa0331b40d65522765ff1676aae7f3a9ff65332"
+    },
+    {
+      "bytes": 1247,
+      "git_blob_sha1": "332b0c2af448e30fb5410c9d5a5b03cddbdc7b7d",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/armeabi-v7a/metadata_generation_command.txt",
+      "reason": "generated build or cache data",
+      "sha256": "2d5ab1197bdf3a435138dd2b16ebb19f6fb5aa2274df7822f6c0653b90da0702"
+    },
+    {
+      "bytes": 40,
+      "git_blob_sha1": "e799de86ab6b3aae548cde2049444bf5f1aa338d",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/armeabi-v7a/prefab_config.json",
+      "reason": "generated build or cache data",
+      "sha256": "49d9b46541d1200043f62d4db4020feed6336d9c0778630f5e33a0c260206a5e"
+    },
+    {
+      "bytes": 160,
+      "git_blob_sha1": "92b7e0ccb062d13ae8d5d13282becfd466aa6cf9",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/armeabi-v7a/symbol_folder_index.txt",
+      "reason": "generated build or cache data",
+      "sha256": "257b2e1c7e702f57cb18f3fb4a4cc21096e4340985ce462e86fc943db9002255"
+    },
+    {
+      "bytes": 1174,
+      "git_blob_sha1": "2a0331710d294b785c298bc172a360730844a794",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/hash_key.txt",
+      "reason": "generated build or cache data",
+      "sha256": "42cc60c724fb4ee407a60ac5fc25db56e1c125d42f6e86b840587bfaefca6af4"
+    },
+    {
+      "bytes": 0,
+      "git_blob_sha1": "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/x86/.cmake/api/v1/query/client-agp/cache-v2",
+      "reason": "generated build or cache data",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "bytes": 0,
+      "git_blob_sha1": "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/x86/.cmake/api/v1/query/client-agp/cmakeFiles-v1",
+      "reason": "generated build or cache data",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "bytes": 0,
+      "git_blob_sha1": "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/x86/.cmake/api/v1/query/client-agp/codemodel-v2",
+      "reason": "generated build or cache data",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "bytes": 24160,
+      "git_blob_sha1": "62b7ac091f44a2b6d9aef861d192a8df743b5dc3",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/x86/.cmake/api/v1/reply/cache-v2-ef1e02bbe92fdf9206ad.json",
+      "reason": "generated build or cache data",
+      "sha256": "f139ab8c847003573659d3f81d966f7112f8635fce914f7a1479b09682fe6aeb"
+    },
+    {
+      "bytes": 16070,
+      "git_blob_sha1": "5c1d1c29946ca28d10c47dfd118603906a36951b",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/x86/.cmake/api/v1/reply/cmakeFiles-v1-404d5b0951066b201e83.json",
+      "reason": "generated build or cache data",
+      "sha256": "92fe3712325e36d0247862e595f2431d762e36c101e531c92609071dbffdc91e"
+    },
+    {
+      "bytes": 1117,
+      "git_blob_sha1": "6215c30644db5c4ec1f428f4004506093496a70a",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/x86/.cmake/api/v1/reply/codemodel-v2-2c08e97513d445c66706.json",
+      "reason": "generated build or cache data",
+      "sha256": "442cb8ee34fc9a50c3e5f3c6fb2035b28131708a29a628af4710dc32c316459b"
+    },
+    {
+      "bytes": 154,
+      "git_blob_sha1": "3a67af9c39f7b7a29e77e875a97aa69603d1b72c",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/x86/.cmake/api/v1/reply/directory-.-Debug-f5ebdc15457944623624.json",
+      "reason": "generated build or cache data",
+      "sha256": "86e7a30b8b63ba3392582621985aeef407bddffc28967e4e9f1ebcf80cb8b8a0"
+    },
+    {
+      "bytes": 1622,
+      "git_blob_sha1": "0de65ffe79a91a12d897d6eb3eb2da8ff9df6dfa",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/x86/.cmake/api/v1/reply/index-2026-12-02T14-58-01-0858.json",
+      "reason": "generated build or cache data",
+      "sha256": "d37d45448bfef0dc6565e25df545f04aaeb21d3da1c5adc6994267e4e1dcdac8"
+    },
+    {
+      "bytes": 3146,
+      "git_blob_sha1": "3c5f6df6c6df93466b037ddbf70e420dc055b21d",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/x86/.cmake/api/v1/reply/target-iosmaps_renderer-Debug-b064bb86641de242ee6b.json",
+      "reason": "generated build or cache data",
+      "sha256": "63dbe25e1c8f575cf07d43d459b07ccb02b0cc3730ec1c1b61e03c83fa0de1e5"
+    },
+    {
+      "bytes": 142700,
+      "git_blob_sha1": "0e1321e762c569dca428f900acb4dec7d1b0da7b",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/x86/.ninja_deps",
+      "reason": "generated build or cache data",
+      "sha256": "99936800a3b837c643adad53c860554a9001c56dba3152bdc1e7d96561f35fd4"
+    },
+    {
+      "bytes": 793,
+      "git_blob_sha1": "9ad5d71df47621ad013dc87aca9e919d7e996b8f",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/x86/.ninja_log",
+      "reason": "generated build or cache data",
+      "sha256": "0d5cd711a11a5bff060c89988ef86477596ae40abdfe0126cf882272d97ac8e4"
+    },
+    {
+      "bytes": 15045,
+      "git_blob_sha1": "7916b30addf4e46994b353f4562b2a93cb06f67a",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/x86/CMakeCache.txt",
+      "reason": "generated build or cache data",
+      "sha256": "3702907d7676e67d4a416366622ab8f61a0ba128d24909cec352defb5f3116a2"
+    },
+    {
+      "bytes": 6411,
+      "git_blob_sha1": "af7191bb34ba39c4e1b3d5f958802209e994815d",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/x86/CMakeFiles/3.22.1-g37088a8/CMakeCXXCompiler.cmake",
+      "reason": "generated build or cache data",
+      "sha256": "637f8b115e92f23b0b47ea254c6e02e082f259e168edd335eb68b33519ea13de"
+    },
+    {
+      "bytes": 5996,
+      "git_blob_sha1": "fb8be0bed331626b8fb2b2974531d553fc45f0a4",
+      "mode": "100755",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/x86/CMakeFiles/3.22.1-g37088a8/CMakeDetermineCompilerABI_CXX.bin",
+      "reason": "generated build or cache data",
+      "sha256": "23a0a7b331a646329c75c1117595ef03ae8a5d76250d950a8a36fe22e5596a58"
+    },
+    {
+      "bytes": 452,
+      "git_blob_sha1": "37a63336477b9f7b101a0a2ee83ec6abff5f9767",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/x86/CMakeFiles/3.22.1-g37088a8/CMakeSystem.cmake",
+      "reason": "generated build or cache data",
+      "sha256": "3ebe107f34e2f0fce66e5a56456c4a3c4801748f05638ff07d361556544b7905"
+    },
+    {
+      "bytes": 24597,
+      "git_blob_sha1": "25c62a8c3cb40764ac539370df9ec347bdd99b79",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/x86/CMakeFiles/3.22.1-g37088a8/CompilerIdCXX/CMakeCXXCompilerId.cpp",
+      "reason": "generated build or cache data",
+      "sha256": "bd1f2250416e16ed26d6db1890f822a01d487df29d20e87407ef4ce72c314ba0"
+    },
+    {
+      "bytes": 4020,
+      "git_blob_sha1": "7068eed476a3a7f1eaa5beef45e6e13b9f485190",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/x86/CMakeFiles/3.22.1-g37088a8/CompilerIdCXX/CMakeCXXCompilerId.o",
+      "reason": "generated build or cache data",
+      "sha256": "5621076e8d1e179dc78e853cc233a8c13e0f73b731f7bfec4cb5a08aa771120c"
+    },
+    {
+      "bytes": 20114,
+      "git_blob_sha1": "301f9873954c92387c75c4f2b931cd6647d1f4e9",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/x86/CMakeFiles/CMakeOutput.log",
+      "reason": "generated build or cache data",
+      "sha256": "f568c098886c2b06e481ff31bd6700c6f33cd9ccec323849bdfcc327f85c7d9c"
+    },
+    {
+      "bytes": 477,
+      "git_blob_sha1": "121cfae423ebc923da54b9b73c78add3796686bf",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/x86/CMakeFiles/TargetDirectories.txt",
+      "reason": "generated build or cache data",
+      "sha256": "b26a450686b0526fdab5765a48db8c978e2bfbe374d503b7d4a3535c3ed7a6ba"
+    },
+    {
+      "bytes": 85,
+      "git_blob_sha1": "3dccd731726d7faa8b29d8d7dba3b981a53ca497",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/x86/CMakeFiles/cmake.check_cache",
+      "reason": "generated build or cache data",
+      "sha256": "a26189e394421da57f45706a07713c5720acd200a41711b0c0c590c3c63371c4"
+    },
+    {
+      "bytes": 553644,
+      "git_blob_sha1": "8476aae4f7f0edd7864a524310df3beb28e7f215",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/x86/CMakeFiles/iosmaps_renderer.dir/bldg142.cpp.o",
+      "reason": "generated build or cache data",
+      "sha256": "6d48d9652766bd727352d2c92c9a79b25b5b10a38df0560f01edc70695574465"
+    },
+    {
+      "bytes": 724892,
+      "git_blob_sha1": "fcabd133d9c286a6efeec55299971a511708bc05",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/x86/CMakeFiles/iosmaps_renderer.dir/dv3d.cpp.o",
+      "reason": "generated build or cache data",
+      "sha256": "49c4423dad2a6ee5d6a2d9ebae4f8ab66cd298c39989d5bf4217cea9b0eeee7f"
+    },
+    {
+      "bytes": 501268,
+      "git_blob_sha1": "16554e42f5a8287f8b1a6e2239bd0f310e7eb14c",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/x86/CMakeFiles/iosmaps_renderer.dir/native_jni.cpp.o",
+      "reason": "generated build or cache data",
+      "sha256": "7d1596d78a7968bfdade983de3872ec702b390e7457a8dc4161a6bd4d06cdb75"
+    },
+    {
+      "bytes": 271892,
+      "git_blob_sha1": "2a95426db8ee3ecd13dc9195714e1a88f73bcdc3",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/x86/CMakeFiles/iosmaps_renderer.dir/native_tile.cpp.o",
+      "reason": "generated build or cache data",
+      "sha256": "fa7f6e899c3e51e81752edae2699784bb016bccafed7078fd79c115ba0e2340e"
+    },
+    {
+      "bytes": 1257724,
+      "git_blob_sha1": "37ddf8538654fe187aad6a22b32624a0f7330294",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/x86/CMakeFiles/iosmaps_renderer.dir/tile_gpu_jni.cpp.o",
+      "reason": "generated build or cache data",
+      "sha256": "e9706d601f5554211dccf411a22ae75caec41f292d37fc9003a0a92771f7f4a8"
+    },
+    {
+      "bytes": 640676,
+      "git_blob_sha1": "b89607a3c7f4984691008ea408e969c19d78dc64",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/x86/CMakeFiles/iosmaps_renderer.dir/tile_wire.cpp.o",
+      "reason": "generated build or cache data",
+      "sha256": "f4f10809ddb1c58fb827717a3b7b0a1a3971ea946838e68a49cacf4485e14ba1"
+    },
+    {
+      "bytes": 416884,
+      "git_blob_sha1": "d4765e4b241239085260475ddd25a0ce24602489",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/x86/CMakeFiles/iosmaps_renderer.dir/tmesh.cpp.o",
+      "reason": "generated build or cache data",
+      "sha256": "08dbd6c1b46770b842e4e9ee1860a705cb21f6b342ff4ea41ef1a010e174baf1"
+    },
+    {
+      "bytes": 2708,
+      "git_blob_sha1": "1330f9f7a9a5a615095f1868831992b6bc65081d",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/x86/CMakeFiles/rules.ninja",
+      "reason": "generated build or cache data",
+      "sha256": "8f2ef77eff7ff5f4d5d80adeddeb4e2b025555fcd31e339055f4c08a11101b97"
+    },
+    {
+      "bytes": 0,
+      "git_blob_sha1": "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/x86/additional_project_files.txt",
+      "reason": "generated build or cache data",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "bytes": 1451,
+      "git_blob_sha1": "c3714a025a316ca7f38987a2340fcca12898eb9e",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/x86/android_gradle_build.json",
+      "reason": "generated build or cache data",
+      "sha256": "f25da6ab586eae8b85eaef056a469341191849982da26721eb57ba39cd4ee6d4"
+    },
+    {
+      "bytes": 1065,
+      "git_blob_sha1": "2c435c3f51393f536474d104f63f573f4f63ad77",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/x86/android_gradle_build_mini.json",
+      "reason": "generated build or cache data",
+      "sha256": "a6576f8008360f51d5e031dd6ba519b774e3dabde029b98e1c7a17575f37d49e"
+    },
+    {
+      "bytes": 29446,
+      "git_blob_sha1": "2782f2596639e8b77ee4eaf5b35ddee5677cd082",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/x86/build.ninja",
+      "reason": "generated build or cache data",
+      "sha256": "a07a83c184cc021952cd3a3bb443f189256ba975b135a5ae11ac3855ea059038"
+    },
+    {
+      "bytes": 103,
+      "git_blob_sha1": "5293e1b7b48ae7732be4f52233ceec0073d72c58",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/x86/build_file_index.txt",
+      "reason": "generated build or cache data",
+      "sha256": "cb6ec47095a94590b4017cf32175ed9779976e021b197d3802ac83c9228bb04e"
+    },
+    {
+      "bytes": 1864,
+      "git_blob_sha1": "85c4c04094747105baf9b053c7d72ccc2e885e8d",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/x86/cmake_install.cmake",
+      "reason": "generated build or cache data",
+      "sha256": "4cdef26cfca2174f5c218f6fd0ffbff39542dae69242ae9d0b7770958ebf75e6"
+    },
+    {
+      "bytes": 6217,
+      "git_blob_sha1": "a98b50cdd4787652f228a65095bd27d2254502e8",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/x86/compile_commands.json",
+      "reason": "generated build or cache data",
+      "sha256": "d004697edb54970f3db31133503b08cf8872fc34a8c81ee7c7d7f22ab1b60cc7"
+    },
+    {
+      "bytes": 1976,
+      "git_blob_sha1": "ad52d5ad89e900a21fa5bfa1a840659b70c935f3",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/x86/compile_commands.json.bin",
+      "reason": "generated build or cache data",
+      "sha256": "36fdb65e2ec589307f9f04d9898c0bc354c2ea320340d86a21884981ce0fc926"
+    },
+    {
+      "bytes": 2270,
+      "git_blob_sha1": "30ec8006a200746b2a757e38b9e05364aae4324f",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/x86/configure_fingerprint.bin",
+      "reason": "generated build or cache data",
+      "sha256": "b2c11c38d93e905893b9f4cde4c9b75981188ffdf70149d2cc5ee8f528f06489"
+    },
+    {
+      "bytes": 1207,
+      "git_blob_sha1": "01f8dc5d6651d998854a27c07aa6affb76444ea7",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/x86/metadata_generation_command.txt",
+      "reason": "generated build or cache data",
+      "sha256": "0b033865732eff336b04c6f1efd2ba8622982ff414bd1b71be7c4b65c5e7fe11"
+    },
+    {
+      "bytes": 40,
+      "git_blob_sha1": "e799de86ab6b3aae548cde2049444bf5f1aa338d",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/x86/prefab_config.json",
+      "reason": "generated build or cache data",
+      "sha256": "49d9b46541d1200043f62d4db4020feed6336d9c0778630f5e33a0c260206a5e"
+    },
+    {
+      "bytes": 152,
+      "git_blob_sha1": "fa9d4dc7c09f802a99f546904c26f60d2b34ac8d",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/x86/symbol_folder_index.txt",
+      "reason": "generated build or cache data",
+      "sha256": "deac7ae0e9ede3d7b8e6ff19757e21e147def80fe95026906f0b150585cfa079"
+    },
+    {
+      "bytes": 0,
+      "git_blob_sha1": "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/x86_64/.cmake/api/v1/query/client-agp/cache-v2",
+      "reason": "generated build or cache data",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "bytes": 0,
+      "git_blob_sha1": "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/x86_64/.cmake/api/v1/query/client-agp/cmakeFiles-v1",
+      "reason": "generated build or cache data",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "bytes": 0,
+      "git_blob_sha1": "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/x86_64/.cmake/api/v1/query/client-agp/codemodel-v2",
+      "reason": "generated build or cache data",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "bytes": 24178,
+      "git_blob_sha1": "d232b1752415146b1275a4ca79a2fbf5b57f2b27",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/x86_64/.cmake/api/v1/reply/cache-v2-087a04f259c66a9736b2.json",
+      "reason": "generated build or cache data",
+      "sha256": "4f6102189710d0ea9efe3952879f6eb1a1f60bf24f915a4f6dabef1e05b0f088"
+    },
+    {
+      "bytes": 16082,
+      "git_blob_sha1": "ce863732f134f5d3d2be3188e10380645c3cad7f",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/x86_64/.cmake/api/v1/reply/cmakeFiles-v1-1add337e97c70bab448f.json",
+      "reason": "generated build or cache data",
+      "sha256": "1ec4cda8b30b22b1f0666414293b975352491d3079aa45ec4fd7255bd63df6af"
+    },
+    {
+      "bytes": 1120,
+      "git_blob_sha1": "a0ee8ce52edf3337034c2b6e853037e1aefb5a21",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/x86_64/.cmake/api/v1/reply/codemodel-v2-6dd8a0e945f62d03bcf5.json",
+      "reason": "generated build or cache data",
+      "sha256": "ae4d9c1d5304a60c69bed62b8fe048be4018be5b6a9fabd1cf96bd99c6694973"
+    },
+    {
+      "bytes": 154,
+      "git_blob_sha1": "3a67af9c39f7b7a29e77e875a97aa69603d1b72c",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/x86_64/.cmake/api/v1/reply/directory-.-Debug-f5ebdc15457944623624.json",
+      "reason": "generated build or cache data",
+      "sha256": "86e7a30b8b63ba3392582621985aeef407bddffc28967e4e9f1ebcf80cb8b8a0"
+    },
+    {
+      "bytes": 1622,
+      "git_blob_sha1": "e0c6e9fec1a868abf46da93cc50b2a5a4ca88d0e",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/x86_64/.cmake/api/v1/reply/index-2026-12-02T14-58-12-0885.json",
+      "reason": "generated build or cache data",
+      "sha256": "9e1661247cfdcb5c98abf7f7aa8931a7dbd1dbf87a45246d4d234a006fd7a457"
+    },
+    {
+      "bytes": 3149,
+      "git_blob_sha1": "8563ae4d78c7a04d29863c5f8a83912857da9190",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/x86_64/.cmake/api/v1/reply/target-iosmaps_renderer-Debug-5d6f5c03b05e58653174.json",
+      "reason": "generated build or cache data",
+      "sha256": "dbab50626a7196ea33f921ead312714eca4aefc45c4f50ec2e88760c216216b8"
+    },
+    {
+      "bytes": 142720,
+      "git_blob_sha1": "d39cf386d2d51c130e2255693c7991358df9480a",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/x86_64/.ninja_deps",
+      "reason": "generated build or cache data",
+      "sha256": "1d8ab47eea326b1b2487cb571da91804039349e28b8c1a9de972360f33113637"
+    },
+    {
+      "bytes": 794,
+      "git_blob_sha1": "3ad317d9d6c3ae6a079783d1b6ad2fa7c8fe0f20",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/x86_64/.ninja_log",
+      "reason": "generated build or cache data",
+      "sha256": "3832166b040963321f40903bd881ae87160f20bec6033885226148e1618af33e"
+    },
+    {
+      "bytes": 15066,
+      "git_blob_sha1": "07aec3c27f363c878d9b42feb7d229363dfb7096",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/x86_64/CMakeCache.txt",
+      "reason": "generated build or cache data",
+      "sha256": "7670c6384498c65b33f9e44d9f4d8a65dee94d6c32f51659c763c880a66b454c"
+    },
+    {
+      "bytes": 6419,
+      "git_blob_sha1": "5bfdd3fe1c842d8785fb8b18afde213f9d644582",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/x86_64/CMakeFiles/3.22.1-g37088a8/CMakeCXXCompiler.cmake",
+      "reason": "generated build or cache data",
+      "sha256": "b51fb6287ab9f081027fdc42ebd0ed9833981947592156fe50ca5aa9c7e3288d"
+    },
+    {
+      "bytes": 7408,
+      "git_blob_sha1": "ad31d40be301330e63f56c43586d069a43b77e8b",
+      "mode": "100755",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/x86_64/CMakeFiles/3.22.1-g37088a8/CMakeDetermineCompilerABI_CXX.bin",
+      "reason": "generated build or cache data",
+      "sha256": "87d22e5ff5dcd59979d890d99e2928ebdb54cd81634941ab409d5ec76940c895"
+    },
+    {
+      "bytes": 454,
+      "git_blob_sha1": "14db9ad73fca594e2bc10080e909f8f83733f640",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/x86_64/CMakeFiles/3.22.1-g37088a8/CMakeSystem.cmake",
+      "reason": "generated build or cache data",
+      "sha256": "c844d5edde40825f446d5265d882e9a49895e1e8528ab10c64a2a2d80b022fba"
+    },
+    {
+      "bytes": 24597,
+      "git_blob_sha1": "25c62a8c3cb40764ac539370df9ec347bdd99b79",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/x86_64/CMakeFiles/3.22.1-g37088a8/CompilerIdCXX/CMakeCXXCompilerId.cpp",
+      "reason": "generated build or cache data",
+      "sha256": "bd1f2250416e16ed26d6db1890f822a01d487df29d20e87407ef4ce72c314ba0"
+    },
+    {
+      "bytes": 5536,
+      "git_blob_sha1": "728d2714168206ce819ab71991907376f622832f",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/x86_64/CMakeFiles/3.22.1-g37088a8/CompilerIdCXX/CMakeCXXCompilerId.o",
+      "reason": "generated build or cache data",
+      "sha256": "f42fa3112ede1af875b04ec11ed1e764a7a7dd3f2cc1e0a79a03d7a2e50b4aac"
+    },
+    {
+      "bytes": 20448,
+      "git_blob_sha1": "2852b5efeaf9c66d72b78c05ba1f480967e59f0e",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/x86_64/CMakeFiles/CMakeOutput.log",
+      "reason": "generated build or cache data",
+      "sha256": "dc01f24489d043864425f9ccf362f57330bc3bfdab85ef87e736e953757ceea0"
+    },
+    {
+      "bytes": 486,
+      "git_blob_sha1": "0bc0869934d03cc9094d4d8e1e75a8df1db6cfc3",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/x86_64/CMakeFiles/TargetDirectories.txt",
+      "reason": "generated build or cache data",
+      "sha256": "1d245f831ff3fe7f924a85d5b74cd41d546a6b4e0b807647cb3abf9de768d46e"
+    },
+    {
+      "bytes": 85,
+      "git_blob_sha1": "3dccd731726d7faa8b29d8d7dba3b981a53ca497",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/x86_64/CMakeFiles/cmake.check_cache",
+      "reason": "generated build or cache data",
+      "sha256": "a26189e394421da57f45706a07713c5720acd200a41711b0c0c590c3c63371c4"
+    },
+    {
+      "bytes": 756624,
+      "git_blob_sha1": "8fac3e27c1d8c263a8cb54e9a0f15c2ad4234f8a",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/x86_64/CMakeFiles/iosmaps_renderer.dir/bldg142.cpp.o",
+      "reason": "generated build or cache data",
+      "sha256": "c2c2c15c6e1044a10e5f50bb95d1c5e37f1f9855b2a525514850247ee76b29e3"
+    },
+    {
+      "bytes": 1040888,
+      "git_blob_sha1": "b025d8b69d8dc4d0cf0a15e240837ddd08a8502b",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/x86_64/CMakeFiles/iosmaps_renderer.dir/dv3d.cpp.o",
+      "reason": "generated build or cache data",
+      "sha256": "18fdb2f5a3e31e7cb8822debd161e71706b749d977c4f39f0646d762dab15624"
+    },
+    {
+      "bytes": 694976,
+      "git_blob_sha1": "ce01dfc95bb45d8ecb76c97acaae679ca884a359",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/x86_64/CMakeFiles/iosmaps_renderer.dir/native_jni.cpp.o",
+      "reason": "generated build or cache data",
+      "sha256": "7979028e7a147ec1be98fff19c1ae51816f98f0937dc675f94f5b3ebf0549f74"
+    },
+    {
+      "bytes": 376448,
+      "git_blob_sha1": "e7b63f17cfa34e7ff9d9825d7f549c045826d424",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/x86_64/CMakeFiles/iosmaps_renderer.dir/native_tile.cpp.o",
+      "reason": "generated build or cache data",
+      "sha256": "55ef9e0f9f433634c5a83622cbcc96ad3e6fcf6a34293fb85521b5d0ad3879f9"
+    },
+    {
+      "bytes": 1821376,
+      "git_blob_sha1": "85a0ef40ee8627201232e3b5a3368e4568b9908a",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/x86_64/CMakeFiles/iosmaps_renderer.dir/tile_gpu_jni.cpp.o",
+      "reason": "generated build or cache data",
+      "sha256": "d0a5c358a0b4e0bfaea7891edc4d41cd3b09db605db188d22834203bb7e31f7b"
+    },
+    {
+      "bytes": 888688,
+      "git_blob_sha1": "5a59b2359e846c413ccfc1a9335cfe3bc6b4f54a",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/x86_64/CMakeFiles/iosmaps_renderer.dir/tile_wire.cpp.o",
+      "reason": "generated build or cache data",
+      "sha256": "80cfc9be820a98af5d135be8fc70bf0ede79ccece48a4d11356872834c7a8c56"
+    },
+    {
+      "bytes": 566616,
+      "git_blob_sha1": "45f43af2558353c2b603e9602811eec38bcd6eef",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/x86_64/CMakeFiles/iosmaps_renderer.dir/tmesh.cpp.o",
+      "reason": "generated build or cache data",
+      "sha256": "a16b8df42e99c3201974442b094ba8d26f7b5629725d78259cc3b18a7dcd1668"
+    },
+    {
+      "bytes": 2715,
+      "git_blob_sha1": "d5fa88b81a8884869e9596738b69ff4a28c5282c",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/x86_64/CMakeFiles/rules.ninja",
+      "reason": "generated build or cache data",
+      "sha256": "bc2cdd1b7e7bbed61f8f81bc19fec6a72688791a326597263c9dd02b9f0d329c"
+    },
+    {
+      "bytes": 0,
+      "git_blob_sha1": "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/x86_64/additional_project_files.txt",
+      "reason": "generated build or cache data",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "bytes": 1463,
+      "git_blob_sha1": "92941fec5befbd6ac7b18ba31a89dfb7b98b7067",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/x86_64/android_gradle_build.json",
+      "reason": "generated build or cache data",
+      "sha256": "8a225a98854c045eb45f2c047daa13d4d8a9b367644eecf135f4803aebeb5cd6"
+    },
+    {
+      "bytes": 1077,
+      "git_blob_sha1": "73084328fc665b69836ae9aff0b2326cd0e4c956",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/x86_64/android_gradle_build_mini.json",
+      "reason": "generated build or cache data",
+      "sha256": "4d53f0046d2398ceb31b539792d6a434fad9782c5fa423ad8a08465d4869a1cb"
+    },
+    {
+      "bytes": 29503,
+      "git_blob_sha1": "938bf8626bda6181880826c999af703ee63d7253",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/x86_64/build.ninja",
+      "reason": "generated build or cache data",
+      "sha256": "23a45c7f22dbf1df3a07d6f7d8907506320239d3b18c04950e500d1d5eea2967"
+    },
+    {
+      "bytes": 103,
+      "git_blob_sha1": "5293e1b7b48ae7732be4f52233ceec0073d72c58",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/x86_64/build_file_index.txt",
+      "reason": "generated build or cache data",
+      "sha256": "cb6ec47095a94590b4017cf32175ed9779976e021b197d3802ac83c9228bb04e"
+    },
+    {
+      "bytes": 1867,
+      "git_blob_sha1": "d9f8438639d717ddf5c286dca3ad54627ec210ef",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/x86_64/cmake_install.cmake",
+      "reason": "generated build or cache data",
+      "sha256": "d30c8978b1407381b2b9627785194f89b324bbfe0899167d941e4261bb3dc084"
+    },
+    {
+      "bytes": 6252,
+      "git_blob_sha1": "213d317bd0550c956a77b5bd155e1c03158eda2f",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/x86_64/compile_commands.json",
+      "reason": "generated build or cache data",
+      "sha256": "fd444d4da2fd1952e5b949234e5ee74b914baf40b41b77f000fe3a63da4b04e6"
+    },
+    {
+      "bytes": 1981,
+      "git_blob_sha1": "304dc2e621a47e66dd9ef33c4c8394c26cbb5f18",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/x86_64/compile_commands.json.bin",
+      "reason": "generated build or cache data",
+      "sha256": "3435b390ed3d2e6c1f33d0dec5435a32869fdb4b154210a931509c96803dfe14"
+    },
+    {
+      "bytes": 2303,
+      "git_blob_sha1": "9b41b2b7467d0e9b3173f645b9df696259d5c0a7",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/x86_64/configure_fingerprint.bin",
+      "reason": "generated build or cache data",
+      "sha256": "313ebf732e00d806e0c1df782f42556c3835fa7aa9cd4b238ca62b2ba2783976"
+    },
+    {
+      "bytes": 1222,
+      "git_blob_sha1": "393cab4dcf92611c66d2a486d911ab04c77eed41",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/x86_64/metadata_generation_command.txt",
+      "reason": "generated build or cache data",
+      "sha256": "97a369e3197a1790de22aeff58b3f19fd79fcd01bd8c3931e9c2cc64a06cae81"
+    },
+    {
+      "bytes": 40,
+      "git_blob_sha1": "e799de86ab6b3aae548cde2049444bf5f1aa338d",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/x86_64/prefab_config.json",
+      "reason": "generated build or cache data",
+      "sha256": "49d9b46541d1200043f62d4db4020feed6336d9c0778630f5e33a0c260206a5e"
+    },
+    {
+      "bytes": 155,
+      "git_blob_sha1": "c22400ce87eb66a5d0d2a8844bb349d728f79872",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/Debug/594j6q48/x86_64/symbol_folder_index.txt",
+      "reason": "generated build or cache data",
+      "sha256": "cc516b29fd59f86dac2e1e1b478f112eeebd7976b6b67cac8bbd7a7b90c78f7d"
+    },
+    {
+      "bytes": 6280,
+      "git_blob_sha1": "53fa746cb17850be8c90ccacad854c8b2f19fc3a",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/tools/debug/arm64-v8a/compile_commands.json",
+      "reason": "generated build or cache data",
+      "sha256": "41e1468dd4d471388e56cb2238c89725f73669bf0fcde08e1a451ef168b17979"
+    },
+    {
+      "bytes": 6469,
+      "git_blob_sha1": "94a15190287aab34d1808199e5533283b161f6b5",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/tools/debug/armeabi-v7a/compile_commands.json",
+      "reason": "generated build or cache data",
+      "sha256": "24ea8f48bc8308f7e73802345ce31d94ec3d59ed6e93cd3d2a861a395391cfe9"
+    },
+    {
+      "bytes": 6217,
+      "git_blob_sha1": "a98b50cdd4787652f228a65095bd27d2254502e8",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/tools/debug/x86/compile_commands.json",
+      "reason": "generated build or cache data",
+      "sha256": "d004697edb54970f3db31133503b08cf8872fc34a8c81ee7c7d7f22ab1b60cc7"
+    },
+    {
+      "bytes": 6252,
+      "git_blob_sha1": "213d317bd0550c956a77b5bd155e1c03158eda2f",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/.cxx/tools/debug/x86_64/compile_commands.json",
+      "reason": "generated build or cache data",
+      "sha256": "fd444d4da2fd1952e5b949234e5ee74b914baf40b41b77f000fe3a63da4b04e6"
+    },
+    {
+      "bytes": 128461,
+      "git_blob_sha1": "6c5c6ed7ec9012a8ebf292ff4ae6d13b134c7ee3",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/build/reports/problems/problems-report.html",
+      "reason": "generated build or cache data",
+      "sha256": "afbaca65b6c6e6804493c859c018d61512d406f12f95e3e3834d9ea849602ee9"
+    },
+    {
+      "bytes": 9241,
+      "git_blob_sha1": "3008c0a04a29cbecc7857ca4c6a05ee36356e5ac",
+      "mode": "100644",
+      "path": "renderer-core/flyover-assets/oracle/s98-z15-9648-12316-cdn.json",
+      "reason": "private oracle evidence",
+      "sha256": "d9ee5c6ac80b333d170a837b96b45e03ab0c24b4e733c969a04a6b9e2a837f0c"
+    },
+    {
+      "bytes": 9281,
+      "git_blob_sha1": "56600946fb29b91cc6f4373d758001a68f05e55f",
+      "mode": "100644",
+      "path": "renderer-core/flyover-assets/oracle/s98-z16-19296-24632-cdn.json",
+      "reason": "private oracle evidence",
+      "sha256": "a4d35bc18ddf4aa42f5e370d7af291c6d3ef0d2f8baf1f933543a7ac5733b43c"
+    },
+    {
+      "bytes": 9200,
+      "git_blob_sha1": "6c3336577c22cf0e0eaed590c5ce49c96be8aab9",
+      "mode": "100644",
+      "path": "renderer-core/flyover-assets/oracle/s98-z17-38592-49264-cdn.json",
+      "reason": "private oracle evidence",
+      "sha256": "2e2ad6d89fc0722b8778ef810f04440cda61037b676511722c4001babc59bc71"
+    }
+  ],
+  "excluded_count": 170,
+  "included": [
+    {
+      "bytes": 104,
+      "git_blob_sha1": "9915977989adc972c41fdc4d805cec797d2443e2",
+      "mode": "100644",
+      "path": "renderer-core/.gitignore",
+      "sha256": "233a367a7b29317b2efbe4cbc26e79a8e7b82f3ca5c93ca58f3175ae9d94cc1c"
+    },
+    {
+      "bytes": 2932,
+      "git_blob_sha1": "6ae70d528ec157ac3a32a8d65435062430040d30",
+      "mode": "100644",
+      "path": "renderer-core/BUILD_NOTES_FLYOVER.md",
+      "sha256": "1a8317ef4042b2e4641bd0e40479b769bd6e77b68572b0728d04bb759da19d3d"
+    },
+    {
+      "bytes": 21390,
+      "git_blob_sha1": "736371996202e659ddd1dca401d00fe8e3beba4e",
+      "mode": "100644",
+      "path": "renderer-core/CHANGELOG.md",
+      "sha256": "aef679e77feb51a086e990de3ab6b01adefe9646556ca7c311b6af585bbe5746"
+    },
+    {
+      "bytes": 955,
+      "git_blob_sha1": "bb0ad34c7f22face706ca92f0d805d9b5ce1d89b",
+      "mode": "100644",
+      "path": "renderer-core/CMakeLists.txt",
+      "sha256": "16ff99aee190226d07f02d47fb636b4c28033517d95933fee6e4eee72836d31c"
+    },
+    {
+      "bytes": 1419,
+      "git_blob_sha1": "e93eacb0eea74be369eeabd79cf59eec4c043daf",
+      "mode": "100644",
+      "path": "renderer-core/ParseJava.java",
+      "sha256": "203b537ba6a9335fadbb0c2e80b4ac7822eb30fe2a732b2c5b05dd83d84a1ae7"
+    },
+    {
+      "bytes": 3539,
+      "git_blob_sha1": "c03d1b0ba51bc25cd878635098785758f854260b",
+      "mode": "100644",
+      "path": "renderer-core/README.md",
+      "sha256": "181bf92a2aa8d0d4056122affce39e8e311260e326836977a2a5b1d83122997a"
+    },
+    {
+      "bytes": 8658,
+      "git_blob_sha1": "e953c07a5404ebe9276b69d501dc72fc86bf1132",
+      "mode": "100644",
+      "path": "renderer-core/ResourceRequestQueueHostTest.java",
+      "sha256": "1365bc93c4f10597e4d4bc02f18b7c92c5415c42ebdc3784d4662d4a26560598"
+    },
+    {
+      "bytes": 1551,
+      "git_blob_sha1": "395033e39daa1bf7288da6f9aae990bea7521aaa",
+      "mode": "100644",
+      "path": "renderer-core/TilePathProbe.java",
+      "sha256": "a22d80709110186278f71c8bb8173d8eb7a2ced3bce58dfc12237c9eae219533"
+    },
+    {
+      "bytes": 2279,
+      "git_blob_sha1": "8448d5660a553fb4a35ded2d7c883ec04a75a47d",
+      "mode": "100644",
+      "path": "renderer-core/TileRequestPlanProbe.java",
+      "sha256": "010335ef1c2628b7f81a2088d6accd001bfbbe984240c368e30af0baa14fd823"
+    },
+    {
+      "bytes": 1072,
+      "git_blob_sha1": "0881547585e2be50e572ca8a186d25618f33772e",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/build.gradle.kts",
+      "sha256": "3087b1050034e2b09ad2f2b271a89907bcd8e45a8bb97ecfe276b36038ff6009"
+    },
+    {
+      "bytes": 1118,
+      "git_blob_sha1": "a84bd2b1d294d621faab5c9749d1195fa2b48c34",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/src/main/AndroidManifest.xml",
+      "sha256": "025ecef16124b26cde966d6f3e95894fa6896ff352dc830d29f81e8ca4a229ad"
+    },
+    {
+      "bytes": 1048576,
+      "git_blob_sha1": "349dd285f4d3905e320f8d98fef31cdd84404b86",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/src/main/assets/flyover-scene/atlas-0.rgba",
+      "sha256": "3361b3d59a2f208d4fb3acea7a32301e5347d61d262de1482320309ab4499817"
+    },
+    {
+      "bytes": 1011712,
+      "git_blob_sha1": "c232a703f90c04551f145cba3f782d2e4965e959",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/src/main/assets/flyover-scene/atlas-1.rgba",
+      "sha256": "9448eae397b5c999497f5889fa9fe5e66405b165d4127db470a5356c9b227545"
+    },
+    {
+      "bytes": 1327104,
+      "git_blob_sha1": "9c8fe07f9c155a2f8ce2174c1bb9115b5eb8e890",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/src/main/assets/flyover-scene/atlas-2.rgba",
+      "sha256": "462b60091de29dca57292e8b7d0d249c73ae89244143ea447fc0f810682f99c9"
+    },
+    {
+      "bytes": 2768896,
+      "git_blob_sha1": "dccc232c7968046b14566e6ac17283567f4fbe64",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/src/main/assets/flyover-scene/atlas-3.rgba",
+      "sha256": "3ea33d5a7fe12c99cd7c2ab5da4a3b0f7126a4ff412f3e5411ea943357244dd9"
+    },
+    {
+      "bytes": 1183744,
+      "git_blob_sha1": "308934de706767fdf45e4a7cd9e4145c4a1658ce",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/src/main/assets/flyover-scene/atlas-4.rgba",
+      "sha256": "83099a9babaa3d75f7f2a67ab29236f66b74196b452fbb67661399509976d2a1"
+    },
+    {
+      "bytes": 860160,
+      "git_blob_sha1": "f9f571ff1b9da7cda09e880e8ad32c65578baf4a",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/src/main/assets/flyover-scene/atlas-5.rgba",
+      "sha256": "bdfc9fd9fb1f2ef0740e4efde5f17eb4f2b57a3123c167ebd4045720dc51cf91"
+    },
+    {
+      "bytes": 2359296,
+      "git_blob_sha1": "99ab307273f9cfe072b01f0cc60a28d33588c435",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/src/main/assets/flyover-scene/atlas-6.rgba",
+      "sha256": "acaae7878c9cef8d645832fe0c97ad30574c6b719f0337d2987a332831fe0f44"
+    },
+    {
+      "bytes": 1638400,
+      "git_blob_sha1": "7839191b3b7fa03a4a516be17955eae9a2a67b92",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/src/main/assets/flyover-scene/atlas-7.rgba",
+      "sha256": "c285a5fbaa544b66642698a4eb9ec40bdd7e8620c0ee40ebc807e2acf26eee07"
+    },
+    {
+      "bytes": 1635360,
+      "git_blob_sha1": "3eb37596ef0356516f3c92d0ae6b34f48a5f0532",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/src/main/assets/flyover-scene/mesh.bin",
+      "sha256": "3b6fa2ce16164dcb9e4aae272736779d718799293f62e5c2138b52f1b8c613eb"
+    },
+    {
+      "bytes": 490,
+      "git_blob_sha1": "f0ee63ac44b862b7af28a77ea0f5fb18960bd8fa",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/src/main/assets/flyover-scene/scene.txt",
+      "sha256": "3bfcd67211dcd1de20f47d5cba436d2211d97b07b69e166f51f57e585444ebcb"
+    },
+    {
+      "bytes": 1246392,
+      "git_blob_sha1": "4e92eb8e5fca5963af346b1fec8ea444a61f5d2e",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/src/main/assets/flyover-scene/splats.bin",
+      "sha256": "7b089baaf7265bc181b0d429aed664e57742804bddd1add01a7054209ef58022"
+    },
+    {
+      "bytes": 14476,
+      "git_blob_sha1": "2d3cbf3ef6a9e6e17ccccc9f50fe1856f9b43794",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/src/main/assets/flyover-vegas/atlas-0.heic",
+      "sha256": "94ab50c28f30e7e52b7e6d4ff9e7cadbd8dca351bd60d3c349892ae3e7e25c6d"
+    },
+    {
+      "bytes": 10172,
+      "git_blob_sha1": "d69659b03175b798cd7cbaf7c4714a79ad2eae81",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/src/main/assets/flyover-vegas/mesh-face-materials-u32le.bin",
+      "sha256": "5d3c25769b590c8bbfaea03c8b20d2813c6065526b3aed9f8aaace224af8bae5"
+    },
+    {
+      "bytes": 30516,
+      "git_blob_sha1": "5846f84d9272174b69505bdaa7f02858643bb197",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/src/main/assets/flyover-vegas/mesh-position-indices-u32le.bin",
+      "sha256": "8db23e4e975f391b4d61f89b6b4ff548862e099dbee51929b923272d9c444b29"
+    },
+    {
+      "bytes": 12512,
+      "git_blob_sha1": "99baa153b22301446d2807242f6c29784ff248a1",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/src/main/assets/flyover-vegas/mesh-uv-f32le.bin",
+      "sha256": "6c8661ae6a46f5b4abd4d9165cb63ada29929a53d84c2e84e218253ecb9317b0"
+    },
+    {
+      "bytes": 30516,
+      "git_blob_sha1": "82bf55d0e3dbb4d717daf5e165d823ee173d62cb",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/src/main/assets/flyover-vegas/mesh-uv-indices-u32le.bin",
+      "sha256": "208f4eff4678e3e9bff0f2370b0eec43e0b48e96ebffdbecdf385d737ad27c0d"
+    },
+    {
+      "bytes": 17004,
+      "git_blob_sha1": "c192fc19b7f851b02fe3d2ae75593b47dc6e923f",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/src/main/assets/flyover-vegas/mesh-xyz-f32le.bin",
+      "sha256": "8c9c8b7d91fb08415e4c653449d12cfea2a71e5eaa68446a5ce142955142b6b7"
+    },
+    {
+      "bytes": 21720,
+      "git_blob_sha1": "432bf1e7aeaae23e9be2720d63b8d14a42836ecd",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/src/main/assets/flyover-vegas/splat-material20.bin",
+      "sha256": "33e107cf7dde62685c7586fb1438436e3b8f2bb4493ce59dd7dbc4ddd65b71c0"
+    },
+    {
+      "bytes": 39096,
+      "git_blob_sha1": "a59e4e3efd75163116fb2798e14dcc6e605f0caa",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/src/main/assets/flyover-vegas/splat-xyz-f32le.bin",
+      "sha256": "6d2be52aeee5ebdf5ec028e5f253fc1c3af2add2e3c4c50307d93d7bc83a4448"
+    },
+    {
+      "bytes": 3316,
+      "git_blob_sha1": "bd6270e722a146ca46950abe1e604d81cd06c372",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/src/main/assets/flyover-vegas/tile.json",
+      "sha256": "2e6b05d1a371bfa908b5d43e5d326a26f0eadee11cf05c9209b38040aefb044d"
+    },
+    {
+      "bytes": 138904,
+      "git_blob_sha1": "e75750dab4d7c61aceb2def1859482c8ec958679",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/src/main/assets/ios_label_visibility.bin",
+      "sha256": "06058af3f445b2c6bd9f0675e018ed0a7e9c1b70b629a43ec1024b7b72823457"
+    },
+    {
+      "bytes": 710815,
+      "git_blob_sha1": "0d9269f1c830fce14a4c5457d7da69d6d79464e7",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/src/main/assets/ios_palette_conditions.bin",
+      "sha256": "70d74ebf0fb78e17368adbe9afed68b8c0fda84b1842639b20cae3f53ca8d2a9"
+    },
+    {
+      "bytes": 7160535,
+      "git_blob_sha1": "d87a935d134e38cb448208635c2ccc9bb3c53b5f",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/src/main/assets/ios_road_styles.bin",
+      "sha256": "910519421fe00f2999f08d40d260dc10f6d4536d9a8918149197cb0532598430"
+    },
+    {
+      "bytes": 48002,
+      "git_blob_sha1": "41c739097686e0b8f4489c8fa206404bfca11ee0",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/src/main/java/com/iosmaps/rea/flyover/AppleFlyoverSource.kt",
+      "sha256": "2d38178caca132e1d435ac30bf7c981cb74b648e86ed23f8969e5cb4b16ef750"
+    },
+    {
+      "bytes": 6045,
+      "git_blob_sha1": "ff45cd47857ee78775b6cb7fdc19d1d8a7f7a43a",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/src/main/java/com/iosmaps/rea/flyover/FlyoverRules.kt",
+      "sha256": "a59fc191d3ccfa14973459de47f113c3b96a544c044ee190809357c51e671a4e"
+    },
+    {
+      "bytes": 20107,
+      "git_blob_sha1": "3f97ae650d358667ec2c08d4cbe60e1425c93a65",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/src/main/java/com/iosmaps/rea/flyover/HwAtlasDecoder.kt",
+      "sha256": "705b248fef6d6eec0ac8a39ca80d9dbc0638aa40a426daef33df9aa8b2604da4"
+    },
+    {
+      "bytes": 60014,
+      "git_blob_sha1": "ca4fcfee2bf792646ddaa006f8edf29370f1cad9",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/src/main/java/com/iosmaps/rea/flyover/R3dCodec.kt",
+      "sha256": "ed2ca1b421550bf56e2fb9327f7f25644d5cade51559a744ca0e174b8683c9aa"
+    },
+    {
+      "bytes": 8640,
+      "git_blob_sha1": "2560ebd2c22124adc22cd7f0b7915d9598232e07",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/src/main/java/com/iosmaps/rea/flyover/ResourceRequestQueue.java",
+      "sha256": "286b5283525316901c2a5052482da5d80de0ae7662a6a3476b1edf8db546a107"
+    },
+    {
+      "bytes": 8286,
+      "git_blob_sha1": "702d65d793fddf7a634e9b01ae5a1d0fda86736b",
+      "mode": "100644",
+      "original_git_blob_sha1": "714fa9b8f4b60f07b1887ed6cd76c60af48ceddf",
+      "original_sha256": "26723a8c0bb6049b75afb73e719e57e1ca47700cee5f7483ddedc7f73229a22a",
+      "path": "renderer-core/android-demo/app/src/main/java/com/iosmaps/renderer/demo/DiagLog.java",
+      "sha256": "931dd010fa3a6874dc261d82b68d779021a2546b423ae346cda215841b783942"
+    },
+    {
+      "bytes": 4788,
+      "git_blob_sha1": "10bfe266ff5b5947b866ea72643f637c6cb68b62",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/src/main/java/com/iosmaps/renderer/demo/FlyoverAssets.java",
+      "sha256": "c0e1621a87fe1454ce8a13b5693ec36cffbf3e01c66d789d72c6ec9783a3491e"
+    },
+    {
+      "bytes": 8145,
+      "git_blob_sha1": "b3ff7a3bd17602f6e2a44352e9624c965d95504e",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/src/main/java/com/iosmaps/renderer/demo/IosPalette.java",
+      "sha256": "f0c8bcd49336bec0bd4d4a74fe73a50209e61009734e1b4a45f7940ad6ba0cda"
+    },
+    {
+      "bytes": 19323,
+      "git_blob_sha1": "1590024ffbee85e4e57e75e8f583e32c4f1d63ef",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/src/main/java/com/iosmaps/renderer/demo/IosRoadStyles.java",
+      "sha256": "adbfba08b1ff31757dabca330e2daceea476ecd430a4f342ed60ecf97b852ffe"
+    },
+    {
+      "bytes": 918,
+      "git_blob_sha1": "a8f54f0a9c0d5428ae2c136e99cc05df52569734",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/src/main/java/com/iosmaps/renderer/demo/LabelAtlasLayout.java",
+      "sha256": "dc68f2d6c75a2ad5841728623cd66c68c4d5530555d287d23be31b025629b24b"
+    },
+    {
+      "bytes": 2881,
+      "git_blob_sha1": "ba9faa74f05cf005bc4c1e3315c4cc3c8a4c0db4",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/src/main/java/com/iosmaps/renderer/demo/LabelCollisionGrid.java",
+      "sha256": "62895c87c0f3bafa4de7ecce2918e11a8966d71cc8ac9a31d76bd60e103a39fc"
+    },
+    {
+      "bytes": 5978,
+      "git_blob_sha1": "a3d2d58602a455523f76cd2d8fb7fddf542a6ac6",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/src/main/java/com/iosmaps/renderer/demo/LabelRasterQueue.java",
+      "sha256": "0de12a8921b01cd22c736781ed0ed4ec80d35da8c63720e5c4b10b4c1cfd1b32"
+    },
+    {
+      "bytes": 75788,
+      "git_blob_sha1": "79c5f816c7313dbc1643c7aef0ad0fffabf683c8",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/src/main/java/com/iosmaps/renderer/demo/LiveFlyover.kt",
+      "sha256": "46f6971b7f4feb4003f0b5055f46f6a20c5d1ffbd39f88d4754d5e5f56c73048"
+    },
+    {
+      "bytes": 11711,
+      "git_blob_sha1": "72ef1e721fa21737d79fad5e44943288c845393b",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/src/main/java/com/iosmaps/renderer/demo/MapActivity.java",
+      "sha256": "438d20e507778663a62f8e2de1e4978303d396a8831c6f546a71511611fe5401"
+    },
+    {
+      "bytes": 32283,
+      "git_blob_sha1": "06310998c23b3121afcf660ca35c8519a2513dc9",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/src/main/java/com/iosmaps/renderer/demo/MapRoadLabels.java",
+      "sha256": "a83c5b632f747fd09bb809bdcc1e3878f732111517997dcaceddb4ddc5280576"
+    },
+    {
+      "bytes": 1194,
+      "git_blob_sha1": "528f4654b82a12d1b97c8c29b897a4e5e59d65f0",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/src/main/java/com/iosmaps/renderer/demo/NativeCoverage.java",
+      "sha256": "63b8163f0e1e7eb474d64591af8c965bb521067b91821b235328796acfbeaf78"
+    },
+    {
+      "bytes": 8987,
+      "git_blob_sha1": "580c7f229ecdff0984353bb363c41e2a380a6336",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/src/main/java/com/iosmaps/renderer/demo/NativeFlyoverLayer.java",
+      "sha256": "53b8820768fc611f965993902deb761aca2fd1b693c8a847d3f6607cb56e98d2"
+    },
+    {
+      "bytes": 43859,
+      "git_blob_sha1": "f910c562c7dbced87d6aa81f650be5025531e9bc",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/src/main/java/com/iosmaps/renderer/demo/NativeGpuRenderer.java",
+      "sha256": "fdad152d0ca9bdc9186669914633c382dceb339349141b32a19bdfb90db94548"
+    },
+    {
+      "bytes": 43686,
+      "git_blob_sha1": "ab36135ac59323fc86c99863f4a10b8a7d4479e8",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/src/main/java/com/iosmaps/renderer/demo/NativeMapGeometry.java",
+      "sha256": "3f47f617a6d7d09aab40083e01b8761318ba91936a438b92275bd312d6956c96"
+    },
+    {
+      "bytes": 42570,
+      "git_blob_sha1": "a2a69d69d55f77df1d902b62db27e9133a7f7d76",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/src/main/java/com/iosmaps/renderer/demo/NativeMapView.java",
+      "sha256": "841958b432dd18a6373d2daa2a3a74a4090ba261b41b202d14b2bffd2e359159"
+    },
+    {
+      "bytes": 46563,
+      "git_blob_sha1": "058dbb0573a1afa7ab3e0377bc42a88ac4e3d166",
+      "mode": "100644",
+      "original_git_blob_sha1": "fe5bb4bbe5b8514f3f2f4ecffc579ea324c95e95",
+      "original_sha256": "fdaa52c5456d2d27abe16c739736a5a345c178b4ba3bd6f92cd1917f0ad0f4bf",
+      "path": "renderer-core/android-demo/app/src/main/java/com/iosmaps/renderer/demo/NativeTileClient.java",
+      "sha256": "5ba58b31d4c526886b0616269fb4b33773951c8bd2db086b227a341b67a55df7"
+    },
+    {
+      "bytes": 3212,
+      "git_blob_sha1": "5eb0702be793f77ab4a1813c2a8e9ca559bb4947",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/src/main/java/com/iosmaps/renderer/demo/RasterRequestCache.java",
+      "sha256": "ae47a94b67eefa7c9835403fc4eb1b78e3d651b573ae2424f53803d1cd65af90"
+    },
+    {
+      "bytes": 6596,
+      "git_blob_sha1": "484c52b60e048901b151e35ff94f53d44fb10f38",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/src/main/java/com/iosmaps/renderer/demo/RoadLabelFade.java",
+      "sha256": "9053f116ecac71c98be21c493f6cf494cd1bc5821091da4b90a06b93ce09390f"
+    },
+    {
+      "bytes": 9369,
+      "git_blob_sha1": "0b26b2d1386c1aee46594060f4b2509c708c0868",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/src/main/java/com/iosmaps/renderer/demo/RoadLabelOcclusion.java",
+      "sha256": "e54f8ad4a1ebb24d0205e30e3a0102acc51a654efa3a76ab95150315f73df707"
+    },
+    {
+      "bytes": 1913,
+      "git_blob_sha1": "d3685f622861a483414e6f6ac6aed62cbb6bb2f4",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/src/main/java/com/iosmaps/renderer/demo/RoadLabelReadability.java",
+      "sha256": "f1742f535724305eb5f0af2aa4d82355b8d061fddff02632357f390ecdab1f29"
+    },
+    {
+      "bytes": 894,
+      "git_blob_sha1": "598108b89c3e26ea7f560bf6dba72c94be8f098e",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/src/main/java/com/iosmaps/renderer/demo/TileDrawOrder.java",
+      "sha256": "c83845e74f3fe288d15022a95c700dc51d56c0ba29d2b59648ba83d670c34d7d"
+    },
+    {
+      "bytes": 790,
+      "git_blob_sha1": "8e6df3af2770343b8025959a6a08a1fe407c555a",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/src/main/java/com/iosmaps/renderer/demo/TileKey.java",
+      "sha256": "e017e34703931badbe271232810fec7442073c8db889a897cd3964d17de61616"
+    },
+    {
+      "bytes": 11221,
+      "git_blob_sha1": "be5c2b22fffc54c843395d5a814d0c8be09b0c78",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/src/main/java/com/iosmaps/renderer/demo/TilePath.java",
+      "sha256": "81b68abe673346e455aa3dce40bf8be8a2e641ead30304e7fd7ec21d54dbeeed"
+    },
+    {
+      "bytes": 2181,
+      "git_blob_sha1": "37d68a4f712ef6cac65c6ef2ed05dcdb78b04263",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/src/main/java/com/iosmaps/renderer/demo/TileRequestPlan.java",
+      "sha256": "92cc4a8689d08bb443bd69d2f21d7977d7096214ed0753951a16365e3264ef28"
+    },
+    {
+      "bytes": 1143,
+      "git_blob_sha1": "f708d6bd55b8e713b2613e9f787617dce8d4e620",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/src/main/java/com/iosmaps/renderer/demo/TileRetryPolicy.java",
+      "sha256": "9912a37c3922c2c9278328de67491880a1f6d446a547dbfa705fcd00deabb401"
+    },
+    {
+      "bytes": 17602,
+      "git_blob_sha1": "2c20000b7c121c6805202d1af9798bc4330f4472",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/app/src/main/java/com/iosmaps/renderer/demo/TileStore.java",
+      "sha256": "d3dac475b125db35559ddba5bf789b07577f98fa3d26c20f61a3b93385e1cdea"
+    },
+    {
+      "bytes": 372,
+      "git_blob_sha1": "2258481875b95e3464d993349ccff4c419c81e5d",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/build.gradle.kts",
+      "sha256": "36001eeccb8468831da61ca4a72656c19675de3f2c3b425403aa633aed65804d"
+    },
+    {
+      "bytes": 290,
+      "git_blob_sha1": "0e3b67ae5f03162a3819b570ed2d7360f549d015",
+      "mode": "100644",
+      "path": "renderer-core/android-demo/settings.gradle.kts",
+      "sha256": "66551cd6246b3b6502eb91222e7eb3d2a3fca906efe771293ef107210c16a18d"
+    },
+    {
+      "bytes": 27385,
+      "git_blob_sha1": "4da7f9f8bd9ea4e855ffcf46521aa8128c8aa3d1",
+      "mode": "100644",
+      "path": "renderer-core/bldg142.cpp",
+      "sha256": "21e43a88bf165cf4c8fb731e9bf29a26af2344fe35352bd0b4e0e79b3b1e5d77"
+    },
+    {
+      "bytes": 2332,
+      "git_blob_sha1": "319916ceac1759850817c1a567597fb0086fa206",
+      "mode": "100644",
+      "path": "renderer-core/bldg142.hpp",
+      "sha256": "1873c67a93856e412939630cc8c43b58dd33f6f012cf41f4b431f1ccb7faf799"
+    },
+    {
+      "bytes": 3285,
+      "git_blob_sha1": "87d296adb56037d0b86f5abfc44cf3cb5aea8813",
+      "mode": "100644",
+      "path": "renderer-core/bldg142_lut.inc",
+      "sha256": "4469ff1c3680282bc86fbab58b87badb02ac72b1b5d09feaca3eb512a37d5cf1"
+    },
+    {
+      "bytes": 3015,
+      "git_blob_sha1": "5b46428e4d7b892e5876ee9046a70ae1ad173e06",
+      "mode": "100644",
+      "path": "renderer-core/coverage_plan.hpp",
+      "sha256": "7548d0ccd82d7ef6749e4e1eae3ec2fdded808b1fecaa1e7550803282e63d63a"
+    },
+    {
+      "bytes": 3395,
+      "git_blob_sha1": "877e3fd4932327be435a36c211bf60d5af7bf39c",
+      "mode": "100644",
+      "path": "renderer-core/docs/SATELLITE3D_SEAM.md",
+      "sha256": "6e235e0bdd4e783d338979289e5a807ae0e007813a4eb1f96122af5dbb107473"
+    },
+    {
+      "bytes": 13673,
+      "git_blob_sha1": "2ba9ab65833f81bec69157ea4d0d01d1b56cb3f2",
+      "mode": "100644",
+      "path": "renderer-core/dv3d.cpp",
+      "sha256": "aa2eb1063213c99566f3f0f6d12105c9e87445d4db5f378dd170063a3baf0cd1"
+    },
+    {
+      "bytes": 999,
+      "git_blob_sha1": "fc9d5705af29839494c581cb7c736f6492c4ea69",
+      "mode": "100644",
+      "path": "renderer-core/dv3d.hpp",
+      "sha256": "9f797e354d8175e4a92a65d12c83273b0770de92fdfe5b6b35d7efa873fdb6a7"
+    },
+    {
+      "bytes": 475,
+      "git_blob_sha1": "79c4cec13cb95b50da60556b62070f588b1d658d",
+      "mode": "100644",
+      "path": "renderer-core/flyover-assets/export.json",
+      "sha256": "1490a691debd3a48c4a575c57ffb1e294e558ee9f48e9a342d52e45b1e08abb7"
+    },
+    {
+      "bytes": 3510404,
+      "git_blob_sha1": "5da6fde55344f40c2339e738a23ca308fa8f6ad0",
+      "mode": "100644",
+      "path": "renderer-core/flyover-assets/scene.glb",
+      "sha256": "9a0858c3cea85c7339e669e0c1f35c670ac5fd564900ef45a28d9bac01de3e9d"
+    },
+    {
+      "bytes": 2330158,
+      "git_blob_sha1": "66c7f119ca12946861b72bf54e98e2294eaa229d",
+      "mode": "100644",
+      "path": "renderer-core/flyover-assets/splats.ply",
+      "sha256": "3cc63d1ce05d1a30a3623a4f94bb0e2c0b05211b905483ffc123ceec885cdc27"
+    },
+    {
+      "bytes": 11281,
+      "git_blob_sha1": "04b5bbeb4e0767afc56feeb38d406a81532c89d4",
+      "mode": "100644",
+      "path": "renderer-core/flyover_layer.cpp",
+      "sha256": "1c1f0b9a974aab53c600de98373cbb9edc534009bb35eabf7a761cc3fa8715b6"
+    },
+    {
+      "bytes": 9819,
+      "git_blob_sha1": "622015488be628d0aee17cdd9a5c09e2e20d59f3",
+      "mode": "100644",
+      "path": "renderer-core/flyover_scene.hpp",
+      "sha256": "8ddcaea0e500256a2943b281af880bd2c1761a0de9d825ef99bed1bde7d4558d"
+    },
+    {
+      "bytes": 5749,
+      "git_blob_sha1": "59c4bc72f216f62effb8fccd5bc49e56dc871415",
+      "mode": "100644",
+      "path": "renderer-core/generate_palette_conditions.py",
+      "sha256": "23c8fc7698a5316f2e2eee5732bac825585fea0c2db96757289fba25fb32ff6b"
+    },
+    {
+      "bytes": 3420,
+      "git_blob_sha1": "c3aaa14e6403a423649494496f66effe699e687c",
+      "mode": "100644",
+      "path": "renderer-core/host_egl_context.hpp",
+      "sha256": "c9a9eaf3fcbd689199f354afd1d1dc882d96a16d640284be960cf83f7a953648"
+    },
+    {
+      "bytes": 1160,
+      "git_blob_sha1": "95fb1e42d76038fd5fb2d142ebe5e85cc3927d0a",
+      "mode": "100644",
+      "path": "renderer-core/inspect_tile.cpp",
+      "sha256": "dbd8e84c932ce2c840d80d7cc314bd6631816b7eee4f187439f22def39d8dfbd"
+    },
+    {
+      "bytes": 1597,
+      "git_blob_sha1": "fe67c6f9fb21962c251504adcad554b7e9c2d3a0",
+      "mode": "100644",
+      "path": "renderer-core/inspect_xy.cpp",
+      "sha256": "e4ab94ba3978944904935b2a0fd5f5db241ddda1248749921283f0256f99a7b3"
+    },
+    {
+      "bytes": 24370,
+      "git_blob_sha1": "5082761969cc4dc0bc42784efb2a1a17cbbb3b0d",
+      "mode": "100644",
+      "path": "renderer-core/live_flyover.hpp",
+      "sha256": "01e6894f5597cd69c2d3136af6453f2d5bdd6d99a39dc434fce1b08fb2d7513e"
+    },
+    {
+      "bytes": 5062,
+      "git_blob_sha1": "ae0fc734382256e6fbfbbe3ff12d8ef432fb4256",
+      "mode": "100644",
+      "path": "renderer-core/native_coverage.hpp",
+      "sha256": "c615f46e3e6d895a625edc6fad51d4add1d734ae58a08da49131e9fe3f6c8031"
+    },
+    {
+      "bytes": 5976,
+      "git_blob_sha1": "f921dfa843d83b637d9c250ce669b02661f12841",
+      "mode": "100644",
+      "path": "renderer-core/native_jni.cpp",
+      "sha256": "4b01f734974934713b54afd4aa85a4599e1fdb35f18c4deaa54e433d72f5a12c"
+    },
+    {
+      "bytes": 3965,
+      "git_blob_sha1": "3a20016add34e9beef3f54c6535466fc776248bb",
+      "mode": "100644",
+      "path": "renderer-core/native_subtile_mask.hpp",
+      "sha256": "0f314f3308f863b84b3b8fc30c5798bf7912607bb2b34a88546115dabdb16a72"
+    },
+    {
+      "bytes": 9248,
+      "git_blob_sha1": "1e8192af04ded0e373c95ce7c1a0483098b71806",
+      "mode": "100644",
+      "path": "renderer-core/native_tile.cpp",
+      "sha256": "ac14555be18a9e5471a06b70ea7cbb6b0c56bb5d6abee966206ca4dfe0725a4c"
+    },
+    {
+      "bytes": 3508,
+      "git_blob_sha1": "fa33026565e6b968bcf772315d20042b66304bac",
+      "mode": "100644",
+      "path": "renderer-core/native_tile.hpp",
+      "sha256": "54146da22298104e5181f3749ff484d4caff1cec96c089d1732cbe648b8ac7e5"
+    },
+    {
+      "bytes": 6339,
+      "git_blob_sha1": "fbab1ae91ed47a040fac784de4ce7e6c452f7f2d",
+      "mode": "100644",
+      "path": "renderer-core/retained_gpu_buffer.hpp",
+      "sha256": "2b7ad0352ea353d60c61aea28a0e1c0321788eb77f3a0ab194b112d20dcb3623"
+    },
+    {
+      "bytes": 15009,
+      "git_blob_sha1": "4b582897b1c48d170022840d82f00ac6e252727f",
+      "mode": "100644",
+      "path": "renderer-core/slice_native_label_questions.py",
+      "sha256": "a60082075023c660289ad2f3b3f79cbc586ffb72f2efd10c2d2ff295c280c98d"
+    },
+    {
+      "bytes": 17664,
+      "git_blob_sha1": "359155c31293c5294c1211649c8d78ad18f71fa9",
+      "mode": "100644",
+      "path": "renderer-core/tile_gpu_jni.cpp",
+      "sha256": "1ecc47887a8622d55f61a0fc17e73993255baa0bc506310a0baa58dc6a77c5ff"
+    },
+    {
+      "bytes": 37122,
+      "git_blob_sha1": "ec30a505bdc15cc0163b4265162fb530a567a182",
+      "mode": "100644",
+      "path": "renderer-core/tile_gpu_renderer.hpp",
+      "sha256": "f05921f7f69107c6cf43516d8cb85f90aa342c9e3e5a6ed546a6003b9217aa86"
+    },
+    {
+      "bytes": 22046,
+      "git_blob_sha1": "f96f94ede7d55a050ef1a88cb1632c02201e9416",
+      "mode": "100644",
+      "path": "renderer-core/tile_wire.cpp",
+      "sha256": "0b13495aabf35894bfc123597fff1b167791a3b1a3d6fe4c08246c382ecb6503"
+    },
+    {
+      "bytes": 807,
+      "git_blob_sha1": "682d6aa9d24c1a25969a38f4ddae7aff86212861",
+      "mode": "100644",
+      "path": "renderer-core/tile_wire.hpp",
+      "sha256": "39dc03334460524add71221a767f0eb864006da9cb0826ae6022f7cc89f0b1d2"
+    },
+    {
+      "bytes": 28227,
+      "git_blob_sha1": "1841cc123335bf797bf1387386f7cee13081455a",
+      "mode": "100644",
+      "path": "renderer-core/tmesh.cpp",
+      "sha256": "91f6230f4a63b514baa8440cea376d802456986430c4404235afb4db26254357"
+    },
+    {
+      "bytes": 1319,
+      "git_blob_sha1": "57acb99c4e7083c7e63da17182786bdb762266d3",
+      "mode": "100644",
+      "path": "renderer-core/tmesh.hpp",
+      "sha256": "57c5b4466a31e7ef276440987bff49f5b78c00affdd6da76c47ed973b313f9af"
+    },
+    {
+      "bytes": 3270,
+      "git_blob_sha1": "bbadcf9229c06107b68de229897c30e181271c5e",
+      "mode": "100644",
+      "path": "renderer-core/tmesh_lut.inc",
+      "sha256": "bdde29e400d2fe60349f53c04de43647d16b6629352708583208cf8a0ec9149b"
+    },
+    {
+      "bytes": 19919,
+      "git_blob_sha1": "94ee97dc60c0a64b7752f25a64f0fe19ae420d9a",
+      "mode": "100644",
+      "path": "renderer-core/trace_native_label_requirements.py",
+      "sha256": "15e25277884ccea12be0eff4c284c4a0a96d2af1bd793646f2d22c6a9a7407ec"
+    },
+    {
+      "bytes": 1728,
+      "git_blob_sha1": "d6ad0d148cb61a9f69a3258df82f8026f1c661b2",
+      "mode": "100644",
+      "path": "renderer-core/verify_bldg142.cpp",
+      "sha256": "fc558adef9094c52410c9b48a91749a099e9ae6de335f6c41dd2e35486ad4d62"
+    },
+    {
+      "bytes": 2936,
+      "git_blob_sha1": "d726286579e48671b6fbbb63fe555e40eac4661b",
+      "mode": "100644",
+      "path": "renderer-core/verify_bldg_render.cpp",
+      "sha256": "b5b5658f9dbf97368c2e991bfeddf6c81aa03c9fa221375148da14bb4e997b5e"
+    },
+    {
+      "bytes": 5960,
+      "git_blob_sha1": "642364173183d186dd3c561ac81048b2f135e8f3",
+      "mode": "100644",
+      "path": "renderer-core/verify_coverage.cpp",
+      "sha256": "b27f70b2c185828608a27ec70de85005f64fc2f4b1cd21c42e1f55cec890ae86"
+    },
+    {
+      "bytes": 15298,
+      "git_blob_sha1": "aa8b6e627f1a0f165c62f554be076a7ae1ede265",
+      "mode": "100644",
+      "path": "renderer-core/verify_flyover_render.cpp",
+      "sha256": "1522e0e9729b8692607d8e254484ff1825d004ad9de787d79edb7e36ac3a5258"
+    },
+    {
+      "bytes": 11186,
+      "git_blob_sha1": "5d90ba401a56827633f10a32adab788b8b95017a",
+      "mode": "100644",
+      "path": "renderer-core/verify_flyover_scene.cpp",
+      "sha256": "34d363a973aedf6ec8c3622bcf975c47bb7b43d5492acd7610338549dcf784db"
+    },
+    {
+      "bytes": 6045,
+      "git_blob_sha1": "170d750a0a70712334b72aeeae76a4735b2b0c79",
+      "mode": "100644",
+      "path": "renderer-core/verify_label_workload.java",
+      "sha256": "0abe9435c9cf39d42496f4c4c317515e11d80c985ddb4fe4bd32f42a363b4fd4"
+    },
+    {
+      "bytes": 7224,
+      "git_blob_sha1": "23886d8c6f563582e985e6ac943174b0bf477c91",
+      "mode": "100644",
+      "path": "renderer-core/verify_live_yuv.cpp",
+      "sha256": "3528b9d6dd56088af90d276dab4aa904857ba3fa6d6ddc64af1123d6425ee57d"
+    },
+    {
+      "bytes": 5300,
+      "git_blob_sha1": "7f4072a2046ede06157a88e28d2d63e665477772",
+      "mode": "100644",
+      "path": "renderer-core/verify_native.py",
+      "sha256": "b8869d109c04b44482ada16096391ae40c43bc6a721e340ac82eb06432d6659e"
+    },
+    {
+      "bytes": 6075,
+      "git_blob_sha1": "bbb4950bf7bdd94395e0cd0b09ad864444823670",
+      "mode": "100644",
+      "path": "renderer-core/verify_pitch.cpp",
+      "sha256": "796b713708526a037048b442e01447551b64ebdeea74c0cded2d4c26b4283137"
+    },
+    {
+      "bytes": 4609,
+      "git_blob_sha1": "9b821756484ff528b262118ffafe954a02b58910",
+      "mode": "100644",
+      "path": "renderer-core/verify_raster_demand.java",
+      "sha256": "a0d3b58c632b3b41833b0e6a116ef6c2f7c4d22875b35bf5d79fabe1ddcad071"
+    },
+    {
+      "bytes": 3802,
+      "git_blob_sha1": "2fd16c9387e77b0c0721d5628a1daf2f244f5e21",
+      "mode": "100644",
+      "path": "renderer-core/verify_retained_gpu_buffer.cpp",
+      "sha256": "76729bbb2a8289527b620307d5aaa6888dabcb34e6284135b1f93ce8aa33e0ac"
+    },
+    {
+      "bytes": 2877,
+      "git_blob_sha1": "376c12601a4ec9056c9f8300cd9713f08251bcd3",
+      "mode": "100644",
+      "path": "renderer-core/verify_surface_partition.py",
+      "sha256": "08adf239c9153dd54673bdb3d68b3d44a50961af15092d85d4e503d5e37f8db2"
+    },
+    {
+      "bytes": 3432,
+      "git_blob_sha1": "b11bfbe48d83616f456d641a6f238d1662162d83",
+      "mode": "100644",
+      "path": "renderer-core/verify_tile_gpu_render.cpp",
+      "sha256": "09d6c72737f3948c44f9c40b5525ca6ade7f741bbc54ec6a9b3ea7a07abd3c08"
+    },
+    {
+      "bytes": 4936,
+      "git_blob_sha1": "49228551b484c9f7ff6f8bc2ad1b4a3c39b95f8f",
+      "mode": "100644",
+      "path": "renderer-core/verify_tile_pipeline.java",
+      "sha256": "cf32ebd67539ffdca4bc87277aa8b67dbc1b8a7596711d35abec8db4920fc8a4"
+    }
+  ],
+  "included_count": 113,
+  "remote_base_commit": "f137fd3310b3d7a71a257c9973c424b65c9e7430",
+  "source_bytes_modified": true,
+  "source_commit": "46ee5652d3e592e9a52e54decd810e8d136faf7d",
+  "source_files_total": 283,
+  "timestamp_utc": "2026-12-03 18:02"
+}

@@ -1,0 +1,401 @@
+#include "tile_wire.hpp"
+#include "dv3d.hpp"
+#include "native_tile.hpp"
+#include <array>
+#include <cstring>
+#include <map>
+#include <string>
+#include <zlib.h>
+
+namespace iosmaps {
+namespace {
+// Purpose: strict byte-order reads/writes at the wire boundary.
+// Invocation: tile_geometry only; bounds checked before every source read.
+// Contract: little-endian Apple envelope, big-endian NXYP output.
+// Verification: source fixture counts and output round-trip checks.
+std::uint32_t le(const std::vector<std::uint8_t>& b, std::size_t p, unsigned n) {
+    if (p > b.size() || n > b.size() - p) throw DecodeError("truncated tile header");
+    std::uint32_t v = 0;
+    for (unsigned i = 0; i < n; ++i) v |= std::uint32_t{b[p + i]} << (8 * i);
+    return v;
+}
+void be(std::vector<std::uint8_t>& b, std::uint32_t v) {
+    for (int shift = 24; shift >= 0; shift -= 8) b.push_back(static_cast<std::uint8_t>(v >> shift));
+}
+struct Chapter { unsigned tag; std::vector<std::uint8_t> bytes; };
+// Purpose: share one cumulative attribute map per feature rather than copying it for every polygon shape.
+// Invocation: polygon_shape_attributes produces indices; tile_geometry writes the same per-shape NXYP/6 bytes.
+// Contract: zero denotes the empty map for shapes without a tag-32 feature; indices remain stable on vector growth.
+// Verification: byte-for-byte real-tile output and independent full-attribute comparison.
+struct PolygonAttrs {
+    std::vector<std::map<std::uint32_t, std::uint32_t>> features;
+    std::vector<std::uint32_t> shapeFeature;
+    const std::map<std::uint32_t, std::uint32_t>& at(std::size_t shape) const {
+        return features[shapeFeature[shape]];
+    }
+};
+
+// Purpose: per-shape style attributes for the polygon pool (Claude 2026-11-30, plan B1/B3 in
+// docs/IOSMAPS_RENDERER_IOS_LOOK_PLAN_CLAUDE.md).
+// Invocation: tile_geometry with the tag-32 chapter bytes and its pool's shape count.
+// Contract: port of Codex's verified probe f42f83 / contract R05 - header (vertex chapter, initial
+// shape, label capacity, feature count); per feature: labels, flags (0x80 shape count, 0x40 8 bytes,
+// 0x20 varuint, 0x10 4 bytes, 0x08 add/update pairs then removals); running attributes start {5:2},
+// capped at 32, inherited by following features. Returns the complete cumulative
+// attribute map per pool shape for conditional native colors. Ghost/flag/offset
+// tails are not needed for styling and are not read.
+// Verification: python port consumed 4541/4541 bytes of real z12/1205/1539, 68 features, 845/845
+// shapes; attr3=18 drawn = Hudson/Hackensack/Passaic water.
+PolygonAttrs polygon_shape_attributes(const std::vector<std::uint8_t>& bytes, std::size_t shapes) {
+    PolygonAttrs result;
+    result.features.emplace_back();
+    result.shapeFeature.assign(shapes, 0);
+    ChapterReader r(bytes.data(), bytes.size());
+    r.varuint32();
+    std::uint32_t start = r.varuint32();
+    r.varuint32();
+    const auto count = r.varuint32();
+    std::map<std::uint32_t, std::uint32_t> style{{5, 2}};
+    for (std::uint32_t i = 0; i < count; ++i) {
+        const auto labels = r.varuint32();
+        for (std::uint32_t l = 0; l < labels; ++l) { r.varuint32(); r.varuint32(); }
+        const auto flags = r.bits(8);
+        const std::uint32_t n = (flags & 0x80) ? r.varuint32() : 1;
+        if (flags & 0x40) { r.bits(32); r.bits(32); }
+        if (flags & 0x20) r.varuint32();
+        if (flags & 0x10) r.bits(32);
+        if (flags & 0x08) {
+            const auto adds = r.varuint32();
+            for (std::uint32_t k = 0; k < adds; ++k) {
+                const auto key = r.varuint32();
+                const auto value = r.varuint32();
+                if (style.count(key) || style.size() < 32) style[key] = value;
+            }
+            const auto removes = r.varuint32();
+            for (std::uint32_t k = 0; k < removes; ++k) style.erase(r.varuint32());
+        }
+        if (start + std::size_t{n} > shapes) throw DecodeError("polygon feature exceeds pool shapes");
+        result.features.push_back(style);
+        const auto feature = static_cast<std::uint32_t>(result.features.size() - 1);
+        for (std::uint32_t s = start; s < start + n; ++s) result.shapeFeature[s] = feature;
+        start += n;
+    }
+    return result;
+}
+
+// Purpose: per-shape cumulative style attributes for the road/line pool (Claude 2026-11-30, plan B2).
+// Invocation: tile_geometry with the tag-31 chapter bytes and its pool's shape count.
+// Contract: port of GeoServices geo::codec::_readLines 0x1905a9b98 (REA evidence native-line-features.json):
+// header varuints vertex chapter, initial shape, label/shield/lane capacities, feature count; per feature one
+// byte (high nibble labels, low nibble shields), labels 2 varuints, shields varuint + varint64, flags byte
+// read high bit first: 0x80 shape count, 0x40 8 bytes, 0x20 2 bytes, 0x10 varuint, 0x08 4 bytes, 0x04 lane
+// geometry 24 bytes, 0x02 attribute add/update pairs then removals (accumulateStyleAttributes, cap 32).
+// Running attributes start {5:1} (attributesForFeatureType(1)) and are inherited by following features.
+// The version-72 compressed tail after the features is not needed here and is not read.
+// Verification: python port (styl-decoder-claude/roadparse.py) on real style-20 z15/9647/12320: 320 roads,
+// 41 attribute sets, every one resolving to a named Apple road style.
+struct RoadLabel { std::uint32_t start, count, language; std::string text; };
+struct RoadFeatures {
+    std::vector<std::map<std::uint32_t, std::uint32_t>> attributes;
+    std::vector<RoadLabel> labels;
+};
+// Purpose: retain settlement/state point anchors already present in the style-1 Apple tile.
+// Invocation: tag-30 decode after its referenced tag-20 point pool and tag-10 strings are ready.
+// Contract: only settlement (3), state candidate (2), and borough (187) records cross NXYP/8;
+// all stateful varuint reads are sequenced explicitly. Other point classes remain untouched.
+// Verification: original z10/z12 tag-30 names and NXYP trailer counts on a host.
+struct PlaceLabel { float x, y; std::uint32_t type, rank, minZoom, language; std::string text; };
+std::vector<PlaceLabel> place_labels(const std::vector<std::uint8_t>& bytes,
+                                    const XYPool& pool, const std::vector<std::uint8_t>* strings) {
+    ChapterReader r(bytes.data(), bytes.size());
+    r.varuint32();
+    const auto first = r.varuint32();
+    r.varuint32();
+    const auto count = r.varuint32();
+    if (count > pool.shapes.size() || first > pool.shapes.size() - count)
+        throw DecodeError("place count exceeds point pool");
+    std::map<std::uint32_t, std::uint32_t> style{{5, 3}};
+    std::vector<PlaceLabel> result;
+    for (std::uint32_t i = 0; i < count; ++i) {
+        const auto labels = r.varuint32();
+        if (labels > 255) throw DecodeError("too many place labels");
+        std::vector<std::pair<std::uint32_t, std::uint32_t>> refs;
+        for (std::uint32_t n = 0; n < labels; ++n) {
+            const auto offset = r.varuint32();
+            const auto language = r.varuint32();
+            refs.emplace_back(offset, language);
+        }
+        const auto flags = r.bits(8);
+        if (flags & 0x80) { r.bits(32); r.bits(32); }
+        if (flags & 0x40) { r.bits(32); r.bits(32); }
+        if (flags & 0x20) r.bits(32);
+        if (flags & 0x10) r.varuint32();
+        if (flags & 0x08) r.varuint32();
+        if (flags & 0x04) {
+            const auto adds = r.varuint32();
+            if (adds > 1000) throw DecodeError("too many place attributes");
+            for (std::uint32_t n = 0; n < adds; ++n) {
+                const auto key = r.varuint32();
+                const auto value = r.varuint32();
+                if (style.count(key) || style.size() < 32) style[key] = value;
+            }
+            const auto removes = r.varuint32();
+            if (removes > 1000) throw DecodeError("too many place removals");
+            for (std::uint32_t n = 0; n < removes; ++n) style.erase(r.varuint32());
+        }
+        const auto type = style.count(6) ? style.at(6) : 0;
+        if (type != 2 && type != 3 && type != 187) continue;
+        const auto& shape = pool.shapes[first + i];
+        if (shape.start >= pool.vertices.size()) throw DecodeError("invalid place point reference");
+        const auto& point = pool.vertices[shape.start];
+        for (const auto& [offset, language] : refs) {
+            if (strings == nullptr || offset >= strings->size()) throw DecodeError("place label outside string table");
+            auto end = offset;
+            while (end < strings->size() && (*strings)[end] != 0 && end - offset <= 4096) ++end;
+            if (end == strings->size() || end - offset > 4096) throw DecodeError("unterminated place label");
+            result.push_back({point.x, point.y, type, style.count(10) ? style.at(10) : 99,
+                    style.count(85) ? style.at(85) : 0, language,
+                    std::string(reinterpret_cast<const char*>(strings->data() + offset), end - offset)});
+        }
+    }
+    return result;
+}
+// Purpose: retain Apple's actual tag-31 road names with their line-shape ranges.
+// Invocation: tile_geometry decodes tag-31 against the tile's tag-10 UTF-8 string table.
+// Contract: offsets include valid zero; malformed offsets/terminators and absent tables fail the tile.
+// The language code is preserved for the consumer; no text is synthesized from geometry.
+// Verification: real VMP4 label refs versus the independent roadparse.py parser; Android pixels pending.
+RoadFeatures road_shape_attributes(const std::vector<std::uint8_t>& bytes, std::size_t shapes,
+                                   const std::vector<std::uint8_t>* strings) {
+    RoadFeatures result;
+    result.attributes.resize(shapes);
+    ChapterReader r(bytes.data(), bytes.size());
+    r.varuint32();
+    std::uint32_t start = r.varuint32();
+    r.varuint32(); r.varuint32(); r.varuint32();
+    const auto count = r.varuint32();
+    std::map<std::uint32_t, std::uint32_t> style{{5, 1}};
+    for (std::uint32_t i = 0; i < count; ++i) {
+        const auto nibbles = r.bits(8);
+        std::vector<std::pair<std::uint32_t, std::uint32_t>> labels;
+        for (std::uint32_t l = 0; l < (nibbles >> 4); ++l) {
+            const auto offset = r.varuint32();
+            const auto language = r.varuint32();
+            labels.emplace_back(offset, language);
+        }
+        for (std::uint32_t s = 0; s < (nibbles & 15); ++s) { r.varuint32(); r.varuint32(); }
+        const auto flags = r.bits(8);
+        const std::uint32_t n = (flags & 0x80) ? r.varuint32() : 1;
+        if (flags & 0x40) { r.bits(32); r.bits(32); }
+        if (flags & 0x20) r.bits(16);
+        if (flags & 0x10) r.varuint32();
+        if (flags & 0x08) r.bits(32);
+        if (flags & 0x04) for (int k = 0; k < 6; ++k) r.bits(32);
+        if (flags & 0x02) {
+            const auto adds = r.varuint32();
+            for (std::uint32_t k = 0; k < adds; ++k) {
+                const auto key = r.varuint32();
+                const auto value = r.varuint32();
+                if (style.count(key) || style.size() < 32) style[key] = value;
+            }
+            const auto removes = r.varuint32();
+            for (std::uint32_t k = 0; k < removes; ++k) style.erase(r.varuint32());
+        }
+        if (start + std::size_t{n} > shapes) throw DecodeError("road feature exceeds pool shapes");
+        for (const auto& [offset, language] : labels) {
+            if (strings == nullptr || offset >= strings->size()) throw DecodeError("road label offset outside string table");
+            auto end = offset;
+            while (end < strings->size() && (*strings)[end] != 0 && end - offset <= 4096) ++end;
+            if (end == strings->size() || end - offset > 4096) throw DecodeError("unterminated or oversized road label");
+            result.labels.push_back({start, n, language,
+                    std::string(reinterpret_cast<const char*>(strings->data() + offset), end - offset)});
+        }
+        for (std::uint32_t s = start; s < start + n; ++s) result.attributes[s] = style;
+        start += n;
+    }
+    return result;
+}
+}
+
+std::vector<std::uint8_t> tile_geometry(const std::vector<std::uint8_t>& tile, unsigned zoom) {
+    if (tile.size() < 8 || std::memcmp(tile.data(), "VMP4", 4) != 0) {
+        throw DecodeError("native tile is not VMP4");
+    }
+    const auto count = le(tile, 6, 2);
+    if (8 + std::size_t{count} * 10 > tile.size()) throw DecodeError("invalid chapter table");
+    std::vector<Chapter> chapters;
+    chapters.reserve(count);
+    for (std::uint32_t i = 0; i < count; ++i) {
+        const std::size_t entry = 8 + i * 10;
+        const auto tag = le(tile, entry, 2);
+        const auto offset = le(tile, entry + 2, 4);
+        const auto length = le(tile, entry + 6, 4);
+        if (offset > tile.size() || length == 0 || length > tile.size() - offset) {
+            throw DecodeError("invalid chapter extent");
+        }
+        Chapter chapter{tag, {}};
+        // Decode only geometry and referring feature chapters; preserve ordinal slots.
+        if (tag == 10 || tag == 20 || tag == 30 || tag == 31 || tag == 32 || tag == 100) {
+            if (tile[offset] == 0) {
+                chapter.bytes.assign(tile.begin() + offset + 1, tile.begin() + offset + length);
+            } else if (tile[offset] == 1 && length >= 5) {
+                const auto decoded = le(tile, offset + 1, 4);
+                // Host policy: one decoded chapter may use at most 32 MiB, enough
+                // for the recovered <2^20 vertex/range limits without 4-GiB allocations.
+                if (decoded > 32U * 1024U * 1024U) throw DecodeError("chapter exceeds memory budget");
+                chapter.bytes.resize(decoded);
+                // API26 has inflate but not uncompress2 (introduced in API28).
+                // Preserve stream completion and exact consumption, including an
+                // empty output, and release zlib state before any error is thrown.
+                std::uint8_t empty_output = 0;
+                z_stream stream{};
+                stream.next_in = const_cast<Bytef*>(tile.data() + offset + 5);
+                stream.avail_in = length - 5;
+                stream.next_out = decoded == 0 ? &empty_output : chapter.bytes.data();
+                stream.avail_out = decoded == 0 ? 1 : decoded;
+                if (inflateInit(&stream) != Z_OK) throw DecodeError("cannot initialize decompressor");
+                const int result = inflate(&stream, Z_FINISH);
+                const auto output = stream.total_out;
+                const auto input = stream.total_in;
+                const int released = inflateEnd(&stream);
+                if (result != Z_STREAM_END || released != Z_OK || output != decoded || input != length - 5) {
+                    throw DecodeError("invalid compressed chapter");
+                }
+            } else {
+                throw DecodeError("unsupported chapter compression");
+            }
+        }
+        chapters.push_back(std::move(chapter));
+    }
+    std::array<XYPool, 3> pools;
+    XYPool placePool;
+    for (const auto& chapter : chapters) {
+        if (chapter.tag != 30) continue;
+        ChapterReader reader(chapter.bytes.data(), chapter.bytes.size());
+        const auto index = reader.varuint32();
+        if (index >= chapters.size() || chapters[index].tag != 20)
+            throw DecodeError("place references invalid vertex chapter");
+        placePool = decode_xy_pool(chapters[index].bytes.data(), chapters[index].bytes.size());
+        break;
+    }
+    for (unsigned layer = 1; layer < 3; ++layer) {
+        for (const auto& chapter : chapters) {
+            if (chapter.tag != 30 + layer) continue;
+            ChapterReader reader(chapter.bytes.data(), chapter.bytes.size());
+            const auto index = reader.varuint32();
+            if (index >= chapters.size() || chapters[index].tag != 20) {
+                throw DecodeError("feature references invalid vertex chapter");
+            }
+            const auto& bytes = chapters[index].bytes;
+            pools[layer] = decode_xy_pool(bytes.data(), bytes.size());
+            if (pools[layer].curves) pools[layer] = flatten_curve_pool(pools[layer], zoom > 14);
+            break;
+        }
+    }
+    std::vector<std::uint8_t> out;
+    be(out, 0x4e585950); be(out, 8); be(out, 3);
+    for (const auto& pool : pools) {
+        be(out, static_cast<std::uint32_t>(pool.shapes.size()));
+        be(out, static_cast<std::uint32_t>(pool.vertices.size()));
+        for (const auto& shape : pool.shapes) { be(out, shape.start); be(out, shape.count); }
+        for (const auto& vertex : pool.vertices) {
+            for (float coordinate : {vertex.x, vertex.y}) {
+                std::uint32_t raw;
+                std::memcpy(&raw, &coordinate, sizeof(raw));
+                be(out, raw);
+            }
+        }
+    }
+    // NXYP/2 trailer (Claude 2026-11-30): polygon-pool shape count, then (attr3, attr71) per shape
+    // in layer-2 order. Absent tag 32 -> all 0xffffffff.
+    PolygonAttrs attrs;
+    attrs.features.emplace_back();
+    attrs.shapeFeature.assign(pools[2].shapes.size(), 0);
+    for (const auto& chapter : chapters) {
+        if (chapter.tag != 32) continue;
+        attrs = polygon_shape_attributes(chapter.bytes, pools[2].shapes.size());
+        break;
+    }
+    be(out, static_cast<std::uint32_t>(pools[2].shapes.size()));
+    for (std::size_t i = 0; i < attrs.shapeFeature.size(); ++i) {
+        const auto& shape = attrs.at(i);
+        auto a3 = shape.find(3), a71 = shape.find(71);
+        be(out, a3 == shape.end() ? 0xffffffffU : a3->second);
+        be(out, a71 == shape.end() ? 0xffffffffU : a71->second);
+    }
+    // NXYP/3 trailer (Claude 2026-11-30): line-pool shape count, then per shape the attribute pair count and
+    // (key, value) pairs in key order. Absent tag 31 -> every shape has zero pairs.
+    std::vector<std::map<std::uint32_t, std::uint32_t>> roads(pools[1].shapes.size());
+    std::vector<RoadLabel> roadLabels;
+    const std::vector<std::uint8_t>* strings = nullptr;
+    for (const auto& chapter : chapters) if (chapter.tag == 10) { strings = &chapter.bytes; break; }
+    for (const auto& chapter : chapters) {
+        if (chapter.tag != 31) continue;
+        auto features = road_shape_attributes(chapter.bytes, pools[1].shapes.size(), strings);
+        roads = std::move(features.attributes);
+        roadLabels = std::move(features.labels);
+        break;
+    }
+    be(out, static_cast<std::uint32_t>(roads.size()));
+    for (const auto& road : roads) {
+        be(out, static_cast<std::uint32_t>(road.size()));
+        for (const auto& [key, value] : road) { be(out, key); be(out, value); }
+    }
+    // NXYP/4 trailer (Claude 2026-11-30): PINE street-surface meshes of the tag-100 DaVinci3D chapter (style-58 tiles;
+    // uncompressed mesh list A only, see dv3d.cpp). Mesh count, then per mesh: attribute pair count + (key, value) pairs,
+    // has-mapping flag + 4 raw floats (originX, originY, dirX, dirY), triangle float count + x,y floats (tile units, y up).
+    std::vector<SurfaceMesh> surface;
+    for (const auto& chapter : chapters) {
+        if (chapter.tag != 100) continue;
+        surface = read_surface_meshes(chapter.bytes.data(), chapter.bytes.size());
+        break;
+    }
+    be(out, static_cast<std::uint32_t>(surface.size()));
+    for (const auto& mesh : surface) {
+        be(out, static_cast<std::uint32_t>(mesh.attributes.size()));
+        for (const auto& [key, value] : mesh.attributes) { be(out, key); be(out, value); }
+        be(out, mesh.has_mapping ? 1U : 0U);
+        for (float f : mesh.mapping) { std::uint32_t raw; std::memcpy(&raw, &f, 4); be(out, raw); }
+        be(out, static_cast<std::uint32_t>(mesh.triangles.size()));
+        for (float f : mesh.triangles) { std::uint32_t raw; std::memcpy(&raw, &f, 4); be(out, raw); }
+        // NXYP/5 (Claude 2026-11-30): mgcl lane-marking strips of this mesh: strip count, per strip float count + x,y floats.
+        be(out, static_cast<std::uint32_t>(mesh.lines.size()));
+        for (const auto& line : mesh.lines) {
+            be(out, static_cast<std::uint32_t>(line.size()));
+            for (float f : line) { std::uint32_t raw; std::memcpy(&raw, &f, 4); be(out, raw); }
+        }
+    }
+    // NXYP/6: the full tag-32 cumulative attribute map for each polygon-pool shape.
+    // Java matches and resolves Apple conditional colors on the tile worker; the
+    // earlier (attr3, attr71) trailer remains byte-for-byte compatible for readers.
+    be(out, static_cast<std::uint32_t>(attrs.shapeFeature.size()));
+    for (std::size_t i = 0; i < attrs.shapeFeature.size(); ++i) {
+        const auto& shape = attrs.at(i);
+        be(out, static_cast<std::uint32_t>(shape.size()));
+        for (const auto& [key, value] : shape) { be(out, key); be(out, value); }
+    }
+    // NXYP/7: exact tag-10 road text, tag-31 line range and locale, after the stable NXYP/6 fields.
+    be(out, static_cast<std::uint32_t>(roadLabels.size()));
+    for (const auto& label : roadLabels) {
+        be(out, label.start); be(out, label.count); be(out, label.language);
+        be(out, static_cast<std::uint32_t>(label.text.size()));
+        out.insert(out.end(), label.text.begin(), label.text.end());
+    }
+    // NXYP/8: filtered Apple place points with source rank and first eligible zoom.
+    std::vector<PlaceLabel> places;
+    for (const auto& chapter : chapters) if (chapter.tag == 30) {
+        places = place_labels(chapter.bytes, placePool, strings);
+        break;
+    }
+    be(out, static_cast<std::uint32_t>(places.size()));
+    for (const auto& place : places) {
+        std::uint32_t x, y;
+        std::memcpy(&x, &place.x, 4); std::memcpy(&y, &place.y, 4);
+        be(out, x); be(out, y); be(out, place.type); be(out, place.rank);
+        be(out, place.minZoom); be(out, place.language);
+        be(out, static_cast<std::uint32_t>(place.text.size()));
+        out.insert(out.end(), place.text.begin(), place.text.end());
+    }
+    return out;
+}
+}

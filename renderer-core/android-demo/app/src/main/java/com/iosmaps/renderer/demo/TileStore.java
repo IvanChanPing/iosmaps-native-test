@@ -1,0 +1,336 @@
+package com.iosmaps.renderer.demo;
+
+import android.content.res.AssetManager;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.SystemClock;
+import android.util.LruCache;
+import java.io.IOException;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
+/** Purpose: coalesce camera-driven native tile requests and reuse decoded tiles.
+ * Invocation: NativeMapView updates visible keys on UI thread after camera/size changes.
+ * Contract: six base workers prepare geometry before publication; one independent
+ * name worker enriches immutable resident tiles. Latest viewport replaces unsent work
+ * and cancels unwanted network calls. UI owns bounded caches, pins and retry state.
+ * Failed names never suppress base publication or disk persistence. Base/name retries
+ * use bounded backoff; close cancels both stages, transports and callbacks.
+ * Verification: source/parser and host data checks; Android pan/recovery remains pending.
+ */
+// Parallel loader (Claude 2026-12-01, MapLibre-style): up to WORKERS tiles load at once, in the caller's
+// priority order (visible centre-first, then the zoomed-out prefetch level, then the border). Only free
+// worker slots take new keys, so a camera move replaces everything not yet started. The decoded cache is
+// sized in bytes (CACHE_BYTES) instead of 32 tiles. Box measurement with real Apple tiles, 20 keys:
+// one-at-a-time 4.03 s to fill vs 6 workers 0.18 s (iosmaps-perf/loadbench.py). Device timing: DiagLog.
+public final class TileStore {
+    public interface Listener { void changed(String status); }
+    private static final int WORKERS = 6;
+    /** Keys a caller may request at once (visible + prefetch + border); was the 32-tile cache size. */
+    private static final int MAX_REQUEST_KEYS = 96;
+    private static final int CACHE_BYTES = (int) Math.min(160L << 20, Runtime.getRuntime().maxMemory() / 4);
+    private final NativeTileClient source;
+    private final ExecutorService worker = Executors.newFixedThreadPool(WORKERS, runnable -> {
+        // Background priority (Claude 2026-12-01): 6 decoders must not take CPU from touch handling and drawing.
+        Thread thread = new Thread(() -> {
+            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
+            runnable.run();
+        }, "tile-worker");
+        thread.setDaemon(true);
+        return thread;
+    });
+    private final Handler main = new Handler(Looper.getMainLooper());
+    private final ExecutorService placeWorker = Executors.newSingleThreadExecutor(runnable -> {
+        Thread thread = new Thread(() -> {
+            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
+            runnable.run();
+        }, "tile-places");
+        thread.setDaemon(true);
+        return thread;
+    });
+    private final LruCache<TileKey, NativeMapGeometry> cache = new LruCache<TileKey, NativeMapGeometry>(CACHE_BYTES) {
+        @Override protected int sizeOf(TileKey key, NativeMapGeometry value) {
+            return (int) Math.min(Integer.MAX_VALUE, Math.max(1, value.byteSize()));
+        }
+        @Override protected void entryRemoved(boolean evicted, TileKey key, NativeMapGeometry oldValue,
+                NativeMapGeometry newValue) {
+            if (evicted && !closed) {
+                diagnosticEvicted.put(key, SystemClock.uptimeMillis());
+                if (diagnosticEvicted.size() > MAX_REQUEST_KEYS)
+                    diagnosticEvicted.remove(diagnosticEvicted.keySet().iterator().next());
+                if (diagnosticSamples++ < 32) DiagLog.log("cacheEvictDiag v=1 key=" + key.z + "/" + key.x + "/" + key.y
+                        + " wanted=" + wantedSnapshot.contains(key) + " visible=" + visibleSnapshot.contains(key)
+                        + " pinned=" + pinned.containsKey(key) + " bytes=" + oldValue.byteSize());
+            }
+        }
+    };
+    // Purpose: observe actual LruCache eviction/re-admission, not infer it from disk hits.
+    // Invocation: UI-owned cache callback and pump. Contract: 96 key/timestamp pairs, 32 detail samples;
+    // platform counters are cumulative and sampled at most once per second. No geometry retained.
+    // Verification: source-only analysis; actual phone eviction chronology remains to capture.
+    private final java.util.LinkedHashMap<TileKey, Long> diagnosticEvicted = new java.util.LinkedHashMap<>();
+    private long diagnosticWindow, diagnosticReloads, diagnosticSamples;
+    private final java.util.Set<TileKey> inFlight = new java.util.HashSet<>();
+    /** Read by workers: keys the camera still wants (replaced, never mutated, on each update). */
+    private volatile java.util.Set<TileKey> wantedSnapshot = java.util.Collections.emptySet();
+    private final Map<TileKey, TileRetryPolicy> failures = new HashMap<>();
+    private final Map<TileKey, TileRetryPolicy> placeFailures = new HashMap<>();
+    private volatile java.util.Set<TileKey> visibleSnapshot = java.util.Collections.emptySet();
+    private boolean placeInFlight;
+    private Map<TileKey, NativeMapGeometry> pinned = new HashMap<>();
+    private List<TileKey> sceneKeys = new ArrayList<>();
+    private List<DrawTile> scene = new ArrayList<>();
+    private long dataGeneration;
+    private long sceneGeneration = -1;
+    private List<TileKey> wanted = new ArrayList<>();
+    private List<TileKey> visibleWanted = new ArrayList<>();
+    private final Listener listener;
+    private boolean closed;
+    private String revision;
+    private final Runnable retry = this::pump;
+    private final Runnable retryPlaces = this::pumpPlaces;
+
+    public TileStore(AssetManager assets, java.io.File diskCache, Listener listener) {
+        this.source = new NativeTileClient(assets);
+        this.source.setDiskCache(diskCache);
+        this.listener = listener;
+    }
+    public int levelFor(int desired) { return source.levelFor(desired); }
+    public NativeMapGeometry get(TileKey key) {
+        NativeMapGeometry result = cache.get(key);
+        return result != null ? result : pinned.get(key);
+    }
+
+    /** Purpose: retain drawable complete tiles across zoom/cache replacement.
+     * Invocation: NativeMapView.refreshVisible after request update, UI thread only.
+     * Contract: reuse prior scene plus current cache from this revision; replace
+     * pins with only selected geometry. Exact then parent, otherwise children;
+     * no per-layer publication or network calls. Empty cache skips JNI until loaded.
+     * Reuses the immutable plan while requested keys and decoded-data generation
+     * match; sub-tile camera motion needs only placement transforms, not JNI/cache copies.
+     * Verification: shared adapter host checks; Android execution remains pending.
+     */
+    public List<DrawTile> coverage(List<TileKey> requested) {
+        if (!closed && sceneGeneration == dataGeneration && sceneKeys.equals(requested)) return scene;
+        Map<TileKey, NativeMapGeometry> resident = new HashMap<>(pinned);
+        resident.putAll(cache.snapshot());
+        List<DrawTile> draws = new ArrayList<>();
+        Map<TileKey, NativeMapGeometry> nextPins = new HashMap<>();
+        if (!closed && !resident.isEmpty() && !requested.isEmpty()) {
+            List<TileKey> keys = new ArrayList<>(resident.keySet());
+            int[] plan = NativeCoverage.plan(requested, keys);
+            for (int i = 0; i < plan.length; i += 7) {
+                TileKey key = keys.get(plan[i + 1]);
+                NativeMapGeometry geometry = resident.get(key);
+                draws.add(new DrawTile(plan[i], key, geometry, plan, i));
+                nextPins.put(key, geometry);
+            }
+        }
+        pinned = nextPins;
+        sceneKeys = new ArrayList<>(requested);
+        sceneGeneration = dataGeneration;
+        scene = java.util.Collections.unmodifiableList(draws);
+        return scene;
+    }
+
+    /** Purpose: immutable source geometry and source-space clip for one draw.
+     * Invocation: coverage produces; NativeMapView consumes outside cache lookup.
+     * Contract: top-down XYZ clip, strong geometry reference, no shared mutation.
+     * Verification: clip coordinates are tested by the native host adapter.
+     */
+    public static final class DrawTile {
+        final int request;
+        final TileKey key;
+        final NativeMapGeometry geometry;
+        final float left, top, right, bottom;
+        DrawTile(int request, TileKey key, NativeMapGeometry geometry, int[] plan, int offset) {
+            this.request = request; this.key = key; this.geometry = geometry;
+            float resolution = plan[offset + 6];
+            left = plan[offset + 2] / resolution; top = plan[offset + 3] / resolution;
+            right = plan[offset + 4] / resolution; bottom = plan[offset + 5] / resolution;
+        }
+    }
+    // Purpose: expose the existing residency budget to bounded neighbour scheduling.
+    // Invocation: NativeMapView plans visible-first requests; no cache-size change.
+    // Contract: UI thread; requested prefetch must fit remaining LRU slots.
+    // Verification: host request-plan checks; Android timing remains pending.
+    public int requestCapacity() { return MAX_REQUEST_KEYS; }
+
+    // Purpose: prioritize visible tiles while preparing nearby content offscreen.
+    // Invocation: NativeMapView supplies bounded visible-first keys and visible subset.
+    // Contract: latest request lists replace queued work; no speculative tile is drawn.
+    // Offscreen arrivals/failures do not trigger visible frames or replace UI status.
+    // Verification: caller/parse checks and host plan regression; APK run pending.
+    public void update(List<TileKey> keys, List<TileKey> visible) {
+        wanted = new ArrayList<>(keys);
+        wantedSnapshot = java.util.Collections.unmodifiableSet(new java.util.HashSet<>(keys));
+        visibleWanted = new ArrayList<>(visible);
+        visibleSnapshot = java.util.Collections.unmodifiableSet(new java.util.HashSet<>(visible));
+        failures.keySet().retainAll(wantedSnapshot);
+        placeFailures.keySet().retainAll(visibleSnapshot);
+        source.cancelObsolete();
+        pump();
+    }
+    private void pump() {
+        if (closed) return;
+        long diagnosticNow = SystemClock.uptimeMillis();
+        if (diagnosticNow - diagnosticWindow >= 1000) {
+            diagnosticWindow = diagnosticNow;
+            DiagLog.log("cacheDiag v=1 bytes=" + cache.size() + " maxBytes=" + cache.maxSize()
+                    + " hits=" + cache.hitCount() + " misses=" + cache.missCount() + " evictions=" + cache.evictionCount()
+                    + " reloadAfterEvict=" + diagnosticReloads + " wanted=" + wanted.size()
+                    + " visible=" + visibleWanted.size() + " pinned=" + pinned.size() + " inFlight=" + inFlight.size());
+        }
+        main.removeCallbacks(retry);
+        long now = TileRetryPolicy.now();
+        long wait = Long.MAX_VALUE;
+        for (TileKey key : wanted) {
+            if (inFlight.size() >= WORKERS) break;
+            NativeMapGeometry resident = get(key);
+            String expected = source.versionKey();
+            if ((resident != null && (expected == null || expected.equals(resident.sourceVersion)))
+                    || inFlight.contains(key)) continue;
+            TileRetryPolicy priorFailure = failures.get(key);
+            long until = priorFailure == null ? 0 : priorFailure.until;
+            if (until > now) { wait = Math.min(wait, until - now); continue; }
+            inFlight.add(key);
+            Long evictedAt = diagnosticEvicted.remove(key);
+            if (evictedAt != null) {
+                diagnosticReloads++;
+                if (diagnosticSamples++ < 32) DiagLog.log("cacheReloadDiag v=1 key=" + key.z + "/" + key.x + "/" + key.y
+                        + " afterMs=" + (SystemClock.uptimeMillis() - evictedAt)
+                        + " visible=" + visibleSnapshot.contains(key));
+            }
+            boolean visibleAtStart = visibleWanted.contains(key);
+            long queued = SystemClock.uptimeMillis();
+            worker.execute(() -> {
+                NativeMapGeometry geometry = null;
+                String error = null;
+                long serverRetryAfter = 0;
+                boolean skippedTile = false;
+                long started = SystemClock.uptimeMillis(), prepared = 0;
+                boolean fromDecodedCache = false;
+                try {
+                    // Permanent decoded cache first (Claude 2026-12-01): no download, no decode, already GPU-packed.
+                    geometry = source.readDecoded(key);
+                    fromDecodedCache = geometry != null;
+                    if (geometry == null) {
+                        geometry = source.fetch(key, () -> wantedSnapshot.contains(key));
+                        long t = System.nanoTime(); geometry.prepareGpu(); prepared = System.nanoTime() - t;
+                    }
+                } catch (NativeTileClient.TileSkipped skip) { skippedTile = true; error = "skipped";
+                } catch (IOException | RuntimeException failure) {
+                    if (failure instanceof NativeTileClient.HttpFailure)
+                        serverRetryAfter = ((NativeTileClient.HttpFailure) failure).retryAfterMillis;
+                    StackTraceElement[] at = failure.getStackTrace();   // DEBUG: class + origin (a null message hid the cause)
+                    error = failure + (at.length > 0 ? " @" + at[0] : "");
+                }
+                NativeMapGeometry result = error == null ? geometry : null;
+                String failure = error;
+                boolean skipped = skippedTile;
+                long retryAfter = serverRetryAfter;
+                DiagLog.log(String.format(java.util.Locale.US, "done %d/%d/%d %s wait=%dms total=%dms prepMs=%.1f bytes=%d %s",
+                        key.z, key.x, key.y, visibleAtStart ? "visible" : "prefetch", started - queued,
+                        SystemClock.uptimeMillis() - queued, prepared / 1e6, result == null ? 0 : result.byteSize(),
+                        failure == null ? (fromDecodedCache ? "ok decodedCache" : "ok") : skipped ? "SKIP" : "FAIL " + failure));
+                main.post(() -> {
+                    inFlight.remove(key);
+                    if (closed) return;
+                    String current = source.versionKey();
+                    boolean matching = result != null && (current == null || current.equals(result.sourceVersion));
+                    if (matching) {
+                        if (!java.util.Objects.equals(revision, result.sourceVersion)) {
+                            // Keep old-revision stand-ins until their own replacements arrive.
+                            // pump checks sourceVersion before treating residency as load-complete.
+                            revision = result.sourceVersion;
+                            placeFailures.clear();
+                        }
+                        cache.put(key, result);
+                        pinned.remove(key);
+                        dataGeneration++;
+                        failures.remove(key);
+                        listener.changed(visibleWanted.contains(key) ? "Native map · drag to pan, pinch to zoom" : null);
+                    } else if (result == null && !skipped && wantedSnapshot.contains(key)) {
+                        failures.put(key, new TileRetryPolicy(failures.get(key), TileRetryPolicy.now(), retryAfter));
+                        if (visibleWanted.contains(key)) listener.changed("Tile unavailable: " + failure);
+                    }
+                    pump();
+                });
+                if (result != null && !fromDecodedCache) source.writeDecoded(key, result);   // after the hand-off
+            });
+        }
+        if (wait != Long.MAX_VALUE) main.postDelayed(retry, wait);
+        pumpPlaces();
+    }
+
+    /** Purpose: schedule optional names independently so a failed shared parent cannot hold map coverage.
+     * Invocation: after base/viewport changes and the dedicated retry timer; UI thread only.
+     * Contract: one active name job, no queued stale jobs. Worker creates immutable metadata copies;
+     * completion must match the captured resident tile, source revision and current visible interest.
+     * Geometry remains pinned/drawable on failure. New metadata invalidates coverage identity but
+     * preserves prepared paths and GPU IDs. Disk persistence belongs only to the base stage.
+     * Verification: peer-reviewed cache/renderer ownership; device click-path remains pending. */
+    private void pumpPlaces() {
+        if (closed) return;
+        main.removeCallbacks(retryPlaces);
+        if (placeInFlight) return;
+        long now = TileRetryPolicy.now(), wait = Long.MAX_VALUE;
+        for (TileKey key : visibleWanted) {
+            NativeMapGeometry base = get(key);
+            if (base == null || base.placeSourcesComplete) continue;
+            String expected = source.versionKey();
+            if (expected != null && !expected.equals(base.sourceVersion)) continue;
+            TileRetryPolicy prior = placeFailures.get(key);
+            if (prior != null && prior.until > now) { wait = Math.min(wait, prior.until - now); continue; }
+            placeInFlight = true;
+            placeWorker.execute(() -> {
+                NativeMapGeometry enriched = null;
+                boolean skipped = false;
+                try { enriched = source.enrichPlaces(key, base, () -> visibleSnapshot.contains(key)); }
+                catch (NativeTileClient.TileSkipped cancelled) { skipped = true; }
+                catch (IOException | RuntimeException failure) {
+                    DiagLog.log("places " + key.z + "/" + key.x + "/" + key.y + " fail=" + failure);
+                }
+                NativeMapGeometry result = enriched;
+                boolean cancelled = skipped;
+                main.post(() -> {
+                    placeInFlight = false;
+                    if (closed) return;
+                    if (visibleSnapshot.contains(key) && get(key) == base) {
+                        String current = source.versionKey();
+                        if (result != null && (current == null || current.equals(result.sourceVersion))) {
+                            cache.put(key, result);
+                            pinned.remove(key);
+                            dataGeneration++;
+                            if (result.placeSourcesComplete) placeFailures.remove(key);
+                            else placeFailures.put(key, new TileRetryPolicy(placeFailures.get(key), TileRetryPolicy.now(), 0));
+                            listener.changed(null);
+                        } else {
+                            // A dataset transition must not spin on an old cached tile or erase its coverage.
+                            // The next base request for this key fetches the new revision while the old tile stays pinned.
+                            placeFailures.put(key, new TileRetryPolicy(placeFailures.get(key), TileRetryPolicy.now(), 0));
+                            if (!cancelled) DiagLog.log("places retry scheduled " + key.z + "/" + key.x + "/" + key.y);
+                        }
+                    }
+                    pump();
+                });
+            });
+            return;
+        }
+        if (wait != Long.MAX_VALUE) main.postDelayed(retryPlaces, wait);
+    }
+    public void close() {
+        closed = true;
+        main.removeCallbacksAndMessages(null);
+        wantedSnapshot = java.util.Collections.emptySet(); visibleSnapshot = java.util.Collections.emptySet();
+        source.close(); worker.shutdownNow(); placeWorker.shutdownNow();
+        cache.evictAll(); pinned.clear(); wanted.clear(); failures.clear(); placeFailures.clear();
+        diagnosticEvicted.clear();
+        visibleWanted.clear();
+        sceneKeys.clear(); scene = java.util.Collections.emptyList(); sceneGeneration = -1;
+    }
+}

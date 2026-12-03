@@ -1,0 +1,199 @@
+package com.iosmaps.renderer.demo;
+
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.concurrent.atomic.AtomicLong;
+
+/** Purpose: retain the decoder's exact linear contours as reusable GPU triangles.
+ * Invocation: NativeMapGeometry uses the same moveTo/lineTo/close calls as before;
+ * prepare runs on TileStore's worker after complete tile composition.
+ * Contract: no curve inference or coordinate resampling. Fill fans use signed
+ * stencil winding; round strokes use segment rectangles plus analytic disks.
+ * Width is a draw uniform, so zoom/pan never rebuild these vertices. Published
+ * arrays are immutable; building after preparation is rejected.
+ * Verification: pure-Java fixture export and host GLES rendering checks; Android
+ * integration still requires its authorized APK/UI acceptance.
+ */
+final class TilePath {
+    // Purpose: keep a GPU path lookup stable without making the GPU cache own packed Java arrays.
+    // Invocation: NativeGpuRenderer uploads/draws paths in Map and 3D scenes.
+    // Contract: identity is unique across worker-created paths and survives repeated draws only for this path.
+    // Verification: source lookup/eviction review and Java parse; on-device memory result remains untested.
+    private static final AtomicLong NEXT_GPU_ID = new AtomicLong();
+    final long gpuId = NEXT_GPU_ID.getAndIncrement();
+    private ArrayList<float[]> contours = new ArrayList<>();
+    private float[] current = new float[16];
+    private int used;
+    private float[] vertices;
+    private boolean stroke;
+    private boolean triangles;
+    // Compact GPU form (Claude 2026-12-01, MapLibre-style): 12-byte vertices + optional index buffer, built on the
+    // tile worker by pack(); the 20-byte float form is dropped afterwards to halve heap use.
+    private boolean prepared, wideIndices;
+    private byte[] packedVertices, packedIndices;
+    private int vertexCount;
+    static boolean keepLegacyForTest;   // host test only: keep the old float form to compare against
+
+    void moveTo(float x, float y) { seal(); lineTo(x, y); }
+    void lineTo(float x, float y) {
+        if (prepared) throw new IllegalStateException("Prepared tile path is immutable");
+        if (!Float.isFinite(x) || !Float.isFinite(y)) throw new IllegalArgumentException("Non-finite tile coordinate");
+        if (used == current.length) current = Arrays.copyOf(current, Math.multiplyExact(used, 2));
+        current[used++] = x; current[used++] = y;
+    }
+    void close() {
+        if (used >= 2 && (current[used - 2] != current[0] || current[used - 1] != current[1])) {
+            lineTo(current[0], current[1]);
+        }
+    }
+    private void seal() {
+        if (prepared) throw new IllegalStateException("Prepared tile path is immutable");
+        if (used != 0) { contours.add(Arrays.copyOf(current, used)); used = 0; }
+    }
+
+    // Purpose: compile immutable contour topology once, away from both frame threads.
+    // Invocation: NativeMapGeometry.prepareGpu after style/layer composition finishes.
+    // Contract: stride is five float32 values: XY, expansion XY, disk flag. Repeated
+    // preparation with the same mode is free; a conflicting mode is an explicit error.
+    // Verification: host compiles this exact Java owner and renders its real-data output.
+    void prepare(boolean asStroke) {
+        if (prepared) {
+            if (stroke != asStroke) throw new IllegalStateException("Tile path mode changed");
+            return;
+        }
+        seal(); stroke = asStroke;
+        long count = 0;
+        triangles = !asStroke;
+        for (float[] c : contours) {
+            int n = c.length / 2;
+            if (n > 4) triangles = false;   // a closed triangle is 3 points + the closing point
+            if (!asStroke) n = fillPoints(c);
+            count += asStroke ? 6L * n + 6L * Math.max(0, n - 1) : 3L * Math.max(0, n - 2);
+        }
+        vertices = new float[Math.toIntExact(Math.multiplyExact(count, 5L))];
+        int at = 0;
+        for (float[] c : contours) {
+            int n = c.length / 2;
+            if (!asStroke) {
+                n = fillPoints(c);
+                for (int i = 1; i + 1 < n; i++) {
+                    at = put(at, c[0], c[1], 0, 0, 0);
+                    at = put(at, c[i * 2], c[i * 2 + 1], 0, 0, 0);
+                    at = put(at, c[i * 2 + 2], c[i * 2 + 3], 0, 0, 0);
+                }
+            } else {
+                for (int i = 0; i < n; i++) {
+                    float x = c[2 * i], y = c[2 * i + 1];
+                    at = put(at, x, y, -1, -1, 1); at = put(at, x, y, 1, -1, 1);
+                    at = put(at, x, y, -1, 1, 1); at = put(at, x, y, -1, 1, 1);
+                    at = put(at, x, y, 1, -1, 1); at = put(at, x, y, 1, 1, 1);
+                    if (i + 1 == n) continue;
+                    float bx = c[2 * i + 2], by = c[2 * i + 3];
+                    double length = Math.hypot(bx - x, by - y);
+                    float nx = length == 0 ? 0 : (float) ((y - by) / length);
+                    float ny = length == 0 ? 0 : (float) ((bx - x) / length);
+                    at = put(at, x, y, nx, ny, 0); at = put(at, x, y, -nx, -ny, 0);
+                    at = put(at, bx, by, nx, ny, 0); at = put(at, bx, by, nx, ny, 0);
+                    at = put(at, x, y, -nx, -ny, 0); at = put(at, bx, by, -nx, -ny, 0);
+                }
+            }
+        }
+        if (at != vertices.length) throw new IllegalStateException("Incomplete tile vertex packing");
+        contours = null; current = null;
+        pack();
+        prepared = true;
+        if (!keepLegacyForTest) vertices = null;
+    }
+
+    // Stroke vertices above come in groups of 6 = two triangles A,B,C + C,B,D (round-cap disk quad, then segment
+    // quad). Keep the 4 distinct corners (group vertices 0,1,2,5) and index them 0,1,2,2,1,3: the same triangles
+    // with 4 vertices instead of 6. Offsets become signed normalized bytes (±1 exact, normals within 1/127).
+    // Fills stay a plain triangle list. Bytes are in native order for direct GL upload.
+    private void pack() {
+        int legacy = vertices.length / 5;
+        java.nio.ByteOrder order = java.nio.ByteOrder.nativeOrder();
+        if (stroke) {
+            if (legacy % 6 != 0) throw new IllegalStateException("Stroke vertices not in quads");
+            int groups = legacy / 6;
+            vertexCount = Math.multiplyExact(groups, 4);
+            wideIndices = vertexCount > 65536;
+            java.nio.ByteBuffer v = java.nio.ByteBuffer.allocate(Math.multiplyExact(vertexCount, 12)).order(order);
+            java.nio.ByteBuffer ix = java.nio.ByteBuffer.allocate(Math.multiplyExact(groups * 6, wideIndices ? 4 : 2)).order(order);
+            int[] corners = {0, 1, 2, 5};
+            for (int g = 0; g < groups; g++) {
+                for (int k : corners) putPacked(v, g * 6 + k);
+                int base = g * 4;
+                int[] tri = {base, base + 1, base + 2, base + 2, base + 1, base + 3};
+                for (int t : tri) { if (wideIndices) ix.putInt(t); else ix.putShort((short) t); }
+            }
+            packedVertices = v.array(); packedIndices = ix.array();
+        } else {
+            vertexCount = legacy;
+            java.nio.ByteBuffer v = java.nio.ByteBuffer.allocate(Math.multiplyExact(vertexCount, 12)).order(order);
+            for (int i = 0; i < legacy; i++) putPacked(v, i);
+            packedVertices = v.array(); packedIndices = null;
+        }
+    }
+    private void putPacked(java.nio.ByteBuffer out, int vertex) {
+        int f = vertex * 5;
+        out.putFloat(vertices[f]); out.putFloat(vertices[f + 1]);
+        out.put((byte) Math.round(Math.max(-1f, Math.min(1f, vertices[f + 2])) * 127f));
+        out.put((byte) Math.round(Math.max(-1f, Math.min(1f, vertices[f + 3])) * 127f));
+        out.put((byte) (vertices[f + 4] > 0.5f ? 1 : 0));
+        out.put((byte) 0);
+    }
+    // A closed contour ends with a copy of its first point; that point only adds a zero-area fan triangle.
+    private static int fillPoints(float[] c) {
+        int n = c.length / 2;
+        return n > 3 && c[0] == c[2 * n - 2] && c[1] == c[2 * n - 1] ? n - 1 : n;
+    }
+    private int put(int at, float x, float y, float dx, float dy, float disk) {
+        vertices[at++] = x; vertices[at++] = y; vertices[at++] = dx;
+        vertices[at++] = dy; vertices[at++] = disk; return at;
+    }
+    float[] vertices() {   // host test only (keepLegacyForTest)
+        if (vertices == null) throw new IllegalStateException("Legacy vertices not kept");
+        return vertices;
+    }
+    byte[] vertexBytes() {
+        if (!prepared) throw new IllegalStateException("Tile was not prepared on its worker");
+        return packedVertices;
+    }
+    byte[] indexBytes() { return packedIndices; }
+    boolean wideIndices() { return wideIndices; }
+    int vertexCount() { return vertexCount; }
+
+    // Decoded-tile disk cache (Claude 2026-12-01): the prepared GPU form, so a reopened app skips decoding.
+    void writePacked(java.io.DataOutputStream out) throws java.io.IOException {
+        if (!prepared) throw new IllegalStateException("Only prepared paths are cached");
+        out.writeBoolean(stroke); out.writeBoolean(triangles); out.writeBoolean(wideIndices); out.writeInt(vertexCount);
+        out.writeInt(packedVertices.length); out.write(packedVertices);
+        out.writeInt(packedIndices == null ? -1 : packedIndices.length);
+        if (packedIndices != null) out.write(packedIndices);
+    }
+    void copyPackedFrom(TilePath other) {
+        if (prepared || !other.prepared) throw new IllegalStateException("Bad packed copy");
+        stroke = other.stroke; triangles = other.triangles; wideIndices = other.wideIndices; vertexCount = other.vertexCount;
+        packedVertices = other.packedVertices; packedIndices = other.packedIndices;
+        contours = null; current = null; prepared = true;
+    }
+    void readPacked(java.io.DataInputStream in) throws java.io.IOException {
+        if (prepared || used != 0 || !contours.isEmpty()) throw new IllegalStateException("Cached path must be empty");
+        stroke = in.readBoolean(); triangles = in.readBoolean(); wideIndices = in.readBoolean(); vertexCount = in.readInt();
+        int n = in.readInt();
+        if (n < 0 || n > (256 << 20) || n != vertexCount * 12) throw new java.io.IOException("Bad cached vertices");
+        packedVertices = new byte[n]; in.readFully(packedVertices);
+        int m = in.readInt();
+        if (m < -1 || m > (256 << 20)) throw new java.io.IOException("Bad cached indices");
+        if (m >= 0) { packedIndices = new byte[m]; in.readFully(packedIndices); }
+        contours = null; current = null; prepared = true;
+    }
+    boolean isStroke() { return stroke; }
+    /** True when this fill is only separate triangles (surface/crosswalk meshes), so it can be drawn
+     *  directly without the stencil winding pass (Claude 2026-12-01 perf). Polygon fans (water) are false. */
+    boolean isTriangles() { return triangles; }
+    /** GPU/heap bytes of the packed vertices (5 floats each); 0 before prepare. */
+    long byteSize() {
+        return prepared ? packedVertices.length + (packedIndices == null ? 0 : packedIndices.length) : 0;
+    }
+}

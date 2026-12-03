@@ -1,0 +1,741 @@
+package com.iosmaps.renderer.demo;
+
+import java.io.DataInputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.CodingErrorAction;
+import java.nio.charset.StandardCharsets;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.TreeMap;
+import java.util.concurrent.atomic.AtomicLong;
+
+/**
+ * Purpose: load decoded iOS geometry returned by the native tile decoder.
+ * Invocation: NativeTileClient worker passes the C++ core's NXYP byte stream.
+ * Contract: NXYP/8 is our big-endian interchange, not Apple's wire format. Three
+ * ordered layers: points, lines, polygon outlines. Exact linear contours become
+ * retained TilePaths; prepareGpu packs them on the tile worker before publication.
+ * Full polygon feature attributes, road labels and Apple place points are resolved on the worker; no network or
+ * coordinate resampling occurs here. Older NXYP streams remain readable.
+ * Verification: host tests check source counts and output bytes; Android
+ * runtime validation awaits an authorized build. Invalid input fails explicitly.
+ */
+public final class NativeMapGeometry {
+    /** iOS polygon class attribute 3 value for water (Claude 2026-11-30: drawn shapes = Hudson/Hackensack/Passaic). */
+    static final int ATTR3_WATER = 18;
+    final TilePath lines;
+    final TilePath outlines;
+    final float[] points;
+    /** Closed water polygons (NXYP/2 attr3 == 18), filled by NativeGpuRenderer; empty for NXYP/1. */
+    final TilePath water;
+    /** Other matched Apple polygons, grouped by complete NXYP/6 attributes and conditional color variant. */
+    final PolygonGroup[] polygons;
+    final TilePath pointPath;
+    private boolean gpuPrepared;
+    /** Roads grouped by complete NXYP/3 attributes so conditional color variants stay distinct. */
+    final RoadGroup[] roads;
+    /** Real tag-10 road text, placed from its tag-31 line shape on the tile worker. */
+    final RoadLabel[] labels;
+    /** Apple point names admitted as OSM-style state/city/town labels; road labels stay separate. */
+    final PlaceLabel[] places;
+    /** Parent-name readiness is independent of drawable/cacheable geometry; only workers set this before publication. */
+    boolean placeSourcesComplete;
+    /** Exact source versions captured by the worker, including when restoring an offline decoded tile. */
+    String sourceVersion;
+    /** Line shapes whose attributes matched no Apple style (logged by NativeMapView, not drawn). */
+    final int unmatchedRoads;
+    /** PINECrosswalk meshes (NXYP/4 material {5:19,100:11}) of the style-58 street-surface tile; empty before NXYP/4. */
+    final Crosswalk[] crosswalks;
+    /** Other PINE street-surface meshes (road bed, sidewalk, divider, terrain, pavement ...) grouped by full
+     *  attributes and sorted by base PID104 draw order; empty before NXYP/4. */
+    final SurfaceGroup[] surfaces;
+    /** PINE lane markings (NXYP/5 mgcl polyline strips, material {100:7, 101 colour, 102 kind}) grouped by matched
+     *  Apple lane style (PINELaneMarkingSolid 7193 ... Dotted 7199) and colour; empty before NXYP/5. */
+    final LaneGroup[] lanes;
+    /** Apple 3D buildings (Claude 2026-12-01): style-73 BUILDINGS_V2 triangles in bldg142.hpp's 12-byte vertex format,
+     *  uploaded to the GPU as is and drawn by NativeGpuRenderer's building pass. Empty when the tile has none. */
+    final byte[] buildings;
+    private static final byte[] NO_BUILDINGS = new byte[0];
+    // Purpose: identify this decoded tile in the GPU LRU without retaining its Java vertex arrays.
+    // Invocation: NativeGpuRenderer uses this identity for Map, 3D and Flyover tile uploads.
+    // Contract: new composed/decoded geometry gets a new ID; EGL loss clears the GPU LRU.
+    // Verification: source identity/eviction review and Java parse; phone Map→3D remains untested.
+    private static final AtomicLong NEXT_GPU_ID = new AtomicLong();
+    final long gpuId;
+
+    /** One Apple lane-marking style + marking colour and every strip of this tile that uses it (open polylines). */
+    static final class LaneGroup {
+        final int style, color;
+        final TilePath path = new TilePath();
+        LaneGroup(int style, int color) { this.style = style; this.color = color; }
+    }
+
+    /** One Apple surface attribute variant and every surface triangle of this tile that uses it. */
+    static final class SurfaceGroup {
+        final int style, order;
+        final Map<Integer, Integer> attrs;
+        final IosRoadStyles.Variant variant;
+        final TilePath path = new TilePath();
+        SurfaceGroup(int style, int order, Map<Integer, Integer> attrs, IosRoadStyles styles) {
+            this.style = style; this.order = order; this.attrs = new TreeMap<>(attrs);
+            this.variant = styles.variant(style, this.attrs);
+        }
+    }
+
+    // Purpose: preserve one polygon feature-attribute variant through GPU preparation and cache reload.
+    // Invocation: NXYP/6 tile read or decoded-cache read on a worker; GL only reads its immutable path/style.
+    // Contract: water remains on the preexisting path; unmatched styles are omitted.
+    // Visual: real Apple landcover and area fills appear only in Apple-colors mode.
+    // Verification: real VMP4 attr-set/style comparison; Android pixels pending.
+    static final class PolygonGroup {
+        final int style;
+        final Map<Integer, Integer> attrs;
+        final IosRoadStyles.Variant variant;
+        final TilePath path = new TilePath();
+        PolygonGroup(int style, Map<Integer, Integer> attrs, IosRoadStyles styles) {
+            this.style = style; this.attrs = new TreeMap<>(attrs);
+            this.variant = styles.variant(style, this.attrs);
+        }
+    }
+
+    /** One crosswalk mesh: its triangles and its directional stripe mapping (origin, direction) in tile units. */
+    static final class Crosswalk {
+        final TilePath path = new TilePath();
+        boolean mapped;
+        float originX, originY, dirX, dirY;
+    }
+
+    /** One Apple road attribute variant and every road path of this tile that uses it. */
+    static final class RoadGroup {
+        final int style;
+        final Map<Integer, Integer> attrs;
+        final IosRoadStyles.Variant variant;
+        final TilePath path = new TilePath();
+        RoadGroup(int style, Map<Integer, Integer> attrs, IosRoadStyles styles) {
+            this.style = style; this.attrs = new TreeMap<>(attrs);
+            this.variant = styles.variant(style, this.attrs);
+        }
+    }
+
+    // Purpose: carry a real street name and its tile-local anchor/tangent without retaining road vertices.
+    // Invocation: NXYP/7 read or decoded-cache restore; MapRoadLabels projects it with the current Scene.
+    // Contract: immutable after worker construction; coordinates are tile-local XY-up, text is source UTF-8;
+    // minZoom is inclusive, maxZoom exclusive, and both are retained through composition/cache reopen.
+    // Visual: centered road name follows the projected tangent; exact Apple lettering is not yet established.
+    // Verification: real-tile text/shape host comparison; Android display remains UNVERIFIED.
+    static final class RoadLabel {
+        final String text;
+        final float x, y, dx, dy, minZoom, maxZoom;
+        RoadLabel(String text, float x, float y, float dx, float dy, float minZoom, float maxZoom) {
+            this.text = text; this.x = x; this.y = y; this.dx = dx; this.dy = dy;
+            this.minZoom = minZoom; this.maxZoom = maxZoom;
+        }
+    }
+
+    // Purpose: carry one Apple settlement/state point through tile composition and decoded-cache reopen.
+    // Invocation: NXYP/8 tile read; MapRoadLabels projects the source XY-up anchor in the map frame.
+    // Contract: source attribute 85 gates entry; Positron class upper zoom bounds limit visible density.
+    // Visual: town/city/state names stay screen-horizontal and compete for space before street names.
+    // Verification: original Apple tile names and host cache round-trip; phone display remains unverified.
+    static final class PlaceLabel {
+        final String text;
+        final float x, y;
+        final int type, rank, minZoom;
+        PlaceLabel(String text, float x, float y, int type, int rank, int minZoom) {
+            this.text = text; this.x = x; this.y = y;
+            this.type = type; this.rank = rank; this.minZoom = minZoom;
+        }
+        float maxZoom() { return type == 2 ? 12f : type == 187 || rank <= 6 ? 14f : 15f; }
+    }
+
+    private NativeMapGeometry(TilePath lines, TilePath outlines, float[] points, TilePath water,
+                              PolygonGroup[] polygons, RoadGroup[] roads, RoadLabel[] labels, PlaceLabel[] places,
+                              int unmatchedRoads, Crosswalk[] crosswalks, SurfaceGroup[] surfaces,
+                              LaneGroup[] lanes, byte[] buildings) {
+        this.gpuId = NEXT_GPU_ID.getAndIncrement();
+        this.pointPath = new TilePath();
+        this.lanes = lanes;
+        this.buildings = buildings;
+        this.crosswalks = crosswalks;
+        this.surfaces = surfaces;
+        this.lines = lines;
+        this.outlines = outlines;
+        this.points = points;
+        this.water = water;
+        this.polygons = polygons;
+        this.roads = roads;
+        this.labels = labels;
+        this.places = places;
+        this.unmatchedRoads = unmatchedRoads;
+    }
+
+    /** Purpose: replace only place metadata without re-uploading or rebuilding immutable geometry.
+     * Invocation: NativeTileClient's independent parent-name worker, after base preparation/publication.
+     * Contract: packed paths and GPU identity are shared; cached tiles have no raw points to re-prepare.
+     * No field on the already published source is mutated. NMG7 wire layout remains unchanged.
+     * Verification: real-tile packed-buffer/cache roundtrip; Android UI execution remains pending. */
+    private NativeMapGeometry(NativeMapGeometry source, PlaceLabel[] names) {
+        gpuId = source.gpuId;
+        lines = source.lines; outlines = source.outlines; points = source.points;
+        water = source.water; polygons = source.polygons; roads = source.roads;
+        labels = source.labels; places = names; unmatchedRoads = source.unmatchedRoads;
+        crosswalks = source.crosswalks; surfaces = source.surfaces; lanes = source.lanes;
+        buildings = source.buildings; sourceVersion = source.sourceVersion;
+        placeSourcesComplete = source.placeSourcesComplete;
+        pointPath = source.pointPath;
+        gpuPrepared = source.gpuPrepared;
+    }
+
+    NativeMapGeometry withPlaceCompletion(boolean complete) {
+        NativeMapGeometry copy = new NativeMapGeometry(this, places);
+        copy.placeSourcesComplete = complete;
+        return copy;
+    }
+
+    /** This tile's base geometry with style-20 roads and all names from both tiles of the same key. */
+    NativeMapGeometry withRoads(NativeMapGeometry roadTile) {
+        RoadLabel[] joined = java.util.Arrays.copyOf(labels, labels.length + roadTile.labels.length);
+        System.arraycopy(roadTile.labels, 0, joined, labels.length, roadTile.labels.length);
+        return new NativeMapGeometry(lines, outlines, points, water, polygons, roadTile.roads, joined, places, roadTile.unmatchedRoads, crosswalks, surfaces,
+                lanes, buildings);
+    }
+
+    /** This tile with the crosswalks of another tile (the style-58 street-surface tile of the same key). */
+    NativeMapGeometry withSurface(NativeMapGeometry surfaceTile) {
+        return new NativeMapGeometry(lines, outlines, points, water, polygons, roads, labels, places, unmatchedRoads, surfaceTile.crosswalks,
+                surfaceTile.surfaces, surfaceTile.lanes, buildings);
+    }
+
+    /** This tile with Apple 3D building triangles (decoded from the style-73 tiles covering it). */
+    NativeMapGeometry withBuildings(byte[] mesh) {
+        return new NativeMapGeometry(lines, outlines, points, water, polygons, roads, labels, places, unmatchedRoads, crosswalks, surfaces, lanes,
+                mesh == null ? NO_BUILDINGS : mesh);
+    }
+
+    // Purpose: overzoom earlier Apple place points into a finer geometry tile without rescaling its roads.
+    // Invocation: NativeTileClient fetches each available lower-zoom style-1 ancestor on a tile worker.
+    // Contract: XY-up parent point -> XY-up child point; half-open tile bounds assign a point once;
+    // same-class/name nearby anchors merge like an open-source cross-tile symbol identity.
+    // Visual: eligible settlement names remain at their world position when finer tiles omit them.
+    // Verification: original Hoboken z12 parent -> z14/4822/6158 host coordinate case; phone pending.
+    NativeMapGeometry withParentPlaces(PlaceLabel[] source, TileKey parent, TileKey child) {
+        int scale = 1 << (child.z - parent.z);
+        int column = child.x - parent.x * scale, row = child.y - parent.y * scale;
+        java.util.ArrayList<PlaceLabel> joined = new java.util.ArrayList<>(java.util.Arrays.asList(places));
+        for (PlaceLabel place : source) {
+            if (place.maxZoom() <= child.z) continue;
+            double x = place.x * scale - column;
+            double y = place.y * scale - (scale - 1 - row);
+            if (x < 0d || x >= 1d || y < 0d || y >= 1d) continue;
+            boolean duplicate = false;
+            for (PlaceLabel prior : joined)
+                if (prior.type == place.type && prior.text.equalsIgnoreCase(place.text)
+                        && Math.hypot(prior.x - x, prior.y - y) < 0.02d) { duplicate = true; break; }
+            if (!duplicate) joined.add(new PlaceLabel(place.text, (float) x, (float) y,
+                    place.type, place.rank, place.minZoom));
+        }
+        if (joined.size() == places.length) return this;
+        return new NativeMapGeometry(this, joined.toArray(new PlaceLabel[0]));
+    }
+
+    public static NativeMapGeometry read(InputStream stream, IosRoadStyles styles) throws IOException {
+        DataInputStream input = new DataInputStream(stream);
+        int version;
+        if (input.readInt() != 0x4e585950 || ((version = input.readInt()) < 1 || version > 8)
+                || input.readInt() != 3) {
+            throw new IOException("Unsupported map geometry");
+        }
+        TilePath[] paths = new TilePath[3];
+        float[] points = null;
+        int[] polygonCounts = new int[0];
+        float[] polygonXy = new float[0];
+        int[] lineCounts = new int[0];
+        float[] lineXy = new float[0];
+        for (int layer = 0; layer < 3; layer++) {
+            int shapeCount = input.readInt();
+            int vertexCount = input.readInt();
+            if (shapeCount < 0 || vertexCount < 0 || shapeCount >= (1 << 20)
+                    || vertexCount >= (1 << 20)) {
+                throw new IOException("Invalid map geometry count");
+            }
+            int[] counts = new int[shapeCount];
+            long covered = 0;
+            for (int i = 0; i < shapeCount; i++) {
+                int start = input.readInt();
+                int count = input.readInt();
+                if (start != covered || count < 1 || covered + count > vertexCount) {
+                    throw new IOException("Invalid map shape range");
+                }
+                counts[i] = count;
+                covered += count;
+            }
+            if (covered != vertexCount) {
+                throw new IOException("Incomplete map geometry");
+            }
+            float[] xy = readFloats(input, vertexCount * 2);
+            for (int i = 0; i < xy.length; i++) {
+                if (!Float.isFinite(xy[i])) {
+                    throw new IOException("Non-finite map coordinate");
+                }
+            }
+            TilePath path = new TilePath();
+            int cursor = 0;
+            for (int count : counts) {
+                path.moveTo(xy[cursor * 2], xy[cursor * 2 + 1]);
+                for (int i = 1; i < count; i++) {
+                    path.lineTo(xy[(cursor + i) * 2], xy[(cursor + i) * 2 + 1]);
+                }
+                cursor += count;
+            }
+            paths[layer] = path;
+            if (layer == 0) points = xy;
+            if (layer == 1) { lineCounts = counts; lineXy = xy; }
+            if (layer == 2) { polygonCounts = counts; polygonXy = xy; }
+        }
+        // NXYP/2 trailer: (attr3, attr71) per polygon shape; water shapes become closed fill rings.
+        // All 845 shapes of the real z12/1205/1539 tile wind the same way (no hole rings), so each
+        // shape is filled on its own with the default winding rule.
+        TilePath water = new TilePath();
+        // Every C++ stream since NXYP/2 carries this trailer (tile_wire.cpp writes it unconditionally), so it is read for
+        // version >= 2 (Claude 2026-11-30: was "== 2", which misaligned every NXYP/3+ stream).
+        if (version >= 2) {
+            if (input.readInt() != polygonCounts.length) throw new IOException("Polygon attribute count mismatch");
+            int cursor = 0;
+            for (int count : polygonCounts) {
+                int attr3 = input.readInt();
+                input.readInt(); // attr71 (land cover) - meaning not yet established, not drawn
+                if (attr3 == ATTR3_WATER && count > 2) {
+                    water.moveTo(polygonXy[cursor * 2], polygonXy[cursor * 2 + 1]);
+                    for (int i = 1; i < count; i++) {
+                        water.lineTo(polygonXy[(cursor + i) * 2], polygonXy[(cursor + i) * 2 + 1]);
+                    }
+                    water.close();
+                }
+                cursor += count;
+            }
+        }
+        // NXYP/3 trailer: per line shape its cumulative attributes; matched to an Apple style here on the
+        // tile worker (never on the UI thread). Distinct attribute sets keep their conditional colors.
+        Map<String, RoadGroup> groups = new LinkedHashMap<>();
+        // Purpose: carry each feature's label style bounds from road attributes to the later NXYP/7 trailer.
+        // Invocation: worker decode; shared immutable bounds per attribute set, no GL-time style matching.
+        // Contract: all shapes of a source feature have identical cumulative attrs; missing style hides text.
+        // Verification: real VMP4 shape ranges and native PID91/123/120 interval; phone UI unverified.
+        float[][] lineLabelBounds = new float[lineCounts.length][];
+        int unmatched = 0;
+        if (version >= 3) {
+            if (input.readInt() != lineCounts.length) throw new IOException("Road attribute count mismatch");
+            Map<String, Integer> cache = new HashMap<>();
+            Map<String, float[]> labelCache = new HashMap<>();
+            int cursor = 0, shapeIndex = 0;
+            for (int count : lineCounts) {
+                int pairs = input.readInt();
+                if (pairs < 0 || pairs > 32) throw new IOException("Invalid road attribute count");
+                Map<Integer, Integer> attrs = new TreeMap<>();
+                for (int k = 0; k < pairs; k++) attrs.put(input.readInt(), input.readInt());
+                for (int[] client : IosRoadStyles.CLIENT) attrs.put(client[0], client[1]);
+                String key = attrs.toString();
+                Integer style = cache.get(key);
+                if (style == null) { style = styles.match(attrs); cache.put(key, style); }
+                float[] bounds = labelCache.get(key);
+                if (bounds == null) { bounds = styles.labelBounds(style, attrs); labelCache.put(key, bounds); }
+                lineLabelBounds[shapeIndex++] = bounds;
+                if (style < 0) unmatched++;
+                else if (count > 1) {
+                    RoadGroup group = groups.get(key);
+                    if (group == null) { group = new RoadGroup(style, attrs, styles); groups.put(key, group); }
+                    group.path.moveTo(lineXy[cursor * 2], lineXy[cursor * 2 + 1]);
+                    for (int i = 1; i < count; i++) {
+                        group.path.lineTo(lineXy[(cursor + i) * 2], lineXy[(cursor + i) * 2 + 1]);
+                    }
+                }
+                cursor += count;
+            }
+        }
+        // NXYP/4 trailer: street-surface meshes. PINECrosswalk ({100:11}) keeps its stripe mapping; every other mesh is
+        // matched to its Apple style (same matching graph as roads) and grouped by its full attributes.
+        java.util.List<Crosswalk> crosswalks = new java.util.ArrayList<>();
+        Map<String, SurfaceGroup> surfaceGroups = new LinkedHashMap<>();
+        Map<String, Integer> surfaceCache = new HashMap<>();
+        Map<Integer, LaneGroup> laneGroups = new LinkedHashMap<>();
+        if (version >= 4) {
+            int meshes = input.readInt();
+            if (meshes < 0 || meshes > (1 << 16)) throw new IOException("Invalid surface mesh count");
+            for (int m = 0; m < meshes; m++) {
+                int pairs = input.readInt();
+                if (pairs < 0 || pairs > 32) throw new IOException("Invalid surface attribute count");
+                boolean crosswalk = false;
+                Map<Integer, Integer> attrs = new TreeMap<>();
+                for (int k = 0; k < pairs; k++) {
+                    int key = input.readInt(), value = input.readInt();
+                    attrs.put(key, value);
+                    if (key == 100 && value == 11) crosswalk = true;
+                }
+                Crosswalk c = new Crosswalk();
+                c.mapped = input.readInt() == 1;
+                c.originX = input.readFloat(); c.originY = input.readFloat(); c.dirX = input.readFloat(); c.dirY = input.readFloat();
+                int floats = input.readInt();
+                if (floats < 0 || floats % 6 != 0 || floats > (1 << 22)) throw new IOException("Invalid surface triangle count");
+                float[] t = readFloats(input, floats);
+                int strips = version >= 5 ? input.readInt() : 0;
+                if (strips < 0 || strips > (1 << 20)) throw new IOException("Invalid lane strip count");
+                if (strips > 0) {
+                    Integer markColor = LANE_COLORS.get(attrs.get(101));
+                    for (int[] client : IosRoadStyles.CLIENT) attrs.put(client[0], client[1]);
+                    String key = attrs.toString();
+                    Integer style = surfaceCache.get(key);
+                    if (style == null) { style = styles.match(attrs); surfaceCache.put(key, style); }
+                    LaneGroup lane = null;
+                    if (style >= 0 && markColor != null) {
+                        int laneKey = style * 16 + attrs.get(101);
+                        lane = laneGroups.get(laneKey);
+                        if (lane == null) { lane = new LaneGroup(style, markColor); laneGroups.put(laneKey, lane); }
+                    }
+                    for (int s = 0; s < strips; s++) {
+                        int n = input.readInt();
+                        if (n < 0 || n % 2 != 0 || n > (1 << 22)) throw new IOException("Invalid lane strip size");
+                        float[] xy = readFloats(input, n);
+                        if (lane == null || n < 4) continue;   // no Apple style / colour: not drawn
+                        lane.path.moveTo(xy[0], xy[1]);
+                        for (int i = 2; i < n; i += 2) lane.path.lineTo(xy[i], xy[i + 1]);
+                    }
+                    continue;
+                }
+                if (!crosswalk) {
+                    for (int[] client : IosRoadStyles.CLIENT) attrs.put(client[0], client[1]);
+                    String key = attrs.toString();
+                    Integer style = surfaceCache.get(key);
+                    if (style == null) { style = styles.match(attrs); surfaceCache.put(key, style); }
+                    if (style < 0) continue;                      // no Apple style (e.g. {100:23}, {100:24}): not drawn
+                    SurfaceGroup group = surfaceGroups.get(key);
+                    if (group == null) {
+                        group = new SurfaceGroup(style, styles.order(style, 18), attrs, styles);
+                        surfaceGroups.put(key, group);
+                    }
+                    for (int i = 0; i < floats; i += 6) {
+                        group.path.moveTo(t[i], t[i + 1]); group.path.lineTo(t[i + 2], t[i + 3]);
+                        group.path.lineTo(t[i + 4], t[i + 5]); group.path.close();
+                    }
+                    continue;
+                }
+                for (int i = 0; i < floats; i += 6) {
+                    c.path.moveTo(t[i], t[i + 1]); c.path.lineTo(t[i + 2], t[i + 3]); c.path.lineTo(t[i + 4], t[i + 5]); c.path.close();
+                }
+                crosswalks.add(c);
+            }
+        }
+        // Purpose: preserve every tag-32 feature attribute for Apple conditional polygon colors.
+        // Invocation: NXYP/6 trailer after all preexisting road/surface/lane fields.
+        // Contract: bounded pair counts, style matching and color variants stay on the tile worker.
+        // Visual: matched landcover fills precede water; the current-colors branch does not draw them.
+        // Verification: compare all real VMP4 polygon attrs with this trailer; device pending.
+        Map<String, PolygonGroup> polygonGroups = new LinkedHashMap<>();
+        if (version >= 6) {
+            if (input.readInt() != polygonCounts.length) throw new IOException("Polygon style count mismatch");
+            int cursor = 0;
+            for (int count : polygonCounts) {
+                Map<Integer, Integer> attrs = readAttrs(input, 32);
+                Integer type = attrs.get(3);
+                if (count > 2 && (type == null || type != ATTR3_WATER)) {
+                    for (int[] client : IosRoadStyles.CLIENT) attrs.put(client[0], client[1]);
+                    int style = styles.match(attrs);
+                    if (style >= 0) {
+                        String key = attrs.toString();
+                        PolygonGroup group = polygonGroups.get(key);
+                        if (group == null) {
+                            group = new PolygonGroup(style, attrs, styles);
+                            polygonGroups.put(key, group);
+                        }
+                        group.path.moveTo(polygonXy[cursor * 2], polygonXy[cursor * 2 + 1]);
+                        for (int i = 1; i < count; i++)
+                            group.path.lineTo(polygonXy[(cursor + i) * 2], polygonXy[(cursor + i) * 2 + 1]);
+                        group.path.close();
+                    }
+                }
+                cursor += count;
+            }
+        }
+        // Purpose: resolve every NXYP/7 label onto the longest source line shape, once on the tile worker.
+        // Invocation: after all prior trailers; withRoads later joins base and style-20 names.
+        // Contract: preserve native style bounds and valid offset-zero text; reject malformed UTF-8/ranges; locale 0 is the
+        // observed standard-map label. Other locales remain in wire data but are not duplicated on screen.
+        // Visual: real street words appear on their source roads, subject to provisional placement.
+        // Verification: compare the real z12/z15 decoded names and NMG5 cache; device pending.
+        java.util.List<RoadLabel> labelList = new java.util.ArrayList<>();
+        if (version >= 7) {
+            int n = input.readInt();
+            if (n < 0 || n > (1 << 16)) throw new IOException("Invalid road label count");
+            int[] starts = new int[lineCounts.length];
+            for (int i = 1; i < starts.length; i++) starts[i] = starts[i - 1] + lineCounts[i - 1];
+            for (int i = 0; i < n; i++) {
+                int first = input.readInt(), shapes = input.readInt(), locale = input.readInt(), bytes = input.readInt();
+                if (first < 0 || shapes < 1 || (long) first + shapes > lineCounts.length || bytes < 0 || bytes > 4096)
+                    throw new IOException("Invalid road label record");
+                byte[] raw = new byte[bytes]; input.readFully(raw);
+                String text;
+                try {
+                    text = StandardCharsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT)
+                            .onUnmappableCharacter(CodingErrorAction.REPORT).decode(ByteBuffer.wrap(raw)).toString();
+                } catch (CharacterCodingException bad) { throw new IOException("Invalid road label UTF-8", bad); }
+                if (locale != 0 || text.isEmpty()) continue;
+                RoadLabel label = roadAnchor(text, first, shapes, starts, lineCounts, lineXy, lineLabelBounds[first]);
+                if (label != null) labelList.add(label);
+            }
+        }
+        java.util.List<PlaceLabel> placeList = new java.util.ArrayList<>();
+        if (version >= 8) {
+            int n = input.readInt();
+            if (n < 0 || n > (1 << 16)) throw new IOException("Invalid place label count");
+            for (int i = 0; i < n; i++) {
+                float x = input.readFloat(), y = input.readFloat();
+                int type = input.readInt(), rank = input.readInt(), minZoom = input.readInt();
+                int locale = input.readInt(), bytes = input.readInt();
+                if (!Float.isFinite(x) || !Float.isFinite(y) || (type != 2 && type != 3 && type != 187)
+                        || rank < 0 || rank > 100 || minZoom < 0 || minZoom > 30 || bytes < 0 || bytes > 4096)
+                    throw new IOException("Invalid place label record");
+                byte[] raw = new byte[bytes]; input.readFully(raw);
+                String text;
+                try {
+                    text = StandardCharsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT)
+                            .onUnmappableCharacter(CodingErrorAction.REPORT).decode(ByteBuffer.wrap(raw)).toString();
+                } catch (CharacterCodingException bad) { throw new IOException("Invalid place label UTF-8", bad); }
+                if (locale == 0 && !text.isEmpty()) placeList.add(new PlaceLabel(text, x, y, type, rank, minZoom));
+            }
+        }
+        if (input.read() != -1) throw new IOException("Trailing map geometry data");
+        return new NativeMapGeometry(paths[1], paths[2], points, water,
+                polygonGroups.values().toArray(new PolygonGroup[0]),
+                groups.values().toArray(new RoadGroup[0]), labelList.toArray(new RoadLabel[0]),
+                placeList.toArray(new PlaceLabel[0]),
+                unmatched, crosswalks.toArray(new Crosswalk[0]),
+                sortedSurfaces(surfaceGroups), laneGroups.values().toArray(new LaneGroup[0]), NO_BUILDINGS);
+    }
+
+    private static RoadLabel roadAnchor(String text, int first, int shapes, int[] starts, int[] counts, float[] xy,
+                                       float[] bounds) {
+        if (bounds == null) return null;
+        int best = -1;
+        double longest = 0;
+        for (int shape = first; shape < first + shapes; shape++) {
+            double length = 0;
+            int start = starts[shape];
+            for (int j = 1; j < counts[shape]; j++) {
+                double dx = xy[(start + j) * 2] - xy[(start + j - 1) * 2];
+                double dy = xy[(start + j) * 2 + 1] - xy[(start + j - 1) * 2 + 1];
+                length += Math.hypot(dx, dy);
+            }
+            if (length > longest) { longest = length; best = shape; }
+        }
+        if (best < 0) return null;
+        double halfway = longest / 2, walked = 0;
+        int start = starts[best];
+        for (int j = 1; j < counts[best]; j++) {
+            int a = (start + j - 1) * 2, b = a + 2;
+            float dx = xy[b] - xy[a], dy = xy[b + 1] - xy[a + 1];
+            double segment = Math.hypot(dx, dy);
+            if (segment == 0) continue;
+            if (walked + segment >= halfway || j == counts[best] - 1) {
+                float fraction = (float) Math.min(1, Math.max(0, (halfway - walked) / segment));
+                return new RoadLabel(text, xy[a] + dx * fraction, xy[a + 1] + dy * fraction,
+                        dx, dy, bounds[0], bounds[1]);
+            }
+            walked += segment;
+        }
+        return null;
+    }
+
+    // Purpose: prepare complete composed tiles once before the UI/GL scene receives them.
+    // Invocation: TileStore worker after NativeTileClient.fetch has joined all layers.
+    // Contract: existing coordinates/order/styles stay intact; no GL or UI access.
+    // Shared layer paths may already be prepared; preparation is idempotent by mode.
+    // Verification: host Java/real-data checks; Android delivery remains unbuilt.
+    void prepareGpu() {
+        if (gpuPrepared) return;
+        water.prepare(false);
+        for (PolygonGroup group : polygons) group.path.prepare(false);
+        for (RoadGroup group : roads) group.path.prepare(true);
+        for (SurfaceGroup group : surfaces) group.path.prepare(false);
+        for (LaneGroup group : lanes) group.path.prepare(true);
+        for (Crosswalk group : crosswalks) group.path.prepare(false);
+        for (int i = 0; i < points.length; i += 2) pointPath.moveTo(points[i], points[i + 1]);
+        pointPath.prepare(true);
+        gpuPrepared = true;
+    }
+
+    // Bulk big-endian float read (Claude 2026-12-01 perf): one readFully + one buffer copy instead of four
+    // single-byte stream calls per float. Same byte order and values as DataInputStream.readFloat.
+    // Phone trace: decode of 12/1205/1539 took 1323 ms; the s58 part alone is 7.9 MB of floats.
+    private static float[] readFloats(DataInputStream input, int count) throws IOException {
+        byte[] raw = new byte[Math.multiplyExact(count, 4)];
+        input.readFully(raw);
+        float[] out = new float[count];
+        java.nio.ByteBuffer.wrap(raw).asFloatBuffer().get(out);
+        return out;
+    }
+
+    // Purpose: persist prepared geometry, native label bounds and full attrs for cache reopen.
+    // Invocation: NativeTileClient worker readDecoded/writeDecoded after styles are loaded.
+    // Contract: CACHE_FORMAT bump rejects old layouts; all counts and style IDs are bounded on read.
+    // Verification: source/reader order and real NXYP/7 labels checked; place-cache reopen and Android remain unverified.
+    static final int CACHE_FORMAT = 7;   // 7: parent-overzoomed Apple places; old tiles re-decode
+    void writeCache(java.io.DataOutputStream out) throws IOException {
+        if (!gpuPrepared) throw new IllegalStateException("Prepare before caching");
+        out.writeInt(0x4e4d4731); out.writeInt(CACHE_FORMAT);
+        water.writePacked(out); pointPath.writePacked(out);
+        out.writeInt(polygons.length);
+        for (PolygonGroup g : polygons) { out.writeInt(g.style); writeAttrs(out, g.attrs); g.path.writePacked(out); }
+        out.writeInt(roads.length);
+        for (RoadGroup g : roads) { out.writeInt(g.style); writeAttrs(out, g.attrs); g.path.writePacked(out); }
+        out.writeInt(unmatchedRoads);
+        out.writeInt(surfaces.length);
+        for (SurfaceGroup g : surfaces) {
+            out.writeInt(g.style); out.writeInt(g.order); writeAttrs(out, g.attrs); g.path.writePacked(out);
+        }
+        out.writeInt(lanes.length);
+        for (LaneGroup g : lanes) { out.writeInt(g.style); out.writeInt(g.color); g.path.writePacked(out); }
+        out.writeInt(crosswalks.length);
+        for (Crosswalk c : crosswalks) {
+            out.writeBoolean(c.mapped); out.writeFloat(c.originX); out.writeFloat(c.originY);
+            out.writeFloat(c.dirX); out.writeFloat(c.dirY); c.path.writePacked(out);
+        }
+        out.writeInt(buildings.length); out.write(buildings);
+        out.writeInt(labels.length);
+        for (RoadLabel label : labels) {
+            out.writeUTF(label.text);
+            out.writeFloat(label.x); out.writeFloat(label.y); out.writeFloat(label.dx); out.writeFloat(label.dy);
+            out.writeFloat(label.minZoom); out.writeFloat(label.maxZoom);
+        }
+        out.writeInt(places.length);
+        for (PlaceLabel place : places) {
+            out.writeUTF(place.text); out.writeFloat(place.x); out.writeFloat(place.y);
+            out.writeInt(place.type); out.writeInt(place.rank); out.writeInt(place.minZoom);
+        }
+    }
+    static NativeMapGeometry readCache(java.io.DataInputStream in, IosRoadStyles styles) throws IOException {
+        if (in.readInt() != 0x4e4d4731 || in.readInt() != CACHE_FORMAT) throw new IOException("Old decoded-tile cache");
+        TilePath water = new TilePath(); water.readPacked(in);
+        TilePath points = new TilePath(); points.readPacked(in);
+        PolygonGroup[] polygons = new PolygonGroup[count(in)];
+        for (int i = 0; i < polygons.length; i++) {
+            int style = readStyle(in, styles);
+            polygons[i] = new PolygonGroup(style, readAttrs(in, 40), styles);
+            polygons[i].path.readPacked(in);
+        }
+        RoadGroup[] roads = new RoadGroup[count(in)];
+        for (int i = 0; i < roads.length; i++) {
+            int style = readStyle(in, styles);
+            roads[i] = new RoadGroup(style, readAttrs(in, 40), styles);
+            roads[i].path.readPacked(in);
+        }
+        int unmatched = in.readInt();
+        SurfaceGroup[] surfaces = new SurfaceGroup[count(in)];
+        for (int i = 0; i < surfaces.length; i++) {
+            int style = readStyle(in, styles), order = in.readInt();
+            surfaces[i] = new SurfaceGroup(style, order, readAttrs(in, 40), styles);
+            surfaces[i].path.readPacked(in);
+        }
+        LaneGroup[] lanes = new LaneGroup[count(in)];
+        for (int i = 0; i < lanes.length; i++) { lanes[i] = new LaneGroup(in.readInt(), in.readInt()); lanes[i].path.readPacked(in); }
+        Crosswalk[] crosswalks = new Crosswalk[count(in)];
+        for (int i = 0; i < crosswalks.length; i++) {
+            Crosswalk c = new Crosswalk();
+            c.mapped = in.readBoolean(); c.originX = in.readFloat(); c.originY = in.readFloat();
+            c.dirX = in.readFloat(); c.dirY = in.readFloat(); c.path.readPacked(in);
+            crosswalks[i] = c;
+        }
+        int meshBytes = in.readInt();
+        if (meshBytes < 0 || meshBytes > (64 << 20) || meshBytes % 12 != 0) throw new IOException("Bad decoded building mesh");
+        byte[] buildings = meshBytes == 0 ? NO_BUILDINGS : new byte[meshBytes];
+        in.readFully(buildings);
+        RoadLabel[] labels = new RoadLabel[count(in)];
+        for (int i = 0; i < labels.length; i++) {
+            String text = in.readUTF();
+            float x = in.readFloat(), y = in.readFloat(), dx = in.readFloat(), dy = in.readFloat();
+            float minZoom = in.readFloat(), maxZoom = in.readFloat();
+            if (text.isEmpty() || !Float.isFinite(x) || !Float.isFinite(y)
+                    || !Float.isFinite(dx) || !Float.isFinite(dy) || !Float.isFinite(minZoom)
+                    || !Float.isFinite(maxZoom) || minZoom < 0 || maxZoom < 0 || minZoom > 252 || maxZoom > 252)
+                throw new IOException("Bad cached road label");
+            labels[i] = new RoadLabel(text, x, y, dx, dy, minZoom, maxZoom);
+        }
+        PlaceLabel[] places = new PlaceLabel[count(in)];
+        for (int i = 0; i < places.length; i++) {
+            String text = in.readUTF(); float x = in.readFloat(), y = in.readFloat();
+            int type = in.readInt(), rank = in.readInt(), minZoom = in.readInt();
+            if (text.isEmpty() || !Float.isFinite(x) || !Float.isFinite(y)
+                    || (type != 2 && type != 3 && type != 187) || rank < 0 || rank > 100
+                    || minZoom < 0 || minZoom > 30) throw new IOException("Bad cached place label");
+            places[i] = new PlaceLabel(text, x, y, type, rank, minZoom);
+        }
+        if (in.read() != -1) throw new IOException("Trailing decoded-tile data");
+        NativeMapGeometry g = new NativeMapGeometry(new TilePath(), new TilePath(), new float[0], water,
+                polygons, roads, labels, places, unmatched,
+                crosswalks, surfaces, lanes, buildings);
+        g.pointPath.copyPackedFrom(points);
+        g.gpuPrepared = true;
+        return g;
+    }
+    private static int count(java.io.DataInputStream in) throws IOException {
+        int n = in.readInt();
+        if (n < 0 || n > (1 << 16)) throw new IOException("Bad decoded-tile count");
+        return n;
+    }
+    private static int readStyle(java.io.DataInputStream in, IosRoadStyles styles) throws IOException {
+        int style = in.readInt();
+        if (style < 0 || style >= styles.styleCount()) throw new IOException("Bad cached style");
+        return style;
+    }
+    // Purpose: preserve exact feature attributes without a second styling interpretation in the cache.
+    // Invocation: NMG4 group write/read on the tile worker.
+    // Contract: at most 40 pairs (32 native + four client attrs), duplicate keys and bad IDs fail visibly.
+    // Verification: real polygon/road/surface cache round-trips; device reopen pending.
+    private static void writeAttrs(java.io.DataOutputStream out, Map<Integer, Integer> attrs) throws IOException {
+        out.writeInt(attrs.size());
+        for (Map.Entry<Integer, Integer> entry : attrs.entrySet()) {
+            out.writeInt(entry.getKey()); out.writeInt(entry.getValue());
+        }
+    }
+    private static Map<Integer, Integer> readAttrs(java.io.DataInputStream in, int maximum) throws IOException {
+        int pairs = in.readInt();
+        if (pairs < 0 || pairs > maximum) throw new IOException("Invalid feature attribute count");
+        Map<Integer, Integer> attrs = new TreeMap<>();
+        for (int i = 0; i < pairs; i++) {
+            int key = in.readInt(), value = in.readInt();
+            if (attrs.put(key, value) != null) throw new IOException("Duplicate feature attribute");
+        }
+        return attrs;
+    }
+
+    // Bytes held by the prepared vertex arrays (TileStore sizes its LRU by this; Claude 2026-12-01).
+    long byteSize() {
+        long total = water.byteSize() + pointPath.byteSize() + buildings.length;
+        for (PolygonGroup group : polygons) total += group.path.byteSize();
+        for (RoadGroup group : roads) total += group.path.byteSize();
+        for (SurfaceGroup group : surfaces) total += group.path.byteSize();
+        for (LaneGroup group : lanes) total += group.path.byteSize();
+        for (Crosswalk group : crosswalks) total += group.path.byteSize();
+        for (RoadLabel label : labels) total += 24L + label.text.length() * 2L;
+        for (PlaceLabel place : places) total += 20L + place.text.length() * 2L;
+        return total;
+    }
+
+    // PINEMarkingColor-Base colours by material attribute 101, read from Apple's STYL (journal 2026-11-30 "Lane marker
+    // colours"): 1 yellow #fffb00, 2 white #f0f0f0, 3 #0096ff, 4 #ff2600, 5 #9437ff. The lane styles' own PID92 is the
+    // unresolved magenta placeholder, so the marking colour comes from this attribute.
+    private static final Map<Integer, Integer> LANE_COLORS = new HashMap<>();
+    static {
+        LANE_COLORS.put(1, 0xfffffb00); LANE_COLORS.put(2, 0xfff0f0f0); LANE_COLORS.put(3, 0xff0096ff);
+        LANE_COLORS.put(4, 0xffff2600); LANE_COLORS.put(5, 0xff9437ff);
+    }
+
+    // PID104 draw order, ascending (styles without one draw first, as order 0); ties keep tile order.
+    private static SurfaceGroup[] sortedSurfaces(Map<String, SurfaceGroup> groups) {
+        SurfaceGroup[] out = groups.values().toArray(new SurfaceGroup[0]);
+        java.util.Arrays.sort(out, (x, y) -> Integer.compare(Math.max(0, x.order), Math.max(0, y.order)));
+        return out;
+    }
+}
