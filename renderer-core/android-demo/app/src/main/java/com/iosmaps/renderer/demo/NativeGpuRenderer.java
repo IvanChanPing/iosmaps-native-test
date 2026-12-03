@@ -384,12 +384,11 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             // Current mode retains feature-group order and the prior base IRS2 color sampler.
             for (int pass = 0; pass < 2; pass++) for (int i = 0; i < g.roads.length; i++) {
                 NativeMapGeometry.RoadGroup road = g.roads[s.appleColors ? item.roads[i] : i];
-                // Purpose: use the existing group's worker-resolved widths in Apple appearance mode.
-                // Invocation: both road casing/fill passes; other engines and lane units are unchanged.
-                // Contract: no GL-thread matching/IO/allocation; Current colors keeps its prior base widths.
-                // Verification: source/data checks; Actions compilation and real-screen checks are separate.
-                if (!(s.appleColors ? styles.widths(road.style, road.variant, z, widths)
-                        : styles.widths(road.style, z, widths))) continue;
+                // Purpose: include conditional native road widths in the same appearance choice as colors.
+                // Invocation: both casing/fill passes. Contract: OFF passes null and preserves prior widths;
+                // ON samples the worker-created variant. No geometry rebuild, cache clear or engine swap.
+                // Visual: one persisted switch controls the newly integrated road styling. UI check pending.
+                if (!styles.widths(road.style, s.appleColors ? road.variant : null, z, widths)) continue;
                 float w = pass == 0 ? widths[1] : widths[0];
                 int color = s.appleColors
                         ? (pass == 0 ? styles.appleCasing(road.style, road.variant, z)
