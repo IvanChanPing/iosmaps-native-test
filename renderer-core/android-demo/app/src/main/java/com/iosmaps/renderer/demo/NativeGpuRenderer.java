@@ -374,11 +374,11 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             footprints = item.footprints;
             if (footprints == null) {
                 footprints = g.takeFootprints();
-                if (footprints == null) { g.requestFootprints(renderAgain); deferredThisFrame++; return false; }
+                if (footprints == null && !g.footprintsFailed()) { g.requestFootprints(renderAgain); deferredThisFrame++; return false; }
                 item.footprints = footprints;
             }
-            if (!(upload(item, footprints.fill) && upload(item, footprints.outline))) { deferredThisFrame++; return false; }
-            if (!item.footprintsUploaded) {
+            if (footprints != null && !(upload(item, footprints.fill) && upload(item, footprints.outline))) { deferredThisFrame++; return false; }
+            if (footprints != null && !item.footprintsUploaded) {
                 item.footprintsUploaded = true;
                 footprints.fill.releasePacked(); footprints.outline.releasePacked();
             }

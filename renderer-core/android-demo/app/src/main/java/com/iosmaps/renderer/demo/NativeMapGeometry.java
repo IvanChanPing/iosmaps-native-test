@@ -69,6 +69,8 @@ public final class NativeMapGeometry {
     // Contract: not part of byteSize()/disk cache; a stale request (tile no longer drawn for 2 s) is skipped.
     private volatile BuildingFootprints footprintsReady;
     private volatile long footprintsWantedAt;
+    private volatile boolean footprintsFailed;   // bad mesh: the renderer draws this tile without footprints
+    boolean footprintsFailed() { return footprintsFailed; }
     private final java.util.concurrent.atomic.AtomicBoolean footprintsQueued = new java.util.concurrent.atomic.AtomicBoolean();
     private static final java.util.concurrent.ExecutorService FOOTPRINTS = java.util.concurrent.Executors.newFixedThreadPool(2, r -> {   // 2 of the 8 cores, background priority
         Thread t = new Thread(() -> {
@@ -95,6 +97,7 @@ public final class NativeMapGeometry {
                 footprintsReady = BuildingFootprints.fromMesh(buildings);
                 if (wake != null) wake.run();
             } catch (RuntimeException bad) {
+                footprintsFailed = true;
                 DiagLog.log("footprints failed " + bad);
             } finally {
                 footprintsQueued.set(false);
