@@ -126,7 +126,7 @@ public final class NativeTileClient {
         // Contract: an asset failure falls through to fetch, whose error reaches the visible status owner.
         // Verification: source call path and host cache probe; Android offline reopen remains UNVERIFIED.
         IosRoadStyles styles;
-        try { styles = IosRoadStyles.load(assets); }
+        try { styles = IosRoadStyles.load(assets); IosBuildingAppearance.load(assets); }
         catch (IOException styleError) {
             decodedDiagnostic(1, diagnosticStarted);
             DiagLog.log("map styles load failed " + styleError);
@@ -343,6 +343,7 @@ public final class NativeTileClient {
             if (manifest == null) refreshIfStale(generation);
             if (!java.util.Objects.equals(baseTile.sourceVersion, versionKey())) throw new TileSkipped();
             IosRoadStyles styles = IosRoadStyles.load(assets);
+            IosBuildingAppearance.load(assets);   // numbers (type 190) need it even when the base tile came from cache
             NativeMapGeometry tile = baseTile.withPlaceCompletion(true);
             StringBuilder trace = new StringBuilder("places ").append(key.z).append('/').append(key.x).append('/').append(key.y);
             long[] split = new long[2];

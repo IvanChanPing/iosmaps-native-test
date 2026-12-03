@@ -50,7 +50,10 @@ final class MapRoadLabels {
     private final LinkedHashMap<String, float[]> letterCuts = new LinkedHashMap<String, float[]>(64, 0.75f, true) {
         @Override protected boolean removeEldestEntry(Map.Entry<String, float[]> eldest) { return size() > 4096; }
     };
-    private int diagPlaced, diagBent, diagOffPath;
+    private int diagPlaced, diagBent, diagOffPath, diagNumbersMax, diagNumbersShownMax;
+    // Building numbers (type 190) on screen this frame; filled while building the wanted set.
+    private final ArrayList<PlaceCandidate> visibleNumbers = new ArrayList<>();
+    private final float[] numberAnchor = new float[2];
     private long diagWindow;
     private FloatBuffer quad = ByteBuffer.allocateDirect(1024 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer();
     private final float[] vertices = new float[16];
@@ -123,14 +126,34 @@ final class MapRoadLabels {
         IosLabelAppearance appearance = sheet.labelAppearance;
         final boolean iosAppearance = snapshot.appleColors;
         wanted.clear();
+        double distance = height * 0.5 / Math.tan(Math.toRadians(NativeGpuRenderer.BUILDING_FOV_DEG) / 2);
+        double cb = Math.cos(snapshot.bearing), sb = Math.sin(snapshot.bearing);
+        double cp = Math.cos(snapshot.pitch), sp = Math.sin(snapshot.pitch);
         for (NativeGpuRenderer.Tile tile : tiles)
             for (NativeMapGeometry.RoadLabel label : tile.geometry.labels) wanted.add(roadLook(appearance, label, zoom, iosAppearance).key(label.text, false));
+        // Building numbers (type 190, up to ~6.5k OSM numbers per z14 tile) only count at/after their z16 minimum
+        // in Map mode with the iOS appearance ON, and only the ones on screen (plus a margin) go further: one
+        // projection each here, instead of a key string, wanted-set entry and candidate object for every number
+        // in every drawn tile every frame. visibleNumbers feeds the admission loop below. Other classes unchanged.
+        visibleNumbers.clear();
+        boolean numbersOn = iosAppearance && snapshot.mode == NativeMapView.MODE_MAP;
+        int numbersSeen = 0;
         for (NativeGpuRenderer.Tile tile : tiles)
-            for (NativeMapGeometry.PlaceLabel place : tile.geometry.places)
-                // Building numbers (type 190, incl. ~6k OSM numbers per z14 tile) are pre-rasterized only at/after their
-                // z16 minimum, matching the draw-path gate below; other label classes are unchanged.
-                if (place.type != 190 || (iosAppearance && snapshot.mode == NativeMapView.MODE_MAP && place.minZoom <= zoom))
-                    wanted.add(placeLook(appearance, place, zoom, iosAppearance).key(placeText(place, iosAppearance), true));
+            for (NativeMapGeometry.PlaceLabel place : tile.geometry.places) {
+                if (place.type == 190) {
+                    if (!numbersOn || place.minZoom > zoom) continue;
+                    numbersSeen++;
+                    float down = 1f - place.y;
+                    if (place.x < tile.left || place.x > tile.right || down < tile.top || down > tile.bottom
+                            || !project(snapshot, tile, place.x, place.y, distance, cb, sb, cp, sp, numberAnchor)
+                            || numberAnchor[0] < -NUMBER_MARGIN_PX || numberAnchor[0] > width + NUMBER_MARGIN_PX
+                            || numberAnchor[1] < -NUMBER_MARGIN_PX || numberAnchor[1] > height + NUMBER_MARGIN_PX) continue;
+                    visibleNumbers.add(new PlaceCandidate(tile, place));
+                }
+                wanted.add(placeKey(placeLook(appearance, place, zoom, iosAppearance), place, iosAppearance));
+            }
+        diagNumbersMax = Math.max(diagNumbersMax, numbersSeen);
+        diagNumbersShownMax = Math.max(diagNumbersShownMax, visibleNumbers.size());
         rasters.retain(wanted);
         if (wanted.isEmpty() && fades.isEmpty() && placeFades.isEmpty() && occlusion.isEmpty()) { trim(); return false; }
         initialize();
@@ -165,9 +188,6 @@ final class MapRoadLabels {
         placeFades.beginFrame(rasterStarted, (long) (Math.max(0d, fadeMillis) * 1_000_000d));
         boolean deferred = false;
         occupied.reset(fill.getTextSize() * Math.max(1f, Math.max(textScale, placeScale)), width, height);
-        double distance = height * 0.5 / Math.tan(Math.toRadians(NativeGpuRenderer.BUILDING_FOV_DEG) / 2);
-        double cb = Math.cos(snapshot.bearing), sb = Math.sin(snapshot.bearing);
-        double cp = Math.cos(snapshot.pitch), sp = Math.sin(snapshot.pitch);
         float labelZoom = Math.max(0f, Math.round(zoom * 100f) * 0.01f);
         // Purpose: source-anchored settlement names use Positron's point-class zoom hierarchy.
         // Invocation: before road candidates so a city/state can reserve its screen footprint.
@@ -179,9 +199,10 @@ final class MapRoadLabels {
         ArrayList<PlaceCandidate> placeCandidates = new ArrayList<>();
         for (NativeGpuRenderer.Tile tile : tiles)
             for (NativeMapGeometry.PlaceLabel place : tile.geometry.places)
-                if ((place.type != 190 || (snapshot.appleColors && snapshot.mode == NativeMapView.MODE_MAP))
-                        && place.minZoom <= labelZoom && labelZoom < place.maxZoom())
+                if (place.type != 190 && place.minZoom <= labelZoom && labelZoom < place.maxZoom())
                     placeCandidates.add(new PlaceCandidate(tile, place));
+        for (PlaceCandidate number : visibleNumbers)   // already gated: Map mode, iOS appearance ON, on screen
+            if (number.label.minZoom <= labelZoom && labelZoom < number.label.maxZoom()) placeCandidates.add(number);
         placeCandidates.sort((a, b) -> {
             int ap = a.label.type == 2 ? 0 : a.label.type == 187 ? 1 : 2;
             int bp = b.label.type == 2 ? 0 : b.label.type == 187 ? 1 : 2;
@@ -197,7 +218,7 @@ final class MapRoadLabels {
             IosLabelAppearance.Profile look = placeLook(appearance, place, zoom, iosAppearance);
             if (look.height <= 0f) continue;
             IosLabelAppearance.apply(placeFill, null, look);
-            String text = placeText(place, iosAppearance), key = look.key(text, true);
+            String text = placeText(place, iosAppearance), key = placeKey(look, place, iosAppearance);
             float labelScale = placeScale * look.height / 10f;
             float boxWidth = placeFill.measureText(text) * Math.max(1f, labelScale);
             float boxHeight = placeFill.getTextSize() * Math.max(1f, labelScale);
@@ -309,8 +330,14 @@ final class MapRoadLabels {
         deferred |= occlusion.endFrame();
         if (rasterStarted - diagWindow >= 1_000_000_000L) {
             if (diagWindow != 0) DiagLog.log("roadLabelDiag v=1 placedFrames=" + diagPlaced + " bent=" + diagBent
-                    + " offPath=" + diagOffPath + " bendShort=" + bendShort + " bendLong=" + bendLong);
-            diagWindow = rasterStarted; diagPlaced = diagBent = diagOffPath = 0;
+                    + " offPath=" + diagOffPath + " bendShort=" + bendShort + " bendLong=" + bendLong
+                    + " numbersMax=" + diagNumbersMax + " numbersOnScreenMax=" + diagNumbersShownMax
+                    + " footprintTiles=" + BuildingFootprints.diagTiles
+                    + " footprintMsMax=" + String.format(java.util.Locale.ROOT, "%.1f", BuildingFootprints.diagNanosMax / 1e6)
+                    + " footprintKB=" + BuildingFootprints.diagBytes / 1024
+                    + " heapMB=" + (Runtime.getRuntime().totalMemory() - Runtime.getRuntime().freeMemory()) / (1 << 20));
+            diagWindow = rasterStarted; diagPlaced = diagBent = diagOffPath = diagNumbersMax = diagNumbersShownMax = 0;
+            BuildingFootprints.diagTiles = 0; BuildingFootprints.diagNanosMax = 0; BuildingFootprints.diagBytes = 0;
         }
         flush();
         trim();
@@ -341,6 +368,14 @@ final class MapRoadLabels {
     // Invocation: wanted-key construction and place admission use exactly the same text.
     // Contract: ON preserves existing source casing policy; original geographic text is never mutated.
     // Visual: city casing follows the chosen appearance. Verification: paired callsites checked, UI pending.
+    // Purpose: the place raster/fade key without rebuilding the string each frame.
+    // Contract: a Profile object is fixed per (style, zoom row) and source vs legacy profiles imply the
+    // enabled flag, so (label, profile) fully determines placeText + key. GL thread only.
+    private static String placeKey(IosLabelAppearance.Profile look, NativeMapGeometry.PlaceLabel place, boolean enabled) {
+        if (place.cachedLook != look) { place.cachedKey = look.key(placeText(place, enabled), true); place.cachedLook = look; }
+        return place.cachedKey;
+    }
+
     private static String placeText(NativeMapGeometry.PlaceLabel place, boolean enabled) {
         return enabled ? IosLabelAppearance.placeText(place)
                 : place.text.toUpperCase(java.util.Locale.ROOT);
@@ -605,6 +640,7 @@ final class MapRoadLabels {
     // Verification: both existing NativeGpuRenderer.abandon entry points reviewed.
     void abandon() { rasters.reset(); glyphs.clear(); pages.clear(); runs.clear(); wanted.clear(); occupied.reset(1, 1, 1); fades.clear(); placeFades.clear(); occlusion.abandon(); cacheBytes = 0; program = vao = vbo = 0; }
 
+    private static final float NUMBER_MARGIN_PX = 96f;   // a number's label box reaches this far from its anchor
     private static final class PlaceCandidate {
         final NativeGpuRenderer.Tile tile;
         final NativeMapGeometry.PlaceLabel label;

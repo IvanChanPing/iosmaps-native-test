@@ -1,5 +1,14 @@
 # Changelog
 
+## 2026-12-03 house numbers on main + lag/out-of-memory fixes for numbers and building outlines
+- Merged codex/building-address-appearance-20261203 (fc6a8cb: OSM house numbers drawn as iOS building numbers, flat building fill/outline, iOS appearance switch). Decoded-tile cache format -> 10 (both sides had used 9); old caches re-decode once.
+- Phone log 2026-12-03 22:29 (outlines build): frames 20-31 ms avg / up to 116 ms, label pass up to 104 ms, heap 145->218 MB, then OutOfMemoryError x3 in BuildingFootprints.fromMesh (via saved-tile load) and NativeGpuRenderer.path.
+- Outlines: BuildingFootprints now writes the packed GPU arrays directly (no per-triangle/per-edge float arrays, no 5-float temp vertices, no boxed HashSet<Long>). Output is byte-identical to before (renderer-core/BuildingFootprintsHostTest.java, 40 meshes incl. >65k-vertex ones).
+- Draw loop: path id map is now a primitive LongLongMap (was Map<Long,Long>, one Long allocated per drawn path per frame).
+- House numbers: only numbers on screen (plus 96 px) are considered each frame, after the z16 / Map mode / iOS-appearance gate; label keys are cached per label instead of rebuilt every frame.
+- Building/number style now also loads for saved tiles (decoded-cache path and place-enrichment path), not only after a network fetch.
+- roadLabelDiag adds numbersMax, numbersOnScreenMax, footprintTiles, footprintMsMax, footprintKB, heapMB. Phone smoothness not yet checked.
+
 ## 2026-12-03 type 75 (iOS Flyover) behind the iOS-style loader switch (branch claude/type75-ios-loader-v2)
 - Only when the bottom switch reads "iOS-style queue (experimental)": Flyover stand-ins, fade and empty-area pruning follow iOS VectorKit 24B156 type-75 code (REA/Ghidra + ipsw).
 - Stand-ins (FlyoverCompleteTileDataLogic::addFallbackData 0x1b744b330): for a missing tile try its children 1-2 levels finer first (known-empty children skipped, all others must be loaded), then its parent at the same step, up to 3 levels; last resort a related tile drawn last frame. "Current Flyover loader" keeps parent-only stand-ins.

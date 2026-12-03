@@ -177,6 +177,15 @@ final class TilePath {
         packedVertices = other.packedVertices; packedIndices = other.packedIndices;
         contours = null; current = null; prepared = true;
     }
+    // Purpose: accept arrays already in the packed GPU form (BuildingFootprints writes them directly).
+    // Contract: same invariants as readPacked; the caller hands over ownership of both arrays.
+    void adoptPacked(boolean asStroke, boolean onlyTriangles, boolean wide, int count, byte[] vertexBytes, byte[] indexBytes) {
+        if (prepared || used != 0 || !contours.isEmpty()) throw new IllegalStateException("Adopted path must be empty");
+        if (vertexBytes.length != Math.multiplyExact(count, 12)) throw new IllegalArgumentException("Bad packed vertices");
+        stroke = asStroke; triangles = onlyTriangles; wideIndices = wide; vertexCount = count;
+        packedVertices = vertexBytes; packedIndices = indexBytes;
+        contours = null; current = null; prepared = true;
+    }
     void readPacked(java.io.DataInputStream in) throws java.io.IOException {
         if (prepared || used != 0 || !contours.isEmpty()) throw new IllegalStateException("Cached path must be empty");
         stroke = in.readBoolean(); triangles = in.readBoolean(); wideIndices = in.readBoolean(); vertexCount = in.readInt();

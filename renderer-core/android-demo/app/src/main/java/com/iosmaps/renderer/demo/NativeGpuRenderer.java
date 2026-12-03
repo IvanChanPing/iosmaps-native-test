@@ -51,7 +51,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
     }
     private static final class Cached {
         // GPU IDs have no strong references to decoded tile/path arrays after TileStore releases them.
-        final Map<Long, Long> paths = new java.util.HashMap<>();
+        final LongLongMap paths = new LongLongMap();   // TilePath.gpuId -> GPU id, no boxing per draw
         long frame;
         long bytes;         // vertex+index bytes this tile holds on the GPU (cache budget)
         boolean uploaded;   // every path of this tile has been sent to the GPU once
@@ -264,7 +264,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             while ((cache.size() > GPU_TILES || gpuBytes > GPU_BUDGET_BYTES) && entries.hasNext()) {
                 Cached item = entries.next().getValue();
                 if (item.frame == frame) continue;
-                for (long id : item.paths.values()) remove(owner, id);
+                item.paths.forEachValue(id -> remove(owner, id));
                 if (item.buildingsId != 0) remove(owner, item.buildingsId);
                 gpuBytes -= item.bytes;
                 entries.remove(); perfEvicted++;
@@ -506,8 +506,8 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
     private void path(Cached item, TilePath path, Tile tile, float tx, float ty, float unit,
                       float radius, int color, float a, float b, float c, float stripe) {
         if (path.vertexCount() == 0) return;
-        Long id = item.paths.get(path.gpuId);
-        if (id == null) {   // should not happen any more: uploadSome sends every path first (counted as "late")
+        long id = item.paths.get(path.gpuId);
+        if (id == LongLongMap.MISSING) {   // should not happen any more: uploadSome sends every path first (counted as "late")
             long t = System.nanoTime();
             id = add(owner, path.vertexBytes(), path.indexBytes(), path.wideIndices(), path.isStroke());
             uploadNanosFrame += System.nanoTime() - t; perfLate++;
