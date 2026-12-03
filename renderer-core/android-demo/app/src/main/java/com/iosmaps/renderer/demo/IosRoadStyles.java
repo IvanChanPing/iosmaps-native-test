@@ -14,7 +14,7 @@ import java.util.Map;
  * IosRoadStyles — Apple's road styling from the native iOS stylesheet (Claude 2026-11-30, plan B2/B4).
  *
  * What it is: the style lookup for road widths and switchable native colors of roads, surfaces and polygons.
- * Data: assets/ios_road_styles.bin (IRS2), ios_palette_conditions.bin (IPC2/IPC3), and ios_label_visibility.bin
+ * Data: assets/ios_road_styles.bin (IRS2), ios_palette_conditions.bin.gz (IPC4), and ios_label_visibility.bin
  * (ILV1), derived from native-default-58552.styl; renderer-core/generate_palette_conditions.py emits the latter two using
  * the existing compile_styles.py port. Nothing is hand-picked: the matching graph is
  * STYL chapter 30, the scores chapter 21, and the per-zoom values are chapter 20 sets resolved with a port of
@@ -80,7 +80,7 @@ final class IosRoadStyles {
         synchronized (IosRoadStyles.class) {
             if (instance == null) {
                 byte[] roads = readAsset(assets, "ios_road_styles.bin", 16 << 20);
-                byte[] conditions = readAsset(assets, "ios_palette_conditions.bin", 1 << 20);
+                byte[] conditions = readAsset(assets, "ios_palette_conditions.bin.gz", 2 << 20);
                 byte[] labels = readAsset(assets, "ios_label_visibility.bin", 1 << 20);
                 byte[] appearance = readAsset(assets, "ios_label_appearance.json", 1 << 20);
                 try {
@@ -96,7 +96,12 @@ final class IosRoadStyles {
     }
 
     private static byte[] readAsset(AssetManager assets, String name, int maximum) throws IOException {
-        try (InputStream in = assets.open(name)) {
+        // Purpose: decode the compressed IPC4 asset on the existing worker, retaining the size bound.
+        // Invocation: load() only; raw IRS2/ILV1 paths keep their original byte stream.
+        // Contract: close raw input even if gzip construction fails; malformed data reaches the existing error.
+        // Verification: deterministic gzip roundtrip and Android build; UI pixels checked separately.
+        try (InputStream raw = assets.open(name);
+                InputStream in = name.endsWith(".gz") ? new java.util.zip.GZIPInputStream(raw) : raw) {
             ByteArrayOutputStream out = new ByteArrayOutputStream();
             byte[] buf = new byte[65536];
             for (int n; (n = in.read(buf)) != -1;) {
@@ -250,14 +255,42 @@ final class IosRoadStyles {
     // are allocated only for matching IPC3 width conditions and are ignored by the OFF rendering branch.
     // Verification: real VMP4 attr-set comparison with decoded STYL; Android pixels pending.
     static final class Variant {
-        final int[] fill, casing;
+        final int[] fill, casing, outerColor;
         final byte[] order;
         final float[] inner, half, outer;
         final byte[] onePoint;
-        Variant(int[] fill, int[] casing, byte[] order, float[] inner, float[] half, float[] outer, byte[] onePoint) {
-            this.fill = fill; this.casing = casing; this.order = order;
+        Variant(int[] fill, int[] casing, int[] outerColor, byte[] order, float[] inner, float[] half, float[] outer, byte[] onePoint) {
+            this.fill = fill; this.casing = casing; this.outerColor = outerColor; this.order = order;
             this.inner = inner; this.half = half; this.outer = outer; this.onePoint = onePoint;
         }
+    }
+    // Purpose: sample the native outer stroke independently of inner/casing visibility.
+    // Invocation: NativeGpuRenderer's first road pass, only with iOS appearance ON.
+    // Contract: max(inner,casing)+2*PID404; PID105 suppresses outer strokes.
+    // No allocation or I/O on the frame thread; all arrays remain immutable.
+    // Visual: native outer-only trails retain their color and zoom-dependent width.
+    // Verification: getRoadWidths and actual style11373 zoom18/23; UI pending.
+    float outerWidth(int style, Variant variant, float zoom) {
+        boolean conditional = variant != null && variant.inner != null;
+        int offset = conditional ? 0 : style * 24;
+        float z = Math.max(0f, Math.min(23f, zoom));
+        int lower = Math.min(22, (int) z), upper = lower + 1;
+        float fraction = z - lower;
+        byte[] one = conditional ? variant.onePoint : b105;
+        if (one[offset + lower] == 1) return 0f;
+        float[] inner = conditional ? variant.inner : w94;
+        float[] half = conditional ? variant.half : w97;
+        float[] outer = conditional ? variant.outer : w404;
+        float padding = lerp(outer[offset + lower], outer[offset + upper], fraction);
+        if (!(padding > 0f)) return 0f;
+        float fill = Math.max(0f, lerp(inner[offset + lower], inner[offset + upper], fraction));
+        float casingHalf = lerp(half[offset + lower], half[offset + upper], fraction);
+        float casing = casingHalf > 0f ? fill + 2f * casingHalf : 0f;
+        return Math.max(fill, casing) + 2f * padding;
+    }
+    int appleOuter(int style, Variant variant, float zoom) {
+        return sampleAppleColor(variant == null ? palette.outerColors : variant.outerColor,
+                variant == null ? style * 24 : 0, zoom);
     }
     int styleCount() { return score.length; }
     // Purpose: reuse the matched road style and conditional attributes for road-text visibility.
@@ -281,7 +314,8 @@ final class IosRoadStyles {
         int[] fill = java.util.Arrays.copyOfRange(c92, first, first + 24);
         int[] casing = java.util.Arrays.copyOfRange(c93, first, first + 24);
         byte[] order = java.util.Arrays.copyOfRange(b104, first, first + 24);
-        boolean matched = palette.apply(style, attrs, fill, casing, order);
+        int[] outerColor = java.util.Arrays.copyOfRange(palette.outerColors, first, first + 24);
+        boolean matched = palette.apply(style, attrs, fill, casing, outerColor, order);
         float[] inner = null, half = null, outer = null;
         byte[] onePoint = null;
         if (palette.hasWidthOverrides(style, attrs)) {
@@ -292,7 +326,7 @@ final class IosRoadStyles {
             palette.applyWidths(style, attrs, inner, half, outer, onePoint);
             matched = true;
         }
-        return matched ? new Variant(fill, casing, order, inner, half, outer, onePoint) : null;
+        return matched ? new Variant(fill, casing, outerColor, order, inner, half, outer, onePoint) : null;
     }
     int appleFill(int style, Variant variant, float zoom) {
         return sampleAppleColor(variant == null ? c92 : variant.fill, variant == null ? style * 24 : 0, zoom);

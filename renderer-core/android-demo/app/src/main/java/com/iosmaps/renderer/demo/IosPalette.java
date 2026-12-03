@@ -10,7 +10,7 @@ import java.util.Map;
 /**
  * Purpose: apply Apple's conditional colors, road widths, draw order and road-label eligibility to one matched feature.
  * Invocation: IosRoadStyles on tile workers, after its IRS2 matching graph selects a style.
- * Contract: IPC2/IPC3 is tied to the exact IRS2 SHA-256; bounded arrays preserve inherited
+ * Contract: IPC2/IPC3/IPC4 is tied to the exact IRS2 SHA-256; bounded arrays preserve inherited
  * source order and per-zoom property presence. No GL, UI, network or file writes.
  * Verification: decoded STYL/real-feature host comparison; Android runtime pending.
  */
@@ -22,7 +22,7 @@ final class IosPalette {
         final float[] inner = new float[24], half = new float[24], outer = new float[24];
         final byte[] onePoint = new byte[24];
         int widthMask;
-        final int[] fill = new int[24], casing = new int[24];
+        final int[] fill = new int[24], casing = new int[24], outerColor = new int[24];
         final byte[] order = new byte[24];
         final byte[] visible = new byte[24], text = new byte[24];
         final float[] rank = new float[24];
@@ -39,6 +39,12 @@ final class IosPalette {
         }
     }
 
+    // Purpose: retain PID403 outer-stroke colors with the existing palette.
+    // Invocation: one worker load; renderer samples only when iOS appearance is ON.
+    // Contract: IPC4 colors precede style offsets; older IPC2/3 assets remain transparent.
+    // Visual: outer-only trails can remain visible with zero inner road width.
+    // Verification: complete native-sheet comparison; real UI comparison pending.
+    final int[] outerColors;
     private final int[] starts;
     private final short[] references;
     private final Condition[] conditions;
@@ -49,8 +55,9 @@ final class IosPalette {
         ByteBuffer in = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN);
         try {
             int magic = in.getInt();
-            boolean extended = magic == 0x33435049;
-            if (!extended && magic != 0x32435049) throw new IOException("Not an IPC2/IPC3 palette");
+            boolean outerPalette = magic == 0x34435049;
+            boolean extended = outerPalette || magic == 0x33435049;
+            if (!extended && magic != 0x32435049) throw new IOException("Not an IPC2/IPC3/IPC4 palette");
             int count = in.getInt(), n = in.getInt(), refs = in.getInt();
             if (count != styles || n < 0 || n > 3418 || refs < 0 || refs >= (1 << 20))
                 throw new IOException("Palette style counts differ");
@@ -58,6 +65,8 @@ final class IosPalette {
             in.get(expected);
             if (!MessageDigest.isEqual(expected, roadDigest))
                 throw new IOException("Palette and IRS2 asset revisions differ");
+            outerColors = new int[Math.multiplyExact(count, 24)];
+            if (outerPalette) for (int i = 0; i < outerColors.length; i++) outerColors[i] = in.getInt();
             starts = new int[count + 1];
             for (int i = 0; i < starts.length; i++) {
                 starts[i] = in.getInt();
@@ -87,7 +96,7 @@ final class IosPalette {
                 }
                 for (int z = 0; z < 24; z++) {
                     c.mask[z] = extended ? in.getShort() : (short) (in.get() & 0xff);
-                    if ((c.mask[z] & ~(extended ? 1023 : 63)) != 0)
+                    if ((c.mask[z] & ~(outerPalette ? 2047 : extended ? 1023 : 63)) != 0)
                         throw new IOException("Invalid palette property mask");
                     c.fill[z] = in.getInt(); c.casing[z] = in.getInt(); c.order[z] = in.get();
                     c.visible[z] = in.get(); c.text[z] = in.get(); c.rank[z] = in.getFloat();
@@ -95,6 +104,7 @@ final class IosPalette {
                     if ((c.mask[z] & 128) != 0) c.half[z] = in.getFloat();
                     if ((c.mask[z] & 512) != 0) c.outer[z] = in.getFloat();
                     if ((c.mask[z] & 256) != 0) c.onePoint[z] = in.get();
+                    if ((c.mask[z] & 1024) != 0) c.outerColor[z] = in.getInt();
                     c.widthMask |= c.mask[z] & 960;
                     if (!Float.isFinite(c.inner[z]) || !Float.isFinite(c.half[z])
                             || !Float.isFinite(c.outer[z]) || (c.onePoint[z] & ~1) != 0) throw new IOException("Invalid conditional width");
@@ -114,7 +124,7 @@ final class IosPalette {
     // Invocation: one feature group on the tile worker, never per GL frame.
     // Contract: later matching conditionals override earlier ones only where a PID is present.
     // Verification: compare all captured feature/zoom values with resolve_feature; device pending.
-    boolean apply(int style, Map<Integer, Integer> attrs, int[] fill, int[] casing, byte[] order) {
+    boolean apply(int style, Map<Integer, Integer> attrs, int[] fill, int[] casing, int[] outerColor, byte[] order) {
         boolean matched = false;
         for (int i = starts[style]; i < starts[style + 1]; i++) {
             Condition c = conditions[references[i] & 0xffff];
@@ -125,6 +135,7 @@ final class IosPalette {
                 if ((mask & 1) != 0) fill[z] = c.fill[z];
                 if ((mask & 2) != 0) casing[z] = c.casing[z];
                 if ((mask & 4) != 0) order[z] = c.order[z];
+                if ((mask & 1024) != 0) outerColor[z] = c.outerColor[z];
             }
         }
         return matched;
