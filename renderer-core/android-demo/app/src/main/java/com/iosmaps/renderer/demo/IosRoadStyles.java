@@ -317,7 +317,7 @@ final class IosRoadStyles {
     // Contract: endpoints preserve the source ARGB byte exactly; only fractional RGB uses sRGB transfer.
     // Visual: avoids the old byte-space blend between Apple's per-zoom palette values.
     // Verification: native rgba8Decoder/styleSampledValueForKeyAtZ evidence; device transfer remains UNVERIFIED.
-    private static int sampleAppleColor(int[] colors, int offset, float zoom) {
+    static int sampleAppleColor(int[] colors, int offset, float zoom) {
         float z = Math.max(0f, Math.min(23f, zoom));
         int lower = Math.min(22, (int) z);
         float fraction = z - lower;

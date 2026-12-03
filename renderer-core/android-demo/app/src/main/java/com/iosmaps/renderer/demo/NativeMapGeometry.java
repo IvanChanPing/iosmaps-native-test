@@ -59,6 +59,8 @@ public final class NativeMapGeometry {
     /** Apple 3D buildings (Claude 2026-12-01): style-73 BUILDINGS_V2 triangles in bldg142.hpp's 12-byte vertex format,
      *  uploaded to the GPU as is and drawn by NativeGpuRenderer's building pass. Empty when the tile has none. */
     final byte[] buildings;
+    /** Worker-packed flat roofs/outlines derived from {@link #buildings}; the 3D mesh stays unchanged. */
+    final BuildingFootprints buildingFootprints;
     private static final byte[] NO_BUILDINGS = new byte[0];
     // Purpose: identify this decoded tile in the GPU LRU without retaining its Java vertex arrays.
     // Invocation: NativeGpuRenderer uses this identity for Map, 3D and Flyover tile uploads.
@@ -186,6 +188,7 @@ public final class NativeMapGeometry {
         this.pointPath = new TilePath();
         this.lanes = lanes;
         this.buildings = buildings;
+        this.buildingFootprints = BuildingFootprints.fromMesh(buildings);
         this.crosswalks = crosswalks;
         this.surfaces = surfaces;
         this.lines = lines;
@@ -210,7 +213,8 @@ public final class NativeMapGeometry {
         water = source.water; polygons = source.polygons; roads = source.roads;
         labels = source.labels; places = names; unmatchedRoads = source.unmatchedRoads;
         crosswalks = source.crosswalks; surfaces = source.surfaces; lanes = source.lanes;
-        buildings = source.buildings; sourceVersion = source.sourceVersion;
+        buildings = source.buildings; buildingFootprints = source.buildingFootprints;
+        sourceVersion = source.sourceVersion;
         placeSourcesComplete = source.placeSourcesComplete;
         pointPath = source.pointPath;
         gpuPrepared = source.gpuPrepared;
@@ -761,7 +765,7 @@ public final class NativeMapGeometry {
 
     // Bytes held by the prepared vertex arrays (TileStore sizes its LRU by this; Claude 2026-12-01).
     long byteSize() {
-        long total = water.byteSize() + pointPath.byteSize() + buildings.length;
+        long total = water.byteSize() + pointPath.byteSize() + buildings.length + buildingFootprints.byteSize();
         for (PolygonGroup group : polygons) total += group.path.byteSize();
         java.util.IdentityHashMap<RoadLabelGroup, Boolean> appearanceGroups = new java.util.IdentityHashMap<>();
         for (RoadGroup group : roads) {

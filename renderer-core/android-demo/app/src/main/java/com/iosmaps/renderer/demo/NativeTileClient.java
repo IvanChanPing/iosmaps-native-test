@@ -126,7 +126,7 @@ public final class NativeTileClient {
         // Contract: an asset failure falls through to fetch, whose error reaches the visible status owner.
         // Verification: source call path and host cache probe; Android offline reopen remains UNVERIFIED.
         IosRoadStyles styles;
-        try { styles = IosRoadStyles.load(assets); }
+        try { styles = IosRoadStyles.load(assets); IosBuildingAppearance.load(assets); }
         catch (IOException styleError) {
             decodedDiagnostic(1, diagnosticStarted);
             DiagLog.log("map styles load failed " + styleError);
@@ -255,6 +255,7 @@ public final class NativeTileClient {
         if (!stillWanted.getAsBoolean()) throw new TileSkipped();
         ensureDecoder();
         IosRoadStyles styles = IosRoadStyles.load(assets);
+        IosBuildingAppearance.load(assets);
         if (manifest == null) refreshIfStale(generation);
         String sourceIdentity = versionKey();
         StringBuilder trace = new StringBuilder("tile ").append(key.z).append('/').append(key.x).append('/').append(key.y);
