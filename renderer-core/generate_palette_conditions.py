@@ -1,11 +1,12 @@
-"""Generate IPC2 conditional colors/road-label eligibility and sibling ILV1 base values.
+"""Generate IPC3 conditional colors/widths/road-label eligibility and sibling ILV1 base values.
 
 Invocation: python3 generate_palette_conditions.py DECODER_DIR STYL IRS2 OUTPUT.
 Contract: reuses compile_styles.py's native matching/precedence port; writes the
 named output and sibling ILV1 after validating all field bounds. The decoder's props.py currently
 reads the same STYL path from this box; its SHA is checked here before emission.
 Verification: compare every captured feature/zoom against resolve_feature.
-Purpose: retain native PID91 visibility, PID123 text visibility and PID120 minimum road rank.
+Purpose: retain native PID91 visibility, PID123 text visibility, PID120 rank and PID94/97/404/105 widths.
+Contract: IPC3 adds a uint16 presence mask and sparse width values; older fields and inheritance stay intact.
 Invocation: existing palette generation command; ILV1 is written beside OUTPUT.
 Contract: native defaults are visible=true, text visibility=1, rank=0; rank is zoom invariant.
 Verification: native range predicates/getLabelKnobs and source defaults; device UI unverified.
@@ -30,7 +31,7 @@ def main(decoder_dir, styl_path, road_asset_path, output_path):
     relevant = [(i, j) for i, style in enumerate(S)
                 for j in range(len(style["conditional"]))
                 if any(pid in compiler.conditional_values((i, j), z)
-                       for z in range(24) for pid in (92, 93, 104, 91, 123, 120))]
+                       for z in range(24) for pid in (92, 93, 104, 91, 123, 120, 94, 97, 105, 404))]
     identifiers = {item: index for index, item in enumerate(relevant)}
     references = []
     starts = [0]
@@ -40,7 +41,7 @@ def main(decoder_dir, styl_path, road_asset_path, output_path):
         starts.append(len(references))
     if len(S) != 11572 or len(relevant) > 65535 or len(references) >= (1 << 20):
         raise ValueError("Unexpected native style counts")
-    result = bytearray(b"IPC2")
+    result = bytearray(b"IPC3")
     result += struct.pack("<III", len(S), len(relevant), len(references))
     result += hashlib.sha256(Path(road_asset_path).read_bytes()).digest()
     result += struct.pack("<%dI" % len(starts), *starts)
@@ -61,7 +62,8 @@ def main(decoder_dir, styl_path, road_asset_path, output_path):
         for z in range(24):
             row = compiler.conditional_values(item, z)
             mask = sum(bit for bit, pid in ((1, 92), (2, 93), (4, 104),
-                                          (8, 91), (16, 123), (32, 120)) if pid in row)
+                                          (8, 91), (16, 123), (32, 120),
+                                          (64, 94), (128, 97), (256, 105), (512, 404)) if pid in row)
 
             def argb(pid):
                 raw = row.get(pid)
@@ -74,9 +76,17 @@ def main(decoder_dir, styl_path, road_asset_path, output_path):
             order = int.from_bytes(row[104], "little") if 104 in row else 0
             if order > 254:
                 raise ValueError("Invalid native draw order")
-            result += struct.pack("<BIIBBBf", mask, argb(92), argb(93), order,
+            result += struct.pack("<HIIBBBf", mask, argb(92), argb(93), order,
                                   integer(row.get(91), 1) != 0,
                                   integer(row.get(123), 1) != 0, rank(row.get(120)))
+            for pid in (94, 97, 404):
+                if pid in row:
+                    value = struct.unpack("<f", row[pid])[0]
+                    if not math.isfinite(value):
+                        raise ValueError("Invalid conditional road width")
+                    result += struct.pack("<f", value)
+            if 105 in row:
+                result += struct.pack("<B", integer(row[105], 0) != 0)
     if len(result) >= (1 << 20):
         raise ValueError("Conditional palette exceeds 1 MiB")
     base = bytearray(b"ILV1") + struct.pack("<I", len(S))
@@ -92,7 +102,7 @@ def main(decoder_dir, styl_path, road_asset_path, output_path):
     Path(output_path).write_bytes(result)
     label_path.write_bytes(base)
     print("ILV1", len(base), "bytes", hashlib.sha256(base).hexdigest())
-    print("IPC2", len(result), "bytes", len(S), "styles", len(relevant),
+    print("IPC3", len(result), "bytes", len(S), "styles", len(relevant),
           "conditionals", len(references), "references",
           hashlib.sha256(result).hexdigest())
 

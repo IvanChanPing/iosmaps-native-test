@@ -1,5 +1,7 @@
 # Conditional road appearance widths
 
+2026-12-03 20:02 UTC — Runtime consolidation: the existing IPC3 palette now contains PID94/97/404/105 width overrides with all prior color/label fields unchanged. The old IWA1 sidecar is preserved at docs/evidence/ios_road_widths.iwa1 for audit and is no longer packaged or loaded. The original IWA1 format below describes that retained evidence. Existing engines and the persisted appearance switch remain unchanged.
+
 2026-12-03 19:32 UTC — Original stylesheet-derived visual data for the existing renderer. No engine replacement. This first data commit does not activate the asset; the companion worker-side reader follows on this branch.
 
 ## IWA1 format
