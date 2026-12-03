@@ -40,6 +40,7 @@ public final class NativeMapGeometry {
     final RoadGroup[] roads;
     /** Real tag-10 road text, placed from its tag-31 line shape on the tile worker. */
     final RoadLabel[] labels;
+    final Poi[] pois;
     /** Apple point names admitted as OSM-style state/city/town labels; road labels stay separate. */
     final PlaceLabel[] places;
     /** Parent-name readiness is independent of drawable/cacheable geometry; only workers set this before publication. */
@@ -172,6 +173,19 @@ public final class NativeMapGeometry {
         float maxZoom() { return type == 2 ? 12f : type == 187 || rank <= 6 ? 14f : 15f; }
     }
 
+    /** Source POI records remain immutable through tile composition and cache reopen.
+     * Placement is application policy; no inferred native rank/class gate is used. */
+    static final class Poi {
+        final String text;
+        final float x, y;
+        final int type;
+        final Map<Integer, Integer> attrs;
+        Poi(String text, float x, float y, int type, Map<Integer, Integer> attrs) {
+            this.text = text; this.x = x; this.y = y; this.type = type;
+            this.attrs = java.util.Collections.unmodifiableMap(new TreeMap<>(attrs));
+        }
+    }
+
     private NativeMapGeometry(TilePath lines, TilePath outlines, float[] points, TilePath water,
                               PolygonGroup[] polygons, RoadGroup[] roads, RoadLabel[] labels, PlaceLabel[] places,
                               int unmatchedRoads, Crosswalk[] crosswalks, SurfaceGroup[] surfaces,
@@ -190,6 +204,7 @@ public final class NativeMapGeometry {
         this.roads = roads;
         this.labels = labels;
         this.places = places;
+        this.pois = new Poi[0];
         this.unmatchedRoads = unmatchedRoads;
     }
 
@@ -199,10 +214,14 @@ public final class NativeMapGeometry {
      * No field on the already published source is mutated. NMG8 cache fields remain unchanged by shallow place copies.
      * Verification: real-tile packed-buffer/cache roundtrip; Android UI execution remains pending. */
     private NativeMapGeometry(NativeMapGeometry source, PlaceLabel[] names) {
+        this(source, names, source.pois);
+    }
+
+    private NativeMapGeometry(NativeMapGeometry source, PlaceLabel[] names, Poi[] poiPoints) {
         gpuId = source.gpuId;
         lines = source.lines; outlines = source.outlines; points = source.points;
         water = source.water; polygons = source.polygons; roads = source.roads;
-        labels = source.labels; places = names; unmatchedRoads = source.unmatchedRoads;
+        labels = source.labels; places = names; pois = poiPoints; unmatchedRoads = source.unmatchedRoads;
         crosswalks = source.crosswalks; surfaces = source.surfaces; lanes = source.lanes;
         buildings = source.buildings; sourceVersion = source.sourceVersion;
         placeSourcesComplete = source.placeSourcesComplete;
@@ -221,19 +240,19 @@ public final class NativeMapGeometry {
         RoadLabel[] joined = java.util.Arrays.copyOf(labels, labels.length + roadTile.labels.length);
         System.arraycopy(roadTile.labels, 0, joined, labels.length, roadTile.labels.length);
         return new NativeMapGeometry(lines, outlines, points, water, polygons, roadTile.roads, joined, places, roadTile.unmatchedRoads, crosswalks, surfaces,
-                lanes, buildings);
+                lanes, buildings).withPois(pois);
     }
 
     /** This tile with the crosswalks of another tile (the style-58 street-surface tile of the same key). */
     NativeMapGeometry withSurface(NativeMapGeometry surfaceTile) {
         return new NativeMapGeometry(lines, outlines, points, water, polygons, roads, labels, places, unmatchedRoads, surfaceTile.crosswalks,
-                surfaceTile.surfaces, surfaceTile.lanes, buildings);
+                surfaceTile.surfaces, surfaceTile.lanes, buildings).withPois(pois);
     }
 
     /** This tile with Apple 3D building triangles (decoded from the style-73 tiles covering it). */
     NativeMapGeometry withBuildings(byte[] mesh) {
         return new NativeMapGeometry(lines, outlines, points, water, polygons, roads, labels, places, unmatchedRoads, crosswalks, surfaces, lanes,
-                mesh == null ? NO_BUILDINGS : mesh);
+                mesh == null ? NO_BUILDINGS : mesh).withPois(pois);
     }
 
     // Purpose: overzoom earlier Apple place points into a finer geometry tile without rescaling its roads.
@@ -262,10 +281,14 @@ public final class NativeMapGeometry {
         return new NativeMapGeometry(this, joined.toArray(new PlaceLabel[0]));
     }
 
+    // POI composition shares prepared geometry and its GPU identity.
+    NativeMapGeometry withPois(NativeMapGeometry source) { return withPois(source.pois); }
+    private NativeMapGeometry withPois(Poi[] points) { return new NativeMapGeometry(this, places, points); }
+
     public static NativeMapGeometry read(InputStream stream, IosRoadStyles styles) throws IOException {
         DataInputStream input = new DataInputStream(stream);
         int version;
-        if (input.readInt() != 0x4e585950 || ((version = input.readInt()) < 1 || version > 8)
+        if (input.readInt() != 0x4e585950 || ((version = input.readInt()) < 1 || version > 9)
                 || input.readInt() != 3) {
             throw new IOException("Unsupported map geometry");
         }
@@ -528,13 +551,31 @@ public final class NativeMapGeometry {
                 if (locale == 0 && !text.isEmpty()) placeList.add(new PlaceLabel(text, x, y, type, rank, minZoom));
             }
         }
+        java.util.List<Poi> poiList = new java.util.ArrayList<>();
+        if (version >= 9) {
+            int n = count(input);
+            for (int i = 0; i < n; i++) {
+                float x = input.readFloat(), y = input.readFloat();
+                int type = input.readInt(), locale = input.readInt(), bytes = input.readInt();
+                if (!Float.isFinite(x) || !Float.isFinite(y) || bytes < 0 || bytes > 4096)
+                    throw new IOException("Invalid POI record");
+                byte[] raw = new byte[bytes]; input.readFully(raw);
+                String text;
+                try {
+                    text = StandardCharsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT)
+                            .onUnmappableCharacter(CodingErrorAction.REPORT).decode(ByteBuffer.wrap(raw)).toString();
+                } catch (CharacterCodingException bad) { throw new IOException("Invalid POI UTF-8", bad); }
+                Map<Integer, Integer> attrs = readAttrs(input, 32);
+                if (locale == 0) poiList.add(new Poi(text, x, y, type, attrs));
+            }
+        }
         if (input.read() != -1) throw new IOException("Trailing map geometry data");
         return new NativeMapGeometry(paths[1], paths[2], points, water,
                 polygonGroups.values().toArray(new PolygonGroup[0]),
                 groups.values().toArray(new RoadGroup[0]), labelList.toArray(new RoadLabel[0]),
                 placeList.toArray(new PlaceLabel[0]),
                 unmatched, crosswalks.toArray(new Crosswalk[0]),
-                sortedSurfaces(surfaceGroups), laneGroups.values().toArray(new LaneGroup[0]), NO_BUILDINGS);
+                sortedSurfaces(surfaceGroups), laneGroups.values().toArray(new LaneGroup[0]), NO_BUILDINGS).withPois(poiList.toArray(new Poi[0]));
     }
 
     private static RoadLabel roadAnchor(String text, int first, int shapes, int[] starts, int[] counts, float[] xy,
@@ -605,7 +646,7 @@ public final class NativeMapGeometry {
     // Appearance group style/attrs are serialized explicitly: composed base-label groups may not be drawn roads.
     // Readback interns groups within a tile; no per-label 24-row appearance array is allocated.
     // Verification: source/reader order and real NXYP/7 labels checked; Android presentation remains separate.
-    static final int CACHE_FORMAT = 8;   // 8: label appearance style/attrs; old layouts re-decode
+    static final int CACHE_FORMAT = 9;   // 9: source POIs plus label appearance and settlement records; old layouts re-decode
     void writeCache(java.io.DataOutputStream out) throws IOException {
         if (!gpuPrepared) throw new IllegalStateException("Prepare before caching");
         out.writeInt(0x4e4d4731); out.writeInt(CACHE_FORMAT);
@@ -639,6 +680,11 @@ public final class NativeMapGeometry {
         for (PlaceLabel place : places) {
             out.writeUTF(place.text); out.writeFloat(place.x); out.writeFloat(place.y);
             out.writeInt(place.type); out.writeInt(place.rank); out.writeInt(place.minZoom);
+        }
+        out.writeInt(pois.length);
+        for (Poi poi : pois) {
+            out.writeUTF(poi.text); out.writeFloat(poi.x); out.writeFloat(poi.y); out.writeInt(poi.type);
+            writeAttrs(out, poi.attrs);
         }
     }
     static NativeMapGeometry readCache(java.io.DataInputStream in, IosRoadStyles styles) throws IOException {
@@ -706,10 +752,17 @@ public final class NativeMapGeometry {
                     || minZoom < 0 || minZoom > 30) throw new IOException("Bad cached place label");
             places[i] = new PlaceLabel(text, x, y, type, rank, minZoom);
         }
+        Poi[] pois = new Poi[count(in)];
+        for (int i = 0; i < pois.length; i++) {
+            String text = in.readUTF(); float x = in.readFloat(), y = in.readFloat(); int type = in.readInt();
+            if (!Float.isFinite(x) || !Float.isFinite(y)) throw new IOException("Bad cached POI");
+            pois[i] = new Poi(text, x, y, type, readAttrs(in, 32));
+        }
         if (in.read() != -1) throw new IOException("Trailing decoded-tile data");
         NativeMapGeometry g = new NativeMapGeometry(new TilePath(), new TilePath(), new float[0], water,
                 polygons, roads, labels, places, unmatched,
                 crosswalks, surfaces, lanes, buildings);
+        g = g.withPois(pois);
         g.pointPath.copyPackedFrom(points);
         g.gpuPrepared = true;
         return g;
@@ -763,6 +816,7 @@ public final class NativeMapGeometry {
         // Conservative source-profile/key/map accounting, without charging shared groups per label.
         for (RoadLabelGroup group : appearanceGroups.keySet()) total += 24L * 192L + group.attrs.size() * 64L + 128L;
         for (PlaceLabel place : places) total += 20L + place.text.length() * 2L;
+        for (Poi poi : pois) total += 32L + poi.text.length() * 2L + poi.attrs.size() * 64L;
         return total;
     }
 
