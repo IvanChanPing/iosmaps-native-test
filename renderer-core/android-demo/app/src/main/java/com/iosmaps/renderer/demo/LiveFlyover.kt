@@ -60,6 +60,18 @@ import kotlin.math.tan
  * AppleFlyoverSource; a frame summary every 2 s (wanted/ready/uploaded/drawn/stand-ins/empty/queue/GPU MB/uploads/sorts).
  *
  * Status of heap policies: source/concurrency review and syntax parsing only; no Android build or runtime test in this edit.
+ *
+ * TYPE 75 (iOS Flyover map data type 75; Claude, 2026-12-03, user: "put it in iosmaps-native-test gated by the switch from
+ * our version to iOS"): when the bottom loader switch reads "iOS-style queue (experimental)" (resourceLoading = true), the
+ * draw list and the fade follow what iOS 26 VectorKit (24B156) does for type 75, read from its code via REA/Ghidra:
+ *  - stand-ins = md::FlyoverCompleteTileDataLogic::addFallbackData (0x1b744b330): for a missing tile, step k = 1..3 tries
+ *    its children k levels down first (k <= 2; empty children skipped, every other child must be loaded), then its
+ *    ancestor k levels up; last resort = a previously drawn related tile. "Current" keeps ancestors-only.
+ *  - fade = FlyoverCompleteTileDataLogic::runBeforeLayoutAtVariableRate (0x1b7450f54, pseudocode L1605-1613):
+ *    t = elapsed x 10 (whole fade 0.1 time units), new alpha = clamp(2t), replaced tile alpha = clamp(2 - 2t).
+ *    UNVERIFIED: that iOS time unit is seconds; TESTAPP_IOS_FADE_MS (default 100) is live-tunable.
+ * Evidence + journal: /mnt/HC_Volume_105518598/agent-work/projects/flyover-75-standalone/TYPE75_FINISH_JOURNAL.md.
+ * Status: source edit only; built by GitHub Actions; on-device look/behaviour UNVERIFIED.
  */
 class LiveFlyover(context: Context, private val requestRender: () -> Unit) {
     data class Key(val z: Int, val x: Int, val y: Int)
@@ -739,6 +751,28 @@ class LiveFlyover(context: Context, private val requestRender: () -> Unit) {
     private var lastSummary = 0L; private var glFrames = 0; private var glMsSum = 0.0; private var glMsMax = 0.0
     private var uploads = 0; private var uploadMsMax = 0.0; private var deferredMax = 0; private var sorts = 0; private var sortPendingMax = 0
     private var evicted = 0; private var uploadFails = 0
+    private var fbChildren = 0; private var fbAncestor = 0; private var fbLast = 0; private var fbNone = 0   // type-75 stand-in kinds per summary
+
+    /** Purpose: type-75 stand-in choice for one wanted tile that is not on the GPU yet (switch = iOS-style queue).
+     *  Invocation: glFrame step 2, GL thread only. Contract: mirrors iOS md::FlyoverCompleteTileDataLogic::addFallbackData
+     *  0x1b744b330 — step k = 1..STANDIN_LEVELS: children k levels down first (k <= IOS_CHILD_LEVELS, z <= MAX_Z; children
+     *  known EMPTY are skipped, every other child must be uploaded, a child of unknown state counts as not ready), then the
+     *  ancestor k levels up (z >= 13); else any tile drawn last frame related to it. Adds the chosen keys to [pick].
+     *  Returns 1 children, 2 ancestor, 3 last frame, 0 none. Reads glTiles/state/prevOut only; no IO/GL/locks.
+     *  Verification: pseudocode read (f3 L1085-1660); Actions build; on-device UNVERIFIED. */
+    private fun iosFallback(k: Key, pick: MutableSet<Key>): Int {
+        var level = listOf(k); var a = k
+        for (step in 1..STANDIN_LEVELS) {
+            if (step <= IOS_CHILD_LEVELS && k.z + step <= MAX_Z) {
+                level = level.flatMap { q -> List(4) { Key(q.z + 1, q.x * 2 + (it and 1), q.y * 2 + (it shr 1)) } }
+                val needed = level.filter { state[it] !== EMPTY }
+                if (needed.isNotEmpty() && needed.all { glTiles.containsKey(it) }) { pick.addAll(needed); return 1 }
+            }
+            if (a.z > 13) { a = parentOf(a); if (glTiles.containsKey(a)) { pick.add(a); return 2 } }
+        }
+        for (q in prevOut) if (glTiles.containsKey(q) && related(q, k)) { pick.add(q); return 3 }
+        return 0
+    }
 
     fun hasGpuTiles(): Boolean = glTiles.isNotEmpty()
 
@@ -793,6 +827,7 @@ class LiveFlyover(context: Context, private val requestRender: () -> Unit) {
         val p = synchronized(stateLock) { maintainLocked(); stateLock.notifyAll(); snapshot }
         if (!p.active || closed) return false
         val keys = p.wanted; val anc = p.standIns; val pre = p.prefetch
+        val ios = resourceLoading   // captured once per frame: bottom switch "iOS-style queue (experimental)" = type-75 rules
         // 1. Uploads: stand-ins coarsest first, then the view; all under UPLOAD_BUDGET_MS (at least one per frame).
         var deferred = 0; var uploadedNow = 0
         // Ring tiles upload last and only while the GPU is under GPU_BUDGET_MB (never upload-then-evict churn). Fine-first
@@ -816,6 +851,7 @@ class LiveFlyover(context: Context, private val requestRender: () -> Unit) {
         for (k in keys) {
             if (glTiles.containsKey(k)) { pick.add(k); continue }
             if (state[k] === EMPTY) continue
+            if (ios) { when (iosFallback(k, pick)) { 1 -> fbChildren++; 2 -> fbAncestor++; 3 -> fbLast++; else -> fbNone++ }; continue }
             var a = k
             for (j in 0 until STANDIN_LEVELS) { if (a.z <= 13) break; a = parentOf(a); if (glTiles.containsKey(a)) { pick.add(a); break } }
         }
@@ -844,13 +880,17 @@ class LiveFlyover(context: Context, private val requestRender: () -> Unit) {
             underOf[k] = prevOut.filter { it != k && related(it, k) && glTiles.containsKey(it) }
         }
         val keep = drawn.toHashSet(); shownAt.keys.retainAll(keep); underOf.keys.retainAll(keep); prevOut = drawn
-        fun fadeOf(k: Key) = ((now - (shownAt[k] ?: 0L)).toFloat() / FADE_MS).coerceIn(0f, 1f)
+        val fadeMs = if (ios) IOS_FADE_MS else FADE_MS
+        fun fadeOf(k: Key) = ((now - (shownAt[k] ?: 0L)).toFloat() / fadeMs).coerceIn(0f, 1f)
+        // Type 75 (iOS 0x1b7450f54 L1605-1613): new = clamp(2t), replaced = clamp(2 - 2t); Current: new = t, replaced = 1.
+        fun newAlpha(k: Key) = if (ios) (2f * fadeOf(k)).coerceAtMost(1f) else fadeOf(k)
+        fun oldAlpha(k: Key) = if (ios) (2f - 2f * fadeOf(k)).coerceIn(0f, 1f) else 1f
         val fading = drawn.filter { fadeOf(it) < 1f }.toHashSet()
         // 5. Entries: settled tiles, then what each fading tile replaces (clipped to its square), then the fading tiles.
         val entries = ArrayList<Triple<Key, Key?, Float>>()
         for (k in drawn) if (k !in fading) entries.add(Triple(k, null, 1f))
-        for (k in drawn) if (k in fading) for (u in underOf[k].orEmpty()) entries.add(Triple(u, k, 1f))
-        for (k in drawn) if (k in fading) entries.add(Triple(k, null, fadeOf(k)))
+        for (k in drawn) if (k in fading) for (u in underOf[k].orEmpty()) entries.add(Triple(u, k, oldAlpha(k)))
+        for (k in drawn) if (k in fading) entries.add(Triple(k, null, newAlpha(k)))
         if (ids.size < entries.size) { ids = LongArray(entries.size * 2); params = FloatArray(entries.size * 2 * 9) }
         var n = 0
         val dz0 = if (datum.isNaN()) Double.NaN else datum
@@ -918,9 +958,11 @@ class LiveFlyover(context: Context, private val requestRender: () -> Unit) {
                 "uploads=$uploads uploadMsMax=${"%.1f".format(uploadMsMax)} deferredMax=$deferredMax uploadFails=$uploadFails evicted=$evicted " +
                 "sorts=$sorts sortPendingMax=$sortPendingMax glFrames=$glFrames flyoverMsAvg=${"%.1f".format(glMsSum / glFrames)} " +
                 "flyoverMsMax=${"%.1f".format(glMsMax)} datum=${"%.1f".format(datum)} pitchDeg=${Math.round(Math.toDegrees(cam.pitch.toDouble()))} " +
-                "dl[${source.statsLine()}]" + if (HEAP_STATS) heapStatsLine() else "")
+                "dl[${source.statsLine()}]" + (if (ios) " type75Fallback=children:$fbChildren,ancestor:$fbAncestor,last:$fbLast,none:$fbNone fadeMs=$fadeMs" else "") +
+                if (HEAP_STATS) heapStatsLine() else "")
             glFrames = 0; glMsSum = 0.0; glMsMax = 0.0; uploads = 0; uploadMsMax = 0.0; deferredMax = 0; sorts = 0
             sortPendingMax = 0; evicted = 0; uploadFails = 0
+            fbChildren = 0; fbAncestor = 0; fbLast = 0; fbNone = 0
         }
         return fading.isNotEmpty() || pending > 0 || deferred > 0
     }
@@ -1120,6 +1162,9 @@ class LiveFlyover(context: Context, private val requestRender: () -> Unit) {
         val PREFETCH_TILES get() = com.iosmaps.rea.flyover.FlyoverRules.int("TESTAPP_PREFETCH_TILES", 32)       // max extra tiles loaded beyond the view (0 = off)
         const val UPLOAD_BUDGET_MS = 4.0
         const val FADE_MS = 250L
+        /** Type 75 (switch = iOS-style queue): iOS fade length (0.1 time units, assumed seconds) and child stand-in depth (0 = off). */
+        val IOS_FADE_MS get() = FlyoverRules.long("TESTAPP_IOS_FADE_MS", 100L).coerceIn(1L, 2000L)
+        val IOS_CHILD_LEVELS get() = FlyoverRules.int("TESTAPP_IOS_CHILD_LEVELS", 2).coerceIn(0, 2)
         const val DATUM_RELATCH_M = 5000.0
         const val SORT_REL = 0.02f             // re-sort a tile's splats after the eye moved 2% of its distance
         const val SORT_BUDGET_MS = 3.0f
