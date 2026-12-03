@@ -81,7 +81,12 @@ final class IosBuildingAppearance {
                         throw new IOException("Invalid number appearance");
                     int halo = haloSize == 0 ? 0 : colour(row.getString("116"));
                     value.numbers[z] = new IosLabelAppearance.Profile(65536 + (useMedium ? 0 : 1),
-                            colour(row.getString("115")), halo, height, useMedium ? medium : semibold, 0.6f);
+                            colour(row.getString("115")), halo, height, useMedium ? medium : semibold, 1f);
+                    // Width 1 (2026-12-03): iOS turns "width=60" into SF's 'wdth' variation axis = 60
+                    // (esl::FontKey::initialize stores it at +0x14; grl::FontManager::fontForKey sets 'wdth' from it,
+                    // 'wght' from the weight, 'opsz' from the size). The two bundled fonts are now cut from iOS 24B156
+                    // SFUI.ttf at wdth 60 / opsz 17 (Medium G4: wght 510 GRAD 464.02; Semibold: wght 590 GRAD 400),
+                    // so no horizontal squeeze is applied (the old 0.6 scale squeezed a full-width cut).
                 }
                 instance = value;
             } catch (JSONException bad) { throw new IOException("Invalid building style asset", bad); }

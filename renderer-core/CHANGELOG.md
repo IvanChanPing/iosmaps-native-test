@@ -1,5 +1,10 @@
 # Changelog
 
+## 2026-12-03 house numbers use iOS's narrow SF, not squeezed letters
+- User: the house numbers looked like an OpenStreetMap font (the street/place words are fine).
+- iOS reads "width=60" from the number style as SF's width axis ('wdth' = 60) — VectorKit esl::FontKey::initialize (+0x14) -> grl::FontManager::fontForKey. The app instead drew a full-width SF cut squeezed to 60% (setTextScaleX 0.6).
+- Both number fonts are re-cut from iOS 24B156 SFUI.ttf at wdth 60, opsz 17 (Medium G4: wght 510, GRAD 464.02; Semibold: wght 590, GRAD 400) and drawn without squeezing. Phone look not yet checked.
+
 ## 2026-12-03 buildings appear together with their tile
 - User: "the buildings layer is also async" (outlines appeared after their tile since the lazy-outline change).
 - In Map mode with the iOS look, a tile is now drawn only once its building fill/outline is on the GPU; until then the previous view stays (held tiles + tile fade), so the tile and its buildings fade in together. Outlines are still built off the tile-load path (2 threads, now normal priority) and not kept in the Java heap.
