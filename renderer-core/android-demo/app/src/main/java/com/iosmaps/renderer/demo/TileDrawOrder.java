@@ -10,11 +10,13 @@ import java.util.function.IntUnaryOperator;
  */
 final class TileDrawOrder {
     static int[] sorted(int count, IntUnaryOperator key) {
-        Integer[] indices = new Integer[count];
-        for (int i = 0; i < count; i++) indices[i] = i;
-        Arrays.sort(indices, (a, b) -> Integer.compare(key.applyAsInt(a), key.applyAsInt(b)));
+        // Claude 2026-12-03: one key call per element and no boxed Integer[] garbage. Packing (signed key << 32 | index)
+        // orders by key, then by original index = exactly the previous stable sort, including key -1 (no order).
+        long[] packed = new long[count];
+        for (int i = 0; i < count; i++) packed[i] = ((long) key.applyAsInt(i) << 32) | i;
+        Arrays.sort(packed);
         int[] result = new int[count];
-        for (int i = 0; i < count; i++) result[i] = indices[i];
+        for (int i = 0; i < count; i++) result[i] = (int) packed[i];
         return result;
     }
 }

@@ -57,19 +57,24 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         boolean uploaded;   // every path of this tile has been sent to the GPU once
         long buildingsId;   // retained 3D building mesh (0 = none / not uploaded yet)
         IosRoadStyles orderStyles;
-        float orderZoom = Float.NaN;
+        int orderZoom = -1;   // integer zoom bucket the order was sorted for (appleOrder reads only (int) zoom)
         int[] polygons, roads, surfaces;
 
         // Purpose: reuse style-sorted index arrays across camera-only redraws.
         // Invocation: resident Apple-color tile before draw; exact zoom/style identity invalidates.
         // Contract: stable original tie order, primitive indices only; never retain tile/path arrays.
         // Visual: identical draw order and zoom-dependent styles. Verification: host stable-sort check.
-        void prepareOrder(NativeMapGeometry g, IosRoadStyles styles, float z) {
-            if (orderStyles == styles && Float.floatToIntBits(orderZoom) == Float.floatToIntBits(z)) return;
+        // Stutter fix (Claude 2026-12-03): keyed by the clamped INTEGER zoom that IosRoadStyles.appleOrder actually
+        // reads. The exact-float key re-sorted every resident tile on every pinch frame for an identical result
+        // (host replay of the logged 73-move z12->14 pinch: 1110 sorts -> 45). Returns true when it re-sorted.
+        boolean prepareOrder(NativeMapGeometry g, IosRoadStyles styles, float z) {
+            int zoom = Math.max(0, Math.min(23, (int) z));
+            if (orderStyles == styles && orderZoom == zoom) return false;
             polygons = TileDrawOrder.sorted(g.polygons.length, i -> styles.appleOrder(g.polygons[i].style, g.polygons[i].variant, z));
             roads = TileDrawOrder.sorted(g.roads.length, i -> styles.appleOrder(g.roads[i].style, g.roads[i].variant, z));
             surfaces = TileDrawOrder.sorted(g.surfaces.length, i -> styles.appleOrder(g.surfaces[i].style, g.surfaces[i].variant, z));
-            orderStyles = styles; orderZoom = z;
+            orderStyles = styles; orderZoom = zoom;
+            return true;
         }
     }
     // Upload budget (Claude 2026-12-01 perf): phone trace showed 40-144 ms frames exactly when several new tiles
@@ -161,6 +166,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             float z = (float) (Math.log(16.0 * value.unit / value.density) / Math.log(2));
             uploadedThisFrame = 0; deferredThisFrame = 0; freshNanosFrame = residentNanosFrame = freshTilesFrame = 0;
             uploadNanosFrame = stencilNanosFrame = directNanosFrame = 0; uploadPiecesFrame = 0;
+            orderSortsFrame = 0; orderNanosFrame = 0;
             // No-flash hand-over (Claude 2026-12-01, user: "noticeable flash when it switches from one tile to the next";
             // build-11 log: 125 tile-frames where a chosen tile was still uploading and drew NOTHING -> bare land).
             // Like Apple's pending scene, keep showing what was on screen there until the new tile is GPU-ready:
@@ -359,7 +365,10 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         float unit = (float) (s.unit * tile.span);
         float tx = (float) ((tile.x - s.x) * s.unit + width / 2.0);
         float ty = (float) ((tile.y + tile.span - s.y) * s.unit + height / 2.0);
-        if (s.appleColors && styles != null) item.prepareOrder(g, styles, z);
+        if (s.appleColors && styles != null) {
+            long sortStart = System.nanoTime();
+            if (item.prepareOrder(g, styles, z)) { orderSortsFrame++; orderNanosFrame += System.nanoTime() - sortStart; }
+        }
         // Purpose: draw matched Apple landcover from full feature attrs before higher-order water.
         // Invocation: one resident tile in Apple-colors mode; current-colors mode omits these new fills.
         // Contract: reuse stable PID104 index order; paths and tile geometry remain immutable.
@@ -511,6 +520,13 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
     // Verification: Java parse and source review; new APK/phone telemetry remains untested.
     private long perfWindow, perfFrames, perfNanos, perfMax, perfDirect, perfStencil, perfTiles, perfDeferred;
     private long perfLabelNanos, perfLabelMax, perfLabelAgain;
+    // Stutter telemetry (Claude 2026-12-03): draw-order re-sorts and ART GC activity per 1 s window, so the next
+    // phone log shows whether pinch spikes are sorting or garbage-collection pauses.
+    private long orderSortsFrame, orderNanosFrame, perfOrderSorts, perfOrderMax, perfGcCount = -1, perfGcBlockMs = -1;
+    private static long runtimeStat(String name) {
+        try { String v = android.os.Debug.getRuntimeStat(name); return v == null ? -1 : Long.parseLong(v); }
+        catch (RuntimeException e) { return -1; }
+    }
     private void perf(long started, int tiles) {
         long spent = System.nanoTime() - started;
         long s = stats(owner);
@@ -521,6 +537,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         perfUploadMax = Math.max(perfUploadMax, uploadNanosFrame);
         perfPiecesMax = Math.max(perfPiecesMax, uploadPiecesFrame); perfUploadBytesMax = Math.max(perfUploadBytesMax, uploadedThisFrame);
         perfStencilMax = Math.max(perfStencilMax, stencilNanosFrame); perfDirectMax = Math.max(perfDirectMax, directNanosFrame);
+        perfOrderSorts += orderSortsFrame; perfOrderMax = Math.max(perfOrderMax, orderNanosFrame);
         long now = System.nanoTime();
         if (perfWindow == 0) perfWindow = now;
         if (now - perfWindow >= 1_000_000_000L) {
@@ -538,6 +555,11 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
                     (double) perfDirect / perfFrames, (double) perfStencil / perfFrames, cache.size(), gpuBytes >> 20, javaHeapMB, perfDeferred,
                     perfFreshTiles, perfFreshMaxNanos / 1e6, perfResidentMaxNanos / 1e6, perfUploadMax / 1e6,
                     perfStencilMax / 1e6, perfDirectMax / 1e6, perfLate, perfEvicted, perfPiecesMax, perfUploadBytesMax >> 10, perfHeld));
+            long gcCount = runtimeStat("art.gc.gc-count"), gcBlockMs = runtimeStat("art.gc.blocking-gc-time");
+            DiagLog.log(String.format(java.util.Locale.US, "glOrder sorts=%d sortMaxMs=%.2f gcCount=%d blockingGcMs=%d",
+                    perfOrderSorts, perfOrderMax / 1e6, perfGcCount < 0 || gcCount < 0 ? -1 : gcCount - perfGcCount,
+                    perfGcBlockMs < 0 || gcBlockMs < 0 ? -1 : gcBlockMs - perfGcBlockMs));
+            perfGcCount = gcCount; perfGcBlockMs = gcBlockMs; perfOrderSorts = perfOrderMax = 0;
             perfHeld = 0;
             perfPiecesMax = perfUploadBytesMax = 0;
             perfUploadMax = perfStencilMax = perfDirectMax = perfLate = perfEvicted = 0;
