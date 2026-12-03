@@ -12,8 +12,8 @@ android {
         applicationId = "com.iosmaps.renderer.demo"
         minSdk = 26
         targetSdk = 36
-        versionCode = 3
-        versionName = "0.1.2-diagnostics"
+        versionCode = 1
+        versionName = "0.1"
         buildConfigField("String", "DIAGNOSTIC_URL", "\"$diagnosticUrl\"")
         buildConfigField("String", "DIAGNOSTIC_BUILD_ID", "\"$diagnosticBuildId\"")
         externalNativeBuild { cmake { cppFlags += "-std=c++17" } }
@@ -28,7 +28,6 @@ android {
 
 dependencies {
     implementation("com.google.protobuf:protobuf-javalite:3.22.3")
-    implementation("ch.acra:acra-http:5.14.2")
     // Live iOS Flyover (Claude 5zer 2026-12-02), same versions as the iOSMapsREA app: Apple tiles over HTTP/2 (OkHttp)
     // and the LZMA height index (xz-java) used by com.iosmaps.rea.flyover.AppleFlyoverSource / R3dCodec.
     implementation("com.squareup.okhttp3:okhttp:5.5.1")

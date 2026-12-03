@@ -33,7 +33,6 @@ public final class NativeMapView extends GLSurfaceView {
     private TileStore tiles;
     private final List<Placement> visible = new ArrayList<>();
     private final List<Placement> drawable = new ArrayList<>();
-    private NativeGpuRenderer.Tile[] sceneTiles;
     private List<TileStore.DrawTile> lastCoverage;
     private int coverageLevel = -1, coverageLeft, coverageRight, coverageTop, coverageBottom;
     private boolean refreshQueued;
@@ -67,7 +66,52 @@ public final class NativeMapView extends GLSurfaceView {
     private int mode = MODE_MAP;
     private boolean appleColors = true; // UI-owned palette choice, copied into every immutable GL scene.
     private boolean resourceLoading;
-    private LiveFlyover live;   // created by the first setMode(MODE_FLYOVER)
+    private LiveFlyover live;   // created on first idle prewarm or explicit Flyover entry
+    private final FlyoverIdleGate idleGate = new FlyoverIdleGate();
+    private boolean prewarmPaused, prewarmTouch;
+    /** Purpose: branch-only idle prewarm using the existing Flyover owner and real camera.
+     * Invocation: attached/resumed UI, at most one scheduled callback. Contract: no
+     * loading on UI; map loads, touches, motion, focus and render backlog win. The
+     * prospective camera matches the Flyover button's 45-degree entry view. Live rules
+     * control the experiment; no shared served configuration is changed.
+     * Visual: Map/3D stay unchanged; prepared photo tiles appear only in Flyover.
+     * Verification: source/host gate checks; frame impact awaits an authorized APK.
+     */
+    private final Runnable idlePrewarm = new Runnable() {
+        @Override public void run() {
+            if (!isAttachedToWindow() || prewarmPaused) return;
+            long now = android.os.SystemClock.uptimeMillis();
+            idleGate.configure(idleRule("TESTAPP_IDLE_PREWARM", 1) != 0,
+                    idleRule("TESTAPP_IDLE_QUIET_MS", 1000), idleRule("TESTAPP_IDLE_FRAME_FRESH_MS", 1500),
+                    idleRule("TESTAPP_IDLE_FRAME_BUDGET_MS", 4) * 1_000_000L);
+            updateIdleGate(now);
+            if (idleGate.quiet(now) && getWidth() > 0 && getHeight() > 0) {
+                ensureLive();
+                live.prewarm(new LiveFlyover.Cam(centerX, centerY, unit(),
+                        (float) Math.toRadians(45), bearing, getWidth(), getHeight()));
+                // Refresh the GL evidence only while off-mode prewarm has unfinished work.
+                if (live.hasPrewarmWork()) requestRender();
+            }
+            if (live != null) live.wakePrewarm();
+            postDelayed(this, Math.max(100, idleRule("TESTAPP_IDLE_POLL_MS", 500)));
+        }
+    };
+    private static long idleRule(String key, long fallback) {
+        return (long) Math.max(0, Math.min(60000,
+                com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl(key, fallback)));
+    }
+    private void updateIdleGate(long now) {
+        idleGate.update(now, mode == MODE_FLYOVER,
+                !prewarmPaused && isAttachedToWindow() && hasWindowFocus() && isShown(),
+                prewarmTouch || gliding || zooming || refreshQueued || tiles == null || tiles.hasPendingLoads());
+    }
+    private void ensureLive() {
+        if (live != null) return;
+        live = new LiveFlyover(getContext(), () -> { requestRender(); return kotlin.Unit.INSTANCE; });
+        live.setIdleGate(idleGate);
+        live.setResourceLoading(resourceLoading);
+        gpu.setLive(live);
+    }
     private final double[] ground = new double[2];
     private final int touchSlop;
 
@@ -84,6 +128,7 @@ public final class NativeMapView extends GLSurfaceView {
         setEGLConfigChooser(NativeGpuRenderer::choose);
         setPreserveEGLContextOnPause(false);
         setRenderer(gpu);
+        gpu.setIdleGate(idleGate);
         gpu.setRenderAgain(this::requestRender);   // upload-budget follow-up frames (GLSurfaceView.requestRender is thread-safe)
         setRenderMode(RENDERMODE_WHEN_DIRTY);
         setContentDescription("Native map. Drag to pan. Pinch to zoom.");
@@ -202,6 +247,7 @@ public final class NativeMapView extends GLSurfaceView {
     // Visual: gestures keep their focal point; no timer or extra animation is introduced.
     // Verification: source/parse checks only; Android frame timing remains unverified.
     public void refreshVisible() {
+        idleGate.activity(android.os.SystemClock.uptimeMillis());
         if (refreshQueued || !isAttachedToWindow()) return;
         refreshQueued = true;
         postOnAnimation(frameRefresh);
@@ -279,7 +325,6 @@ public final class NativeMapView extends GLSurfaceView {
             tracePerf(z, visible.size(), coverage);
             if (!windowChanged && coverage == lastCoverage) return;
             drawable.clear();
-            sceneTiles = null;
             for (TileStore.DrawTile draw : coverage) {
                 Placement target = visible.get(draw.request);
                 double sourceSpan = Math.scalb(1.0, 12 - draw.key.z);
@@ -296,7 +341,6 @@ public final class NativeMapView extends GLSurfaceView {
         } else {
             visible.clear();
             drawable.clear();
-            sceneTiles = null;
             lastCoverage = null;
             coverageLevel = -1;
         }
@@ -404,8 +448,12 @@ public final class NativeMapView extends GLSurfaceView {
     @Override protected void onAttachedToWindow() {
         super.onAttachedToWindow();
         refreshVisible();
+        removeCallbacks(idlePrewarm);
+        post(idlePrewarm);
     }
     @Override protected void onDetachedFromWindow() {
+        idleGate.update(android.os.SystemClock.uptimeMillis(), mode == MODE_FLYOVER, false, true);
+        removeCallbacks(idlePrewarm);
         stopMotion();
         removeCallbacks(frameRefresh);
         refreshQueued = false;
@@ -413,6 +461,31 @@ public final class NativeMapView extends GLSurfaceView {
         // GLSurfaceView has joined the render thread and destroyed its EGL context.
         gpu.abandon();
         if (live != null) { live.shutdown(); live = null; gpu.setLive(null); }   // stop Flyover downloads with the view
+    }
+
+    /** Purpose: close speculative admission before the GL surface pauses or loses focus.
+     * Invocation: existing MapActivity lifecycle and platform focus callbacks.
+     * Contract: resume starts exactly one poll; no UI joins or cache mutation here.
+     * Verification: source lifecycle review; Android pause/resume untested. */
+    @Override public void onPause() {
+        prewarmPaused = true;
+        idleGate.update(android.os.SystemClock.uptimeMillis(), mode == MODE_FLYOVER, false, true);
+        removeCallbacks(idlePrewarm);
+        super.onPause();
+    }
+    @Override public void onResume() {
+        super.onResume();
+        prewarmPaused = false;
+        idleGate.activity(android.os.SystemClock.uptimeMillis());
+        removeCallbacks(idlePrewarm);
+        if (isAttachedToWindow()) post(idlePrewarm);
+    }
+    @Override public void onWindowFocusChanged(boolean focused) {
+        super.onWindowFocusChanged(focused);
+        if (idleGate != null) {
+            idleGate.activity(android.os.SystemClock.uptimeMillis());
+            updateIdleGate(android.os.SystemClock.uptimeMillis());
+        }
     }
 
     @Override protected void onSizeChanged(int w, int h, int oldW, int oldH) {
@@ -470,23 +543,17 @@ public final class NativeMapView extends GLSurfaceView {
     // Contract: snapshot owns immutable geometry and copied placement/clip values;
     // render thread never reads mutable View/TileStore state. All transforms retain
     // the old source-span/Y-up equations; retained buffers hold only tile-local data.
-    // Reuse the immutable tile array until updateVisible rebuilds or clears drawable;
-    // camera-only and palette publications still create a fresh Scene. Never mutate
-    // a published array: the GL thread may still be reading the preceding Scene.
     // Visual: map and palette controls keep clipping and on-demand GPU composition.
     // Verification: parse/host checks; palette taps, Android gestures and frame timing pending.
     private void publishFrame() { publishFrame(true); }
     private void publishFrame(boolean planFlyover) {
-        if (sceneTiles == null) {
-            NativeGpuRenderer.Tile[] scene = new NativeGpuRenderer.Tile[drawable.size()];
-            for (int i = 0; i < drawable.size(); i++) {
-                Placement p = drawable.get(i);
-                scene[i] = new NativeGpuRenderer.Tile(p.draw.geometry, p.x, p.y, p.span,
-                        p.left, p.top, p.right, p.bottom);
-            }
-            sceneTiles = scene;
+        NativeGpuRenderer.Tile[] scene = new NativeGpuRenderer.Tile[drawable.size()];
+        for (int i = 0; i < drawable.size(); i++) {
+            Placement p = drawable.get(i);
+            scene[i] = new NativeGpuRenderer.Tile(p.draw.geometry, p.x, p.y, p.span,
+                    p.left, p.top, p.right, p.bottom);
         }
-        NativeGpuRenderer.Scene snapshot = new NativeGpuRenderer.Scene(sceneTiles, centerX, centerY, unit(),
+        NativeGpuRenderer.Scene snapshot = new NativeGpuRenderer.Scene(scene, centerX, centerY, unit(),
                 getResources().getDisplayMetrics().density, pitch, mode, bearing, appleColors);
         gpu.submit(snapshot);
         if (planFlyover && mode == MODE_FLYOVER && live != null)   // palette taps do not replan Flyover tiles
@@ -580,13 +647,13 @@ public final class NativeMapView extends GLSurfaceView {
 
     public void setMode(int value) {
         if (value < MODE_MAP || value > MODE_FLYOVER || value == mode) return;
-        if (value == MODE_FLYOVER && live == null) {
-            live = new LiveFlyover(getContext(), () -> { requestRender(); return kotlin.Unit.INSTANCE; });
-            live.setResourceLoading(resourceLoading);
-            gpu.setLive(live);
-        }
-        if (mode == MODE_FLYOVER && value != MODE_FLYOVER && live != null) live.clearDiskCache();   // Flyover off -> free its disk cache
+        if (value == MODE_FLYOVER) ensureLive();
+        // Purpose: promote the same prepared owner, retaining cache only for this enabled experiment.
+        // Contract: disabling the experiment retains the original off/clear behavior.
+        // Verification: source mode/lifecycle review; real switch timing untested.
+        if (mode == MODE_FLYOVER && value != MODE_FLYOVER && live != null && !idleGate.isEnabled()) live.clearDiskCache();
         mode = value;
+        updateIdleGate(android.os.SystemClock.uptimeMillis());
         stopMotion();
         setPitchInternal(value == MODE_MAP ? 0f : (float) Math.toRadians(45));
         DiagLog.log("mode " + MODE_NAMES[value] + " pitchDeg=" + Math.round(Math.toDegrees(pitch)) + " zoom=" + zoom);
@@ -602,6 +669,9 @@ public final class NativeMapView extends GLSurfaceView {
 
     private boolean pinchedThisGesture;
     @Override public boolean onTouchEvent(MotionEvent event) {
+        prewarmTouch = event.getActionMasked() != MotionEvent.ACTION_UP && event.getActionMasked() != MotionEvent.ACTION_CANCEL;
+        idleGate.activity(android.os.SystemClock.uptimeMillis());
+        updateIdleGate(android.os.SystemClock.uptimeMillis());
         if (event.getActionMasked() == MotionEvent.ACTION_DOWN) pinchedThisGesture = false;
         trackPinch(event);
         scales.onTouchEvent(event);

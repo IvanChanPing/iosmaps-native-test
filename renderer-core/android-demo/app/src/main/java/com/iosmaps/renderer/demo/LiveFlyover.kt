@@ -118,6 +118,48 @@ class LiveFlyover(context: Context, private val requestRender: () -> Unit) {
     @Volatile private var closed = false
     @Volatile private var resourceLoading = false
     @Volatile private var hardwareUploadBroken = false
+    @Volatile private var idleGate: FlyoverIdleGate? = null
+    @Volatile private var warmGpuFull = false
+    @Volatile private var warmTrimPending = false
+    @Volatile private var warmPlanActive = false
+    private var observedWarmCap = -1L // stateLock; live budget changes reopen admission
+    private var lastWarmLog = 0L // GL-only, bounded existing automatic uploader
+    private val warming get() = idleGate?.isWarming == true
+    private val warmCpuBudget get() = ruleMiB("TESTAPP_IDLE_CPU_MB", 64L).coerceAtMost(Runtime.getRuntime().maxMemory() / 4)
+    private val warmGpuBudget get() = ruleMiB("TESTAPP_IDLE_GPU_MB", 128L)
+    private val stagingBudget get() = if (warming) warmCpuBudget else DECODED_BUDGET_BYTES
+
+    /** Purpose: reuse the live pipeline for speculative full-quality off-mode tiles.
+     * Invocation: NativeMapView idle-only callback and mode entry. Contract: one
+     * warmed loader, no altered detail/atlas resolution; foreground uses its original
+     * concurrency. UI/GL never wait. Verification: host gate/source checks; UI pending. */
+    fun setIdleGate(gate: FlyoverIdleGate) { idleGate = gate }
+    fun wakePrewarm() { synchronized(stateLock) {
+        if (observedWarmCap != warmGpuBudget) { observedWarmCap = warmGpuBudget; warmGpuFull = false }
+        stateLock.notifyAll()
+    } }
+    fun hasPrewarmWork(): Boolean = synchronized(stateLock) {
+        !closed && warming && (warmTrimPending || (!warmGpuFull &&
+            (queue.isNotEmpty() || loadsActive > 0 || state.values.any { it is Ready })))
+    }
+    fun prewarm(cam: Cam) {
+        if (!warming) return
+        val old = synchronized(stateLock) { latestCam?.cam }
+        if (warmPlanActive && old != null && old.x == cam.x && old.y == cam.y && old.unit == cam.unit && old.pitch == cam.pitch &&
+            old.bearing == cam.bearing && old.w == cam.w && old.h == cam.h) return
+        warmGpuFull = false
+        plan(cam)
+    }
+    /** Purpose: yield between existing source/atlas stages without throwing away a
+     * completed download merely because input resumed. Invocation: loader only.
+     * Contract: epoch/interest cancel stale work; one background job may hold its
+     * current stage payload while waiting. Native decode/upload already underway
+     * cannot be preempted. Verification: ownership review; phone overlap unmeasured. */
+    private fun awaitIdleStage(job: Job): Boolean = synchronized(stateLock) {
+        while (interested(job) && warming && (memoryPressure || idleGate?.allows(SystemClock.uptimeMillis()) != true))
+            stateLock.wait(ADMISSION_RECHECK_MS)
+        interested(job)
+    }
     private var resourcePlan: PlanSnapshot? = null // stateLock; avoids rebuilding demand on steady GL frames
     private var resourcePressure = false
     private var resourceClosed = false
@@ -250,17 +292,23 @@ class LiveFlyover(context: Context, private val requestRender: () -> Unit) {
      *  Verification: source parsing/ownership review; device operation remains untested. */
     private fun doPlan(cam: Cam, epoch: Long) {
         if (closed || snapshot.epoch != epoch) return
+        // Purpose: spend idle capacity on the exact prospective view, not optional
+        // coarse ancestors/rings. Invocation: same planner in off mode only.
+        // Contract: entering Flyover replans with its original complete policy.
+        // Verification: branch source comparison; no LOD/texture simplification.
+        val warmPlan = warming
         val keys = selectTiles(cam)
         val anc = LinkedHashSet<Key>()
         for (k in keys) { var a = k; repeat(STANDIN_LEVELS) { if (a.z > 13) { a = parentOf(a); anc.add(a) } } }
         anc.removeAll(keys.toSet())
+        if (warmPlan) anc.clear()
         // OFF-SCREEN PREFETCH (user 2026-12-02: "load WAY more out into the distance off screen, too many blank spaces when
         // I scroll"). The same screen-size quadtree run on a widened view (frustum x TESTAPP_PREFETCH_EXPAND, live) picks the
         // tiles just past every screen edge and further into the distance, at the level the view will want once they scroll
         // in. They load after the view and its stand-ins (tier 2, nearest the centre first), at most TESTAPP_PREFETCH_TILES.
         // Fallback: EXPAND <= 1 or TILES = 0 switches it off (the old view-only behaviour).
         val expand = PREFETCH_EXPAND; val preMax = PREFETCH_TILES
-        val pre: List<Key> = if (expand > 1.0 && preMax > 0) {
+        val pre: List<Key> = if (!warmPlan && expand > 1.0 && preMax > 0) {
             val skip = HashSet<Key>(keys); skip.addAll(anc)
             // COARSE RING (phone log 2026-12-02 ~20:5x: 96 same-detail ring tiles never loaded, prefetchReady 1-12, because the
             // view itself saturated the 6 loaders; GPU full at ~397/400 MB). Splitting stops at REFINE_PX x PREFETCH_COARSE, so
@@ -282,6 +330,7 @@ class LiveFlyover(context: Context, private val requestRender: () -> Unit) {
             if (closed || snapshot.epoch != epoch) return
             val old = snapshot
             snapshot = PlanSnapshot(keys.toList(), anc.toList(), pre.toList(), tiers.toMap(), ranks.toMap(), cam, old.id + 1, epoch, true)
+            warmPlanActive = warmPlan
             // Policy-off retention can reuse a previously staged tile after off/on, but never a late worker result.
             if (!PRUNE_DECODED) for (k in tiers.keys) {
                 val r = state[k] as? Ready ?: continue
@@ -482,12 +531,14 @@ class LiveFlyover(context: Context, private val requestRender: () -> Unit) {
     private fun maintainLocked() {
         updateResourcePrioritiesLocked()
         for ((k, v) in state) {
+            // Off-mode prepared tiles are speculative: visible-map memory pressure wins.
+            if (warming && memoryPressure && v is Ready) { dropReadyLocked(k, v, true); continue }
             if (memoryPressure && v is Ready && retentionTier(k, snapshot) >= 2) dropReadyLocked(k, v, true)
             if (PRUNE_DECODED && v is Ready && (k !in snapshot.tiers || v.job.epoch != snapshot.epoch)) dropReadyLocked(k, v, true)
             if (PRUNE_METADATA && k !in snapshot.tiers && v === EMPTY) state.remove(k, v)
         }
         if (PRUNE_METADATA) for (k in requestedAt.keys) if (state[k] !is Job) requestedAt.remove(k)
-        val cap = DECODED_BUDGET_BYTES
+        val cap = stagingBudget
         while (cap > 0 && heldBytes > cap) {
             var victim: Map.Entry<Key, Any>? = null
             for (e in state.entries) if (e.value is Ready && (victim == null || worse(e.key, victim.key))) victim = e
@@ -516,7 +567,7 @@ class LiveFlyover(context: Context, private val requestRender: () -> Unit) {
             (memoryPressure && retentionTier(job.k, snapshot) >= 2)) {
             rejectLate.incrementAndGet(); rejectLateBytes.addAndGet(d.payloadBytes); forgetJobLocked(job); return false
         }
-        val cap = DECODED_BUDGET_BYTES
+        val cap = stagingBudget
         if (cap > 0 && d.payloadBytes > cap) {
             rejectOversize.incrementAndGet(); rejectOversizeBytes.addAndGet(d.payloadBytes)
             forgetJobLocked(job); requestLocked(job.k, d.payloadBytes, true); return false
@@ -543,10 +594,12 @@ class LiveFlyover(context: Context, private val requestRender: () -> Unit) {
      *  Verification: admission/cancellation source review and parsing; runtime pressure test pending. */
     private fun nextJob(): Job? = synchronized(stateLock) {
         while (!closed) {
-            val cap = DECODED_BUDGET_BYTES; val headroom = javaHeadroom(); val reserve = HEAP_RESERVE_BYTES
+            val cap = stagingBudget; val headroom = javaHeadroom(); val reserve = HEAP_RESERVE_BYTES
             if (observedBudget != cap) { observedBudget = cap; capacityVersion++ }
             var best: Job? = null
-            if (loadsActive < (if (memoryPressure) 1 else ACTIVE_LOADS)) for (job in queue) {
+            val warmAdmission = !warming || (!memoryPressure && !warmGpuFull && cap > 0 && heldBytes < cap &&
+                idleGate?.allows(SystemClock.uptimeMillis()) == true)
+            if (warmAdmission && loadsActive < (if (warming || memoryPressure) 1 else ACTIVE_LOADS)) for (job in queue) {
                 if (!ownsLocked(job) || job.k !in snapshot.tiers) continue
                 if (memoryPressure && retentionTier(job.k, snapshot) >= 2) continue
                 // Wanted/stand-in work may displace a less useful Ready at publication, even when staging is full.
@@ -613,7 +666,10 @@ class LiveFlyover(context: Context, private val requestRender: () -> Unit) {
         try {
             sourceActive.incrementAndGet()
             val t = try { source.loadTile(k.z, k.x, k.y, priority,
-                onStage = { job.progress = Progress(it, SystemClock.uptimeMillis()) }) { interested(job) }
+                onStage = {
+                    job.progress = Progress(it, SystemClock.uptimeMillis())
+                    if (!awaitIdleStage(job)) throw AppleFlyoverSource.NoLongerWanted(0L, "idle-stage-stale")
+                }) { interested(job) }
             } finally { sourceActive.decrementAndGet() }
             if (t == null) {
                 val accepted = synchronized(stateLock) {
@@ -634,6 +690,7 @@ class LiveFlyover(context: Context, private val requestRender: () -> Unit) {
             var hwCount = 0; var swCount = 0; var hwMs = 0.0; var hwWaitMs = 0.0; var hwOpenMs = 0.0; var hwCopyMs = 0.0
             var atlasInfo = ""
             for (p in t.parts) {
+                if (!awaitIdleStage(job)) return
                 if (!interested(job)) { rejectLate.incrementAndGet(); rejectLateBytes.addAndGet(building); return }
                 job.progress = Progress("atlas-hw", SystemClock.uptimeMillis())
                 val hw = if (HW_ATLAS && !hardwareUploadBroken) try {
@@ -741,6 +798,52 @@ class LiveFlyover(context: Context, private val requestRender: () -> Unit) {
     private var evicted = 0; private var uploadFails = 0
 
     fun hasGpuTiles(): Boolean = glTiles.isNotEmpty()
+
+    /** Purpose: retain a bounded off-mode cache without drawing it over the map.
+     * Invocation: GL after a caught-up visible frame. Contract: same uploadOne claim,
+     * one complete tile per idle opportunity; budgets count payload, not driver RAM.
+     * Over-budget old detail is discarded only while off. No zero-jank guarantee:
+     * an individual upload can exceed the measured frame allowance.
+     * Verification: ownership/caller review and parser checks; phone GL untested. */
+    fun glPrewarm(gl: Gl) {
+        if (!warming || closed) return
+        val gate = idleGate ?: return
+        val cap = if (gate.isEnabled && !memoryPressure) warmGpuBudget else 0L
+        var total = glTiles.values.sumOf { it.bytes }
+        warmTrimPending = total > cap
+        // Destruction is GL work too: ordinary trimming yields to foreground work
+        // and removes at most one tile per idle opportunity. System pressure may reclaim now.
+        if (!gate.allows(SystemClock.uptimeMillis()) && !memoryPressure) return
+        val p = snapshot
+        for ((k, t) in glTiles.entries.sortedByDescending { distance(it.key, p) }) {
+            if (!warming || total <= cap) break
+            gl.remove(t.id); glTiles.remove(k); total -= t.bytes
+            synchronized(stateLock) { state.remove(k, UPLOADED) }
+            if (!memoryPressure) break
+        }
+        warmTrimPending = total > cap
+        if (warmTrimPending) return
+        if (!gate.allows(SystemClock.uptimeMillis()) || memoryPressure || cap <= 0) return
+        var uploaded = false
+        for (k in p.wanted) {
+            val r = synchronized(stateLock) { state[k] as? Ready } ?: continue
+            // 4/3 includes texture mip chains; conservative for geometry and splats too.
+            if (total + r.data.payloadBytes * 4 / 3 > cap) continue
+            if (!warming || !gate.allows(SystemClock.uptimeMillis())) break
+            uploaded = uploadOne(k, gl, SystemClock.uptimeMillis())
+            break
+        }
+        synchronized(stateLock) {
+            warmGpuFull = !uploaded && state.values.any { it is Ready } && loadsActive == 0
+            if (uploaded) capacityVersion++
+            requestMissingLocked(); stateLock.notifyAll()
+        }
+        val now = SystemClock.uptimeMillis()
+        if (now - lastWarmLog >= 2000) {
+            lastWarmLog = now
+            DiagLog.log("flyover prewarm gpuTiles=${glTiles.size} gpuBytes=${glTiles.values.sumOf { it.bytes }} cap=$cap uploaded=$uploaded full=$warmGpuFull")
+        }
+    }
 
     /** GL-only upload transaction: claim under stateLock, upload without it, then finalize only the exact epoch/token.
      *  Pruning skips the claim; even failure/off releases its charge in finally and removes any unaccepted GL name. */

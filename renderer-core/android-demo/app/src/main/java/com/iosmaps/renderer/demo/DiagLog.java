@@ -43,13 +43,13 @@ final class DiagLog {
         if (uploader != null || enabled) return;
         enabled = (context.getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0;
         if (!enabled) return;
-        if (ENDPOINT.isEmpty()) { log("session start diag=combined-v3 upload=unconfigured"); return; }
+        if (ENDPOINT.isEmpty()) { log("session start diag=idle-prewarm-http-v1 upload=unconfigured"); return; }
         connectivity = context.getSystemService(ConnectivityManager.class);
         appContext = context.getApplicationContext();
         uploader = new Thread(DiagLog::run, "diag-upload");
         uploader.setDaemon(true);
         uploader.start();
-        log("session start diag=combined-v3 build=" + BuildConfig.DIAGNOSTIC_BUILD_ID + " model=" + Build.MODEL + " sdk=" + Build.VERSION.SDK_INT
+        log("session start diag=idle-prewarm-http-v1 build=" + BuildConfig.DIAGNOSTIC_BUILD_ID + " model=" + Build.MODEL + " sdk=" + Build.VERSION.SDK_INT
                 + " cpus=" + Runtime.getRuntime().availableProcessors()
                 + " maxMemMB=" + (Runtime.getRuntime().maxMemory() >> 20));
     }

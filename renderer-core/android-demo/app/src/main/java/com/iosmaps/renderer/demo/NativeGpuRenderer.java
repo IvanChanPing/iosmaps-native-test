@@ -56,21 +56,6 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         long bytes;         // vertex+index bytes this tile holds on the GPU (cache budget)
         boolean uploaded;   // every path of this tile has been sent to the GPU once
         long buildingsId;   // retained 3D building mesh (0 = none / not uploaded yet)
-        IosRoadStyles orderStyles;
-        float orderZoom = Float.NaN;
-        int[] polygons, roads, surfaces;
-
-        // Purpose: reuse style-sorted index arrays across camera-only redraws.
-        // Invocation: resident Apple-color tile before draw; exact zoom/style identity invalidates.
-        // Contract: stable original tie order, primitive indices only; never retain tile/path arrays.
-        // Visual: identical draw order and zoom-dependent styles. Verification: host stable-sort check.
-        void prepareOrder(NativeMapGeometry g, IosRoadStyles styles, float z) {
-            if (orderStyles == styles && Float.floatToIntBits(orderZoom) == Float.floatToIntBits(z)) return;
-            polygons = TileDrawOrder.sorted(g.polygons.length, i -> styles.appleOrder(g.polygons[i].style, g.polygons[i].variant, z));
-            roads = TileDrawOrder.sorted(g.roads.length, i -> styles.appleOrder(g.roads[i].style, g.roads[i].variant, z));
-            surfaces = TileDrawOrder.sorted(g.surfaces.length, i -> styles.appleOrder(g.surfaces[i].style, g.surfaces[i].variant, z));
-            orderStyles = styles; orderZoom = z;
-        }
     }
     // Upload budget (Claude 2026-12-01 perf): phone trace showed 40-144 ms frames exactly when several new tiles
     // (avg 1.3 MB, up to 5.4 MB of vertices) were first drawn in one frame. A frame now uploads new tiles only
@@ -78,9 +63,12 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
     private long uploadedThisFrame;
     private int deferredThisFrame;
     private volatile Runnable renderAgain;
-    // Purpose/invocation: share on-demand wakeups with completed CPU word preparation.
-    // Contract: requestRender only; GL remains on its owner thread. Existing caller reviewed.
-    void setRenderAgain(Runnable value) { renderAgain = value; roadLabels.setRenderAgain(value); }
+    void setRenderAgain(Runnable value) { renderAgain = value; }
+    private volatile FlyoverIdleGate idleGate;
+    /** Purpose: share foreground frame evidence with the isolated idle prewarm trial.
+     * Invocation: view construction before drawing. Contract: metadata only; GPU
+     * work remains GL-owned. Verification: Java parse and caller review. */
+    void setIdleGate(FlyoverIdleGate value) { idleGate = value; }
     private volatile Scene scene;
     // GL-thread depth revision includes upload-only redraws with the same immutable Scene.
     private final float[] labelCamera = new float[16];
@@ -210,7 +198,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             if (value.mode == NativeMapView.MODE_FLYOVER && live != null) {
                 liveAgain = live.glFrame(new LiveFlyover.Cam(value.x, value.y, value.unit, value.pitch, value.bearing, width, height), liveGl);
             } else {
-                if (live != null && live.hasGpuTiles()) live.glReleaseAll(liveGl);
+                if (live != null && live.hasGpuTiles() && (idleGate == null || !idleGate.isEnabled())) live.glReleaseAll(liveGl);
                 if (value.mode == NativeMapView.MODE_3D) drawBuildingPass(value, drawn);
             }
             boolean animating = false;
@@ -244,19 +232,18 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
                 lastLiveCount = 0; lastLiveIds = null; lastLiveParams = null; depthVersion++;
             }
             copyCamera(owner, labelCamera);
-            // Purpose: isolate the final label pass from existing geometry/upload timings.
-            // Invocation: same GL frame. Contract: balanced platform trace; wall time, not GPU completion;
-            // no extra frames or changes to label admission. Verification: source-only, phone untested.
-            long labelsStarted = System.nanoTime();
-            boolean labelsAgain;
-            android.os.Trace.beginSection("map.labels.draw");
-            try { labelsAgain = roadLabels.draw(value, drawn, width, height, z, labelCamera, depthVersion); }
-            finally {
-                android.os.Trace.endSection();
-                long labelsSpent = System.nanoTime() - labelsStarted;
-                perfLabelNanos += labelsSpent; perfLabelMax = Math.max(perfLabelMax, labelsSpent);
+            boolean labelsAgain = roadLabels.draw(value, drawn, width, height, z, labelCamera, depthVersion);
+            // Purpose: upload at most one hidden photo tile only after visible map/labels finish.
+            // Contract: no Flyover draw in Map/3D, no extra continuous render loop; report
+            // the complete submission time after warming so overruns close the idle gate.
+            // Verification: source/host gate checks; this is not GPU-fence timing evidence.
+            FlyoverIdleGate gate = idleGate;
+            if (gate != null && value.mode != NativeMapView.MODE_FLYOVER) {
+                boolean pending = deferredThisFrame > 0 || animating || labelsAgain;
+                gate.frame(android.os.SystemClock.uptimeMillis(), System.nanoTime() - started, pending);
+                if (live != null) live.glPrewarm(liveGl);
+                gate.frame(android.os.SystemClock.uptimeMillis(), System.nanoTime() - started, pending);
             }
-            if (labelsAgain) perfLabelAgain++;
             perf(started, value.tiles.length);
             Runnable again = renderAgain;
             if ((deferredThisFrame > 0 || animating || liveAgain || labelsAgain) && again != null) again.run();
@@ -359,15 +346,16 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         float unit = (float) (s.unit * tile.span);
         float tx = (float) ((tile.x - s.x) * s.unit + width / 2.0);
         float ty = (float) ((tile.y + tile.span - s.y) * s.unit + height / 2.0);
-        if (s.appleColors && styles != null) item.prepareOrder(g, styles, z);
         // Purpose: draw matched Apple landcover from full feature attrs before higher-order water.
         // Invocation: one resident tile in Apple-colors mode; current-colors mode omits these new fills.
-        // Contract: reuse stable PID104 index order; paths and tile geometry remain immutable.
+        // Contract: sort only local references by PID104; paths and tile geometry remain immutable.
         // Visual: parks, sand and other native polygon colors use conditional PID92.
         // Verification: real-tile/STYL host comparison; Android pixels pending.
         if (s.appleColors && styles != null && g.polygons.length > 0) {
-            for (int index : item.polygons) {
-                NativeMapGeometry.PolygonGroup polygon = g.polygons[index];
+            NativeMapGeometry.PolygonGroup[] polygons = g.polygons.clone();
+            java.util.Arrays.sort(polygons, (a, b) -> Integer.compare(
+                    styles.appleOrder(a.style, a.variant, z), styles.appleOrder(b.style, b.variant, z)));
+            for (NativeMapGeometry.PolygonGroup polygon : polygons) {
                 int color = styles.appleFill(polygon.style, polygon.variant, z);
                 if ((color >>> 24) != 0) path(item, polygon.path, tile, tx, ty, unit, 0, color, 0, 0, 0, 0);
             }
@@ -382,8 +370,10 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         if (styles != null) {
             // Apple mode uses native conditional color/order for each full road attribute set.
             // Current mode retains feature-group order and the prior base IRS2 color sampler.
-            for (int pass = 0; pass < 2; pass++) for (int i = 0; i < g.roads.length; i++) {
-                NativeMapGeometry.RoadGroup road = g.roads[s.appleColors ? item.roads[i] : i];
+            NativeMapGeometry.RoadGroup[] roads = s.appleColors ? g.roads.clone() : g.roads;
+            if (s.appleColors) java.util.Arrays.sort(roads, (a, b) -> Integer.compare(
+                    styles.appleOrder(a.style, a.variant, z), styles.appleOrder(b.style, b.variant, z)));
+            for (int pass = 0; pass < 2; pass++) for (NativeMapGeometry.RoadGroup road : roads) {
                 if (!styles.widths(road.style, z, widths)) continue;
                 float w = pass == 0 ? widths[1] : widths[0];
                 int color = s.appleColors
@@ -393,8 +383,10 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
                 if (w > 0 && (color >>> 24) != 0) path(item, road.path, tile, tx, ty, unit,
                         w * s.density / (2 * unit), color, 0, 0, 0, 0);
             }
-            for (int i = 0; i < g.surfaces.length; i++) {
-                NativeMapGeometry.SurfaceGroup surface = g.surfaces[s.appleColors ? item.surfaces[i] : i];
+            NativeMapGeometry.SurfaceGroup[] surfaces = s.appleColors ? g.surfaces.clone() : g.surfaces;
+            if (s.appleColors) java.util.Arrays.sort(surfaces, (a, b) -> Integer.compare(
+                    styles.appleOrder(a.style, a.variant, z), styles.appleOrder(b.style, b.variant, z)));
+            for (NativeMapGeometry.SurfaceGroup surface : surfaces) {
                 int color = s.appleColors ? styles.appleFill(surface.style, surface.variant, z)
                         : styles.fill(surface.style, z);
                 if ((color >>> 24) != 0) path(item, surface.path, tile, tx, ty, unit, 0, color, 0, 0, 0, 0);
@@ -510,7 +502,6 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
     // Contract: GL-thread only, no UI I/O; heap is Java-used bytes, separate from native/GPU memory.
     // Verification: Java parse and source review; new APK/phone telemetry remains untested.
     private long perfWindow, perfFrames, perfNanos, perfMax, perfDirect, perfStencil, perfTiles, perfDeferred;
-    private long perfLabelNanos, perfLabelMax, perfLabelAgain;
     private void perf(long started, int tiles) {
         long spent = System.nanoTime() - started;
         long s = stats(owner);
@@ -526,10 +517,6 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         if (now - perfWindow >= 1_000_000_000L) {
             Runtime runtime = Runtime.getRuntime();
             long javaHeapMB = (runtime.totalMemory() - runtime.freeMemory()) >> 20;
-            DiagLog.log("labelPassDiag v=1 frame=" + frame + " frames=" + perfFrames
-                    + " wallTotalUs=" + perfLabelNanos / 1000 + " wallMaxUs=" + perfLabelMax / 1000
-                    + " redrawRequests=" + perfLabelAgain);
-            perfLabelNanos = perfLabelMax = perfLabelAgain = 0;
             DiagLog.log(String.format(java.util.Locale.US,
                     "gl frames=%d avgMs=%.2f maxMs=%.2f tiles/f=%.1f direct/f=%.0f stencil/f=%.0f gpuCache=%d gpuMB=%d javaHeapMB=%d deferred=%d"
                     + " freshTiles=%d freshMaxMs=%.2f residentMaxMs=%.2f uploadMaxMs=%.2f stencilMaxMs=%.2f directMaxMs=%.2f"
