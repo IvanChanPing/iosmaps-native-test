@@ -11,6 +11,7 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.FloatBuffer;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
@@ -50,6 +51,17 @@ final class MapRoadLabels {
     private final Page[] poiPages = new Page[2];
     private final Paint poiFill = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final HashSet<String> poiSeen = new HashSet<>();
+    // POI fade (icon + name ease in/out together): same clock/duration as place names.
+    // Exits redraw from the retained glyph keys + offsets below until their opacity reaches zero.
+    private final RoadLabelFade poiFades = new RoadLabelFade();
+    private final HashMap<String, PoiDraw> poiDraws = new HashMap<>();
+    private static final class PoiDraw {
+        final String iconKey, textKey; final float imageScale, textScale, textOffset;
+        PoiDraw(String iconKey, String textKey, float imageScale, float textScale, float textOffset) {
+            this.iconKey = iconKey; this.textKey = textKey; this.imageScale = imageScale;
+            this.textScale = textScale; this.textOffset = textOffset;
+        }
+    }
     private final IosLabelAppearance.Profile legacyRoad, legacyPlace;
     private final float density;
     private final int[] names = new int[1];
@@ -128,7 +140,7 @@ final class MapRoadLabels {
                 if (!poi.text.isEmpty()) wanted.add("poi:" + poiAtlas.look(poi.type).key(poi.text, false));
             }
         rasters.retain(wanted);
-        if (wanted.isEmpty() && fades.isEmpty() && placeFades.isEmpty() && occlusion.isEmpty()) { trim(); return false; }
+        if (wanted.isEmpty() && fades.isEmpty() && placeFades.isEmpty() && poiFades.isEmpty() && occlusion.isEmpty()) { trim(); return false; }
         initialize();
         occlusion.beginFrame(snapshot, camera, depthVersion, width, height);
         GLES30.glDisable(GLES30.GL_DEPTH_TEST); GLES30.glDisable(GLES30.GL_STENCIL_TEST);
@@ -157,6 +169,7 @@ final class MapRoadLabels {
         double diagonalFit = com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_LABEL_DIAGONAL_FIT", 1d);
         fades.beginFrame(rasterStarted, (long) (Math.max(0d, fadeMillis) * 1_000_000d));
         placeFades.beginFrame(rasterStarted, (long) (Math.max(0d, fadeMillis) * 1_000_000d));
+        poiFades.beginFrame(rasterStarted, (long) (Math.max(0d, fadeMillis) * 1_000_000d));
         boolean deferred = false;
         occupied.reset(fill.getTextSize() * Math.max(1f, Math.max(textScale, placeScale)), width, height);
         double distance = height * 0.5 / Math.tan(Math.toRadians(NativeGpuRenderer.BUILDING_FOV_DEG) / 2);
@@ -293,12 +306,37 @@ final class MapRoadLabels {
                 if (!poi.text.isEmpty() && text == null) continue;
                 Glyph icon = poiIcon(palette, poi.type, rect);
                 occupied.insert(left, top, right, bottom);
-                drawGlyph(icon, 0f, 1f, imageScale);
+                float opacity = poiFades.opacity(identity, wx, wy, 0, 0);
+                if (opacity < 1f) deferred = true;
+                float textOffset = text == null ? 0f : ih / 2 + gap - text.top * scale;
+                String iconKey = "poi-icon:" + palette + ":" + (poiAtlas.records().containsKey(poi.type) ? poi.type : -1);
+                poiDraws.put(identity, new PoiDraw(iconKey, text == null ? null : "poi:" + look.key(poi.text, false),
+                        imageScale, scale, textOffset));
+                drawGlyph(icon, 0f, opacity, imageScale);
                 if (text != null) {
-                    anchor[1] += ih / 2 + gap - text.top * scale;
-                    drawGlyph(text, 0f, 1f, scale);
+                    anchor[1] += textOffset;
+                    drawGlyph(text, 0f, opacity, scale);
                 }
             }
+        // Departing POIs (zoomed below the gate, collided, or left coverage) fade out at their world anchor.
+        HashSet<String> poiLive = new HashSet<>(poiSeen);
+        for (RoadLabelFade.Placement place : poiFades.endFrame()) {
+            PoiDraw drawn = poiDraws.get(place.text);
+            if (drawn == null) continue;
+            poiLive.add(place.text);
+            wanted.add(drawn.iconKey);
+            if (drawn.textKey != null) wanted.add(drawn.textKey);
+            deferred = true;
+            Glyph icon = glyphs.get(drawn.iconKey);
+            Glyph label = drawn.textKey == null ? null : glyphs.get(drawn.textKey);
+            if (icon == null || !projectWorld(snapshot, place.x, place.y, distance, cb, sb, cp, sp, anchor)) continue;
+            drawGlyph(icon, 0f, place.opacity, drawn.imageScale);
+            if (label != null) {
+                anchor[1] += drawn.textOffset;
+                drawGlyph(label, 0f, place.opacity, drawn.textScale);
+            }
+        }
+        poiDraws.keySet().retainAll(poiLive);
         for (RoadLabelFade.Placement place : placeFades.endFrame()) {
             wanted.add(place.text);
             deferred = true;
@@ -534,7 +572,7 @@ final class MapRoadLabels {
     // Purpose: forget names only after EGL destruction, or after the render thread has joined.
     // Contract: no GL calls; Android destroys the old context's resources. Constructor Paint survives.
     // Verification: both existing NativeGpuRenderer.abandon entry points reviewed.
-    void abandon() { java.util.Arrays.fill(poiPages, null); rasters.reset(); glyphs.clear(); pages.clear(); runs.clear(); wanted.clear(); occupied.reset(1, 1, 1); fades.clear(); placeFades.clear(); occlusion.abandon(); cacheBytes = 0; program = vao = vbo = 0; }
+    void abandon() { java.util.Arrays.fill(poiPages, null); rasters.reset(); glyphs.clear(); pages.clear(); runs.clear(); wanted.clear(); occupied.reset(1, 1, 1); fades.clear(); placeFades.clear(); poiFades.clear(); poiDraws.clear(); occlusion.abandon(); cacheBytes = 0; program = vao = vbo = 0; }
 
     private static final class PlaceCandidate {
         final NativeGpuRenderer.Tile tile;
