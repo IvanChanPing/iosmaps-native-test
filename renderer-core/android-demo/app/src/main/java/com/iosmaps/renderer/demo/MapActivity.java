@@ -59,10 +59,11 @@ public final class MapActivity extends Activity {
         // Verification: Java parsing and source sizing checks; phone layout awaits an authorized APK build.
         zoomRow.setOrientation(LinearLayout.HORIZONTAL); modeRow.setOrientation(LinearLayout.HORIZONTAL);
         zoomRow.setGravity(Gravity.CENTER_HORIZONTAL); modeRow.setGravity(Gravity.CENTER_HORIZONTAL);
-        // Purpose: let the user restore the prior map palette after selecting Apple's colors.
-        // Invocation: the bottom iOS colors / Current colors switch, above mode and zoom buttons.
-        // Contract: save the choice only after a tap; the view republishes the same tile geometry.
-        // Visual: centered system switch whose label names the active color mode.
+        // Purpose: turn the new iOS appearance on/off while retaining the prior rendering branch.
+        // Invocation: the bottom iOS appearance switch, above the loader, mode and zoom controls.
+        // Contract: reuse the saved palette/appleColors preference; taps change colors/order/conditional road widths
+        // through one immutable scene flag without refetching, repacking or replacing any engine.
+        // Visual: centered system switch reads iOS appearance: ON or iOS appearance: OFF.
         // Verification: source/Java parsing; Android tap and persistence remain device-UNVERIFIED.
         android.content.SharedPreferences palettePrefs = getSharedPreferences("palette", MODE_PRIVATE);
         Switch paletteToggle = new Switch(this);
@@ -136,15 +137,15 @@ public final class MapActivity extends Activity {
         map.setTileStore(tiles);
     }
 
-    // Purpose: name the active color mode for sighted users and accessibility services.
+    // Purpose: name the active appearance branch for sighted users and accessibility services.
     // Invocation: palette preference restore and every bottom-switch tap.
-    // Contract: the label mirrors the checked state; color changes are owned by NativeMapView.
-    // Visual: bottom switch reads iOS colors when on, Current colors when off.
+    // Contract: label mirrors the persisted choice; NativeMapView owns immutable scene publication.
+    // Visual: bottom switch reads iOS appearance: ON/OFF; OFF restores the existing base styling.
     // Verification: source/Java parsing; device presentation remains UNVERIFIED.
     private static void showPalette(Switch toggle, boolean apple) {
-        toggle.setText(apple ? "iOS colors" : "Current colors");
-        toggle.setContentDescription(apple ? "iOS colors; switch to current colors"
-                : "Current colors; switch to iOS colors");
+        toggle.setText(apple ? "iOS appearance: ON" : "iOS appearance: OFF");
+        toggle.setContentDescription(apple ? "iOS appearance on; switch off to restore previous styling"
+                : "iOS appearance off; switch on to apply iOS styling");
     }
 
     // Purpose/Visual: centered bottom switch names the selected loading policy.

@@ -35,6 +35,7 @@ final class MapRoadLabels {
     private final Paint halo = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint placeFill = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint placeHalo = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final IosLabelAppearance.Profile legacyRoad, legacyPlace;
     private final LabelCollisionGrid occupied = new LabelCollisionGrid();
     private final float[] anchor = new float[2], tangent = new float[2];
     private final LinkedHashMap<String, Glyph> glyphs = new LinkedHashMap<>(32, 0.75f, true);
@@ -84,6 +85,15 @@ final class MapRoadLabels {
         placeHalo.set(halo);
         placeHalo.setColor(0xfff2f3f0);
         placeHalo.setStrokeWidth(density);
+        // Purpose: retain the previous typography before source profiles mutate measurement Paint.
+        // Invocation: one renderer construction. Contract: immutable profiles, reserved legacy cache IDs,
+        // exact initial colors/typeface/width and nominal height10; no worker shares mutable Paint.
+        // Visual: appearance OFF restores previous road/place lettering and halos.
+        // Verification: syntax and source-flow checks; Android build and real taps remain pending.
+        legacyRoad = new IosLabelAppearance.Profile(-2, fill.getColor(), halo.getColor(),
+                10f, fill.getTypeface(), fill.getTextScaleX());
+        legacyPlace = new IosLabelAppearance.Profile(-3, placeFill.getColor(), placeHalo.getColor(),
+                10f, placeFill.getTypeface(), placeFill.getTextScaleX());
         rasters = new LabelRasterQueue(fill, halo, placeFill, placeHalo);
     }
 
@@ -111,12 +121,16 @@ final class MapRoadLabels {
         IosRoadStyles sheet = IosRoadStyles.loaded();
         if (sheet == null) return false;
         IosLabelAppearance appearance = sheet.labelAppearance;
+        final boolean iosAppearance = snapshot.appleColors;
         wanted.clear();
         for (NativeGpuRenderer.Tile tile : tiles)
-            for (NativeMapGeometry.RoadLabel label : tile.geometry.labels) wanted.add(appearance.road(label, zoom).key(label.text, false));
+            for (NativeMapGeometry.RoadLabel label : tile.geometry.labels) wanted.add(roadLook(appearance, label, zoom, iosAppearance).key(label.text, false));
         for (NativeGpuRenderer.Tile tile : tiles)
             for (NativeMapGeometry.PlaceLabel place : tile.geometry.places)
-                wanted.add(appearance.place(place, zoom).key(IosLabelAppearance.placeText(place), true));
+                // Building numbers (type 190, incl. ~6k OSM numbers per z14 tile) are pre-rasterized only at/after their
+                // z16 minimum, matching the draw-path gate below; other label classes are unchanged.
+                if (place.type != 190 || (iosAppearance && snapshot.mode == NativeMapView.MODE_MAP && place.minZoom <= zoom))
+                    wanted.add(placeLook(appearance, place, zoom, iosAppearance).key(placeText(place, iosAppearance), true));
         rasters.retain(wanted);
         if (wanted.isEmpty() && fades.isEmpty() && placeFades.isEmpty() && occlusion.isEmpty()) { trim(); return false; }
         initialize();
@@ -165,7 +179,8 @@ final class MapRoadLabels {
         ArrayList<PlaceCandidate> placeCandidates = new ArrayList<>();
         for (NativeGpuRenderer.Tile tile : tiles)
             for (NativeMapGeometry.PlaceLabel place : tile.geometry.places)
-                if (place.minZoom <= labelZoom && labelZoom < place.maxZoom())
+                if ((place.type != 190 || (snapshot.appleColors && snapshot.mode == NativeMapView.MODE_MAP))
+                        && place.minZoom <= labelZoom && labelZoom < place.maxZoom())
                     placeCandidates.add(new PlaceCandidate(tile, place));
         placeCandidates.sort((a, b) -> {
             int ap = a.label.type == 2 ? 0 : a.label.type == 187 ? 1 : 2;
@@ -179,10 +194,10 @@ final class MapRoadLabels {
             float down = 1f - place.y;
             if (place.x < tile.left || place.x > tile.right || down < tile.top || down > tile.bottom
                     || !project(snapshot, tile, place.x, place.y, distance, cb, sb, cp, sp, anchor)) continue;
-            IosLabelAppearance.Profile look = appearance.place(place, zoom);
+            IosLabelAppearance.Profile look = placeLook(appearance, place, zoom, iosAppearance);
             if (look.height <= 0f) continue;
             IosLabelAppearance.apply(placeFill, null, look);
-            String text = IosLabelAppearance.placeText(place), key = look.key(text, true);
+            String text = placeText(place, iosAppearance), key = look.key(text, true);
             float labelScale = placeScale * look.height / 10f;
             float boxWidth = placeFill.measureText(text) * Math.max(1f, labelScale);
             float boxHeight = placeFill.getTextSize() * Math.max(1f, labelScale);
@@ -209,7 +224,7 @@ final class MapRoadLabels {
                     continue;
                 // iOS curved layout: letters walk this label's own road on screen (RoadLabelPath). A name that
                 // runs off its road or crosses a bend sharper than the VectorKit limits is not shown.
-                IosLabelAppearance.Profile look = appearance.road(label, zoom);
+                IosLabelAppearance.Profile look = roadLook(appearance, label, zoom, iosAppearance);
                 if (look.height <= 0f) continue;
                 IosLabelAppearance.apply(fill, null, look);
                 String key = look.key(label.text, false);
@@ -302,6 +317,33 @@ final class MapRoadLabels {
         int error = GLES30.glGetError();
         if (error != GLES30.GL_NO_ERROR) throw new IllegalStateException("Road label GL error " + error);
         return deferred;
+    }
+
+    // Purpose: select road typography before admission, measurement, raster lookup and fade keys.
+    // Invocation: both wanted and drawing passes of the same captured Scene.
+    // Contract: ON uses existing source profiles; OFF uses the immutable constructor profile.
+    // Verification: all road request/admission callsites share this selector; real UI pending.
+    private IosLabelAppearance.Profile roadLook(IosLabelAppearance appearance,
+            NativeMapGeometry.RoadLabel label, float zoom, boolean enabled) {
+        return enabled ? appearance.road(label, zoom) : legacyRoad;
+    }
+
+    // Purpose: select place typography consistently for queued words and drawn names.
+    // Invocation: both place passes. Contract: legacy cache namespace differs from every source font ID;
+    // existing atlas, worker budgets and captured outgoing glyph appearance remain unchanged.
+    // Verification: both place callsites checked; Android rendering remains untested.
+    private IosLabelAppearance.Profile placeLook(IosLabelAppearance appearance,
+            NativeMapGeometry.PlaceLabel place, float zoom, boolean enabled) {
+        return enabled ? appearance.place(place, zoom) : legacyPlace;
+    }
+
+    // Purpose: restore the previous all-uppercase place display when new appearance is OFF.
+    // Invocation: wanted-key construction and place admission use exactly the same text.
+    // Contract: ON preserves existing source casing policy; original geographic text is never mutated.
+    // Visual: city casing follows the chosen appearance. Verification: paired callsites checked, UI pending.
+    private static String placeText(NativeMapGeometry.PlaceLabel place, boolean enabled) {
+        return enabled ? IosLabelAppearance.placeText(place)
+                : place.text.toUpperCase(java.util.Locale.ROOT);
     }
 
     // Purpose: reuse complete shaped words, including fallback-font glyphs, without rasterizing on each pan.

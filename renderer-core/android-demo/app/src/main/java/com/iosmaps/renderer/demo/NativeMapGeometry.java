@@ -59,6 +59,8 @@ public final class NativeMapGeometry {
     /** Apple 3D buildings (Claude 2026-12-01): style-73 BUILDINGS_V2 triangles in bldg142.hpp's 12-byte vertex format,
      *  uploaded to the GPU as is and drawn by NativeGpuRenderer's building pass. Empty when the tile has none. */
     final byte[] buildings;
+    /** Worker-packed flat roofs/outlines; original 3D mesh and metadata-only sharing remain intact. */
+    final BuildingFootprints buildingFootprints;
     private static final byte[] NO_BUILDINGS = new byte[0];
     // Purpose: identify this decoded tile in the GPU LRU without retaining its Java vertex arrays.
     // Invocation: NativeGpuRenderer uses this identity for Map, 3D and Flyover tile uploads.
@@ -175,7 +177,7 @@ public final class NativeMapGeometry {
             this.text = text; this.x = x; this.y = y;
             this.type = type; this.rank = rank; this.minZoom = minZoom;
         }
-        float maxZoom() { return type == 2 ? 12f : type == 187 || rank <= 6 ? 14f : 15f; }
+        float maxZoom() { return type == 190 ? 24f : type == 2 ? 12f : type == 187 || rank <= 6 ? 14f : 15f; }
     }
 
     private NativeMapGeometry(TilePath lines, TilePath outlines, float[] points, TilePath water,
@@ -186,6 +188,7 @@ public final class NativeMapGeometry {
         this.pointPath = new TilePath();
         this.lanes = lanes;
         this.buildings = buildings;
+        this.buildingFootprints = BuildingFootprints.fromMesh(buildings);
         this.crosswalks = crosswalks;
         this.surfaces = surfaces;
         this.lines = lines;
@@ -210,7 +213,8 @@ public final class NativeMapGeometry {
         water = source.water; polygons = source.polygons; roads = source.roads;
         labels = source.labels; places = names; unmatchedRoads = source.unmatchedRoads;
         crosswalks = source.crosswalks; surfaces = source.surfaces; lanes = source.lanes;
-        buildings = source.buildings; sourceVersion = source.sourceVersion;
+        buildings = source.buildings; buildingFootprints = source.buildingFootprints;
+        sourceVersion = source.sourceVersion;
         placeSourcesComplete = source.placeSourcesComplete;
         pointPath = source.pointPath;
         gpuPrepared = source.gpuPrepared;
@@ -242,6 +246,17 @@ public final class NativeMapGeometry {
                 mesh == null ? NO_BUILDINGS : mesh);
     }
 
+    // Purpose: append same-tile labels that need no cross-tile merge (OSM house numbers, OsmHouseNumbers).
+    // Invocation: NativeTileClient.enrichPlaces on the place worker; extra uses this tile's XY-up units.
+    // Contract: O(n) concatenation (withParentPlaces' pairwise de-dup would cost ~n^2 for ~6k numbers);
+    // the source tile has one point per address, so no duplicates exist to merge. Empty input returns this.
+    NativeMapGeometry withExtraPlaces(PlaceLabel[] extra) {
+        if (extra == null || extra.length == 0) return this;
+        PlaceLabel[] joined = java.util.Arrays.copyOf(places, places.length + extra.length);
+        System.arraycopy(extra, 0, joined, places.length, extra.length);
+        return new NativeMapGeometry(this, joined);
+    }
+
     // Purpose: overzoom earlier Apple place points into a finer geometry tile without rescaling its roads.
     // Invocation: NativeTileClient fetches each available lower-zoom style-1 ancestor on a tile worker.
     // Contract: XY-up parent point -> XY-up child point; half-open tile bounds assign a point once;
@@ -260,7 +275,8 @@ public final class NativeMapGeometry {
             boolean duplicate = false;
             for (PlaceLabel prior : joined)
                 if (prior.type == place.type && prior.text.equalsIgnoreCase(place.text)
-                        && Math.hypot(prior.x - x, prior.y - y) < 0.02d) { duplicate = true; break; }
+                        && (place.type == 190 ? prior.x == (float) x && prior.y == (float) y
+                                : Math.hypot(prior.x - x, prior.y - y) < 0.02d)) { duplicate = true; break; }
             if (!duplicate) joined.add(new PlaceLabel(place.text, (float) x, (float) y,
                     place.type, place.rank, place.minZoom));
         }
@@ -522,7 +538,7 @@ public final class NativeMapGeometry {
                 float x = input.readFloat(), y = input.readFloat();
                 int type = input.readInt(), rank = input.readInt(), minZoom = input.readInt();
                 int locale = input.readInt(), bytes = input.readInt();
-                if (!Float.isFinite(x) || !Float.isFinite(y) || (type != 2 && type != 3 && type != 187)
+                if (!Float.isFinite(x) || !Float.isFinite(y) || (type != 2 && type != 3 && type != 187 && type != 190)
                         || rank < 0 || rank > 100 || minZoom < 0 || minZoom > 30 || bytes < 0 || bytes > 4096)
                     throw new IOException("Invalid place label record");
                 byte[] raw = new byte[bytes]; input.readFully(raw);
@@ -531,7 +547,9 @@ public final class NativeMapGeometry {
                     text = StandardCharsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT)
                             .onUnmappableCharacter(CodingErrorAction.REPORT).decode(ByteBuffer.wrap(raw)).toString();
                 } catch (CharacterCodingException bad) { throw new IOException("Invalid place label UTF-8", bad); }
-                if (locale == 0 && !text.isEmpty()) placeList.add(new PlaceLabel(text, x, y, type, rank, minZoom));
+                // Source building numbers retain their exact text/anchor; ordinary point-label policy starts at z16.
+                if (locale == 0 && !text.isEmpty())
+                    placeList.add(new PlaceLabel(text, x, y, type, rank, type == 190 ? Math.max(16, minZoom) : minZoom));
             }
         }
         if (input.read() != -1) throw new IOException("Trailing map geometry data");
@@ -612,7 +630,7 @@ public final class NativeMapGeometry {
     // Appearance group style/attrs are serialized explicitly: composed base-label groups may not be drawn roads.
     // Readback interns groups within a tile; no per-label 24-row appearance array is allocated.
     // Verification: source/reader order and real NXYP/7 labels checked; Android presentation remains separate.
-    static final int CACHE_FORMAT = 9;   // 9: road-label polyline + anchor segment; 8: label appearance style/attrs
+    static final int CACHE_FORMAT = 10;  // 10: merge of road-label polyline/anchor (main 9) + source building-number points (numbers 9)
     void writeCache(java.io.DataOutputStream out) throws IOException {
         if (!gpuPrepared) throw new IllegalStateException("Prepare before caching");
         out.writeInt(0x4e4d4731); out.writeInt(CACHE_FORMAT);
@@ -716,7 +734,7 @@ public final class NativeMapGeometry {
             String text = in.readUTF(); float x = in.readFloat(), y = in.readFloat();
             int type = in.readInt(), rank = in.readInt(), minZoom = in.readInt();
             if (text.isEmpty() || !Float.isFinite(x) || !Float.isFinite(y)
-                    || (type != 2 && type != 3 && type != 187) || rank < 0 || rank > 100
+                    || (type != 2 && type != 3 && type != 187 && type != 190) || rank < 0 || rank > 100
                     || minZoom < 0 || minZoom > 30) throw new IOException("Bad cached place label");
             places[i] = new PlaceLabel(text, x, y, type, rank, minZoom);
         }
@@ -761,7 +779,7 @@ public final class NativeMapGeometry {
 
     // Bytes held by the prepared vertex arrays (TileStore sizes its LRU by this; Claude 2026-12-01).
     long byteSize() {
-        long total = water.byteSize() + pointPath.byteSize() + buildings.length;
+        long total = water.byteSize() + pointPath.byteSize() + buildings.length + buildingFootprints.byteSize();
         for (PolygonGroup group : polygons) total += group.path.byteSize();
         java.util.IdentityHashMap<RoadLabelGroup, Boolean> appearanceGroups = new java.util.IdentityHashMap<>();
         for (RoadGroup group : roads) {

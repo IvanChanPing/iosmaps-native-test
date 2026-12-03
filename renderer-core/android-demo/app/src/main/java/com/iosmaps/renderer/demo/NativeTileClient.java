@@ -255,6 +255,7 @@ public final class NativeTileClient {
         if (!stillWanted.getAsBoolean()) throw new TileSkipped();
         ensureDecoder();
         IosRoadStyles styles = IosRoadStyles.load(assets);
+        IosBuildingAppearance.load(assets);
         if (manifest == null) refreshIfStale(generation);
         String sourceIdentity = versionKey();
         StringBuilder trace = new StringBuilder("tile ").append(key.z).append('/').append(key.x).append('/').append(key.y);
@@ -357,6 +358,19 @@ public final class NativeTileClient {
                     if (missing instanceof TileSkipped || !stillWanted.getAsBoolean() || closed) throw new TileSkipped();
                     tile.placeSourcesComplete = false;
                     trace.append(" placeParent").append(sourceZ).append("=fail:").append(missing.getMessage());
+                }
+            }
+            // House numbers (Apple tiles carry none for the US, research RE-008): OpenStreetMap housenumber points
+            // from OpenFreeMap's z14 tile, merged as type-190 building-number labels (iOS look, z16+, switch-gated).
+            // A failure keeps the tile and marks it incomplete so TileStore retries with its existing backoff.
+            if (key.z == 14 && stillWanted.getAsBoolean()) {
+                try {
+                    NativeMapGeometry.PlaceLabel[] numbers = OsmHouseNumbers.load(HTTP, key);
+                    tile = tile.withExtraPlaces(numbers);
+                    trace.append(" osmHouseNumbers=").append(numbers.length);
+                } catch (IOException osmFailure) {
+                    tile.placeSourcesComplete = false;
+                    trace.append(" osmHouseNumbers=fail:").append(osmFailure.getMessage());
                 }
             }
             if (!java.util.Objects.equals(baseTile.sourceVersion, versionKey())) throw new TileSkipped();
