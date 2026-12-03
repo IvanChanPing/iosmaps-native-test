@@ -360,6 +360,19 @@ public final class NativeTileClient {
                     trace.append(" placeParent").append(sourceZ).append("=fail:").append(missing.getMessage());
                 }
             }
+            // House numbers (Apple tiles carry none for the US, research RE-008): OpenStreetMap housenumber points
+            // from OpenFreeMap's z14 tile, merged as type-190 building-number labels (iOS look, z16+, switch-gated).
+            // A failure keeps the tile and marks it incomplete so TileStore retries with its existing backoff.
+            if (key.z == 14 && stillWanted.getAsBoolean()) {
+                try {
+                    NativeMapGeometry.PlaceLabel[] numbers = OsmHouseNumbers.load(HTTP, key);
+                    tile = tile.withExtraPlaces(numbers);
+                    trace.append(" osmHouseNumbers=").append(numbers.length);
+                } catch (IOException osmFailure) {
+                    tile.placeSourcesComplete = false;
+                    trace.append(" osmHouseNumbers=fail:").append(osmFailure.getMessage());
+                }
+            }
             if (!java.util.Objects.equals(baseTile.sourceVersion, versionKey())) throw new TileSkipped();
             DiagLog.log(trace.append(" complete=").append(tile.placeSourcesComplete).toString());
             return tile;

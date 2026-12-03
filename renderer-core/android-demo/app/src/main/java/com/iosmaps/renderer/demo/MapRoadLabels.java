@@ -117,7 +117,9 @@ final class MapRoadLabels {
             for (NativeMapGeometry.RoadLabel label : tile.geometry.labels) wanted.add(roadLook(appearance, label, zoom, iosAppearance).key(label.text, false));
         for (NativeGpuRenderer.Tile tile : tiles)
             for (NativeMapGeometry.PlaceLabel place : tile.geometry.places)
-                if (place.type != 190 || (iosAppearance && snapshot.mode == NativeMapView.MODE_MAP))
+                // Building numbers (type 190, incl. ~6k OSM numbers per z14 tile) are pre-rasterized only at/after their
+                // z16 minimum, matching the draw-path gate below; other label classes are unchanged.
+                if (place.type != 190 || (iosAppearance && snapshot.mode == NativeMapView.MODE_MAP && place.minZoom <= zoom))
                     wanted.add(placeLook(appearance, place, zoom, iosAppearance).key(placeText(place, iosAppearance), true));
         rasters.retain(wanted);
         if (wanted.isEmpty() && fades.isEmpty() && placeFades.isEmpty() && occlusion.isEmpty()) { trim(); return false; }

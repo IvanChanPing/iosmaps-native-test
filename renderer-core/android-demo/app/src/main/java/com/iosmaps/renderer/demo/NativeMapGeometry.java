@@ -240,6 +240,17 @@ public final class NativeMapGeometry {
                 mesh == null ? NO_BUILDINGS : mesh);
     }
 
+    // Purpose: append same-tile labels that need no cross-tile merge (OSM house numbers, OsmHouseNumbers).
+    // Invocation: NativeTileClient.enrichPlaces on the place worker; extra uses this tile's XY-up units.
+    // Contract: O(n) concatenation (withParentPlaces' pairwise de-dup would cost ~n^2 for ~6k numbers);
+    // the source tile has one point per address, so no duplicates exist to merge. Empty input returns this.
+    NativeMapGeometry withExtraPlaces(PlaceLabel[] extra) {
+        if (extra == null || extra.length == 0) return this;
+        PlaceLabel[] joined = java.util.Arrays.copyOf(places, places.length + extra.length);
+        System.arraycopy(extra, 0, joined, places.length, extra.length);
+        return new NativeMapGeometry(this, joined);
+    }
+
     // Purpose: overzoom earlier Apple place points into a finer geometry tile without rescaling its roads.
     // Invocation: NativeTileClient fetches each available lower-zoom style-1 ancestor on a tile worker.
     // Contract: XY-up parent point -> XY-up child point; half-open tile bounds assign a point once;
