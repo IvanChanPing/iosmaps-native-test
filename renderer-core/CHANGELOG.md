@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-12-03 type 75 (iOS Flyover) behind the iOS-style loader switch (branch claude/type75-ios-loader-v2)
+- Only when the bottom switch reads "iOS-style queue (experimental)": Flyover stand-ins, fade and empty-area pruning follow iOS VectorKit 24B156 type-75 code (REA/Ghidra + ipsw).
+- Stand-ins (FlyoverCompleteTileDataLogic::addFallbackData 0x1b744b330): for a missing tile try its children 1-2 levels finer first (known-empty children skipped, all others must be loaded), then its parent at the same step, up to 3 levels; last resort a related tile drawn last frame. "Current Flyover loader" keeps parent-only stand-ins.
+- Fade (runBeforeLayoutAtVariableRate 0x1b7450f54): new tile alpha clamp(2t), replaced tile alpha clamp(2-2t) over live key TESTAPP_IOS_FADE_MS (default 100 ms; iOS time unit = seconds is unverified). Current keeps 250 ms. Live key TESTAPP_IOS_CHILD_LEVELS (2, 0 = off).
+- Empty areas (RasterTileResourceDecoder::decode 0x1b723fb88 4-byte marker -> createLayerData LRU tile->parent -> FlyoverTileDataLogic 0x1b6fc0384 drops pending requests at/below it): a tile that comes back empty AND has no style-100 height-index cell under it marks its whole subtree empty; queued and future requests inside it are dropped. Live key TESTAPP_IOS_EMPTY_CACHE (1024 tiles, 0 = off; iOS capacity unknown).
+- Checked, no change needed: iOS turns type 75 on only in hybrid engine modes built with the flyover flag (createMode cases 8/9) = this app's Flyover button; iOS creates the type-75 requester with its second-request flag +0x14 = 0 (World::World 0x1b6891edc), i.e. one request type, as the app already does.
+- Frame summary adds type75Fallback, emptySubtrees and prunedPending. Phone look not yet checked.
+
 ## 2026-12-03 street names laid out like iOS (branch claude/road-label-ios-path)
 - Street names are now drawn letter-by-letter along their own road (RoadLabelPath), instead of one straight word turned to a single road segment.
 - iOS rules from VectorKit 24B156 (REA/Ghidra): reading direction = normalize(3 tangents over the word + 3 x chord) (findLineLayoutDirection); a name is hidden when it runs off its road, or when neighbouring letters' road directions differ by more than dot 0.8 (<=3 letters) / 0.6 (>=4 letters) (placeGlyphsOnRoadPath). Fixes names tilting across bends when zoomed out and highway names lying across the highway.

@@ -371,19 +371,7 @@ class AppleFlyoverSource(private val cacheDir: File, private val northCorrM: Dou
     // ---------------- height layers ----------------
     fun heightCandidates(z: Int, x: Int, y: Int): List<Int> {
         val ix = x shr (z - 13); val iy = y shr (z - 13)
-        val key = (ix.toLong() shl 32) or iy.toLong()
-        val cells = synchronized(metadataLock) { trimIndexesLocked(); indexCache.get(key) } ?: run {
-            val body = appleTile(100, 13, ix, iy, 0)
-            if (body.isEmpty()) throw IOException("no height index for 13/$ix/$iy")
-            R3dCodec.heightCells(body, ix, iy).also {
-                synchronized(metadataLock) {
-                    val cap = INDEX_RAM_BYTES
-                    // Zero-cell indexes need no retained payload; do not let zero-sized LRU entries bypass the bound.
-                    if (it.isNotEmpty() && (cap == 0L || it.size.toLong() * 4L <= cap)) indexCache.put(key, it)
-                    trimIndexesLocked()
-                }
-            }
-        }
+        val cells = indexCells(ix, iy)
         val out = sortedSetOf<Int>()
         if (z >= 17) {
             val f = 1 shl (z - 17)
@@ -399,6 +387,41 @@ class AppleFlyoverSource(private val cacheDir: File, private val northCorrM: Dou
             }
         }
         return out.toList()
+    }
+
+    /** Style-100 z13 height-index cells (cached in RAM, fetched once otherwise); throws if Apple has no index there. */
+    private fun indexCells(ix: Int, iy: Int): IntArray {
+        val key = (ix.toLong() shl 32) or iy.toLong()
+        return synchronized(metadataLock) { trimIndexesLocked(); indexCache.get(key) } ?: run {
+            val body = appleTile(100, 13, ix, iy, 0)
+            if (body.isEmpty()) throw IOException("no height index for 13/$ix/$iy")
+            R3dCodec.heightCells(body, ix, iy).also {
+                synchronized(metadataLock) {
+                    val cap = INDEX_RAM_BYTES
+                    // Zero-cell indexes need no retained payload; do not let zero-sized LRU entries bypass the bound.
+                    if (it.isNotEmpty() && (cap == 0L || it.size.toLong() * 4L <= cap)) indexCache.put(key, it)
+                    trimIndexesLocked()
+                }
+            }
+        }
+    }
+
+    /** Purpose: type-75 "nothing below here" test for the iOS-style loader switch. iOS: a 4-byte answer is decoded as an
+     *  empty marker (RasterTileResourceDecoder::decode 0x1b723fb88 L62-76, byte +0xA0 = 1); createLayerData 0x1b7544958
+     *  L325-373 then caches tile->parent, and FlyoverTileDataLogic 0x1b6fc0384 drops pending requests at or below it.
+     *  Our data's equivalent signal: no style-100 height-index cell covers this tile, so neither it nor any finer tile can
+     *  have Flyover layers. Invocation: LiveFlyover loader worker after an empty tile (index normally already cached by
+     *  loadTile). Contract: false when unsure (no index / IO error). Verification: source review; device UNVERIFIED. */
+    fun subtreeEmpty(z: Int, x: Int, y: Int): Boolean {
+        val cells = try { indexCells(x shr (z - 13), y shr (z - 13)) } catch (_: IOException) { return false }
+        if (z >= 17) {
+            val f = 1 shl (z - 17)
+            val lx = (x / f) % 16; val ly = 15 - (y / f) % 16
+            return cells.none { (it ushr 16) == lx && ((it ushr 8) and 255) == ly }
+        }
+        val span = 1 shl (17 - z)
+        val x0 = (x * span) % 16; val y0 = (y * span) % 16
+        return cells.none { val cx = it ushr 16; val cy = (it ushr 8) and 255; cx >= x0 && cx < x0 + span && 15 - cy >= y0 && 15 - cy < y0 + span }
     }
 
     // ---------------- whole tile ----------------

@@ -70,6 +70,13 @@ import kotlin.math.tan
  *  - fade = FlyoverCompleteTileDataLogic::runBeforeLayoutAtVariableRate (0x1b7450f54, pseudocode L1605-1613):
  *    t = elapsed x 10 (whole fade 0.1 time units), new alpha = clamp(2t), replaced tile alpha = clamp(2 - 2t).
  *    UNVERIFIED: that iOS time unit is seconds; TESTAPP_IOS_FADE_MS (default 100) is live-tunable.
+ *  - empty areas = RasterTileResourceDecoder::decode (0x1b723fb88: 4-byte answer -> empty marker) + createLayerData
+ *    (0x1b7544958: caches tile->parent in an LRU) + FlyoverTileDataLogic (0x1b6fc0384: every frame drops pending requests
+ *    at or below a cached tile). Here: a tile that comes back empty with no height-index cell under it
+ *    (AppleFlyoverSource.subtreeEmpty) marks its subtree; queued/future requests inside it are dropped (TESTAPP_IOS_EMPTY_CACHE).
+ *  - checked, no code needed: iOS enables type 75 only in hybrid engine modes built with the flyover flag
+ *    (MapEngineConfiguration::createMode cases 8/9 -> BaseHybridMapEngineMode +0x288) = this app's "Flyover" button;
+ *    World::World (0x1b6891edc) creates the type-75 requester with second-request flag +0x14 = 0 (one request type).
  * Evidence + journal: /mnt/HC_Volume_105518598/agent-work/projects/flyover-75-standalone/TYPE75_FINISH_JOURNAL.md.
  * Status: source edit only; built by GitHub Actions; on-device look/behaviour UNVERIFIED.
  */
@@ -438,6 +445,41 @@ class LiveFlyover(context: Context, private val requestRender: () -> Unit) {
     private val rejectOversize = AtomicLong(); private val rejectOversizeBytes = AtomicLong()
     private val heapGateBlocks = AtomicLong()
 
+    /** Type 75 (switch = iOS-style queue): tiles with no Flyover data anywhere below them -> last-use time (LRU), like iOS
+     *  FlyoverLayerDataSource's Cache<QuadTile,QuadTile,LRUPolicy> at +0x250. Written under stateLock; GL reads only. */
+    private val emptySubtree = ConcurrentHashMap<Key, Long>()
+    private val prunedEmpty = AtomicLong()
+
+    /** True when k or an ancestor (down to z13) is a known-empty subtree; touch refreshes its LRU time like iOS's hit. */
+    private fun underEmptySubtree(k: Key, touch: Boolean): Boolean {
+        var a = k
+        while (true) {
+            if (emptySubtree.containsKey(a)) { if (touch) emptySubtree[a] = SystemClock.uptimeMillis(); return true }
+            if (a.z <= 13) return false
+            a = parentOf(a)
+        }
+    }
+
+    /** iOS FlyoverTileDataLogic 0x1b6fc0384: drop waiting (never running) requests inside a known-empty subtree. */
+    private fun pruneEmptyPendingLocked() {
+        if (!resourceLoading || emptySubtree.isEmpty()) return
+        for (job in queue.toList()) if (underEmptySubtree(job.k, true)) {
+            queue.remove(job); forgetJobLocked(job); prunedEmpty.incrementAndGet()
+        }
+    }
+
+    /** Record an empty subtree (bounded LRU, cap 0 = off) and prune at once. */
+    private fun markEmptySubtreeLocked(k: Key) {
+        val cap = IOS_EMPTY_CACHE
+        if (cap <= 0) return
+        emptySubtree[k] = SystemClock.uptimeMillis()
+        while (emptySubtree.size > cap) {
+            val oldest = emptySubtree.entries.minByOrNull { it.value } ?: break
+            emptySubtree.remove(oldest.key, oldest.value)
+        }
+        pruneEmptyPendingLocked()
+    }
+
     /** Cancel only this token, including its timestamp; stale completions cannot remove a replacement request. */
     private fun forgetJobLocked(job: Job) {
         if (state.remove(job.k, job)) requestedAt.remove(job.k)
@@ -452,6 +494,7 @@ class LiveFlyover(context: Context, private val requestRender: () -> Unit) {
     /** New token + timestamp are installed atomically with the queue entry; optional retries own no payload. */
     private fun requestLocked(k: Key, bytes: Long = 0L, retry: Boolean = false, heapNeeded: Long = 0L) {
         if (closed || !snapshot.active || k !in snapshot.tiers || state.containsKey(k)) return
+        if (resourceLoading && underEmptySubtree(k, true)) return   // type 75: nothing can exist inside a known-empty subtree
         val job = Job(k, seq++, snapshot.epoch, SystemClock.uptimeMillis())
         job.requiredBytes = bytes; job.heapNeeded = heapNeeded; if (retry) job.retryVersion = capacityVersion
         state[k] = job; requestedAt[k] = job.requested; queue.offer(job)
@@ -493,6 +536,7 @@ class LiveFlyover(context: Context, private val requestRender: () -> Unit) {
      *  Verification: source ownership review and parsing; phone pressure test pending. */
     private fun maintainLocked() {
         updateResourcePrioritiesLocked()
+        pruneEmptyPendingLocked()
         for ((k, v) in state) {
             if (memoryPressure && v is Ready && retentionTier(k, snapshot) >= 2) dropReadyLocked(k, v, true)
             if (PRUNE_DECODED && v is Ready && (k !in snapshot.tiers || v.job.epoch != snapshot.epoch)) dropReadyLocked(k, v, true)
@@ -632,6 +676,8 @@ class LiveFlyover(context: Context, private val requestRender: () -> Unit) {
                     if (ownsLocked(job) && k in snapshot.tiers) { state[k] = EMPTY; requestedAt.remove(k); true }
                     else { forgetJobLocked(job); false }
                 }
+                if (accepted && resourceMode && runCatching { source.subtreeEmpty(k.z, k.x, k.y) }.getOrDefault(false))
+                    synchronized(stateLock) { if (!closed) markEmptySubtreeLocked(k) }
                 if (accepted) DiagLog.log("flyover tile ${k.z}/${k.x}/${k.y} empty loader=${if (resourceMode) "ios-style-queue" else "current"} (no layer has data)")
                 requestRender(); return
             }
@@ -850,7 +896,7 @@ class LiveFlyover(context: Context, private val requestRender: () -> Unit) {
         val pick = LinkedHashSet<Key>()
         for (k in keys) {
             if (glTiles.containsKey(k)) { pick.add(k); continue }
-            if (state[k] === EMPTY) continue
+            if (state[k] === EMPTY || (ios && underEmptySubtree(k, false))) continue
             if (ios) { when (iosFallback(k, pick)) { 1 -> fbChildren++; 2 -> fbAncestor++; 3 -> fbLast++; else -> fbNone++ }; continue }
             var a = k
             for (j in 0 until STANDIN_LEVELS) { if (a.z <= 13) break; a = parentOf(a); if (glTiles.containsKey(a)) { pick.add(a); break } }
@@ -958,7 +1004,7 @@ class LiveFlyover(context: Context, private val requestRender: () -> Unit) {
                 "uploads=$uploads uploadMsMax=${"%.1f".format(uploadMsMax)} deferredMax=$deferredMax uploadFails=$uploadFails evicted=$evicted " +
                 "sorts=$sorts sortPendingMax=$sortPendingMax glFrames=$glFrames flyoverMsAvg=${"%.1f".format(glMsSum / glFrames)} " +
                 "flyoverMsMax=${"%.1f".format(glMsMax)} datum=${"%.1f".format(datum)} pitchDeg=${Math.round(Math.toDegrees(cam.pitch.toDouble()))} " +
-                "dl[${source.statsLine()}]" + (if (ios) " type75Fallback=children:$fbChildren,ancestor:$fbAncestor,last:$fbLast,none:$fbNone fadeMs=$fadeMs" else "") +
+                "dl[${source.statsLine()}]" + (if (ios) " type75Fallback=children:$fbChildren,ancestor:$fbAncestor,last:$fbLast,none:$fbNone fadeMs=$fadeMs emptySubtrees=${emptySubtree.size} prunedPending=${prunedEmpty.getAndSet(0)}" else "") +
                 if (HEAP_STATS) heapStatsLine() else "")
             glFrames = 0; glMsSum = 0.0; glMsMax = 0.0; uploads = 0; uploadMsMax = 0.0; deferredMax = 0; sorts = 0
             sortPendingMax = 0; evicted = 0; uploadFails = 0
@@ -1066,6 +1112,7 @@ class LiveFlyover(context: Context, private val requestRender: () -> Unit) {
             v is Ready && clearCpu -> dropReadyLocked(k, v, true)
             v === EMPTY && (clearCpu || PRUNE_METADATA) -> state.remove(k, v)
         }
+        if (clearCpu) emptySubtree.clear()
         stateLock.notifyAll()
     }
 
@@ -1165,6 +1212,8 @@ class LiveFlyover(context: Context, private val requestRender: () -> Unit) {
         /** Type 75 (switch = iOS-style queue): iOS fade length (0.1 time units, assumed seconds) and child stand-in depth (0 = off). */
         val IOS_FADE_MS get() = FlyoverRules.long("TESTAPP_IOS_FADE_MS", 100L).coerceIn(1L, 2000L)
         val IOS_CHILD_LEVELS get() = FlyoverRules.int("TESTAPP_IOS_CHILD_LEVELS", 2).coerceIn(0, 2)
+        /** Type 75: known-empty subtrees remembered (LRU); 0 = off. iOS's own capacity is not known. */
+        val IOS_EMPTY_CACHE get() = FlyoverRules.int("TESTAPP_IOS_EMPTY_CACHE", 1024).coerceIn(0, 65536)
         const val DATUM_RELATCH_M = 5000.0
         const val SORT_REL = 0.02f             // re-sort a tile's splats after the eye moved 2% of its distance
         const val SORT_BUDGET_MS = 3.0f
