@@ -513,6 +513,7 @@ public final class NativeMapGeometry {
                 RoadLabel label = roadAnchor(text, first, shapes, starts, lineCounts, lineXy, lineLabelBounds[first], lineLabelGroups[first]);
                 if (label != null) labelList.add(label);
             }
+            stitchSameName(labelList);
         }
         java.util.List<PlaceLabel> placeList = new java.util.ArrayList<>();
         if (version >= 8) {
@@ -541,6 +542,32 @@ public final class NativeMapGeometry {
                 placeList.toArray(new PlaceLabel[0]),
                 unmatched, crosswalks.toArray(new Crosswalk[0]),
                 sortedSurfaces(surfaceGroups), laneGroups.values().toArray(new LaneGroup[0]), NO_BUILDINGS);
+    }
+
+    // Purpose: give every street name the whole street it belongs to (iOS LabelLineZSet stitching).
+    // Invocation: once per decoded tile, after all NXYP/7 records are anchored on their own piece.
+    // Contract: names group by exact text; RoadLabelChains joins the pieces end-to-end with the VectorKit
+    // connection rules; each label keeps its anchor and gets its chain + chain segment. Chains are shared
+    // (immutable) between the labels on them. Labels whose piece stays alone are unchanged.
+    // Visual: a name no longer drops out just because one block is shorter than the word.
+    // Verification: RoadLabelChainsHostTest (real z14 tile) — chain lengths and segment mapping.
+    private static void stitchSameName(java.util.List<RoadLabel> labels) {
+        Map<String, java.util.List<Integer>> byName = new HashMap<>();
+        for (int i = 0; i < labels.size(); i++)
+            byName.computeIfAbsent(labels.get(i).text, k -> new java.util.ArrayList<>()).add(i);
+        for (java.util.List<Integer> group : byName.values()) {
+            if (group.size() < 2) continue;
+            float[][] pieces = new float[group.size()][];
+            for (int k = 0; k < pieces.length; k++) pieces[k] = labels.get(group.get(k)).path;
+            RoadLabelChains chains = new RoadLabelChains(pieces);
+            for (int k = 0; k < pieces.length; k++) {
+                RoadLabel l = labels.get(group.get(k));
+                float[] chain = chains.chains[chains.chainOf[k]];
+                if (chain.length <= l.path.length) continue;
+                labels.set(group.get(k), new RoadLabel(l.text, l.x, l.y, l.dx, l.dy, l.minZoom, l.maxZoom, l.group,
+                        chain, chains.chainSegment(k, l.seg, l.path.length / 2)));
+            }
+        }
     }
 
     private static RoadLabel roadAnchor(String text, int first, int shapes, int[] starts, int[] counts, float[] xy,
@@ -612,7 +639,7 @@ public final class NativeMapGeometry {
     // Appearance group style/attrs are serialized explicitly: composed base-label groups may not be drawn roads.
     // Readback interns groups within a tile; no per-label 24-row appearance array is allocated.
     // Verification: source/reader order and real NXYP/7 labels checked; Android presentation remains separate.
-    static final int CACHE_FORMAT = 9;   // 9: road-label polyline + anchor segment; 8: label appearance style/attrs
+    static final int CACHE_FORMAT = 10;  // 10: stitched same-name road chains; 9: road-label polyline + anchor segment; 8: label appearance style/attrs
     void writeCache(java.io.DataOutputStream out) throws IOException {
         if (!gpuPrepared) throw new IllegalStateException("Prepare before caching");
         out.writeInt(0x4e4d4731); out.writeInt(CACHE_FORMAT);

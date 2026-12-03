@@ -1,5 +1,11 @@
 # Changelog
 
+## 2026-12-03 street names use the whole street (branch claude/road-label-stitch)
+- Phone log showed only ~1 in 25 name candidates placed: each tile name record points at ONE block-length road piece, so most names were longer than their piece and got hidden.
+- New RoadLabelChains joins same-name pieces end-to-end with the iOS VectorKit rules (connectedSegmentInsert / LabelLineStitchSegment::direction / LabelLineZSet::connectEntries): ends at one point join only if they point away from each other (dot <= 0), max 1000 pieces per line. Our pick among several valid partners is the straightest pair; VectorKit's extra attribute/distance tie-break is not ported.
+- Real Manhattan z14 tile: median road length a name can use 0.075 -> 0.211 tile; all 227 anchors stay on their mapped chain segment. Host tests RoadLabelChainsHostTest 8/8, RoadLabelPathHostTest 13/13.
+- Decoded-tile cache format 9 -> 10 (old caches re-decode once). Phone look not yet checked.
+
 ## 2026-12-03 street names laid out like iOS (branch claude/road-label-ios-path)
 - Street names are now drawn letter-by-letter along their own road (RoadLabelPath), instead of one straight word turned to a single road segment.
 - iOS rules from VectorKit 24B156 (REA/Ghidra): reading direction = normalize(3 tangents over the word + 3 x chord) (findLineLayoutDirection); a name is hidden when it runs off its road, or when neighbouring letters' road directions differ by more than dot 0.8 (<=3 letters) / 0.6 (>=4 letters) (placeGlyphsOnRoadPath). Fixes names tilting across bends when zoomed out and highway names lying across the highway.
