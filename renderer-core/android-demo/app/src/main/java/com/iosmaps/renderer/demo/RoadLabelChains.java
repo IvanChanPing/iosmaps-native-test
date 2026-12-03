@@ -28,7 +28,10 @@ final class RoadLabelChains {
     int[] vertexOffset;    // per piece: index (in vertices) of its first traversed vertex inside the chain
     boolean[] reversed;    // per piece: traversed end -> start
 
-    RoadLabelChains(float[][] pieces) {
+    RoadLabelChains(float[][] pieces) { this(pieces, EPSILON); }
+
+    // epsilon in the pieces' own units; cross-tile stitching uses 1e-3 tile (VectorKit tile-mode tolerance).
+    RoadLabelChains(float[][] pieces, float epsilon) {
         int n = pieces.length;
         chainOf = new int[n]; vertexOffset = new int[n]; reversed = new boolean[n];
         int[] link = new int[2 * n];          // end id (piece*2 + side) -> linked end id, or -1
@@ -39,7 +42,7 @@ final class RoadLabelChains {
             float[] p = end(pieces, e);
             int found = -1;
             for (int c = 0; c < points.size() && found < 0; c++)
-                if (Math.abs(points.get(c)[0] - p[0]) <= EPSILON && Math.abs(points.get(c)[1] - p[1]) <= EPSILON) found = c;
+                if (Math.abs(points.get(c)[0] - p[0]) <= epsilon && Math.abs(points.get(c)[1] - p[1]) <= epsilon) found = c;
             if (found < 0) { found = points.size(); points.add(p); }
             cluster[e] = found;
         }

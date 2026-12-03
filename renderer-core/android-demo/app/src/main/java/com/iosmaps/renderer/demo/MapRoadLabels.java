@@ -49,6 +49,9 @@ final class MapRoadLabels {
     private final LinkedHashMap<String, float[]> letterCuts = new LinkedHashMap<String, float[]>(64, 0.75f, true) {
         @Override protected boolean removeEldestEntry(Map.Entry<String, float[]> eldest) { return size() > 4096; }
     };
+    // Cross-tile street chains (iOS LabelLineStore/connectEntries tile mode), rebuilt when drawn tiles change.
+    private final java.util.IdentityHashMap<NativeMapGeometry.RoadLabel, CrossTile> crossTile = new java.util.IdentityHashMap<>();
+    private long crossKey;
     private int diagPlaced, diagBent, diagOffPath;
     private long diagWindow;
     private FloatBuffer quad = ByteBuffer.allocateDirect(1024 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer();
@@ -201,6 +204,7 @@ final class MapRoadLabels {
             if (opacity < 1f) deferred = true;
             drawGlyph(glyph, 0f, opacity, labelScale);
         }
+        stitchAcrossTiles(tiles);
         for (NativeGpuRenderer.Tile tile : tiles) {
             for (NativeMapGeometry.RoadLabel label : tile.geometry.labels) {
                 if (!(label.minZoom <= labelZoom && labelZoom < label.maxZoom)) continue;
@@ -215,8 +219,12 @@ final class MapRoadLabels {
                 String key = look.key(label.text, false);
                 float labelScale = textScale * look.height / 10f;
                 float[] cut = cuts(key, label.text);
-                int placed = place(snapshot, tile.x, tile.y, tile.span, label, cut, labelScale, false,
-                        bendShort, bendLong, distance, cb, sb, cp, sp);
+                CrossTile joined = crossTile.get(label);
+                int placed = joined != null
+                        ? place(snapshot, joined.tileX, joined.tileY, tile.span, joined.path, joined.seg, joined.ax, joined.ay,
+                                cut, labelScale, false, bendShort, bendLong, distance, cb, sb, cp, sp)
+                        : place(snapshot, tile.x, tile.y, tile.span, label.path, label.seg, label.x, label.y,
+                                cut, labelScale, false, bendShort, bendLong, distance, cb, sb, cp, sp);
                 if (placed != RoadLabelPath.OK) {
                     if (placed == RoadLabelPath.BENT) diagBent++; else diagOffPath++;
                     continue;
@@ -251,9 +259,12 @@ final class MapRoadLabels {
                 fades.shape(key, wx, wy, label, tile.x, tile.y, tile.span);
                 // Reading direction: iOS findLineLayoutDirection vector, kept through the +/-0.01 deadband.
                 float forward = (float) Math.toDegrees(Math.atan2(layout.dirY, layout.dirX));
-                if (fades.angle(key, wx, wy, forward, layout.dirX, deadband) != forward)
-                    place(snapshot, tile.x, tile.y, tile.span, label, cut, labelScale, true, 0f, 0f,
-                            distance, cb, sb, cp, sp);
+                if (fades.angle(key, wx, wy, forward, layout.dirX, deadband) != forward) {
+                    if (joined != null) place(snapshot, joined.tileX, joined.tileY, tile.span, joined.path, joined.seg,
+                            joined.ax, joined.ay, cut, labelScale, true, 0f, 0f, distance, cb, sb, cp, sp);
+                    else place(snapshot, tile.x, tile.y, tile.span, label.path, label.seg, label.x, label.y,
+                            cut, labelScale, true, 0f, 0f, distance, cb, sb, cp, sp);
+                }
                 drawLetters(glyph, cut, opacity, labelScale);
                 diagPlaced++;
             }
@@ -274,12 +285,12 @@ final class MapRoadLabels {
             // Exiting names keep their curved letters while their road still fits on screen (no bend limit).
             float[] cut = label.shape == null ? null : letterCuts.get(label.text);
             float exitScale = textScale * glyph.sourceHeight / 10f;
-            if (cut != null && place(snapshot, label.tileX, label.tileY, label.span, label.shape, cut, exitScale,
-                    false, 0f, 0f, distance, cb, sb, cp, sp) == RoadLabelPath.OK) {
+            if (cut != null && place(snapshot, label.tileX, label.tileY, label.span, label.shape.path, label.shape.seg,
+                    label.shape.x, label.shape.y, cut, exitScale, false, 0f, 0f, distance, cb, sb, cp, sp) == RoadLabelPath.OK) {
                 float forward = (float) Math.toDegrees(Math.atan2(layout.dirY, layout.dirX));
                 if (RoadLabelFade.angle(label, forward, layout.dirX, deadband) != forward)
-                    place(snapshot, label.tileX, label.tileY, label.span, label.shape, cut, exitScale, true, 0f, 0f,
-                            distance, cb, sb, cp, sp);
+                    place(snapshot, label.tileX, label.tileY, label.span, label.shape.path, label.shape.seg,
+                            label.shape.x, label.shape.y, cut, exitScale, true, 0f, 0f, distance, cb, sb, cp, sp);
                 drawLetters(glyph, cut, label.opacity, exitScale);
                 continue;
             }
@@ -445,16 +456,15 @@ final class MapRoadLabels {
     // Contract: vertices behind the camera (pitched view) cut the road; only the contiguous projected run
     // around the anchor segment is walked, so the name can still fit there. Leaves `anchor` projected.
     private int place(NativeGpuRenderer.Scene snapshot, double tileX, double tileY, double span,
-                      NativeMapGeometry.RoadLabel label, float[] cut, float scale, boolean reverse,
+                      float[] path, int seg, float anchorX, float anchorY, float[] cut, float scale, boolean reverse,
                       float bendShort, float bendLong, double distance, double cb, double sb, double cp, double sp) {
-        int n = label.path.length / 2;
+        int n = path.length / 2;
         if (pathX.length < n) { pathX = new float[Math.max(n, pathX.length * 2)]; pathY = new float[pathX.length]; }
         for (int i = 0; i < n; i++) {
-            boolean seen = projectWorld(snapshot, tileX + label.path[2 * i] * span,
-                    tileY + span - label.path[2 * i + 1] * span, distance, cb, sb, cp, sp, vertex);
+            boolean seen = projectWorld(snapshot, tileX + path[2 * i] * span,
+                    tileY + span - path[2 * i + 1] * span, distance, cb, sb, cp, sp, vertex);
             pathX[i] = seen ? vertex[0] : Float.NaN; pathY[i] = vertex[1];
         }
-        int seg = label.seg;
         if (Float.isNaN(pathX[seg]) || Float.isNaN(pathX[seg + 1])) return RoadLabelPath.OFF_PATH;
         int lo = seg, hi = seg + 1;
         while (lo > 0 && !Float.isNaN(pathX[lo - 1])) lo--;
@@ -462,10 +472,77 @@ final class MapRoadLabels {
         if (lo > 0) {
             System.arraycopy(pathX, lo, pathX, 0, hi - lo + 1); System.arraycopy(pathY, lo, pathY, 0, hi - lo + 1);
         }
-        if (!projectWorld(snapshot, tileX + label.x * span, tileY + span - label.y * span, distance, cb, sb, cp, sp, anchor))
+        if (!projectWorld(snapshot, tileX + anchorX * span, tileY + span - anchorY * span, distance, cb, sb, cp, sp, anchor))
             return RoadLabelPath.OFF_PATH;
         float along = layout.arcAt(pathX, pathY, seg - lo, anchor[0], anchor[1]);
         return layout.layout(pathX, pathY, hi - lo + 1, along, cut, cut.length - 1, scale, reverse, bendShort, bendLong);
+    }
+
+    // Purpose: continue a street's name across tile edges, like iOS joining TileLabelLines between tiles
+    // (LabelLineZSet::connectEntries tile mode, ends matched within 0.001 tile; caller consumeWorkUnits).
+    // Invocation: once per frame; real work only when the drawn tile set changes (identity/position key).
+    // Contract: GL thread. Groups each name's distinct per-tile chains among drawn tiles of the SAME span,
+    // re-expresses them in the first such tile's local frame, joins them with RoadLabelChains (eps 1e-3 tile)
+    // and records, per label, the joined path/segment/anchor in that frame. Tile geometry is never mutated.
+    // Our join rule is RoadLabelChains' dot <= 0 continuation; VectorKit's tile mode pairs a line END with a
+    // line START by edge position (UNVERIFIED equivalence for oppositely-stored lines).
+    // Visual: a name near a tile edge can run on into the neighbouring tile instead of disappearing.
+    private void stitchAcrossTiles(List<NativeGpuRenderer.Tile> tiles) {
+        long key = tiles.size();
+        for (NativeGpuRenderer.Tile t : tiles)
+            key = key * 1_000_003L + System.identityHashCode(t.geometry) * 31L + Double.hashCode(t.x) * 7L + Double.hashCode(t.y);
+        if (key == crossKey) return;
+        crossKey = key; crossTile.clear();
+        Map<String, ArrayList<CrossPiece>> groups = new java.util.HashMap<>();
+        for (NativeGpuRenderer.Tile tile : tiles) {
+            java.util.IdentityHashMap<float[], CrossPiece> own = new java.util.IdentityHashMap<>();
+            for (NativeMapGeometry.RoadLabel label : tile.geometry.labels) {
+                CrossPiece piece = own.get(label.path);
+                if (piece == null) {
+                    piece = new CrossPiece(tile, label.path); own.put(label.path, piece);
+                    groups.computeIfAbsent(label.text + "\u0000" + tile.span, k -> new ArrayList<>()).add(piece);
+                }
+                piece.labels.add(label);
+            }
+        }
+        for (ArrayList<CrossPiece> group : groups.values()) {
+            if (group.size() < 2) continue;
+            NativeGpuRenderer.Tile ref = group.get(0).tile;
+            boolean manyTiles = false;
+            for (CrossPiece p : group) manyTiles |= p.tile != ref;
+            if (!manyTiles) continue;
+            float[][] pieces = new float[group.size()][];
+            for (int k = 0; k < pieces.length; k++) {
+                CrossPiece p = group.get(k);
+                float ox = (float) ((p.tile.x - ref.x) / ref.span), oy = (float) ((ref.y - p.tile.y) / ref.span);
+                float[] q = new float[p.path.length];
+                for (int i = 0; i < q.length; i += 2) { q[i] = p.path[i] + ox; q[i + 1] = p.path[i + 1] + oy; }
+                pieces[k] = q;
+            }
+            RoadLabelChains chains = new RoadLabelChains(pieces, 1e-3f);
+            for (int k = 0; k < pieces.length; k++) {
+                float[] chain = chains.chains[chains.chainOf[k]];
+                if (chain.length <= pieces[k].length) continue;
+                CrossPiece p = group.get(k);
+                float ox = (float) ((p.tile.x - ref.x) / ref.span), oy = (float) ((ref.y - p.tile.y) / ref.span);
+                for (NativeMapGeometry.RoadLabel label : p.labels)
+                    crossTile.put(label, new CrossTile(chain, chains.chainSegment(k, label.seg, p.path.length / 2),
+                            label.x + ox, label.y + oy, ref.x, ref.y));
+            }
+        }
+    }
+
+    private static final class CrossPiece {
+        final NativeGpuRenderer.Tile tile; final float[] path;
+        final ArrayList<NativeMapGeometry.RoadLabel> labels = new ArrayList<>();
+        CrossPiece(NativeGpuRenderer.Tile tile, float[] path) { this.tile = tile; this.path = path; }
+    }
+
+    private static final class CrossTile {
+        final float[] path; final int seg; final float ax, ay; final double tileX, tileY;
+        CrossTile(float[] path, int seg, float ax, float ay, double tileX, double tileY) {
+            this.path = path; this.seg = seg; this.ax = ax; this.ay = ay; this.tileX = tileX; this.tileY = tileY;
+        }
     }
 
     // Shared quad submission for whole words and letter slices: append 6 vertices, extend the page run.
@@ -561,7 +638,7 @@ final class MapRoadLabels {
     // Purpose: forget names only after EGL destruction, or after the render thread has joined.
     // Contract: no GL calls; Android destroys the old context's resources. Constructor Paint survives.
     // Verification: both existing NativeGpuRenderer.abandon entry points reviewed.
-    void abandon() { rasters.reset(); glyphs.clear(); pages.clear(); runs.clear(); wanted.clear(); occupied.reset(1, 1, 1); fades.clear(); placeFades.clear(); occlusion.abandon(); cacheBytes = 0; program = vao = vbo = 0; }
+    void abandon() { crossTile.clear(); crossKey = 0; rasters.reset(); glyphs.clear(); pages.clear(); runs.clear(); wanted.clear(); occupied.reset(1, 1, 1); fades.clear(); placeFades.clear(); occlusion.abandon(); cacheBytes = 0; program = vao = vbo = 0; }
 
     private static final class PlaceCandidate {
         final NativeGpuRenderer.Tile tile;

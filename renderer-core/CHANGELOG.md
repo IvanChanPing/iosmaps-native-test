@@ -1,5 +1,11 @@
 # Changelog
 
+## 2026-12-03 street names continue across tile edges (branch claude/road-label-stitch)
+- Phone log for 499f67a: placed share 6.6% -> 10.9% after same-name stitching, but chains still stopped at every tile edge.
+- iOS joins a street's per-tile lines between tiles inside LabelLineZSet::connectEntries (tile mode, called from LabelLineStore::consumeWorkUnits), matching line ends across the tile edge within 0.001 tile.
+- MapRoadLabels.stitchAcrossTiles: when the drawn tile set changes, joins each name's per-tile chains among same-zoom tiles (RoadLabelChains, eps 1e-3 tile) and lays the name on the joined line. Join rule is our dot <= 0 continuation; iOS pairs line END with line START by edge position (equivalence for oppositely stored lines UNVERIFIED).
+- RoadLabelChainsHostTest 10/10 (adds tile-edge cases). Phone look not yet checked.
+
 ## 2026-12-03 street names use the whole street (branch claude/road-label-stitch)
 - Phone log showed only ~1 in 25 name candidates placed: each tile name record points at ONE block-length road piece, so most names were longer than their piece and got hidden.
 - New RoadLabelChains joins same-name pieces end-to-end with the iOS VectorKit rules (connectedSegmentInsert / LabelLineStitchSegment::direction / LabelLineZSet::connectEntries): ends at one point join only if they point away from each other (dot <= 0), max 1000 pieces per line. Our pick among several valid partners is the straightest pair; VectorKit's extra attribute/distance tie-break is not ported.

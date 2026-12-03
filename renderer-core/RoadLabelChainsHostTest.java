@@ -31,6 +31,11 @@ public class RoadLabelChainsHostTest {
         // Closed square loop (90-degree corners, dot = 0) joins fully and terminates.
         r = k.newInstance((Object) new float[][]{{0,0, 1,0}, {1,0, 1,1}, {1,1, 0,1}, {0,1, 0,0}});
         check("square loop -> one chain", ((float[][]) chains.get(r)).length == 1);
+        // Cross-tile: neighbour tile's piece shifted +1 tile, edge points 0.0005 tile apart.
+        Constructor<?> k2 = c.getDeclaredConstructor(float[][].class, float.class); k2.setAccessible(true);
+        float[][] edge = {{0.5f,0.5f, 1.0f,0.5f}, {1.0005f,0.5f, 1.5f,0.5f}};
+        check("tile edge joined at eps 1e-3", ((float[][]) chains.get(k2.newInstance(edge, 1e-3f))).length == 1);
+        check("tile edge NOT joined at in-tile eps", ((float[][]) chains.get(k.newInstance((Object) edge))).length == 2);
         System.out.println(fails == 0 ? "ALL PASS" : fails + " FAILED"); System.exit(fails == 0 ? 0 : 1);
     }
 }
