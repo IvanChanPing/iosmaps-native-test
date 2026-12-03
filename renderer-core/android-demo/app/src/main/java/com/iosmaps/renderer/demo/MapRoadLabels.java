@@ -47,6 +47,12 @@ final class MapRoadLabels {
     private final ArrayList<Page> pages = new ArrayList<>();
     private final ArrayList<int[]> runs = new ArrayList<>();
     private final LabelRasterQueue rasters;
+    private final PoiIconAtlas[] poiAtlases;
+    private final Page[] poiPages = new Page[2];
+    private final Paint poiFill = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final HashSet<String> poiSeen = new HashSet<>();
+    private final IosLabelAppearance.Profile legacyRoad, legacyPlace;
+    private final float density;
     private final int[] names = new int[1];
     private static final long CACHE_BYTES = 16L << 20;
     private static final long RASTER_BUDGET_NS = 2_000_000L;
@@ -60,7 +66,8 @@ final class MapRoadLabels {
     private int program, vao, vbo, maxTexture, width, height, rasterCount;
 
     MapRoadLabels(Context context) {
-        float density = context.getResources().getDisplayMetrics().density;
+        density = context.getResources().getDisplayMetrics().density;
+        poiAtlases = new PoiIconAtlas[]{PoiIconAtlas.load(context, false), PoiIconAtlas.load(context, true)};
         fill.setColor(0xff505963);
         fill.setTextSize(TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, RASTER_TEXT_SP,
                 context.getResources().getDisplayMetrics()));
@@ -119,6 +126,14 @@ final class MapRoadLabels {
             for (NativeMapGeometry.PlaceLabel place : tile.geometry.places)
                 if (place.type != 190 || (iosAppearance && snapshot.mode == NativeMapView.MODE_MAP))
                     wanted.add(placeLook(appearance, place, zoom, iosAppearance).key(placeText(place, iosAppearance), true));
+        int palette = snapshot.appleColors ? 1 : 0;
+        PoiIconAtlas poiAtlas = poiAtlases[palette];
+        double poiMinZoom = com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_POI_MIN_ZOOM", 14d);
+        for (NativeGpuRenderer.Tile tile : tiles) for (NativeMapGeometry.Poi poi : tile.geometry.pois)
+            if (zoom >= poiMinZoom) {
+                wanted.add("poi-icon:" + palette + ":" + (poiAtlas.records().containsKey(poi.type) ? poi.type : -1));
+                if (!poi.text.isEmpty()) wanted.add("poi:" + poiAtlas.look(poi.type).key(poi.text, false));
+            }
         rasters.retain(wanted);
         if (wanted.isEmpty() && fades.isEmpty() && placeFades.isEmpty() && occlusion.isEmpty()) { trim(); return false; }
         initialize();
@@ -255,6 +270,43 @@ final class MapRoadLabels {
                 drawGlyph(glyph, angle, opacity, labelScale);
             }
         }
+        // Reuse the same projection, collision grid, text worker and GPU atlas pages.
+        // App-owned zoom/collision policy replaces the abandoned inferred native class gate.
+        poiSeen.clear();
+        float poiSp = (float) com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl(
+                "TESTAPP_POI_TEXT_SP", snapshot.appleColors ? 10.5d : 10d);
+        float iconScale = (float) com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_POI_ICON_SCALE", 1d);
+        float gap = (float) com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_POI_LABEL_GAP_DP", 2d) * density;
+        if (Float.isFinite(poiSp) && poiSp > 0f && Float.isFinite(iconScale) && iconScale > 0f && zoom >= poiMinZoom)
+            for (NativeGpuRenderer.Tile tile : tiles) for (NativeMapGeometry.Poi poi : tile.geometry.pois) {
+                float down = 1f - poi.y;
+                if (poi.x < tile.left || poi.x >= tile.right || down < tile.top || down >= tile.bottom
+                        || !project(snapshot, tile, poi.x, poi.y, distance, cb, sb, cp, sp, anchor)) continue;
+                double wx = tile.x + poi.x * tile.span, wy = tile.y + tile.span - poi.y * tile.span;
+                String identity = poi.type + ":" + poi.text + ":" + Math.round(wx * 1000000) + ":" + Math.round(wy * 1000000);
+                if (!poiSeen.add(identity)) continue;
+                int[] rect = poiAtlas.rect(poi.type);
+                if (rect == null) continue;
+                IosLabelAppearance.Profile look = poiAtlas.look(poi.type);
+                poiFill.set(fill); IosLabelAppearance.apply(poiFill, null, look);
+                float scale = poiSp / RASTER_TEXT_SP;
+                float imageScale = density * iconScale / poiAtlas.rasterScale;
+                if (!snapshot.appleColors) imageScale = density * iconScale * 17f / Math.max(rect[2], rect[3]);
+                float iw = rect[2] * imageScale, ih = rect[3] * imageScale;
+                float tw = poiFill.measureText(poi.text) * scale, th = poiFill.getTextSize() * scale;
+                float left = anchor[0] - Math.max(iw, tw) / 2 - gap, right = anchor[0] + Math.max(iw, tw) / 2 + gap;
+                float top = anchor[1] - ih / 2 - gap, bottom = anchor[1] + ih / 2 + gap + (poi.text.isEmpty() ? 0 : gap + th);
+                if (right < 0 || left > width || bottom < 0 || top > height || occupied.intersects(left, top, right, bottom)) continue;
+                Glyph text = poi.text.isEmpty() ? null : glyph("poi:" + look.key(poi.text, false), poi.text, false, look);
+                if (!poi.text.isEmpty() && text == null) continue;
+                Glyph icon = poiIcon(palette, poi.type, rect);
+                occupied.insert(left, top, right, bottom);
+                drawGlyph(icon, 0f, 1f, imageScale);
+                if (text != null) {
+                    anchor[1] += ih / 2 + gap - text.top * scale;
+                    drawGlyph(text, 0f, 1f, scale);
+                }
+            }
         for (RoadLabelFade.Placement place : placeFades.endFrame()) {
             wanted.add(place.text);
             deferred = true;
@@ -348,6 +400,33 @@ final class MapRoadLabels {
         } finally { bitmap.recycle(); }
     }
 
+    // Atlas decoding/fonts happen in the constructor; this is a single GL upload per palette/context.
+    private Glyph poiIcon(int palette, int type, int[] rect) {
+        if (!poiAtlases[palette].records().containsKey(type)) type = -1;
+        String key = "poi-icon:" + palette + ":" + type;
+        Glyph value = glyphs.get(key);
+        if (value != null) return value;
+        PoiIconAtlas atlas = poiAtlases[palette];
+        Page page = poiPages[palette];
+        if (page == null) {
+            int side = 1;
+            while (side < Math.max(atlas.bitmap.getWidth(), atlas.bitmap.getHeight()) + 2) side *= 2;
+            if (side > maxTexture) throw new IllegalStateException("POI atlas exceeds texture size");
+            page = newPage(side);
+            int[] reserve = page.layout.allocate(atlas.bitmap.getWidth(), atlas.bitmap.getHeight());
+            if (reserve == null) throw new IllegalStateException("POI atlas does not fit");
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, page.texture);
+            GLUtils.texSubImage2D(GLES30.GL_TEXTURE_2D, 0, reserve[0], reserve[1], atlas.bitmap);
+            poiPages[palette] = page;
+            for (Map.Entry<Integer, int[]> entry : atlas.records().entrySet()) {
+                int[] r = entry.getValue(); if (r == null) continue;
+                glyphs.put("poi-icon:" + palette + ":" + entry.getKey(), new Glyph(page,
+                        reserve[0] + r[0], reserve[1] + r[1], r[2], r[3], -r[2] / 2f, -r[3] / 2f, 10f));
+            }
+        }
+        return glyphs.get(key);
+    }
+
     private volatile Runnable renderAgain;
 
     // Purpose: allocate one stable RGBA atlas page; GL-thread invocation on a packed-page miss.
@@ -438,6 +517,7 @@ final class MapRoadLabels {
                 if (entry.getValue().page == page && wanted.contains(entry.getKey())) { pinned = true; break; }
             if (pinned) continue;
             glyphs.entrySet().removeIf(entry -> entry.getValue().page == page);
+            for (int i = 0; i < poiPages.length; i++) if (poiPages[i] == page) poiPages[i] = null;
             names[0] = page.texture; GLES30.glDeleteTextures(1, names, 0);
             cacheBytes -= (long) page.layout.side * page.layout.side * 4; entries.remove();
         }
@@ -489,7 +569,7 @@ final class MapRoadLabels {
     // Purpose: forget names only after EGL destruction, or after the render thread has joined.
     // Contract: no GL calls; Android destroys the old context's resources. Constructor Paint survives.
     // Verification: both existing NativeGpuRenderer.abandon entry points reviewed.
-    void abandon() { rasters.reset(); glyphs.clear(); pages.clear(); runs.clear(); wanted.clear(); occupied.reset(1, 1, 1); fades.clear(); placeFades.clear(); occlusion.abandon(); cacheBytes = 0; program = vao = vbo = 0; }
+    void abandon() { java.util.Arrays.fill(poiPages, null); rasters.reset(); glyphs.clear(); pages.clear(); runs.clear(); wanted.clear(); occupied.reset(1, 1, 1); fades.clear(); placeFades.clear(); occlusion.abandon(); cacheBytes = 0; program = vao = vbo = 0; }
 
     private static final class PlaceCandidate {
         final NativeGpuRenderer.Tile tile;
