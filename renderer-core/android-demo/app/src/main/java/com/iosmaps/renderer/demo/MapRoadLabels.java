@@ -51,7 +51,6 @@ final class MapRoadLabels {
     private final Page[] poiPages = new Page[2];
     private final Paint poiFill = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final HashSet<String> poiSeen = new HashSet<>();
-    private final IosLabelAppearance.Profile legacyRoad, legacyPlace;
     private final float density;
     private final int[] names = new int[1];
     private static final long CACHE_BYTES = 16L << 20;
