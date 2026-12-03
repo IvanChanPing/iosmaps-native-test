@@ -384,8 +384,12 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         // Contract: immutable palette and geometry only; no decoding or allocation on the GL thread.
         // Visual: pale building roof fills with a thin zoom-scaled outline. Device pixels pending.
         IosBuildingAppearance buildings = IosBuildingAppearance.loaded();
-        if (s.mode == NativeMapView.MODE_MAP && s.appleColors && buildings != null) {
-            path(item, g.buildingFootprints.fill, tile, tx, ty, unit, 0, buildings.fill(z), 0, 0, 0, 0);
+        // Flyover (2026-12-03): its flat-map pass also keeps the thin footprint outline under the photo mesh;
+        // the roof fill stays Map-only so Flyover's photo buildings are not tinted.
+        boolean footprintMode = s.mode == NativeMapView.MODE_MAP || s.mode == NativeMapView.MODE_FLYOVER;
+        if (footprintMode && s.appleColors && buildings != null) {
+            if (s.mode == NativeMapView.MODE_MAP)
+                path(item, g.buildingFootprints.fill, tile, tx, ty, unit, 0, buildings.fill(z), 0, 0, 0, 0);
             path(item, g.buildingFootprints.outline, tile, tx, ty, unit,
                     buildings.width(z) * s.density / (2 * unit), buildings.outline(z), 0, 0, 0, 0);
         }
