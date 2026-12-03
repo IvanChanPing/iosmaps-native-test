@@ -109,14 +109,32 @@ public final class NativeMapGeometry {
         float originX, originY, dirX, dirY;
     }
 
+    /** Purpose: retain source label appearance without retaining a road path or its vertices.
+     * Invocation: tile decode/cache reopen; RoadGroup and its labels share this immutable metadata.
+     * Contract: attributes/profile rows are worker-created and read-only; no TilePath/GPU owner is reachable.
+     * Visual: appearance survives composition even when the source base road layer is replaced by style20.
+     * Verification: NMG8 serialization retains the same style/attribute bytes; fresh Android UI test pending. */
+    static final class RoadLabelGroup {
+        final int style;
+        final Map<Integer, Integer> attrs;
+        final IosLabelAppearance.Profile[] textAppearance;
+        RoadLabelGroup(int style, Map<Integer, Integer> attrs, IosRoadStyles styles) {
+            this.style = style;
+            this.attrs = java.util.Collections.unmodifiableMap(new TreeMap<>(attrs));
+            this.textAppearance = styles.labelAppearance.resolve(style, this.attrs, false);
+        }
+    }
+
     /** One Apple road attribute variant and every road path of this tile that uses it. */
     static final class RoadGroup {
         final int style;
         final Map<Integer, Integer> attrs;
         final IosRoadStyles.Variant variant;
+        final RoadLabelGroup labelStyle;
         final TilePath path = new TilePath();
         RoadGroup(int style, Map<Integer, Integer> attrs, IosRoadStyles styles) {
-            this.style = style; this.attrs = new TreeMap<>(attrs);
+            this.style = style; this.labelStyle = new RoadLabelGroup(style, attrs, styles);
+            this.attrs = labelStyle.attrs;
             this.variant = styles.variant(style, this.attrs);
         }
     }
@@ -125,14 +143,16 @@ public final class NativeMapGeometry {
     // Invocation: NXYP/7 read or decoded-cache restore; MapRoadLabels projects it with the current Scene.
     // Contract: immutable after worker construction; coordinates are tile-local XY-up, text is source UTF-8;
     // minZoom is inclusive, maxZoom exclusive, and both are retained through composition/cache reopen.
-    // Visual: centered road name follows the projected tangent; exact Apple lettering is not yet established.
+    // Visual: centered road name follows the projected tangent with its source appearance group.
+    // Group/attributes survive cache reopen without retaining source vertices or duplicating per-label curves.
     // Verification: real-tile text/shape host comparison; Android display remains UNVERIFIED.
     static final class RoadLabel {
         final String text;
         final float x, y, dx, dy, minZoom, maxZoom;
-        RoadLabel(String text, float x, float y, float dx, float dy, float minZoom, float maxZoom) {
+        final RoadLabelGroup group;
+        RoadLabel(String text, float x, float y, float dx, float dy, float minZoom, float maxZoom, RoadLabelGroup group) {
             this.text = text; this.x = x; this.y = y; this.dx = dx; this.dy = dy;
-            this.minZoom = minZoom; this.maxZoom = maxZoom;
+            this.minZoom = minZoom; this.maxZoom = maxZoom; this.group = group;
         }
     }
 
@@ -176,7 +196,7 @@ public final class NativeMapGeometry {
     /** Purpose: replace only place metadata without re-uploading or rebuilding immutable geometry.
      * Invocation: NativeTileClient's independent parent-name worker, after base preparation/publication.
      * Contract: packed paths and GPU identity are shared; cached tiles have no raw points to re-prepare.
-     * No field on the already published source is mutated. NMG7 wire layout remains unchanged.
+     * No field on the already published source is mutated. NMG8 cache fields remain unchanged by shallow place copies.
      * Verification: real-tile packed-buffer/cache roundtrip; Android UI execution remains pending. */
     private NativeMapGeometry(NativeMapGeometry source, PlaceLabel[] names) {
         gpuId = source.gpuId;
@@ -326,6 +346,7 @@ public final class NativeMapGeometry {
         // Contract: all shapes of a source feature have identical cumulative attrs; missing style hides text.
         // Verification: real VMP4 shape ranges and native PID91/123/120 interval; phone UI unverified.
         float[][] lineLabelBounds = new float[lineCounts.length][];
+        RoadGroup[] lineLabelGroups = new RoadGroup[lineCounts.length];
         int unmatched = 0;
         if (version >= 3) {
             if (input.readInt() != lineCounts.length) throw new IOException("Road attribute count mismatch");
@@ -348,6 +369,7 @@ public final class NativeMapGeometry {
                 else if (count > 1) {
                     RoadGroup group = groups.get(key);
                     if (group == null) { group = new RoadGroup(style, attrs, styles); groups.put(key, group); }
+                    lineLabelGroups[shapeIndex - 1] = group;
                     group.path.moveTo(lineXy[cursor * 2], lineXy[cursor * 2 + 1]);
                     for (int i = 1; i < count; i++) {
                         group.path.lineTo(lineXy[(cursor + i) * 2], lineXy[(cursor + i) * 2 + 1]);
@@ -482,7 +504,7 @@ public final class NativeMapGeometry {
                             .onUnmappableCharacter(CodingErrorAction.REPORT).decode(ByteBuffer.wrap(raw)).toString();
                 } catch (CharacterCodingException bad) { throw new IOException("Invalid road label UTF-8", bad); }
                 if (locale != 0 || text.isEmpty()) continue;
-                RoadLabel label = roadAnchor(text, first, shapes, starts, lineCounts, lineXy, lineLabelBounds[first]);
+                RoadLabel label = roadAnchor(text, first, shapes, starts, lineCounts, lineXy, lineLabelBounds[first], lineLabelGroups[first]);
                 if (label != null) labelList.add(label);
             }
         }
@@ -516,7 +538,7 @@ public final class NativeMapGeometry {
     }
 
     private static RoadLabel roadAnchor(String text, int first, int shapes, int[] starts, int[] counts, float[] xy,
-                                       float[] bounds) {
+                                       float[] bounds, RoadGroup group) {
         if (bounds == null) return null;
         int best = -1;
         double longest = 0;
@@ -541,7 +563,7 @@ public final class NativeMapGeometry {
             if (walked + segment >= halfway || j == counts[best] - 1) {
                 float fraction = (float) Math.min(1, Math.max(0, (halfway - walked) / segment));
                 return new RoadLabel(text, xy[a] + dx * fraction, xy[a + 1] + dy * fraction,
-                        dx, dy, bounds[0], bounds[1]);
+                        dx, dy, bounds[0], bounds[1], group == null ? null : group.labelStyle);
             }
             walked += segment;
         }
@@ -580,8 +602,10 @@ public final class NativeMapGeometry {
     // Purpose: persist prepared geometry, native label bounds and full attrs for cache reopen.
     // Invocation: NativeTileClient worker readDecoded/writeDecoded after styles are loaded.
     // Contract: CACHE_FORMAT bump rejects old layouts; all counts and style IDs are bounded on read.
-    // Verification: source/reader order and real NXYP/7 labels checked; place-cache reopen and Android remain unverified.
-    static final int CACHE_FORMAT = 7;   // 7: parent-overzoomed Apple places; old tiles re-decode
+    // Appearance group style/attrs are serialized explicitly: composed base-label groups may not be drawn roads.
+    // Readback interns groups within a tile; no per-label 24-row appearance array is allocated.
+    // Verification: source/reader order and real NXYP/7 labels checked; Android presentation remains separate.
+    static final int CACHE_FORMAT = 8;   // 8: label appearance style/attrs; old layouts re-decode
     void writeCache(java.io.DataOutputStream out) throws IOException {
         if (!gpuPrepared) throw new IllegalStateException("Prepare before caching");
         out.writeInt(0x4e4d4731); out.writeInt(CACHE_FORMAT);
@@ -608,6 +632,8 @@ public final class NativeMapGeometry {
             out.writeUTF(label.text);
             out.writeFloat(label.x); out.writeFloat(label.y); out.writeFloat(label.dx); out.writeFloat(label.dy);
             out.writeFloat(label.minZoom); out.writeFloat(label.maxZoom);
+            out.writeInt(label.group == null ? -1 : label.group.style);
+            if (label.group != null) writeAttrs(out, label.group.attrs);
         }
         out.writeInt(places.length);
         for (PlaceLabel place : places) {
@@ -651,6 +677,8 @@ public final class NativeMapGeometry {
         if (meshBytes < 0 || meshBytes > (64 << 20) || meshBytes % 12 != 0) throw new IOException("Bad decoded building mesh");
         byte[] buildings = meshBytes == 0 ? NO_BUILDINGS : new byte[meshBytes];
         in.readFully(buildings);
+        Map<String, RoadLabelGroup> labelGroups = new HashMap<>();
+        for (RoadGroup group : roads) labelGroups.put(group.style + ":" + group.attrs, group.labelStyle);
         RoadLabel[] labels = new RoadLabel[count(in)];
         for (int i = 0; i < labels.length; i++) {
             String text = in.readUTF();
@@ -660,7 +688,14 @@ public final class NativeMapGeometry {
                     || !Float.isFinite(dx) || !Float.isFinite(dy) || !Float.isFinite(minZoom)
                     || !Float.isFinite(maxZoom) || minZoom < 0 || maxZoom < 0 || minZoom > 252 || maxZoom > 252)
                 throw new IOException("Bad cached road label");
-            labels[i] = new RoadLabel(text, x, y, dx, dy, minZoom, maxZoom);
+            int style = in.readInt(); RoadLabelGroup group = null;
+            if (style != -1) {
+                if (style < 0 || style >= styles.styleCount()) throw new IOException("Bad cached label appearance");
+                Map<Integer, Integer> attrs = readAttrs(in, 40); String key = style + ":" + attrs;
+                group = labelGroups.get(key);
+                if (group == null) { group = new RoadLabelGroup(style, attrs, styles); labelGroups.put(key, group); }
+            }
+            labels[i] = new RoadLabel(text, x, y, dx, dy, minZoom, maxZoom, group);
         }
         PlaceLabel[] places = new PlaceLabel[count(in)];
         for (int i = 0; i < places.length; i++) {
@@ -714,11 +749,19 @@ public final class NativeMapGeometry {
     long byteSize() {
         long total = water.byteSize() + pointPath.byteSize() + buildings.length;
         for (PolygonGroup group : polygons) total += group.path.byteSize();
-        for (RoadGroup group : roads) total += group.path.byteSize();
+        java.util.IdentityHashMap<RoadLabelGroup, Boolean> appearanceGroups = new java.util.IdentityHashMap<>();
+        for (RoadGroup group : roads) {
+            total += group.path.byteSize(); appearanceGroups.put(group.labelStyle, Boolean.TRUE);
+        }
         for (SurfaceGroup group : surfaces) total += group.path.byteSize();
         for (LaneGroup group : lanes) total += group.path.byteSize();
         for (Crosswalk group : crosswalks) total += group.path.byteSize();
-        for (RoadLabel label : labels) total += 24L + label.text.length() * 2L;
+        for (RoadLabel label : labels) {
+            total += 32L + label.text.length() * 2L;
+            if (label.group != null) appearanceGroups.put(label.group, Boolean.TRUE);
+        }
+        // Conservative source-profile/key/map accounting, without charging shared groups per label.
+        for (RoadLabelGroup group : appearanceGroups.keySet()) total += 24L * 192L + group.attrs.size() * 64L + 128L;
         for (PlaceLabel place : places) total += 20L + place.text.length() * 2L;
         return total;
     }

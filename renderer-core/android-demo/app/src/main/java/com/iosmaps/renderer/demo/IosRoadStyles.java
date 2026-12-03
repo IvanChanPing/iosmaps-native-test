@@ -66,6 +66,8 @@ final class IosRoadStyles {
     private final float[] w94, w97, w404; private final int[] c92, c93; private final byte[] b105, b104;
     private final int waterStyle;
     private final IosPalette palette;
+    // Appearance is loaded with the sheet on its existing worker, before volatile publication.
+    final IosLabelAppearance labelAppearance;
     private final int[] labelVisible, labelText;
     private final float[] labelRank;
 
@@ -80,10 +82,11 @@ final class IosRoadStyles {
                 byte[] roads = readAsset(assets, "ios_road_styles.bin", 16 << 20);
                 byte[] conditions = readAsset(assets, "ios_palette_conditions.bin", 1 << 20);
                 byte[] labels = readAsset(assets, "ios_label_visibility.bin", 1 << 20);
+                byte[] appearance = readAsset(assets, "ios_label_appearance.json", 1 << 20);
                 try {
                     byte[] digest = MessageDigest.getInstance("SHA-256").digest(roads);
                     instance = new IosRoadStyles(ByteBuffer.wrap(roads).order(ByteOrder.LITTLE_ENDIAN),
-                            conditions, labels, digest);
+                            conditions, labels, digest, appearance);
                 } catch (NoSuchAlgorithmException missing) {
                     throw new IOException("SHA-256 unavailable", missing);
                 }
@@ -104,7 +107,7 @@ final class IosRoadStyles {
         }
     }
 
-    private IosRoadStyles(ByteBuffer in, byte[] conditions, byte[] labels, byte[] roadDigest) throws IOException {
+    private IosRoadStyles(ByteBuffer in, byte[] conditions, byte[] labels, byte[] roadDigest, byte[] appearance) throws IOException {
         // 'IRS2' little-endian (Claude 2026-11-30): IRS1 + per-zoom u8 PID104 draw order; colours now decoded as Apple's
         // gss::rgba8Decoder does (sheet bytes A,B,G,R -> ARGB), the IRS1 asset had red/blue swapped.
         if (in.getInt() != 0x32535249) throw new IOException("Not an IRS2 style asset");
@@ -146,6 +149,7 @@ final class IosRoadStyles {
             }
         }
         if (in.hasRemaining()) throw new IOException("Trailing road style data");
+        labelAppearance = new IosLabelAppearance(appearance, styles);
         palette = new IosPalette(conditions, styles, roadDigest);
         // Purpose: validate the label asset beside its palette before publishing the immutable sheet.
         // Invocation: one worker-side style load; malformed/mismatched assets reach the existing load error.
