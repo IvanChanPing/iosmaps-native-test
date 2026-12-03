@@ -12,8 +12,8 @@ android {
         applicationId = "com.iosmaps.renderer.demo"
         minSdk = 26
         targetSdk = 36
-        versionCode = 1
-        versionName = "0.1"
+        versionCode = 4
+        versionName = "0.1.3-idle-http"
         buildConfigField("String", "DIAGNOSTIC_URL", "\"$diagnosticUrl\"")
         buildConfigField("String", "DIAGNOSTIC_BUILD_ID", "\"$diagnosticBuildId\"")
         externalNativeBuild { cmake { cppFlags += "-std=c++17" } }
