@@ -24,13 +24,15 @@ final class PoiIconAtlas {
     final float rasterScale;
     final boolean nativeColors;
     private final Map<Integer, IosLabelAppearance.Profile> looks = new HashMap<>();
+    // Visible shape diameter (points) per type, excluding the baked drop-shadow margin of the rect.
+    private final Map<Integer, Float> visual = new HashMap<>();
 
     private final Map<Integer, int[]> rects;
 
     private PoiIconAtlas(Bitmap bitmap, Map<Integer, int[]> rects, boolean nativeColors) {
         this.bitmap = bitmap;
         this.nativeColors = nativeColors;
-        this.rasterScale = nativeColors ? 3f : 1f;
+        this.rasterScale = nativeColors ? 2f : 1f; // iOS-light atlas is rasterised at 2x (shadowed style-11 badges)
         this.rects = Collections.unmodifiableMap(rects);
     }
 
@@ -89,13 +91,14 @@ final class PoiIconAtlas {
                 bytes.write(buffer, 0, n);
             }
             org.json.JSONObject root = new org.json.JSONObject(bytes.toString("UTF-8"));
-            if (root.getInt("raster_scale") != 3) throw new IOException("POI raster scale mismatch");
+            if (root.getInt("raster_scale") != 2) throw new IOException("POI raster scale mismatch");
             org.json.JSONArray records = root.getJSONArray("records");
             if (records.length() != rects.size()) throw new IOException("POI style count mismatch");
             for (int i = 0; i < records.length(); i++) {
                 org.json.JSONObject record = records.getJSONObject(i);
                 int type = record.getInt("type");
                 if (!rects.containsKey(type)) throw new IOException("POI style identity mismatch");
+                if (record.has("visual_points")) visual.put(type, (float) record.getDouble("visual_points"));
                 if (record.isNull("text_color_rgba")) continue;
                 org.json.JSONArray c = record.getJSONArray("text_color_rgba");
                 colors.put(type, android.graphics.Color.argb(c.getInt(3), c.getInt(0), c.getInt(1), c.getInt(2)));
@@ -117,6 +120,10 @@ final class PoiIconAtlas {
     IosLabelAppearance.Profile look(int type) { return looks.getOrDefault(type, looks.get(-1)); }
 
     Map<Integer, int[]> records() { return rects; }
+
+    // Purpose: label offset/collision use the visible badge, not its transparent shadow margin.
+    // Returns 0 when unknown (legacy atlas), so callers keep the full rect size.
+    float visualSize(int type) { return visual.getOrDefault(rects.containsKey(type) ? type : -1, 0f); }
 
     int[] rect(int type) { return rects.containsKey(type) ? rects.get(type) : rects.get(-1); }
 

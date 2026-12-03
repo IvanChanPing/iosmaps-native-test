@@ -298,6 +298,8 @@ final class MapRoadLabels {
                 float imageScale = density * iconScale / poiAtlas.rasterScale;
                 if (!snapshot.appleColors) imageScale = density * iconScale * 17f / Math.max(rect[2], rect[3]);
                 float iw = rect[2] * imageScale, ih = rect[3] * imageScale;
+                float visible = poiAtlas.visualSize(poi.type) * density * iconScale;
+                if (snapshot.appleColors && visible > 0f) { iw = Math.min(iw, visible); ih = Math.min(ih, visible); }
                 float tw = poiFill.measureText(poi.text) * scale, th = poiFill.getTextSize() * scale;
                 float left = anchor[0] - Math.max(iw, tw) / 2 - gap, right = anchor[0] + Math.max(iw, tw) / 2 + gap;
                 float top = anchor[1] - ih / 2 - gap, bottom = anchor[1] + ih / 2 + gap + (poi.text.isEmpty() ? 0 : gap + th);
