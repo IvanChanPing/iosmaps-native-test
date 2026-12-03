@@ -379,6 +379,16 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         // Verification: real-tile/STYL host values; on-device frame remains UNVERIFIED.
         int waterColor = s.appleColors && styles != null ? styles.waterFill(z) : 0xffa2daf2;
         path(item, g.water, tile, tx, ty, unit, 0, waterColor, 0, 0, 0, 0);
+        // Purpose: draw worker-packed iOS footprints through the retained TilePath engine.
+        // Invocation: regular Map mode, after water and before roads; existing 3D/Flyover passes stay intact.
+        // Contract: immutable palette and geometry only; no decoding or allocation on the GL thread.
+        // Visual: pale building roof fills with a thin zoom-scaled outline. Device pixels pending.
+        IosBuildingAppearance buildings = IosBuildingAppearance.loaded();
+        if (s.mode == NativeMapView.MODE_MAP && s.appleColors && buildings != null) {
+            path(item, g.buildingFootprints.fill, tile, tx, ty, unit, 0, buildings.fill(z), 0, 0, 0, 0);
+            path(item, g.buildingFootprints.outline, tile, tx, ty, unit,
+                    buildings.width(z) * s.density / (2 * unit), buildings.outline(z), 0, 0, 0, 0);
+        }
         if (styles != null) {
             // Apple mode uses native conditional color/order for each full road attribute set.
             // Current mode retains feature-group order and the prior base IRS2 color sampler.
@@ -425,7 +435,8 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         return true;
     }
     private boolean uploadSome(Cached item, NativeMapGeometry g) {
-        boolean done = upload(item, g.water) && upload(item, g.pointPath);
+        boolean done = upload(item, g.water) && upload(item, g.pointPath)
+                && upload(item, g.buildingFootprints.fill) && upload(item, g.buildingFootprints.outline);
         for (NativeMapGeometry.PolygonGroup x : g.polygons) done = done && upload(item, x.path);
         for (NativeMapGeometry.RoadGroup x : g.roads) done = done && upload(item, x.path);
         for (NativeMapGeometry.SurfaceGroup x : g.surfaces) done = done && upload(item, x.path);

@@ -255,6 +255,7 @@ public final class NativeTileClient {
         if (!stillWanted.getAsBoolean()) throw new TileSkipped();
         ensureDecoder();
         IosRoadStyles styles = IosRoadStyles.load(assets);
+        IosBuildingAppearance.load(assets);
         if (manifest == null) refreshIfStale(generation);
         String sourceIdentity = versionKey();
         StringBuilder trace = new StringBuilder("tile ").append(key.z).append('/').append(key.x).append('/').append(key.y);
