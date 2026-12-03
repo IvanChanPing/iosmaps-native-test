@@ -1,5 +1,10 @@
 # Changelog
 
+## 2026-12-03 house numbers and zoomed-in street names use the small street-name look
+- User: zoomed-in street names were "too grey" vs the small ones, and house numbers should look exactly like the small street names.
+- iOS style data gives some streets light #bdceea text with a near-black halo at sizes 19-30 when zoomed in; any such light-on-dark street style now uses the small street look (font medium-g4 width 100 -> Android sans-serif-medium, #333333 text, #f8f8f6cc halo, 10.5). House numbers use exactly that look. The SF number fonts and number style tables are removed.
+- Tiles wait for their buildings again by default (TESTAPP_FOOTPRINT_WAIT_MS 0); no tile is drawn without them. Phone not yet checked.
+
 ## 2026-12-03 no blank tiles while buildings are built
 - Phone log (build 496ff26): building outlines took 145-290 ms per tile with up to 20 tiles/s needing them on 2 threads, so the queue kept growing and tiles waiting for their buildings stayed blank (held up to 155 tiles/s); GPU evictions (20-30/s) also forced rebuilds.
 - Outlines are 3x lighter: one segment quad per wall edge, without the round cap disks (sub-pixel at ~1 px width). Build queue now does the newest request first. A tile waits at most 300 ms for its buildings (live key TESTAPP_FOOTPRINT_WAIT_MS), then is drawn and the buildings join when ready.

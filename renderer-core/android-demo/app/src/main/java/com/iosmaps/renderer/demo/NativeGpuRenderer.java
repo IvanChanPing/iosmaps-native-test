@@ -371,10 +371,10 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         BuildingFootprints footprints = null;
         IosBuildingAppearance buildingLook = IosBuildingAppearance.loaded();
         if (s.mode == NativeMapView.MODE_MAP && s.appleColors && buildingLook != null && g.buildings.length > 0) {
-            // Wait at most TESTAPP_FOOTPRINT_WAIT_MS (default 300, live key) so a tile is never left blank; after that it
-            // is drawn without buildings and they join as soon as they are built and uploaded.
-            long waitNs = (long) (Math.max(0d, com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_FOOTPRINT_WAIT_MS", 300d)) * 1_000_000d);
-            boolean mayWait = !g.footprintsOverdue(System.nanoTime(), waitNs);
+            // User 2026-12-03: layers appear together, never piecemeal, so by default a tile always waits for its
+            // buildings (TESTAPP_FOOTPRINT_WAIT_MS 0 = wait; a positive value is an emergency limit, live key).
+            double waitMs = com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_FOOTPRINT_WAIT_MS", 0d);
+            boolean mayWait = !(waitMs > 0d) || !g.footprintsOverdue(System.nanoTime(), (long) (waitMs * 1_000_000d));
             footprints = item.footprints;
             if (footprints == null) {
                 footprints = g.takeFootprints();

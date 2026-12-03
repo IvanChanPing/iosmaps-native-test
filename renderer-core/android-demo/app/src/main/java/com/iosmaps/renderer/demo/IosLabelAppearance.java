@@ -53,6 +53,9 @@ final class IosLabelAppearance {
     private final int[][][] predicates;
     private final int[] conditionSequence;
     private final Profile roadDefault, placeDefault;
+    // The small street-name look (user 2026-12-03 "good" screenshot): source font "%$default,medium-g4,width=100",
+    // fill #333333, halo #f8f8f6cc, height 10.5. Used for house numbers and for any light-on-dark street style.
+    private Profile smallStreet;
     private final Profile[][][] places = new Profile[3][101][];
 
     IosLabelAppearance(byte[] bytes, int styleCount) throws IOException {
@@ -91,6 +94,13 @@ final class IosLabelAppearance {
                 profiles[i] = new Profile(font, color(v, 1), color(v, 2), height,
                         font < 0 ? null : faces[font], font < 0 ? 1f : widths[font]);
             }
+            for (int i = 0; i < profiles.length && smallStreet == null; i++) {
+                Profile p = profiles[i];
+                if (p.font >= 0 && "%$default,medium-g4,width=100".equals(names.getString(p.font)) && p.hasFill
+                        && p.fill == 0xff333333 && p.hasHalo && p.halo == 0xccf8f8f6 && p.hasHeight && p.height == 10.5f)
+                    smallStreet = p;
+            }
+            if (smallStreet == null) throw new IOException("Small street-name profile missing");
             JSONArray rawSequences = root.getJSONArray("sequences"); sequences = new Profile[rawSequences.length()][24];
             for (int i = 0; i < sequences.length; i++) {
                 JSONArray seq = rawSequences.getJSONArray(i);
@@ -173,18 +183,23 @@ final class IosLabelAppearance {
             }
             if (match) for (int z = 0; z < 24; z++) result[z] = sequences[conditionSequence[c]][z].over(result[z]);
         }
+        // User 2026-12-03 ("too grey" vs the small names): some street styles switch to light #bdceea text with a
+        // near-black halo at sizes 19-30 when zoomed in. Street names keep the small dark look instead.
+        if (!place) for (int z = 0; z < 24; z++) if (lightOnDark(result[z])) result[z] = smallStreet;
         return result;
     }
     Profile road(NativeMapGeometry.RoadLabel label, float zoom) {
         return label.group == null ? roadDefault : sample(label.group.textAppearance, zoom);
     }
     Profile place(NativeMapGeometry.PlaceLabel label, float zoom) {
-        if (label.type == 190) {
-            IosBuildingAppearance buildings = IosBuildingAppearance.loaded();
-            if (buildings == null) throw new IllegalStateException("Number appearance not initialized");
-            return buildings.number(zoom);
-        }
+        if (label.type == 190) return smallStreet;   // house numbers look exactly like the small street names
         return sample(places[label.type == 2 ? 0 : label.type == 187 ? 1 : 2][Math.max(0, Math.min(100, label.rank))], zoom);
+    }
+    private static boolean lightOnDark(Profile p) {
+        return p.hasFill && p.hasHalo && luminance(p.fill) > luminance(p.halo);
+    }
+    private static int luminance(int argb) {
+        return 299 * ((argb >> 16) & 255) + 587 * ((argb >> 8) & 255) + 114 * (argb & 255);
     }
     private static Profile sample(Profile[] rows, float zoom) { return rows[Math.max(0, Math.min(23, (int) zoom))]; }
     static String placeText(NativeMapGeometry.PlaceLabel label) {
