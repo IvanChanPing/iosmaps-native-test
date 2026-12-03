@@ -68,6 +68,7 @@ final class IosRoadStyles {
     private final IosPalette palette;
     // Appearance is loaded with the sheet on its existing worker, before volatile publication.
     final IosLabelAppearance labelAppearance;
+    private final IosPalette.WidthTable widthPalette;
     private final int[] labelVisible, labelText;
     private final float[] labelRank;
 
@@ -83,10 +84,11 @@ final class IosRoadStyles {
                 byte[] conditions = readAsset(assets, "ios_palette_conditions.bin", 1 << 20);
                 byte[] labels = readAsset(assets, "ios_label_visibility.bin", 1 << 20);
                 byte[] appearance = readAsset(assets, "ios_label_appearance.json", 1 << 20);
+                byte[] widthConditions = readAsset(assets, "ios_road_widths.bin", 1 << 20);
                 try {
                     byte[] digest = MessageDigest.getInstance("SHA-256").digest(roads);
                     instance = new IosRoadStyles(ByteBuffer.wrap(roads).order(ByteOrder.LITTLE_ENDIAN),
-                            conditions, labels, digest, appearance);
+                            conditions, labels, widthConditions, digest, appearance);
                 } catch (NoSuchAlgorithmException missing) {
                     throw new IOException("SHA-256 unavailable", missing);
                 }
@@ -107,7 +109,8 @@ final class IosRoadStyles {
         }
     }
 
-    private IosRoadStyles(ByteBuffer in, byte[] conditions, byte[] labels, byte[] roadDigest, byte[] appearance) throws IOException {
+    private IosRoadStyles(ByteBuffer in, byte[] conditions, byte[] labels, byte[] widthConditions,
+            byte[] roadDigest, byte[] appearance) throws IOException {
         // 'IRS2' little-endian (Claude 2026-11-30): IRS1 + per-zoom u8 PID104 draw order; colours now decoded as Apple's
         // gss::rgba8Decoder does (sheet bytes A,B,G,R -> ARGB), the IRS1 asset had red/blue swapped.
         if (in.getInt() != 0x32535249) throw new IOException("Not an IRS2 style asset");
@@ -151,6 +154,7 @@ final class IosRoadStyles {
         if (in.hasRemaining()) throw new IOException("Trailing road style data");
         labelAppearance = new IosLabelAppearance(appearance, styles);
         palette = new IosPalette(conditions, styles, roadDigest);
+        widthPalette = new IosPalette.WidthTable(widthConditions, styles, roadDigest);
         // Purpose: validate the label asset beside its palette before publishing the immutable sheet.
         // Invocation: one worker-side style load; malformed/mismatched assets reach the existing load error.
         // Contract: 24-bit native zoom predicates and finite PID120 rank, tied to the exact IRS2 digest.
@@ -228,16 +232,52 @@ final class IosRoadStyles {
         return true;
     }
 
+    // Purpose: sample the road's resolved appearance widths without matching or allocating on GL.
+    // Invocation: the existing Apple-colors road pass; legacy/lane callers retain the base overload.
+    // Contract: one-point PID105 overrides zero width; other values use existing clamped linear sampling.
+    // Visual: feature-dependent road width/casing follows the stylesheet across fractional zooms.
+    // Verification: native property data and real fixture resolution checked; device UI pending.
+    boolean widths(int style, Variant variant, float zoom, float[] out) {
+        if (variant == null || variant.widths == null) return widths(style, zoom, out);
+        WidthVariant values = variant.widths;
+        float z = Math.max(0f, Math.min(23f, zoom));
+        int lower = Math.min(22, (int) z), upper = lower + 1;
+        float fraction = z - lower;
+        if (values.thin[lower] == 1) { out[0] = 1f; out[1] = 0f; return true; }
+        float inner = lerp(values.inner[lower], values.inner[upper], fraction);
+        if (!(inner > 0f)) return false;
+        float casingHalf = lerp(values.casing[lower], values.casing[upper], fraction);
+        out[0] = inner; out[1] = casingHalf > 0f ? inner + casingHalf * 2f : 0f;
+        return true;
+    }
+
+    // Purpose: hold optional worker-resolved width curves beside the existing color variant.
+    // Invocation: WidthTable.apply allocates only when a width condition actually matches.
+    // Contract: copy the base 24-zoom range; publish with its immutable geometry group.
+    // Verification: IWA1 field roundtrip and real feature comparisons; no engine/cache format change.
+    static final class WidthVariant {
+        final float[] inner, casing, outer;
+        final byte[] thin;
+        WidthVariant(int style, float[] inner, float[] casing, float[] outer, byte[] thin) {
+            int first = style * 24;
+            this.inner = java.util.Arrays.copyOfRange(inner, first, first + 24);
+            this.casing = java.util.Arrays.copyOfRange(casing, first, first + 24);
+            this.outer = java.util.Arrays.copyOfRange(outer, first, first + 24);
+            this.thin = java.util.Arrays.copyOfRange(thin, first, first + 24);
+        }
+    }
+
     int fill(int style, float zoom) { return sampleColor(c92, style, zoom); }
-    // Purpose: retain the exact feature's conditional fill/casing/order through tile grouping and disk cache.
+    // Purpose: retain the feature's conditional colors/order/widths through grouping and cache reconstruction.
     // Invocation: NativeMapGeometry on the tile worker after matching the style and full feature attrs.
     // Contract: arrays are immutable after publication; null means the native sheet has no matching override.
     // Verification: real VMP4 attr-set comparison with decoded STYL; Android pixels pending.
     static final class Variant {
         final int[] fill, casing;
         final byte[] order;
-        Variant(int[] fill, int[] casing, byte[] order) {
-            this.fill = fill; this.casing = casing; this.order = order;
+        final WidthVariant widths;
+        Variant(int[] fill, int[] casing, byte[] order, WidthVariant widths) {
+            this.fill = fill; this.casing = casing; this.order = order; this.widths = widths;
         }
     }
     int styleCount() { return score.length; }
@@ -257,12 +297,14 @@ final class IosRoadStyles {
         return palette.labelBounds(style, attrs, labelVisible[style], labelText[style], rank);
     }
     Variant variant(int style, Map<Integer, Integer> attrs) {
-        if (!palette.hasConditions(style)) return null;
+        if (!palette.hasConditions(style) && !widthPalette.hasConditions(style)) return null;
         int first = style * 24;
         int[] fill = java.util.Arrays.copyOfRange(c92, first, first + 24);
         int[] casing = java.util.Arrays.copyOfRange(c93, first, first + 24);
         byte[] order = java.util.Arrays.copyOfRange(b104, first, first + 24);
-        return palette.apply(style, attrs, fill, casing, order) ? new Variant(fill, casing, order) : null;
+        WidthVariant widths = widthPalette.apply(style, attrs, w94, w97, w404, b105);
+        boolean colors = palette.apply(style, attrs, fill, casing, order);
+        return colors || widths != null ? new Variant(fill, casing, order, widths) : null;
     }
     int appleFill(int style, Variant variant, float zoom) {
         return sampleAppleColor(variant == null ? c92 : variant.fill, variant == null ? style * 24 : 0, zoom);
