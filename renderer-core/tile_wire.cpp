@@ -101,8 +101,9 @@ struct RoadFeatures {
 };
 // Purpose: retain settlement/state point anchors already present in the style-1 Apple tile.
 // Invocation: tag-30 decode after its referenced tag-20 point pool and tag-10 strings are ready.
-// Contract: only settlement (3), state candidate (2), and borough (187) records cross NXYP/8;
-// all stateful varuint reads are sequenced explicitly. Other point classes remain untouched.
+// Contract: settlement (3), state (2), borough (187), and source building numbers (190) cross NXYP/8.
+// Number text is read from the same real string table and point pool; nothing is synthesized.
+// All stateful varuint reads remain sequenced explicitly. Other point classes remain untouched.
 // Verification: original z10/z12 tag-30 names and NXYP trailer counts on a host.
 struct PlaceLabel { float x, y; std::uint32_t type, rank, minZoom, language; std::string text; };
 std::vector<PlaceLabel> place_labels(const std::vector<std::uint8_t>& bytes,
@@ -144,7 +145,7 @@ std::vector<PlaceLabel> place_labels(const std::vector<std::uint8_t>& bytes,
             for (std::uint32_t n = 0; n < removes; ++n) style.erase(r.varuint32());
         }
         const auto type = style.count(6) ? style.at(6) : 0;
-        if (type != 2 && type != 3 && type != 187) continue;
+        if (type != 2 && type != 3 && type != 187 && type != 190) continue;
         const auto& shape = pool.shapes[first + i];
         if (shape.start >= pool.vertices.size()) throw DecodeError("invalid place point reference");
         const auto& point = pool.vertices[shape.start];
@@ -153,8 +154,9 @@ std::vector<PlaceLabel> place_labels(const std::vector<std::uint8_t>& bytes,
             auto end = offset;
             while (end < strings->size() && (*strings)[end] != 0 && end - offset <= 4096) ++end;
             if (end == strings->size() || end - offset > 4096) throw DecodeError("unterminated place label");
-            result.push_back({point.x, point.y, type, style.count(10) ? style.at(10) : 99,
-                    style.count(85) ? style.at(85) : 0, language,
+            // App-owned house-number priority/zoom policy; text and point coordinates remain source data.
+            result.push_back({point.x, point.y, type, type == 190 ? 99U : (style.count(10) ? style.at(10) : 99),
+                    type == 190 ? 16U : (style.count(85) ? style.at(85) : 0), language,
                     std::string(reinterpret_cast<const char*>(strings->data() + offset), end - offset)});
         }
     }
