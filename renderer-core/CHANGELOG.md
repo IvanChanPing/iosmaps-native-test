@@ -1,5 +1,10 @@
 # Changelog
 
+## 2026-12-03 street-name pass: skip names that cannot reach the screen
+- Phone log 2026-12-03 22:55-23:05: label pass ~10 ms per frame (median), worst 23-99 ms, with house numbers off; 15-27k road names per second were fully projected and then rejected (offPath). Frames over 33 ms in 46 of 102 one-second windows.
+- A road name whose anchor is farther off screen than its own length + text height is now skipped before its road line is projected (exactly the same names are shown). Road raster keys are cached per label instead of rebuilt every frame.
+- roadLabelDiag adds culledOffscreen. Phone not yet checked.
+
 ## 2026-12-03 tiles fade in again
 - The tile cross-fade (parked 2026-12-01 behind a code flag) is on by default: a newly loaded tile fades in over its predecessor in 300 ms (ease-out). Live key TESTAPP_TILE_FADE_MS (default 300, 0 = off) changes or disables it without a rebuild.
 - Earlier measurement (build 10): 10-20 ms per fading frame, worst 107.6 ms; the user liked it and felt no lag then. Phone not yet checked with this build.

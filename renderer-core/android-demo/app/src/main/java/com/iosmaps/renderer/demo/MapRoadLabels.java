@@ -50,7 +50,7 @@ final class MapRoadLabels {
     private final LinkedHashMap<String, float[]> letterCuts = new LinkedHashMap<String, float[]>(64, 0.75f, true) {
         @Override protected boolean removeEldestEntry(Map.Entry<String, float[]> eldest) { return size() > 4096; }
     };
-    private int diagPlaced, diagBent, diagOffPath, diagNumbersMax, diagNumbersShownMax;
+    private int diagPlaced, diagBent, diagOffPath, diagCulled, diagNumbersMax, diagNumbersShownMax;
     // Building numbers (type 190) on screen this frame; filled while building the wanted set.
     private final ArrayList<PlaceCandidate> visibleNumbers = new ArrayList<>();
     private final float[] numberAnchor = new float[2];
@@ -130,7 +130,7 @@ final class MapRoadLabels {
         double cb = Math.cos(snapshot.bearing), sb = Math.sin(snapshot.bearing);
         double cp = Math.cos(snapshot.pitch), sp = Math.sin(snapshot.pitch);
         for (NativeGpuRenderer.Tile tile : tiles)
-            for (NativeMapGeometry.RoadLabel label : tile.geometry.labels) wanted.add(roadLook(appearance, label, zoom, iosAppearance).key(label.text, false));
+            for (NativeMapGeometry.RoadLabel label : tile.geometry.labels) wanted.add(roadKey(roadLook(appearance, label, zoom, iosAppearance), label));
         // Building numbers (type 190, up to ~6.5k OSM numbers per z14 tile) only count at/after their z16 minimum
         // in Map mode with the iOS appearance ON, and only the ones on screen (plus a margin) go further: one
         // projection each here, instead of a key string, wanted-set entry and candidate object for every number
@@ -248,9 +248,21 @@ final class MapRoadLabels {
                 IosLabelAppearance.Profile look = roadLook(appearance, label, zoom, iosAppearance);
                 if (look.height <= 0f) continue;
                 IosLabelAppearance.apply(fill, null, look);
-                String key = look.key(label.text, false);
+                String key = roadKey(look, label);
                 float labelScale = textScale * look.height / 10f;
                 float[] cut = cuts(key, label.text);
+                // Exact early skip (phone log 2026-12-03: 15-27k failed road placements/s, label pass ~10 ms/frame):
+                // every letter centre lies on the road within half the word's length of the anchor, and every letter
+                // box adds at most its half width + half height, so a word whose anchor is farther off screen than
+                // its full length + text height can never produce an on-screen box. Same result as the box test
+                // below, without projecting the whole road polyline.
+                float reach = (cut[cut.length - 1] + fill.getTextSize()) * Math.max(1f, labelScale) + 4f;
+                if (!projectWorld(snapshot, tile.x + label.x * tile.span, tile.y + tile.span - label.y * tile.span,
+                        distance, cb, sb, cp, sp, anchor)
+                        || anchor[0] < -reach || anchor[0] > width + reach || anchor[1] < -reach || anchor[1] > height + reach) {
+                    diagCulled++;
+                    continue;
+                }
                 int placed = place(snapshot, tile.x, tile.y, tile.span, label, cut, labelScale, false,
                         bendShort, bendLong, distance, cb, sb, cp, sp);
                 if (placed != RoadLabelPath.OK) {
@@ -331,12 +343,12 @@ final class MapRoadLabels {
         if (rasterStarted - diagWindow >= 1_000_000_000L) {
             if (diagWindow != 0) DiagLog.log("roadLabelDiag v=1 placedFrames=" + diagPlaced + " bent=" + diagBent
                     + " offPath=" + diagOffPath + " bendShort=" + bendShort + " bendLong=" + bendLong
-                    + " numbersMax=" + diagNumbersMax + " numbersOnScreenMax=" + diagNumbersShownMax
+                    + " culledOffscreen=" + diagCulled + " numbersMax=" + diagNumbersMax + " numbersOnScreenMax=" + diagNumbersShownMax
                     + " footprintTiles=" + BuildingFootprints.diagTiles
                     + " footprintMsMax=" + String.format(java.util.Locale.ROOT, "%.1f", BuildingFootprints.diagNanosMax / 1e6)
                     + " footprintKB=" + BuildingFootprints.diagBytes / 1024
                     + " heapMB=" + (Runtime.getRuntime().totalMemory() - Runtime.getRuntime().freeMemory()) / (1 << 20));
-            diagWindow = rasterStarted; diagPlaced = diagBent = diagOffPath = diagNumbersMax = diagNumbersShownMax = 0;
+            diagWindow = rasterStarted; diagPlaced = diagBent = diagOffPath = diagCulled = diagNumbersMax = diagNumbersShownMax = 0;
             BuildingFootprints.diagTiles = 0; BuildingFootprints.diagNanosMax = 0; BuildingFootprints.diagBytes = 0;
         }
         flush();
@@ -374,6 +386,13 @@ final class MapRoadLabels {
     private static String placeKey(IosLabelAppearance.Profile look, NativeMapGeometry.PlaceLabel place, boolean enabled) {
         if (place.cachedLook != look) { place.cachedKey = look.key(placeText(place, enabled), true); place.cachedLook = look; }
         return place.cachedKey;
+    }
+
+    // Purpose: road raster key without per-frame string building. A Profile object is fixed per (style, zoom row),
+    // so (label, profile) determines the key. GL thread only.
+    private static String roadKey(IosLabelAppearance.Profile look, NativeMapGeometry.RoadLabel label) {
+        if (label.cachedLook != look) { label.cachedKey = look.key(label.text, false); label.cachedLook = look; }
+        return label.cachedKey;
     }
 
     private static String placeText(NativeMapGeometry.PlaceLabel place, boolean enabled) {

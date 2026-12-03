@@ -196,6 +196,9 @@ public final class NativeMapGeometry {
         final RoadLabelGroup group;
         final float[] path;
         final int seg;
+        // GL-thread-only cache of the appearance-qualified raster key (MapRoadLabels.roadKey): rebuilt by string
+        // concatenation for every road label every frame before 2026-12-03 (per-frame garbage).
+        IosLabelAppearance.Profile cachedLook; String cachedKey;
         RoadLabel(String text, float x, float y, float dx, float dy, float minZoom, float maxZoom, RoadLabelGroup group,
                   float[] path, int seg) {
             this.text = text; this.x = x; this.y = y; this.dx = dx; this.dy = dy;
