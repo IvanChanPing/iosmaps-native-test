@@ -179,6 +179,11 @@ final class IosLabelAppearance {
         return label.group == null ? roadDefault : sample(label.group.textAppearance, zoom);
     }
     Profile place(NativeMapGeometry.PlaceLabel label, float zoom) {
+        if (label.type == 190) {
+            IosBuildingAppearance buildings = IosBuildingAppearance.loaded();
+            if (buildings == null) throw new IllegalStateException("Number appearance not initialized");
+            return buildings.number(zoom);
+        }
         return sample(places[label.type == 2 ? 0 : label.type == 187 ? 1 : 2][Math.max(0, Math.min(100, label.rank))], zoom);
     }
     private static Profile sample(Profile[] rows, float zoom) { return rows[Math.max(0, Math.min(23, (int) zoom))]; }

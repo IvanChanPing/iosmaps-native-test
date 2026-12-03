@@ -195,23 +195,23 @@ public final class NativeTileClient {
 
     /** Purpose: atomically publish one fully validated manifest, avoiding mixed endpoint/version/auth reads.
      * Invocation: refresh constructs locally, then performs one volatile publication; workers snapshot it.
-     * Contract: identity covers all four data versions; credential-only renewal keeps data caches usable.
+     * Contract: identity covers all five data versions; credential-only renewal keeps data caches usable.
      * Verification: source ownership checks; live phone manifest renewal remains pending. */
     private static final class Manifest {
-        final Tileset base, roads, surface, buildings;
+        final Tileset base, roads, surface, buildings, pois;
         final int[] levels;
         final String identity;
         // Diagnostic identity belongs to this exact immutable credential snapshot, not the latest global one.
         final String diagnosticIdentity;
         private final String diagnosticToken; // redaction only; never included in diagnosticIdentity or logs
         final long loadedAt = TileRetryPolicy.now();
-        Manifest(Tileset base, Tileset roads, Tileset surface, Tileset buildings, String diagnosticIdentity, String diagnosticToken) {
+        Manifest(Tileset base, Tileset roads, Tileset surface, Tileset buildings, Tileset pois, String diagnosticIdentity, String diagnosticToken) {
             this.diagnosticIdentity = diagnosticIdentity;
             this.diagnosticToken = diagnosticToken;
-            this.base = base; this.roads = roads; this.surface = surface; this.buildings = buildings;
+            this.base = base; this.roads = roads; this.surface = surface; this.buildings = buildings; this.pois = pois;
             levels = base.zooms.stream().mapToInt(Integer::intValue).toArray();
             identity = base.version + "_" + (roads == null ? "-" : roads.version) + "_"
-                    + (surface == null ? "-" : surface.version) + "_" + (buildings == null ? "-" : buildings.version);
+                    + (surface == null ? "-" : surface.version) + "_" + (buildings == null ? "-" : buildings.version) + "_" + (pois == null ? "-" : pois.version);
         }
     }
 
@@ -255,6 +255,7 @@ public final class NativeTileClient {
         if (!stillWanted.getAsBoolean()) throw new TileSkipped();
         ensureDecoder();
         IosRoadStyles styles = IosRoadStyles.load(assets);
+        IosBuildingAppearance.load(assets);
         if (manifest == null) refreshIfStale(generation);
         String sourceIdentity = versionKey();
         StringBuilder trace = new StringBuilder("tile ").append(key.z).append('/').append(key.x).append('/').append(key.y);
@@ -278,6 +279,28 @@ public final class NativeTileClient {
             t = System.nanoTime();
             tile = tile.withRoads(read(roadResponse, styles, split, key.z));
             decodeNanos += System.nanoTime() - t;
+        }
+        // Purpose: add the real POI tile without making an optional label source erase the base map.
+        // Invocation: tile worker after style-1 and style-20 decode, using the existing auth/cache path.
+        // Contract: cancellation propagates; other POI I/O/decode errors reach auto-uploaded tile trace.
+        // Verification: real style-13 fixtures and host source checks; phone display unverified.
+        Tileset poiSet = manifest.pois;
+        if (poiSet != null && poiSet.zooms.contains(key.z)) {
+            try {
+                byte[] poiResponse;
+                seen = generation;
+                try { poiResponse = request(13, key, trace); }
+                catch (AuthenticationExpired expired) { refreshIfStale(seen); poiResponse = request(13, key, trace); }
+                if (!stillWanted.getAsBoolean()) throw new TileSkipped();
+                t = System.nanoTime();
+                tile = tile.withPois(read(poiResponse, styles, split, key.z));
+                decodeNanos += System.nanoTime() - t;
+                trace.append(" pois=").append(tile.pois.length);
+            } catch (TileSkipped cancelled) { throw cancelled; }
+            catch (IOException bad) {
+                if (closed || !stillWanted.getAsBoolean() || Thread.currentThread().isInterrupted()) throw new TileSkipped();
+                trace.append(" pois=fail:").append(bad.getMessage());
+            }
         }
         // Crosswalks: style-58 street-surface tile of the same key (box-side: z17/38592/49264 HTTP200, 14 crosswalk meshes).
         Tileset surfaceSet = manifest.surface;
@@ -436,7 +459,7 @@ public final class NativeTileClient {
         String address, tileVersion, auth;
         Manifest current = manifest;
         if (current == null) throw new IOException("Manifest unavailable");
-        Tileset set = style == 1 ? current.base : style == 20 ? current.roads
+        Tileset set = style == 1 ? current.base : style == 20 ? current.roads : style == 13 ? current.pois
                 : style == 58 ? current.surface : style == 73 ? current.buildings : null;
         if (set == null) throw new IOException("Tileset unavailable");
         address = set.base; tileVersion = set.version; auth = set.authorization;
@@ -649,7 +672,7 @@ public final class NativeTileClient {
         }
         if (token == null) throw new IOException("Native manifest lacks authorization");
         boolean baseFound = false;
-        Tileset baseSet = null, roadSet = null, surfaceSet = null, buildingSet = null;
+        Tileset baseSet = null, roadSet = null, poiSet = null, surfaceSet = null, buildingSet = null;
         for (byte[] candidate : candidates) {
             CodedInputStream tile = CodedInputStream.newInstance(candidate);
             String url = null;
@@ -668,9 +691,10 @@ public final class NativeTileClient {
             }
             boolean isBase = !baseFound && style == 1 && requestStyle == 1;
             boolean isRoads = roadSet == null && style == 20;
+            boolean isPois = poiSet == null && style == 13;
             boolean isSurface = surfaceSet == null && style == 58;   // manifest: gspe19 tile.vf, scale0 size2 requestStyle0
             boolean isBuildings = buildingSet == null && style == 73;   // manifest: gspe19 tile.vf, scale0 size2, z12-15
-            if ((!isBase && !isRoads && !isSurface && !isBuildings) || scale != 0 || size != 2 || url == null || versions.isEmpty()) continue;
+            if ((!isBase && !isRoads && !isPois && !isSurface && !isBuildings) || scale != 0 || size != 2 || url == null || versions.isEmpty()) continue;
             URL selected = new URL(url);
             if (!"https".equals(selected.getProtocol()) || !selected.getHost().endsWith(".ls.apple.com")) {
                 throw new IOException("Unsupported native tileset host");
@@ -706,13 +730,14 @@ public final class NativeTileClient {
                 roadSet = new Tileset(20, url, nextVersion, nextAuthorization, zooms);
                 continue;
             }
+            if (isPois) { poiSet = new Tileset(13, url, nextVersion, nextAuthorization, zooms); continue; }
             if (isSurface) { surfaceSet = new Tileset(58, url, nextVersion, nextAuthorization, zooms); continue; }
             if (isBuildings) { buildingSet = new Tileset(73, url, nextVersion, nextAuthorization, zooms); continue; }
             baseSet = new Tileset(1, url, nextVersion, nextAuthorization, zooms);
             baseFound = true;
         }
         if (!baseFound) throw new IOException("No supported native vector tileset");
-        Manifest next = new Manifest(baseSet, roadSet, surfaceSet, buildingSet,
+        Manifest next = new Manifest(baseSet, roadSet, surfaceSet, buildingSet, poiSet,
                 "manifestFp=" + diagnosticHash(manifestBytes) + " tokenFp="
                         + diagnosticHash(token.getBytes(StandardCharsets.UTF_8)) + " generation=" + (generation + 1), token);
         manifest = next;
