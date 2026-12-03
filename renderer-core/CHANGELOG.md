@@ -1,5 +1,11 @@
 # Changelog
 
+## 2026-12-03 street names laid out like iOS (branch claude/road-label-ios-path)
+- Street names are now drawn letter-by-letter along their own road (RoadLabelPath), instead of one straight word turned to a single road segment.
+- iOS rules from VectorKit 24B156 (REA/Ghidra): reading direction = normalize(3 tangents over the word + 3 x chord) (findLineLayoutDirection); a name is hidden when it runs off its road, or when neighbouring letters' road directions differ by more than dot 0.8 (<=3 letters) / 0.6 (>=4 letters) (placeGlyphsOnRoadPath). Fixes names tilting across bends when zoomed out and highway names lying across the highway.
+- Replaces the hand-made diagonal-fit gate (RoadLabelReadability, live keys TESTAPP_LABEL_AXIS_EPS_DEG / TESTAPP_LABEL_DIAGONAL_FIT). New live keys TESTAPP_LABEL_BEND_SHORT 0.8 / TESTAPP_LABEL_BEND_LONG 0.6 (<=0 disables).
+- Decoded-tile cache format 8 -> 9 (labels keep their road polyline); old caches re-decode once. Host test: RoadLabelPathHostTest 13/13. Phone look not yet checked.
+
 ## 2026-12-01 build 20 (perf20)
 - Log uploader: retries on the default network, keeps failed batches, shows the exact upload error once, and reports it when uploads recover (failures were silently dropped).
 
