@@ -1,5 +1,9 @@
 # Changelog
 
+## 2026-12-03 tiles fade in again
+- The tile cross-fade (parked 2026-12-01 behind a code flag) is on by default: a newly loaded tile fades in over its predecessor in 300 ms (ease-out). Live key TESTAPP_TILE_FADE_MS (default 300, 0 = off) changes or disables it without a rebuild.
+- Earlier measurement (build 10): 10-20 ms per fading frame, worst 107.6 ms; the user liked it and felt no lag then. Phone not yet checked with this build.
+
 ## 2026-12-03 tiles no longer reload slowly because of building outlines
 - Phone log 2026-12-03 22:43 (build e724a84): the 64 MB tile memory cache evicted and reloaded visible tiles 660 times in 27 s; each reload took ~87 ms (was ~13 ms) because building outlines were rebuilt inside every tile load (up to 270 ms per tile), and tiles grew from ~2.2 MB to ~4.0 MB, so fewer fit. Tiles kept popping in.
 - Outlines are now built only for tiles drawn in Map mode with the iOS look ON, on 2 background-priority threads, after the tile is already shown; the GPU copy is kept and the Java copy freed right after upload. They are no longer part of tile size, tile loading or the disk cache. Outlines can appear a moment after their tile.

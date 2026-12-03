@@ -167,10 +167,16 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             // build-11 log: 125 tile-frames where a chosen tile was still uploading and drew NOTHING -> bare land).
             // Like Apple's pending scene, keep showing what was on screen there until the new tile is GPU-ready:
             // a tile that can't draw yet is replaced by last frame's drawn tiles, clipped to its area.
-            // Tile cross-fade (parked, restored behind TILE_FADE; default off). Pass 1 draws fading tiles opaque
+            // Tile cross-fade (on by default, live key TESTAPP_TILE_FADE_MS). Pass 1 draws fading tiles opaque
             // into the offscreen layer; pass 2 below shows their predecessors; pass 3 blends the layer over them.
             long now = System.nanoTime();
-            java.util.ArrayList<Tile> fading = TILE_FADE ? classifyFades(value, now) : NO_TILES;
+            // Tile fade-in ON by default again (user 2026-12-03 "make tiles fade in"; builds 9-10 user liked it, felt no lag).
+            // Live key TESTAPP_TILE_FADE_MS (default 300 ms, 0 = off) via the existing rules reader: no rebuild to tune/disable.
+            double fadeMs = com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_TILE_FADE_MS", 300d);
+            boolean tileFade = Double.isFinite(fadeMs) && fadeMs > 0d;
+            fadeNs = tileFade ? (long) (Math.min(fadeMs, 5000d) * 1_000_000d) : FADE_NS;
+            if (!tileFade) fades.clear();
+            java.util.ArrayList<Tile> fading = tileFade ? classifyFades(value, now) : NO_TILES;
             if (!fading.isEmpty()) {
                 beginLayer(owner, width, height);
                 for (Tile tile : fading) {
@@ -220,7 +226,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
                 Fade f = fades.get(tile.geometry);
                 if (f == null) continue;
                 if (f.start < 0) { animating = true; continue; }
-                float t = Math.min(1f, (now - f.start) / (float) FADE_NS);
+                float t = Math.min(1f, (now - f.start) / (float) fadeNs);
                 float unit = (float) (value.unit * tile.span);
                 float tx = (float) ((tile.x - value.x) * value.unit + width / 2.0);
                 float ty = (float) ((tile.y + tile.span - value.y) * value.unit + height / 2.0);
@@ -231,7 +237,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
                 composite(owner, FADE_EASE.getInterpolation(t), x0, y0, x1 - x0, y1 - y0);
                 if (t >= 1f) fades.remove(tile.geometry); else animating = true;
             }
-            if (TILE_FADE) rememberFrame(value);
+            if (tileFade) rememberFrame(value); else prevTiles = null;
             lastDrawn = drawn;
             // Purpose: keep road names attached to the map frame actually being presented.
             // Invocation: final drawing pass, after map/building/Flyover/fade composition.
@@ -288,9 +294,9 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
     // See docs/IOSMAPS_RENDERER_IOS_LOOK_PLAN_CLAUDE.md for these preexisting limits.
     // Verification: formulas compared to preimage NativeMapView painter owners.
     private java.util.List<Tile> lastDrawn = java.util.Collections.emptyList();
-    /** Tile cross-fade switch (user 2026-12-01: "put the fade back, disabled by flag"). Off by default: the build-10
-     *  log measured 10-20 ms (worst 107.6 ms) per fading frame; see docs/parked/TILE_CROSSFADE_PARKED.md. */
-    static final boolean TILE_FADE = false;
+    /** Tile cross-fade: parked 2026-12-01 (build-10 log 10-20 ms, worst 107.6 ms per fading frame), user liked it and
+     *  felt no lag; re-enabled 2026-12-03 on request, live key TESTAPP_TILE_FADE_MS (0 = off). */
+    private long fadeNs = 300_000_000L;
     private static final java.util.ArrayList<Tile> NO_TILES = new java.util.ArrayList<>(0);
     private static final long FADE_NS = 300_000_000L;
     private static final android.view.animation.PathInterpolator FADE_EASE =
