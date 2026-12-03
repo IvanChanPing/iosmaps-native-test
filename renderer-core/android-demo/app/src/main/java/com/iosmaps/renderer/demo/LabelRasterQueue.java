@@ -10,7 +10,8 @@ import java.util.concurrent.TimeUnit;
 /** Purpose: prepare complete Canvas-shaped words off the GL/UI threads.
  * Invocation: GL owner requests/polls words and supplies the existing requestRender callback.
  * Contract: bounded 32-word outstanding set and 8 MiB bitmap budget; CPU-only worker uses private
- * Paint copies. Generation reset recycles ready/stale images and never touches GL. Worker errors
+ * Paint copies plus worker-private scratch Paint apply immutable appearance profiles.
+ * Generation reset recycles ready/stale images and never touches GL. Worker errors
  * are rethrown on the render thread into its existing status/uploader path. Idle worker expires.
  * Completed results may be recycled to admit new viewport demand; uploaded/fading textures are
  * independently owned by MapRoadLabels and are never touched here. Active jobs remain coalesced.
@@ -24,6 +25,7 @@ final class LabelRasterQueue {
         Raster(Bitmap bitmap, float left, float top) { this.bitmap = bitmap; this.left = left; this.top = top; }
     }
     private final Paint fill, halo, placeFill, placeHalo;
+    private final Paint rasterFill = new Paint(), rasterHalo = new Paint();
     private final RasterRequestCache<Raster> requests;
     private final ThreadPoolExecutor worker = new ThreadPoolExecutor(1, 1, 1, TimeUnit.SECONDS,
             new ArrayBlockingQueue<>(32), task -> { Thread t = new Thread(task, "map-word-raster"); t.setDaemon(true); return t; });
@@ -51,6 +53,10 @@ final class LabelRasterQueue {
     // Contract: key retains the caller's namespace; text alone is never the shared identity.
     // One worker and one global count/byte bound serve both immutable Paint pairs.
     synchronized Raster poll(String key, String text, boolean place, int maxTexture) {
+        return poll(key, text, place, maxTexture, null);
+    }
+    // Appearance is immutable request data; private scratch Paint is used only by the existing worker.
+    synchronized Raster poll(String key, String text, boolean place, int maxTexture, IosLabelAppearance.Profile look) {
         reportDiagnostics();
         if (failure != null) throw failure;
         Raster result = requests.take(key);
@@ -62,16 +68,16 @@ final class LabelRasterQueue {
         if (!requests.begin(key)) return null;
         int epoch = generation;
         long queued = System.nanoTime();
-        worker.execute(() -> prepareMeasured(key, text, place, maxTexture, epoch, queued));
+        worker.execute(() -> prepareMeasured(key, text, place, maxTexture, epoch, queued, look));
         return null;
     }
     /** Purpose: measure existing work with the Android trace API, without changing its outcome.
      * Invocation: same raster executor. Contract: balanced same-thread section even on stale/error paths;
      * elapsed wall time includes waiting/preemption, not GPU execution. Verification: source analysis only. */
-    private void prepareMeasured(String key, String text, boolean place, int maxTexture, int epoch, long queued) {
+    private void prepareMeasured(String key, String text, boolean place, int maxTexture, int epoch, long queued, IosLabelAppearance.Profile look) {
         long started = System.nanoTime();
         android.os.Trace.beginSection("map.label.raster");
-        try { prepare(key, text, place, maxTexture, epoch); }
+        try { prepare(key, text, place, maxTexture, epoch, look); }
         finally {
             android.os.Trace.endSection();
             long finished = System.nanoTime();
@@ -94,13 +100,15 @@ final class LabelRasterQueue {
         diagnosticWindow = now;
         diagnosticJobs = diagnosticWaitMax = diagnosticWorkMax = diagnosticReadyMax = diagnosticTaken = diagnosticRecycled = 0;
     }
-    private void prepare(String key, String text, boolean place, int maxTexture, int epoch) {
+    private void prepare(String key, String text, boolean place, int maxTexture, int epoch, IosLabelAppearance.Profile look) {
         synchronized (this) { if (epoch != generation) return; }
         Raster result = null;
         RuntimeException error = null;
         Bitmap bitmap = null;
         try {
-            Paint face = place ? placeFill : fill, outline = place ? placeHalo : halo;
+            rasterFill.set(place ? placeFill : fill); rasterHalo.set(place ? placeHalo : halo);
+            Paint face = rasterFill, outline = rasterHalo;
+            if (look != null) IosLabelAppearance.apply(face, outline, look);
             float padding = outline.getStrokeWidth() + 2f, advance = face.measureText(text);
             Paint.FontMetrics metrics = face.getFontMetrics();
             int w = Math.max(1, (int) Math.ceil(advance + 2 * padding));
