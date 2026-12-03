@@ -139,20 +139,26 @@ public final class NativeMapGeometry {
         }
     }
 
-    // Purpose: carry a real street name and its tile-local anchor/tangent without retaining road vertices.
+    // Purpose: carry a real street name, its tile-local anchor/tangent and its own road polyline.
     // Invocation: NXYP/7 read or decoded-cache restore; MapRoadLabels projects it with the current Scene.
     // Contract: immutable after worker construction; coordinates are tile-local XY-up, text is source UTF-8;
     // minZoom is inclusive, maxZoom exclusive, and both are retained through composition/cache reopen.
     // Visual: centered road name follows the projected tangent with its source appearance group.
-    // Group/attributes survive cache reopen without retaining source vertices or duplicating per-label curves.
+    // path = the label's longest source shape (tile-local XY-up pairs), seg = its segment holding the anchor;
+    // RoadLabelPath walks it on screen so letters bend with the road and over-bent/too-short names hide (iOS).
+    // Group/attributes survive cache reopen; only the one shape the name sits on is copied per label.
     // Verification: real-tile text/shape host comparison; Android display remains UNVERIFIED.
     static final class RoadLabel {
         final String text;
         final float x, y, dx, dy, minZoom, maxZoom;
         final RoadLabelGroup group;
-        RoadLabel(String text, float x, float y, float dx, float dy, float minZoom, float maxZoom, RoadLabelGroup group) {
+        final float[] path;
+        final int seg;
+        RoadLabel(String text, float x, float y, float dx, float dy, float minZoom, float maxZoom, RoadLabelGroup group,
+                  float[] path, int seg) {
             this.text = text; this.x = x; this.y = y; this.dx = dx; this.dy = dy;
             this.minZoom = minZoom; this.maxZoom = maxZoom; this.group = group;
+            this.path = path; this.seg = seg;
         }
     }
 
@@ -563,7 +569,8 @@ public final class NativeMapGeometry {
             if (walked + segment >= halfway || j == counts[best] - 1) {
                 float fraction = (float) Math.min(1, Math.max(0, (halfway - walked) / segment));
                 return new RoadLabel(text, xy[a] + dx * fraction, xy[a + 1] + dy * fraction,
-                        dx, dy, bounds[0], bounds[1], group == null ? null : group.labelStyle);
+                        dx, dy, bounds[0], bounds[1], group == null ? null : group.labelStyle,
+                        java.util.Arrays.copyOfRange(xy, start * 2, (start + counts[best]) * 2), j - 1);
             }
             walked += segment;
         }
@@ -605,7 +612,7 @@ public final class NativeMapGeometry {
     // Appearance group style/attrs are serialized explicitly: composed base-label groups may not be drawn roads.
     // Readback interns groups within a tile; no per-label 24-row appearance array is allocated.
     // Verification: source/reader order and real NXYP/7 labels checked; Android presentation remains separate.
-    static final int CACHE_FORMAT = 8;   // 8: label appearance style/attrs; old layouts re-decode
+    static final int CACHE_FORMAT = 9;   // 9: road-label polyline + anchor segment; 8: label appearance style/attrs
     void writeCache(java.io.DataOutputStream out) throws IOException {
         if (!gpuPrepared) throw new IllegalStateException("Prepare before caching");
         out.writeInt(0x4e4d4731); out.writeInt(CACHE_FORMAT);
@@ -632,6 +639,7 @@ public final class NativeMapGeometry {
             out.writeUTF(label.text);
             out.writeFloat(label.x); out.writeFloat(label.y); out.writeFloat(label.dx); out.writeFloat(label.dy);
             out.writeFloat(label.minZoom); out.writeFloat(label.maxZoom);
+            out.writeInt(label.path.length); for (float v : label.path) out.writeFloat(v); out.writeInt(label.seg);
             out.writeInt(label.group == null ? -1 : label.group.style);
             if (label.group != null) writeAttrs(out, label.group.attrs);
         }
@@ -688,6 +696,12 @@ public final class NativeMapGeometry {
                     || !Float.isFinite(dx) || !Float.isFinite(dy) || !Float.isFinite(minZoom)
                     || !Float.isFinite(maxZoom) || minZoom < 0 || maxZoom < 0 || minZoom > 252 || maxZoom > 252)
                 throw new IOException("Bad cached road label");
+            int pathFloats = in.readInt();
+            if (pathFloats < 4 || pathFloats > (1 << 20) || (pathFloats & 1) != 0) throw new IOException("Bad cached road label path");
+            float[] path = readFloats(in, pathFloats);
+            for (float v : path) if (!Float.isFinite(v)) throw new IOException("Bad cached road label path");
+            int seg = in.readInt();
+            if (seg < 0 || seg > pathFloats / 2 - 2) throw new IOException("Bad cached road label segment");
             int style = in.readInt(); RoadLabelGroup group = null;
             if (style != -1) {
                 if (style < 0 || style >= styles.styleCount()) throw new IOException("Bad cached label appearance");
@@ -695,7 +709,7 @@ public final class NativeMapGeometry {
                 group = labelGroups.get(key);
                 if (group == null) { group = new RoadLabelGroup(style, attrs, styles); labelGroups.put(key, group); }
             }
-            labels[i] = new RoadLabel(text, x, y, dx, dy, minZoom, maxZoom, group);
+            labels[i] = new RoadLabel(text, x, y, dx, dy, minZoom, maxZoom, group, path, seg);
         }
         PlaceLabel[] places = new PlaceLabel[count(in)];
         for (int i = 0; i < places.length; i++) {

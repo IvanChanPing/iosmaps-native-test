@@ -11,7 +11,9 @@ import java.util.Map;
  * Contract: GL-thread only; names plus exact world anchors identify placements across cache/composition
  * rebuilds. Camera coordinates and glyph texture IDs never identify an animation. Only accepted labels
  * with ready textures start a clock. Absent placements remain until their fade reaches zero; visibility
- * is settled for the complete frame before starting an exit. No geometry/tile references are retained.
+ * is settled for the complete frame before starting an exit. Road placements keep a reference to their
+ * immutable RoadLabel (name + its own road polyline) and tile origin, so an exiting name keeps bending
+ * along its road; no tile or GL object is retained.
  * Duration is captured per transition; reversing samples current opacity without resetting to an endpoint.
  * Visual: new names ease in, departing names ease out, continuously drawn names do not restart.
  * Verification: host timing/state checks with actual decoded street labels; phone presentation unverified.
@@ -41,6 +43,8 @@ final class RoadLabelFade {
         long start, duration, frame;
         float from, target = 1f, opacity;
         int direction;
+        NativeMapGeometry.RoadLabel shape;
+        double tileX, tileY, span;
         Placement(String text, double x, double y, long start, long duration) {
             this.text = text; this.x = x; this.y = y; this.start = start; this.duration = duration;
         }
@@ -68,6 +72,14 @@ final class RoadLabelFade {
         state.frame = frame;
         state.dx = dx; state.dy = dy;
         return sample(state);
+    }
+
+    // Purpose: remember the road a shown name sits on so its exit fade keeps the curved letter layout.
+    // Invocation: right after opacity() for an accepted road label. Contract: references only, no copies.
+    void shape(String text, double x, double y, NativeMapGeometry.RoadLabel label, double tileX, double tileY, double span) {
+        Placement state = shown.get(new Key(text, x, y));
+        if (state == null) return;
+        state.shape = label; state.tileX = tileX; state.tileY = tileY; state.span = span;
     }
 
     // Purpose: preserve native road reading direction through its signed camera-right deadband.

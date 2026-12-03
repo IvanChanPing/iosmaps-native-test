@@ -24,7 +24,8 @@ import java.util.Map;
  * Tile-local XY-up anchors retain the existing camera projection and collision policy. Text images
  * are reused across gestures; CPU raster completion wakes the existing on-demand renderer.
  * Native begin() resets GL state next frame. Abandon only after context loss or render-thread join.
- * Visual: place names stay screen-horizontal; street names rotate along the road tangent;
+ * Visual: place names stay screen-horizontal; street names are laid letter-by-letter along their road
+ * (RoadLabelPath, iOS findLineLayoutDirection/placeGlyphsOnRoadPath rules) and hide on sharp bends;
  * recovered text/halo colors, width and weight use platform font substitutes.
  * Appearance changes keep the existing engine, placement, occlusion, atlas and raster budgets.
  * Verification: Java parsing and source/projection checks; Android GL/presentation remains UNVERIFIED.
@@ -41,6 +42,15 @@ final class MapRoadLabels {
     private final RoadLabelFade fades = new RoadLabelFade();
     private final RoadLabelFade placeFades = new RoadLabelFade();
     private final RoadLabelOcclusion occlusion = new RoadLabelOcclusion();
+    // iOS curved-name layout scratch (RoadLabelPath): projected road vertices, per-letter cut cache.
+    private final RoadLabelPath layout = new RoadLabelPath();
+    private float[] pathX = new float[64], pathY = new float[64], widths = new float[32];
+    private final float[] vertex = new float[2];
+    private final LinkedHashMap<String, float[]> letterCuts = new LinkedHashMap<String, float[]>(64, 0.75f, true) {
+        @Override protected boolean removeEldestEntry(Map.Entry<String, float[]> eldest) { return size() > 4096; }
+    };
+    private int diagPlaced, diagBent, diagOffPath;
+    private long diagWindow;
     private FloatBuffer quad = ByteBuffer.allocateDirect(1024 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer();
     private final float[] vertices = new float[16];
     private final ArrayList<Page> pages = new ArrayList<>();
@@ -133,8 +143,10 @@ final class MapRoadLabels {
         placeScale = Double.isFinite(placeSp) && placeSp > 0d && placeSp <= Float.MAX_VALUE
                 ? (float) placeSp / RASTER_TEXT_SP : 10f / RASTER_TEXT_SP;
         double deadband = Math.max(0d, com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_LABEL_DIRECTION_EPS", 0.01d));
-        double axisTolerance = com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_LABEL_AXIS_EPS_DEG", 10d);
-        double diagonalFit = com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_LABEL_DIAGONAL_FIT", 1d);
+        // iOS placeGlyphsOnRoadPath bend limits: min neighbouring-letter tangent dot, <=3 letters / >=4 letters.
+        // Live hooks; a value <= 0 disables that limit. Defaults are the VectorKit constants 0.8 / 0.6.
+        float bendShort = (float) com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_LABEL_BEND_SHORT", 0.8d);
+        float bendLong = (float) com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_LABEL_BEND_LONG", 0.6d);
         fades.beginFrame(rasterStarted, (long) (Math.max(0d, fadeMillis) * 1_000_000d));
         placeFades.beginFrame(rasterStarted, (long) (Math.max(0d, fadeMillis) * 1_000_000d));
         boolean deferred = false;
@@ -195,33 +207,32 @@ final class MapRoadLabels {
                 float down = 1f - label.y; // coverage clips are Y-down; decoded road coordinates are Y-up
                 if (label.x < tile.left || label.x > tile.right || down < tile.top || down > tile.bottom)
                     continue;
-                if (!project(snapshot, tile, label.x, label.y, distance, cb, sb, cp, sp, anchor)
-                        || !project(snapshot, tile, label.x + label.dx, label.y + label.dy,
-                                distance, cb, sb, cp, sp, tangent)) continue;
-                float vx = tangent[0] - anchor[0], vy = tangent[1] - anchor[1];
-                if (vx * vx + vy * vy < 1f) continue;
-                float angle = (float) Math.toDegrees(Math.atan2(vy, vx));
+                // iOS curved layout: letters walk this label's own road on screen (RoadLabelPath). A name that
+                // runs off its road or crosses a bend sharper than the VectorKit limits is not shown.
                 IosLabelAppearance.Profile look = appearance.road(label, zoom);
                 if (look.height <= 0f) continue;
                 IosLabelAppearance.apply(fill, null, look);
                 String key = look.key(label.text, false);
                 float labelScale = textScale * look.height / 10f;
+                float[] cut = cuts(key, label.text);
+                int placed = place(snapshot, tile.x, tile.y, tile.span, label, cut, labelScale, false,
+                        bendShort, bendLong, distance, cb, sb, cp, sp);
+                if (placed != RoadLabelPath.OK) {
+                    if (placed == RoadLabelPath.BENT) diagBent++; else diagOffPath++;
+                    continue;
+                }
+                // Collision footprint: union of every letter box (never smaller than the 13sp raster).
                 float spacingScale = Math.max(1f, labelScale);
-                float textWidth = fill.measureText(label.text) * spacingScale;
-                float textHeight = fill.getTextSize() * spacingScale;
-                // Purpose: withhold crowded diagonal words at overview until zoom gives their segment room.
-                // Invocation: candidate admission before collision, texture upload and fade clocks.
-                // Contract: original angle/anchor stay unchanged. Horizontal/vertical labels retain existing
-                // policy. Live axis tolerance and segment/text fit ratio apply to every road, never a name.
-                // Visual: diagonal names appear road-aligned only once their projected segment fits the word.
-                // Verification: host fit/axis/zoom cases; exact bridge screenshots and Android UI untested.
-                if (!RoadLabelReadability.visible(vx, vy, fill.measureText(label.text) * labelScale,
-                        axisTolerance, diagonalFit)) continue;
-                double radians = Math.toRadians(angle);
-                float boxWidth = (float) (Math.abs(Math.cos(radians)) * textWidth + Math.abs(Math.sin(radians)) * textHeight);
-                float boxHeight = (float) (Math.abs(Math.sin(radians)) * textWidth + Math.abs(Math.cos(radians)) * textHeight);
-                RectF box = new RectF(anchor[0] - boxWidth / 2 - 3, anchor[1] - boxHeight / 2 - 3,
-                        anchor[0] + boxWidth / 2 + 3, anchor[1] + boxHeight / 2 + 3);
+                float halfHeight = fill.getTextSize() * spacingScale / 2;
+                float left = Float.MAX_VALUE, top = Float.MAX_VALUE, right = -Float.MAX_VALUE, bottom = -Float.MAX_VALUE;
+                for (int i = 0; i < layout.glyphs; i++) {
+                    float halfWidth = (cut[i + 1] - cut[i]) * spacingScale / 2;
+                    float ex = Math.abs(layout.tx[i]) * halfWidth + Math.abs(layout.ty[i]) * halfHeight;
+                    float ey = Math.abs(layout.ty[i]) * halfWidth + Math.abs(layout.tx[i]) * halfHeight;
+                    left = Math.min(left, layout.gx[i] - ex); right = Math.max(right, layout.gx[i] + ex);
+                    top = Math.min(top, layout.gy[i] - ey); bottom = Math.max(bottom, layout.gy[i] + ey);
+                }
+                RectF box = new RectF(left - 3, top - 3, right + 3, bottom + 3);
                 if (box.right < 0 || box.left > width || box.bottom < 0 || box.top > height) continue;
                 if (occupied.intersects(box.left, box.top, box.right, box.bottom)) continue;
                 Glyph glyph = glyph(key, label.text, false, look);
@@ -237,9 +248,14 @@ final class MapRoadLabels {
                 float opacity = fades.opacity(key, tile.x + label.x * tile.span,
                         tile.y + tile.span - label.y * tile.span, label.dx * tile.span, -label.dy * tile.span);
                 if (opacity < 1f) deferred = true;
-                angle = fades.angle(key, wx, wy, angle,
-                        (cb * label.dx - sb * label.dy) / Math.hypot(label.dx, label.dy), deadband);
-                drawGlyph(glyph, angle, opacity, labelScale);
+                fades.shape(key, wx, wy, label, tile.x, tile.y, tile.span);
+                // Reading direction: iOS findLineLayoutDirection vector, kept through the +/-0.01 deadband.
+                float forward = (float) Math.toDegrees(Math.atan2(layout.dirY, layout.dirX));
+                if (fades.angle(key, wx, wy, forward, layout.dirX, deadband) != forward)
+                    place(snapshot, tile.x, tile.y, tile.span, label, cut, labelScale, true, 0f, 0f,
+                            distance, cb, sb, cp, sp);
+                drawLetters(glyph, cut, opacity, labelScale);
+                diagPlaced++;
             }
         }
         for (RoadLabelFade.Placement place : placeFades.endFrame()) {
@@ -255,6 +271,18 @@ final class MapRoadLabels {
             deferred = true;
             Glyph glyph = glyphs.get(label.text);
             if (glyph == null) throw new IllegalStateException("Missing fading label texture");
+            // Exiting names keep their curved letters while their road still fits on screen (no bend limit).
+            float[] cut = label.shape == null ? null : letterCuts.get(label.text);
+            float exitScale = textScale * glyph.sourceHeight / 10f;
+            if (cut != null && place(snapshot, label.tileX, label.tileY, label.span, label.shape, cut, exitScale,
+                    false, 0f, 0f, distance, cb, sb, cp, sp) == RoadLabelPath.OK) {
+                float forward = (float) Math.toDegrees(Math.atan2(layout.dirY, layout.dirX));
+                if (RoadLabelFade.angle(label, forward, layout.dirX, deadband) != forward)
+                    place(snapshot, label.tileX, label.tileY, label.span, label.shape, cut, exitScale, true, 0f, 0f,
+                            distance, cb, sb, cp, sp);
+                drawLetters(glyph, cut, label.opacity, exitScale);
+                continue;
+            }
             if (!projectWorld(snapshot, label.x, label.y, distance, cb, sb, cp, sp, anchor)
                     || !projectWorld(snapshot, label.x + label.dx, label.y + label.dy,
                             distance, cb, sb, cp, sp, tangent)) continue;
@@ -264,6 +292,11 @@ final class MapRoadLabels {
                     (cb * label.dx + sb * label.dy) / Math.hypot(label.dx, label.dy), deadband), label.opacity);
         }
         deferred |= occlusion.endFrame();
+        if (rasterStarted - diagWindow >= 1_000_000_000L) {
+            if (diagWindow != 0) DiagLog.log("roadLabelDiag v=1 placedFrames=" + diagPlaced + " bent=" + diagBent
+                    + " offPath=" + diagOffPath + " bendShort=" + bendShort + " bendLong=" + bendLong);
+            diagWindow = rasterStarted; diagPlaced = diagBent = diagOffPath = 0;
+        }
         flush();
         trim();
         int error = GLES30.glGetError();
@@ -358,6 +391,85 @@ final class MapRoadLabels {
             vertices[4 * i + 2] = (glyph.x + u * glyph.width) / glyph.page.layout.side;
             vertices[4 * i + 3] = (glyph.y + v * glyph.height) / glyph.page.layout.side;
         }
+        emit(glyph, opacity);
+    }
+
+    // Purpose: draw a road name as one slice of its word texture per letter, each centred on its own
+    // point of the road and turned to that point's tangent (the iOS curved-text look).
+    // Invocation: after RoadLabelPath.layout returned OK for this frame. Contract: same atlas entry,
+    // same scale/vertical offset and premultiplied opacity as the straight word; slices tile the bitmap
+    // exactly (first/last slice keep the halo padding), so no pixels are lost or doubled on straight roads.
+    private void drawLetters(Glyph glyph, float[] cut, float opacity, float scale) {
+        int count = layout.glyphs;
+        float pad = -glyph.left - cut[count] / 2; // bitmap x where the text advance starts
+        for (int g = 0; g < count; g++) {
+            float u0 = g == 0 ? 0 : pad + cut[g], u1 = g == count - 1 ? glyph.width : pad + cut[g + 1];
+            float centre = pad + (cut[g] + cut[g + 1]) / 2, c = layout.tx[g], s = layout.ty[g];
+            for (int i = 0; i < 4; i++) {
+                float bx = (i & 1) == 0 ? u0 : u1, v = i >> 1;
+                float x = (bx - centre) * scale, y = (glyph.top + v * glyph.height) * scale;
+                vertices[4 * i] = 2 * (layout.gx[g] + c * x - s * y) / width - 1;
+                vertices[4 * i + 1] = 1 - 2 * (layout.gy[g] + s * x + c * y) / height;
+                vertices[4 * i + 2] = (glyph.x + bx) / glyph.page.layout.side;
+                vertices[4 * i + 3] = (glyph.y + v * glyph.height) / glyph.page.layout.side;
+            }
+            emit(glyph, opacity);
+        }
+    }
+
+    // Purpose: per-letter advances of the exact word raster, merged so zero-width code units (surrogate
+    // halves, combining marks) stay with their base letter. Invocation: GL thread after Appearance.apply on
+    // `fill` (same face/scaleX/size as the raster worker). Contract: cuts[0]=0, cuts[n]=measureText(text).
+    private float[] cuts(String key, String text) {
+        float[] cut = letterCuts.get(key);
+        if (cut != null) return cut;
+        int n = text.length();
+        if (widths.length < n) widths = new float[Math.max(n, widths.length * 2)];
+        fill.getTextWidths(text, widths);
+        int count = 1;
+        for (int i = 1; i < n; i++) if (widths[i] > 0) count++;
+        cut = new float[count + 1];
+        float sum = 0;
+        for (int i = 0, g = 0; i < n; i++) {
+            if (i > 0 && widths[i] > 0) cut[++g] = sum;
+            sum += widths[i];
+        }
+        cut[count] = sum;
+        float advance = fill.measureText(text);
+        if (sum > 0 && advance > 0) for (int i = 1; i <= count; i++) cut[i] *= advance / sum;
+        letterCuts.put(key, cut);
+        return cut;
+    }
+
+    // Purpose: project one label's road polyline and anchor, then run the iOS layout on it.
+    // Contract: vertices behind the camera (pitched view) cut the road; only the contiguous projected run
+    // around the anchor segment is walked, so the name can still fit there. Leaves `anchor` projected.
+    private int place(NativeGpuRenderer.Scene snapshot, double tileX, double tileY, double span,
+                      NativeMapGeometry.RoadLabel label, float[] cut, float scale, boolean reverse,
+                      float bendShort, float bendLong, double distance, double cb, double sb, double cp, double sp) {
+        int n = label.path.length / 2;
+        if (pathX.length < n) { pathX = new float[Math.max(n, pathX.length * 2)]; pathY = new float[pathX.length]; }
+        for (int i = 0; i < n; i++) {
+            boolean seen = projectWorld(snapshot, tileX + label.path[2 * i] * span,
+                    tileY + span - label.path[2 * i + 1] * span, distance, cb, sb, cp, sp, vertex);
+            pathX[i] = seen ? vertex[0] : Float.NaN; pathY[i] = vertex[1];
+        }
+        int seg = label.seg;
+        if (Float.isNaN(pathX[seg]) || Float.isNaN(pathX[seg + 1])) return RoadLabelPath.OFF_PATH;
+        int lo = seg, hi = seg + 1;
+        while (lo > 0 && !Float.isNaN(pathX[lo - 1])) lo--;
+        while (hi < n - 1 && !Float.isNaN(pathX[hi + 1])) hi++;
+        if (lo > 0) {
+            System.arraycopy(pathX, lo, pathX, 0, hi - lo + 1); System.arraycopy(pathY, lo, pathY, 0, hi - lo + 1);
+        }
+        if (!projectWorld(snapshot, tileX + label.x * span, tileY + span - label.y * span, distance, cb, sb, cp, sp, anchor))
+            return RoadLabelPath.OFF_PATH;
+        float along = layout.arcAt(pathX, pathY, seg - lo, anchor[0], anchor[1]);
+        return layout.layout(pathX, pathY, hi - lo + 1, along, cut, cut.length - 1, scale, reverse, bendShort, bendLong);
+    }
+
+    // Shared quad submission for whole words and letter slices: append 6 vertices, extend the page run.
+    private void emit(Glyph glyph, float opacity) {
         if (quad.remaining() < 30) {
             FloatBuffer bigger = ByteBuffer.allocateDirect(quad.capacity() * 8).order(ByteOrder.nativeOrder()).asFloatBuffer();
             quad.flip(); bigger.put(quad); quad = bigger;
