@@ -101,10 +101,10 @@ struct RoadFeatures {
 };
 // Purpose: retain settlement/state point anchors already present in the style-1 Apple tile.
 // Invocation: tag-30 decode after its referenced tag-20 point pool and tag-10 strings are ready.
-// Contract: only settlement (3), state candidate (2), and borough (187) records cross NXYP/8;
-// all stateful varuint reads are sequenced explicitly. Other point classes remain untouched.
+// Contract: one decoded point stream supplies NXYP/8 settlements and NXYP/9 POIs;
+// stateful reads are sequenced explicitly; source coordinates and cumulative attrs are preserved.
 // Verification: original z10/z12 tag-30 names and NXYP trailer counts on a host.
-struct PlaceLabel { float x, y; std::uint32_t type, rank, minZoom, language; std::string text; };
+struct PlaceLabel { float x, y; std::uint32_t type, rank, minZoom, language; std::string text; std::map<std::uint32_t, std::uint32_t> attrs; };
 std::vector<PlaceLabel> place_labels(const std::vector<std::uint8_t>& bytes,
                                     const XYPool& pool, const std::vector<std::uint8_t>* strings) {
     ChapterReader r(bytes.data(), bytes.size());
@@ -144,10 +144,13 @@ std::vector<PlaceLabel> place_labels(const std::vector<std::uint8_t>& bytes,
             for (std::uint32_t n = 0; n < removes; ++n) style.erase(r.varuint32());
         }
         const auto type = style.count(6) ? style.at(6) : 0;
-        if (type != 2 && type != 3 && type != 187) continue;
         const auto& shape = pool.shapes[first + i];
         if (shape.start >= pool.vertices.size()) throw DecodeError("invalid place point reference");
         const auto& point = pool.vertices[shape.start];
+        // Unnamed features still own an icon. Preserve their native point and attributes.
+        if (refs.empty()) result.push_back({point.x, point.y, type,
+                style.count(10) ? style.at(10) : 99, style.count(85) ? style.at(85) : 0,
+                0, "", style});
         for (const auto& [offset, language] : refs) {
             if (strings == nullptr || offset >= strings->size()) throw DecodeError("place label outside string table");
             auto end = offset;
@@ -155,7 +158,7 @@ std::vector<PlaceLabel> place_labels(const std::vector<std::uint8_t>& bytes,
             if (end == strings->size() || end - offset > 4096) throw DecodeError("unterminated place label");
             result.push_back({point.x, point.y, type, style.count(10) ? style.at(10) : 99,
                     style.count(85) ? style.at(85) : 0, language,
-                    std::string(reinterpret_cast<const char*>(strings->data() + offset), end - offset)});
+                    std::string(reinterpret_cast<const char*>(strings->data() + offset), end - offset), style});
         }
     }
     return result;
@@ -293,7 +296,7 @@ std::vector<std::uint8_t> tile_geometry(const std::vector<std::uint8_t>& tile, u
         }
     }
     std::vector<std::uint8_t> out;
-    be(out, 0x4e585950); be(out, 8); be(out, 3);
+    be(out, 0x4e585950); be(out, 9); be(out, 3);
     for (const auto& pool : pools) {
         be(out, static_cast<std::uint32_t>(pool.shapes.size()));
         be(out, static_cast<std::uint32_t>(pool.vertices.size()));
@@ -387,6 +390,11 @@ std::vector<std::uint8_t> tile_geometry(const std::vector<std::uint8_t>& tile, u
         places = place_labels(chapter.bytes, placePool, strings);
         break;
     }
+    std::vector<PlaceLabel> pois;
+    for (auto it = places.begin(); it != places.end();) {
+        if (it->type == 2 || it->type == 3 || it->type == 187) ++it;
+        else { pois.push_back(std::move(*it)); it = places.erase(it); }
+    }
     be(out, static_cast<std::uint32_t>(places.size()));
     for (const auto& place : places) {
         std::uint32_t x, y;
@@ -395,6 +403,17 @@ std::vector<std::uint8_t> tile_geometry(const std::vector<std::uint8_t>& tile, u
         be(out, place.minZoom); be(out, place.language);
         be(out, static_cast<std::uint32_t>(place.text.size()));
         out.insert(out.end(), place.text.begin(), place.text.end());
+    }
+    // NXYP/9 appends complete POI source data after the unchanged settlement trailer.
+    be(out, static_cast<std::uint32_t>(pois.size()));
+    for (const auto& poi : pois) {
+        std::uint32_t x, y;
+        std::memcpy(&x, &poi.x, 4); std::memcpy(&y, &poi.y, 4);
+        be(out, x); be(out, y); be(out, poi.type); be(out, poi.language);
+        be(out, static_cast<std::uint32_t>(poi.text.size()));
+        out.insert(out.end(), poi.text.begin(), poi.text.end());
+        be(out, static_cast<std::uint32_t>(poi.attrs.size()));
+        for (const auto& [key, value] : poi.attrs) { be(out, key); be(out, value); }
     }
     return out;
 }
