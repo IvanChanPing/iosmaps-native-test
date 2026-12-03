@@ -99,67 +99,6 @@ struct RoadFeatures {
     std::vector<std::map<std::uint32_t, std::uint32_t>> attributes;
     std::vector<RoadLabel> labels;
 };
-// Purpose: retain settlement/state point anchors already present in the style-1 Apple tile.
-// Invocation: tag-30 decode after its referenced tag-20 point pool and tag-10 strings are ready.
-// Contract: only settlement (3), state candidate (2), and borough (187) records cross NXYP/8;
-// all stateful varuint reads are sequenced explicitly. Other point classes remain untouched.
-// Verification: original z10/z12 tag-30 names and NXYP trailer counts on a host.
-struct PlaceLabel { float x, y; std::uint32_t type, rank, minZoom, language; std::string text; };
-std::vector<PlaceLabel> place_labels(const std::vector<std::uint8_t>& bytes,
-                                    const XYPool& pool, const std::vector<std::uint8_t>* strings) {
-    ChapterReader r(bytes.data(), bytes.size());
-    r.varuint32();
-    const auto first = r.varuint32();
-    r.varuint32();
-    const auto count = r.varuint32();
-    if (count > pool.shapes.size() || first > pool.shapes.size() - count)
-        throw DecodeError("place count exceeds point pool");
-    std::map<std::uint32_t, std::uint32_t> style{{5, 3}};
-    std::vector<PlaceLabel> result;
-    for (std::uint32_t i = 0; i < count; ++i) {
-        const auto labels = r.varuint32();
-        if (labels > 255) throw DecodeError("too many place labels");
-        std::vector<std::pair<std::uint32_t, std::uint32_t>> refs;
-        for (std::uint32_t n = 0; n < labels; ++n) {
-            const auto offset = r.varuint32();
-            const auto language = r.varuint32();
-            refs.emplace_back(offset, language);
-        }
-        const auto flags = r.bits(8);
-        if (flags & 0x80) { r.bits(32); r.bits(32); }
-        if (flags & 0x40) { r.bits(32); r.bits(32); }
-        if (flags & 0x20) r.bits(32);
-        if (flags & 0x10) r.varuint32();
-        if (flags & 0x08) r.varuint32();
-        if (flags & 0x04) {
-            const auto adds = r.varuint32();
-            if (adds > 1000) throw DecodeError("too many place attributes");
-            for (std::uint32_t n = 0; n < adds; ++n) {
-                const auto key = r.varuint32();
-                const auto value = r.varuint32();
-                if (style.count(key) || style.size() < 32) style[key] = value;
-            }
-            const auto removes = r.varuint32();
-            if (removes > 1000) throw DecodeError("too many place removals");
-            for (std::uint32_t n = 0; n < removes; ++n) style.erase(r.varuint32());
-        }
-        const auto type = style.count(6) ? style.at(6) : 0;
-        if (type != 2 && type != 3 && type != 187) continue;
-        const auto& shape = pool.shapes[first + i];
-        if (shape.start >= pool.vertices.size()) throw DecodeError("invalid place point reference");
-        const auto& point = pool.vertices[shape.start];
-        for (const auto& [offset, language] : refs) {
-            if (strings == nullptr || offset >= strings->size()) throw DecodeError("place label outside string table");
-            auto end = offset;
-            while (end < strings->size() && (*strings)[end] != 0 && end - offset <= 4096) ++end;
-            if (end == strings->size() || end - offset > 4096) throw DecodeError("unterminated place label");
-            result.push_back({point.x, point.y, type, style.count(10) ? style.at(10) : 99,
-                    style.count(85) ? style.at(85) : 0, language,
-                    std::string(reinterpret_cast<const char*>(strings->data() + offset), end - offset)});
-        }
-    }
-    return result;
-}
 // Purpose: retain Apple's actual tag-31 road names with their line-shape ranges.
 // Invocation: tile_geometry decodes tag-31 against the tile's tag-10 UTF-8 string table.
 // Contract: offsets include valid zero; malformed offsets/terminators and absent tables fail the tile.
@@ -235,7 +174,7 @@ std::vector<std::uint8_t> tile_geometry(const std::vector<std::uint8_t>& tile, u
         }
         Chapter chapter{tag, {}};
         // Decode only geometry and referring feature chapters; preserve ordinal slots.
-        if (tag == 10 || tag == 20 || tag == 30 || tag == 31 || tag == 32 || tag == 100) {
+        if (tag == 10 || tag == 20 || tag == 31 || tag == 32 || tag == 100) {
             if (tile[offset] == 0) {
                 chapter.bytes.assign(tile.begin() + offset + 1, tile.begin() + offset + length);
             } else if (tile[offset] == 1 && length >= 5) {
@@ -268,16 +207,6 @@ std::vector<std::uint8_t> tile_geometry(const std::vector<std::uint8_t>& tile, u
         chapters.push_back(std::move(chapter));
     }
     std::array<XYPool, 3> pools;
-    XYPool placePool;
-    for (const auto& chapter : chapters) {
-        if (chapter.tag != 30) continue;
-        ChapterReader reader(chapter.bytes.data(), chapter.bytes.size());
-        const auto index = reader.varuint32();
-        if (index >= chapters.size() || chapters[index].tag != 20)
-            throw DecodeError("place references invalid vertex chapter");
-        placePool = decode_xy_pool(chapters[index].bytes.data(), chapters[index].bytes.size());
-        break;
-    }
     for (unsigned layer = 1; layer < 3; ++layer) {
         for (const auto& chapter : chapters) {
             if (chapter.tag != 30 + layer) continue;
@@ -293,7 +222,7 @@ std::vector<std::uint8_t> tile_geometry(const std::vector<std::uint8_t>& tile, u
         }
     }
     std::vector<std::uint8_t> out;
-    be(out, 0x4e585950); be(out, 8); be(out, 3);
+    be(out, 0x4e585950); be(out, 7); be(out, 3);
     for (const auto& pool : pools) {
         be(out, static_cast<std::uint32_t>(pool.shapes.size()));
         be(out, static_cast<std::uint32_t>(pool.vertices.size()));
@@ -380,21 +309,6 @@ std::vector<std::uint8_t> tile_geometry(const std::vector<std::uint8_t>& tile, u
         be(out, label.start); be(out, label.count); be(out, label.language);
         be(out, static_cast<std::uint32_t>(label.text.size()));
         out.insert(out.end(), label.text.begin(), label.text.end());
-    }
-    // NXYP/8: filtered Apple place points with source rank and first eligible zoom.
-    std::vector<PlaceLabel> places;
-    for (const auto& chapter : chapters) if (chapter.tag == 30) {
-        places = place_labels(chapter.bytes, placePool, strings);
-        break;
-    }
-    be(out, static_cast<std::uint32_t>(places.size()));
-    for (const auto& place : places) {
-        std::uint32_t x, y;
-        std::memcpy(&x, &place.x, 4); std::memcpy(&y, &place.y, 4);
-        be(out, x); be(out, y); be(out, place.type); be(out, place.rank);
-        be(out, place.minZoom); be(out, place.language);
-        be(out, static_cast<std::uint32_t>(place.text.size()));
-        out.insert(out.end(), place.text.begin(), place.text.end());
     }
     return out;
 }

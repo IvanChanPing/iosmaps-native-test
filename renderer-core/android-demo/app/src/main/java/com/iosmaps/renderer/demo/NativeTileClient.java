@@ -6,6 +6,7 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
@@ -19,17 +20,16 @@ import javax.crypto.spec.SecretKeySpec;
 
 /**
  * Purpose: fetch native geod manifests and authenticated native VMP4 tiles.
- * Invocation: TileStore's base workers and separate parent-name worker; no box tile relay.
- * Contract: credentials stay in an immutable manifest snapshot, never logs/assets.
- * Manifest selects native style1/size2/scale0/requestStyle1 and advertised zooms.
- * A 401/403 permits one generation-aware, cooldown-limited refresh, without claiming
- * its cause is expiration. Close cancels all calls. 30s call/I/O deadlines and
- * 32MiB response ceiling bound each request. Failed optional names never block base caching.
+ * Invocation: TileStore's single worker only; no website endpoint or fallback.
+ * Contract: token stays in memory, never logs or assets. Manifest selects native
+ * style1/size2/scale0/requestStyle1 and its advertised zooms. A 401/403 refreshes
+ * credentials once. Close disconnects the active request. 30s I/O deadlines and
+ * 32MiB response ceiling bound one worker's resource use; these are host policies.
  * Verification: matching request fetched adjacent z12/1206/1539 HTTP200; JNI and
  * Android transport have not been executed. Curve tiles fail until LOD is ported.
  * Roads (Claude 2026-11-30): the style-1 tileset carries almost no streets; streets are the
  * style-20 VECTOR_ROADS tileset (manifest, same token, its own version + HMAC). fetch() decodes
- * both tiles of a key and keeps style-1 polygons/water/place names with the style-20 roads, each road matched
+ * both tiles of a key and keeps style-1 polygons/water with the style-20 roads, each road matched
  * to its Apple style by IosRoadStyles. Box-side: python fetch_tile.py got s20 z15/9647/12320 HTTP200
  * (320 roads); this Java path is compile-only.
  */
@@ -39,31 +39,27 @@ public final class NativeTileClient {
     // Parallel loading (Claude 2026-12-01): TileStore now runs several fetch() calls at once, so every
     // in-flight connection is tracked (close() disconnects all) and credentials are volatile, replaced
     // under one lock by refresh(); a 401/403 refreshes at most once per credential generation.
-    // Purpose: reuse the existing OkHttp dependency for pooled HTTP/2 and per-interest cancellation.
-    // Invocation: request on base/name workers; cancelObsolete on viewport changes, close on teardown.
-    // Contract: no URL-only HTTP cache: tile identity is in Maps-* headers, not the URL. Existing
-    // version/style/XYZ disk cache remains authoritative. Cancellation never becomes a retry failure.
-    // Verification: source and host checks; phone transport execution pending.
-    private static final okhttp3.OkHttpClient HTTP = new okhttp3.OkHttpClient.Builder()
-            .connectTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
-            .readTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
-            .callTimeout(30, java.util.concurrent.TimeUnit.SECONDS).build();
-    private final java.util.concurrent.ConcurrentHashMap<okhttp3.Call, RequestInterest> active =
-            new java.util.concurrent.ConcurrentHashMap<>();
-    private final ThreadLocal<java.util.function.BooleanSupplier> interest = new ThreadLocal<>();
-    private static final class RequestInterest {
-        final java.util.function.BooleanSupplier wanted;
-        volatile boolean abandoned;
-        RequestInterest(java.util.function.BooleanSupplier wanted) { this.wanted = wanted; }
-    }
+    private final java.util.Set<HttpURLConnection> active = java.util.concurrent.ConcurrentHashMap.newKeySet();
     private volatile boolean closed;
     private volatile int[] levels = {12};
-    private volatile Manifest manifest;
+    private volatile String base;
+    private volatile String version;
+    private volatile String authorization;
+    private volatile Tileset roads;
+    /** Style-58 VECTOR_SPR_MERCATOR "PINE" street surface (crosswalks), Claude 2026-11-30. */
+    private volatile Tileset surface;
+    /** Style-73 BUILDINGS_V2 (Apple 3D buildings, chapter 142), zooms 12-15 (Claude 2026-12-01). */
+    private volatile Tileset buildings;
     private volatile int generation;
-    private long nextAuthRefresh;
+    private volatile String diagnosticToken;
+    private volatile String diagnosticManifest = "none";
     private final java.util.concurrent.atomic.AtomicInteger diagnosticRequests = new java.util.concurrent.atomic.AtomicInteger();
     private final java.util.concurrent.atomic.AtomicInteger diagnosticFailures = new java.util.concurrent.atomic.AtomicInteger();
     private final java.util.concurrent.atomic.AtomicInteger diagnosticSuccesses = new java.util.concurrent.atomic.AtomicInteger();
+    // Error-preview only: one daemon, at most one short-lived cancellation per sampled rejection.
+    // Android's connected stream may retain its original read timeout; disconnect cancels that stream.
+    private static final java.util.Timer DIAGNOSTIC_DEADLINES = new java.util.Timer("tile-diag-deadline", true);
+    private static final long DIAGNOSTIC_PREVIEW_MS = 100; // diagnostics must not occupy a worker for a 30s body timeout
     private final AssetManager assets;
     /** Raw-response disk cache (Claude 2026-12-01): one file per style/version/z/x/y, so revisiting an area
      *  or reopening the app skips the network. The tileset version is in the name, so a new Apple version
@@ -75,13 +71,6 @@ public final class NativeTileClient {
     private volatile java.io.File decodedDir;
     private final java.util.concurrent.atomic.AtomicInteger decodedWrites = new java.util.concurrent.atomic.AtomicInteger();
     private final java.util.concurrent.atomic.AtomicInteger diskWrites = new java.util.concurrent.atomic.AtomicInteger();
-    private final java.util.concurrent.atomic.AtomicLongArray decodedDiagnosticCounts = new java.util.concurrent.atomic.AtomicLongArray(7);
-    private final java.util.concurrent.atomic.AtomicLong decodedDiagnosticWindow = new java.util.concurrent.atomic.AtomicLong();
-    private final java.util.concurrent.atomic.AtomicLong decodedDiagnosticMax = new java.util.concurrent.atomic.AtomicLong();
-    /** Versioned, coalesced parent-place decodes; workers share names without retaining parent geometry. */
-    private final java.util.concurrent.ConcurrentHashMap<String,
-            java.util.concurrent.FutureTask<NativeMapGeometry.PlaceLabel[]>> placeSources = new java.util.concurrent.ConcurrentHashMap<>();
-    private final java.util.concurrent.ConcurrentHashMap<String, TileRetryPolicy> placeFailures = new java.util.concurrent.ConcurrentHashMap<>();
     private static native byte[] decode(byte[] tile, int zoom) throws IOException;
     private static native byte[] decodeBuildings(byte[][] tiles, double[] placement) throws IOException;
     /** Map-tile level that carries 3D buildings: the deepest style-1 level (14). Its four z15 building children are
@@ -105,8 +94,10 @@ public final class NativeTileClient {
 
     /** Versions of the three tilesets once the manifest is known; null before. Part of every decoded-cache entry. */
     String versionKey() {
-        Manifest current = manifest;
-        return current == null ? null : current.identity;
+        Tileset r = roads, s = surface, b = buildings;
+        String v = version;
+        return v == null ? null : v + "_" + (r == null ? "-" : r.version) + "_" + (s == null ? "-" : s.version)
+                + "_" + (b == null ? "-" : b.version);
     }
     private java.io.File decodedFile(TileKey key) {
         java.io.File dir = decodedDir;
@@ -115,9 +106,8 @@ public final class NativeTileClient {
     /** A cached decoded tile, or null. Before the manifest is known any cached copy is used (offline reopen);
      *  once known, only a copy made from the same tileset versions. */
     NativeMapGeometry readDecoded(TileKey key) {
-        long diagnosticStarted = System.nanoTime();
         java.io.File file = decodedFile(key);
-        if (file == null || !file.isFile()) { decodedDiagnostic(0, diagnosticStarted); return null; }
+        if (file == null || !file.isFile()) return null;
         // Roads-missing-on-reopen fix (Claude 2026-12-01; user: "every time I open it the roads don't show for a min").
         // Build-12 log: all startup tiles came from this cache and gl direct/f stayed 0 for ~10 s, because the renderer
         // draws roads only once IosRoadStyles.loaded() != null and load() was reached only from fetch() (network path).
@@ -128,7 +118,6 @@ public final class NativeTileClient {
         IosRoadStyles styles;
         try { styles = IosRoadStyles.load(assets); }
         catch (IOException styleError) {
-            decodedDiagnostic(1, diagnosticStarted);
             DiagLog.log("map styles load failed " + styleError);
             return null;  // fetch reports the same missing/mismatched asset to the visible status owner
         }
@@ -136,52 +125,22 @@ public final class NativeTileClient {
                 new java.io.FileInputStream(file), 1 << 16))) {
             String stored = in.readUTF();
             String current = versionKey();
-            if (current != null && !current.equals(stored)) { decodedDiagnostic(2, diagnosticStarted); return null; }
+            if (current != null && !current.equals(stored)) return null;
             NativeMapGeometry g = NativeMapGeometry.readCache(in, styles);
-            g.sourceVersion = stored;
             file.setLastModified(System.currentTimeMillis());
-            decodedDiagnostic(3, diagnosticStarted);
             return g;
-        } catch (IOException | RuntimeException bad) {
-            // readCache uses this exact message for a magic OR format mismatch; do not call it format-only.
-            int reason = "Old decoded-tile cache".equals(bad.getMessage()) ? 4 : 5;
-            decodedDiagnostic(reason, diagnosticStarted);
-            if (!file.delete()) decodedDiagnosticCounts.incrementAndGet(6);
-            return null;
-        }
+        } catch (IOException | RuntimeException bad) { file.delete(); return null; }
     }
-    /** Purpose: distinguish cold/revision/header failures from successful decoded-cache rereads.
-     * Invocation: existing base workers after readDecoded outcomes. Contract: cumulative atomic counters,
-     * at most one short automatic upload line per second, no paths/credentials/error bodies or new I/O;
-     * headerRejected includes bad magic as well as old format. Verification: source-only, phone untested. */
-    private void decodedDiagnostic(int reason, long started) {
-        decodedDiagnosticCounts.incrementAndGet(reason);
-        long now = System.nanoTime(), elapsed = now - started;
-        decodedDiagnosticMax.accumulateAndGet(elapsed, Math::max);
-        long before = decodedDiagnosticWindow.get();
-        if (now - before < 1_000_000_000L || !decodedDiagnosticWindow.compareAndSet(before, now)) return;
-        DiagLog.log("decodedDiag v=1 absent=" + decodedDiagnosticCounts.get(0)
-                + " styleFailed=" + decodedDiagnosticCounts.get(1) + " revision=" + decodedDiagnosticCounts.get(2)
-                + " hit=" + decodedDiagnosticCounts.get(3) + " headerRejected=" + decodedDiagnosticCounts.get(4)
-                + " otherReadFailure=" + decodedDiagnosticCounts.get(5) + " deleteFailed=" + decodedDiagnosticCounts.get(6)
-                + " readWallMaxUs=" + decodedDiagnosticMax.get() / 1000);
-    }
-    /** Purpose: persist usable base geometry independently of optional name availability.
-     * Invocation: base worker after UI hand-off; name workers never rewrite the base cache.
-     * Contract: original source versions, atomic rename, bounded existing NMG7 cache; a superseded
-     * worker cannot overwrite the current dataset's cache. Names are re-enriched on cache reopen.
-     * Verification: real-tile NMG7 base immutability and enrichment roundtrip; phone reopen pending. */
     void writeDecoded(TileKey key, NativeMapGeometry g) {
         java.io.File file = decodedFile(key);
-        // Base geometry is complete independently of names. Never stamp old bytes with a new manifest.
-        String current = g.sourceVersion;
-        if (file == null || current == null || !current.equals(versionKey())) return;
+        String current = versionKey();
+        if (file == null || current == null) return;
         java.io.File temp = new java.io.File(file.getPath() + "." + Thread.currentThread().getId() + ".tmp");
         try (java.io.DataOutputStream out = new java.io.DataOutputStream(new java.io.BufferedOutputStream(
                 new java.io.FileOutputStream(temp), 1 << 16))) {
             out.writeUTF(current); g.writeCache(out);
         } catch (IOException | RuntimeException failed) { temp.delete(); return; }
-        if (!current.equals(versionKey()) || !temp.renameTo(file)) { temp.delete(); return; }
+        if (!temp.renameTo(file)) { temp.delete(); return; }
         if (decodedWrites.incrementAndGet() % 32 == 0) trimDisk(file.getParentFile(), ".nmg", DECODED_BUDGET);
     }
 
@@ -193,50 +152,16 @@ public final class NativeTileClient {
         }
     }
 
-    /** Purpose: atomically publish one fully validated manifest, avoiding mixed endpoint/version/auth reads.
-     * Invocation: refresh constructs locally, then performs one volatile publication; workers snapshot it.
-     * Contract: identity covers all four data versions; credential-only renewal keeps data caches usable.
-     * Verification: source ownership checks; live phone manifest renewal remains pending. */
-    private static final class Manifest {
-        final Tileset base, roads, surface, buildings;
-        final int[] levels;
-        final String identity;
-        // Diagnostic identity belongs to this exact immutable credential snapshot, not the latest global one.
-        final String diagnosticIdentity;
-        private final String diagnosticToken; // redaction only; never included in diagnosticIdentity or logs
-        final long loadedAt = TileRetryPolicy.now();
-        Manifest(Tileset base, Tileset roads, Tileset surface, Tileset buildings, String diagnosticIdentity, String diagnosticToken) {
-            this.diagnosticIdentity = diagnosticIdentity;
-            this.diagnosticToken = diagnosticToken;
-            this.base = base; this.roads = roads; this.surface = surface; this.buildings = buildings;
-            levels = base.zooms.stream().mapToInt(Integer::intValue).toArray();
-            identity = base.version + "_" + (roads == null ? "-" : roads.version) + "_"
-                    + (surface == null ? "-" : surface.version) + "_" + (buildings == null ? "-" : buildings.version);
-        }
-    }
-
     public int levelFor(int desired) {
-        Manifest current = manifest;
-        int[] available = current == null ? levels : current.levels;
+        int[] available = levels;
         int level = available[0];
         for (int candidate : available) if (candidate <= desired) level = candidate;
         return level;
     }
-    public String revision() { return versionKey(); }
+    public String revision() { return version; }
     public void close() {
         closed = true;
-        for (okhttp3.Call call : active.keySet()) call.cancel();
-        placeSources.clear();
-        placeFailures.clear();
-    }
-
-    void cancelObsolete() {
-        for (java.util.Map.Entry<okhttp3.Call, RequestInterest> entry : active.entrySet()) {
-            if (!entry.getValue().wanted.getAsBoolean()) {
-                entry.getValue().abandoned = true;
-                entry.getKey().cancel();
-            }
-        }
+        for (HttpURLConnection connection : active) connection.disconnect();
     }
 
     /** Thrown when the camera moved away before decoding; the raw bytes are already in the disk cache. */
@@ -245,18 +170,12 @@ public final class NativeTileClient {
     // stillWanted (Claude 2026-12-01 perf): decoding costs ~10x the download on the phone (trace: decode avg 223 ms,
     // network ~50 ms per tileset), so a tile the camera has left is not decoded; a later visit reads it from disk.
     public NativeMapGeometry fetch(TileKey key, java.util.function.BooleanSupplier stillWanted) throws IOException {
-        interest.set(stillWanted);
-        try { return fetchGeometry(key, stillWanted); }
-        finally { interest.remove(); }
-    }
-
-    private NativeMapGeometry fetchGeometry(TileKey key, java.util.function.BooleanSupplier stillWanted) throws IOException {
         if (closed) throw new IOException("Tile source closed");
         if (!stillWanted.getAsBoolean()) throw new TileSkipped();
-        ensureDecoder();
+        try { System.loadLibrary("iosmaps_renderer"); }
+        catch (UnsatisfiedLinkError error) { throw new IOException("Native decoder unavailable", error); }
         IosRoadStyles styles = IosRoadStyles.load(assets);
-        if (manifest == null) refreshIfStale(generation);
-        String sourceIdentity = versionKey();
+        if (authorization == null) refreshIfStale(generation);
         StringBuilder trace = new StringBuilder("tile ").append(key.z).append('/').append(key.x).append('/').append(key.y);
         long decodeNanos = 0;
         long[] split = new long[2];   // DEBUG perf: [0] native decode ns, [1] Java read ns
@@ -268,7 +187,7 @@ public final class NativeTileClient {
         long t = System.nanoTime();
         NativeMapGeometry tile = read(response, styles, split, key.z);
         decodeNanos += System.nanoTime() - t;
-        Tileset roadSet = manifest.roads;
+        Tileset roadSet = roads;
         if (roadSet != null && roadSet.zooms.contains(key.z)) {
             byte[] roadResponse;
             seen = generation;
@@ -280,7 +199,7 @@ public final class NativeTileClient {
             decodeNanos += System.nanoTime() - t;
         }
         // Crosswalks: style-58 street-surface tile of the same key (box-side: z17/38592/49264 HTTP200, 14 crosswalk meshes).
-        Tileset surfaceSet = manifest.surface;
+        Tileset surfaceSet = surface;
         if (surfaceSet != null && surfaceSet.zooms.contains(key.z)) {
             byte[] surfaceResponse;
             seen = generation;
@@ -291,7 +210,7 @@ public final class NativeTileClient {
             tile = tile.withSurface(read(surfaceResponse, styles, split, key.z));
             decodeNanos += System.nanoTime() - t;
         }
-        Tileset buildingSet = manifest.buildings;
+        Tileset buildingSet = buildings;
         if (buildingSet != null && key.z == BUILDING_MAP_LEVEL && buildingSet.zooms.contains(key.z + 1)) {
             byte[][] parts = new byte[4][];
             double[] placement = new double[12];
@@ -321,94 +240,9 @@ public final class NativeTileClient {
                 decodeNanos += System.nanoTime() - t;
             }
         }
-        if (!java.util.Objects.equals(sourceIdentity, versionKey())) throw new TileSkipped();
-        tile.sourceVersion = sourceIdentity;
         DiagLog.log(trace.append(String.format(java.util.Locale.US, " decodeMs=%.1f nativeMs=%.1f javaMs=%.1f",
                 decodeNanos / 1e6, split[0] / 1e6, split[1] / 1e6)).toString());
         return tile;
-    }
-
-    /** Purpose: enrich already drawable/cacheable geometry without occupying a base-tile slot.
-     * Invocation: TileStore's bounded parent worker after base publication, including cache reopen.
-     * Contract: immutable place-only copies; nearest parent wins; failures retain base and share a
-     * resource cooldown. Viewport/version checks discard obsolete results, never erase shown tiles.
-     * Verification: real saved-tile host checks; phone UI/recovery pending. */
-    NativeMapGeometry enrichPlaces(TileKey key, NativeMapGeometry baseTile,
-            java.util.function.BooleanSupplier stillWanted) throws IOException {
-        interest.set(stillWanted);
-        try {
-            if (!stillWanted.getAsBoolean() || closed) throw new TileSkipped();
-            ensureDecoder();
-            if (manifest == null) refreshIfStale(generation);
-            if (!java.util.Objects.equals(baseTile.sourceVersion, versionKey())) throw new TileSkipped();
-            IosRoadStyles styles = IosRoadStyles.load(assets);
-            NativeMapGeometry tile = baseTile.withPlaceCompletion(true);
-            StringBuilder trace = new StringBuilder("places ").append(key.z).append('/').append(key.x).append('/').append(key.y);
-            long[] split = new long[2];
-            int[] placeLevels = manifest.levels;
-            for (int level = placeLevels.length - 1; level >= 0; level--) {
-                int sourceZ = placeLevels[level];
-                if (sourceZ < 6 || sourceZ >= key.z) continue;
-                if (!stillWanted.getAsBoolean()) throw new TileSkipped();
-                int scale = 1 << (key.z - sourceZ);
-                TileKey parent = new TileKey(sourceZ, key.x / scale, key.y / scale);
-                try { tile = tile.withParentPlaces(readPlaceSource(parent, styles, split, trace), parent, key); }
-                catch (IOException missing) {
-                    if (missing instanceof TileSkipped || !stillWanted.getAsBoolean() || closed) throw new TileSkipped();
-                    tile.placeSourcesComplete = false;
-                    trace.append(" placeParent").append(sourceZ).append("=fail:").append(missing.getMessage());
-                }
-            }
-            if (!java.util.Objects.equals(baseTile.sourceVersion, versionKey())) throw new TileSkipped();
-            DiagLog.log(trace.append(" complete=").append(tile.placeSourcesComplete).toString());
-            return tile;
-        } finally { interest.remove(); }
-    }
-
-    // Purpose: reuse each versioned parent decode across visible children.
-    // Invocation: independent enrichPlaces worker after base publication, including offline cache reopen.
-    // Contract: successful same-version arrays only; failed tasks are removed and their retries coalesced
-    // by resource identity. TileStore admits exactly one name job, so abandoned requests have no
-    // simultaneous child waiters. The 64-key bounds retain records/deadlines, never full geometry.
-    // Verification: real z12 Hoboken/z14 missing-child case and source/cache call-path review.
-    private NativeMapGeometry.PlaceLabel[] readPlaceSource(TileKey key, IosRoadStyles styles,
-            long[] split, StringBuilder trace) throws IOException {
-        Manifest parentManifest = manifest;
-        String identity = parentManifest.base.version + "/" + key.z + "/" + key.x + "/" + key.y;
-        String sourceIdentity = parentManifest.identity;
-        TileRetryPolicy blocked = placeFailures.get(identity);
-        if (blocked != null && blocked.until > TileRetryPolicy.now()) throw new IOException("parent retry pending");
-        java.util.concurrent.FutureTask<NativeMapGeometry.PlaceLabel[]> candidate = new java.util.concurrent.FutureTask<>(() -> {
-            byte[] response;
-            int seen = generation;
-            try { response = request(1, key, trace); }
-            catch (AuthenticationExpired expired) { refreshIfStale(seen); response = request(1, key, trace); }
-            NativeMapGeometry.PlaceLabel[] names = read(response, styles, split, key.z).places;
-            if (!java.util.Objects.equals(sourceIdentity, versionKey())) throw new TileSkipped();
-            return names;
-        });
-        java.util.concurrent.FutureTask<NativeMapGeometry.PlaceLabel[]> task = placeSources.putIfAbsent(identity, candidate);
-        if (task == null) task = candidate;
-        task.run();
-        try {
-            NativeMapGeometry.PlaceLabel[] places = task.get();
-            placeFailures.remove(identity);
-            if (placeSources.size() > 64) placeSources.keySet().stream().findFirst().ifPresent(placeSources::remove);
-            return places;
-        } catch (InterruptedException stopped) {
-            Thread.currentThread().interrupt();
-            throw new IOException("Parent place decode interrupted", stopped);
-        } catch (java.util.concurrent.ExecutionException failed) {
-            placeSources.remove(identity, task);
-            Throwable cause = failed.getCause();
-            java.util.function.BooleanSupplier wanted = interest.get();
-            if (cause instanceof TileSkipped || closed || (wanted != null && !wanted.getAsBoolean())) throw new TileSkipped();
-            placeFailures.compute(identity, (k, previous) -> new TileRetryPolicy(previous, TileRetryPolicy.now(),
-                    cause instanceof HttpFailure ? ((HttpFailure) cause).retryAfterMillis : 0));
-            if (placeFailures.size() > 64) placeFailures.keySet().stream().findFirst().ifPresent(placeFailures::remove);
-            if (cause instanceof IOException) throw (IOException) cause;
-            throw new IOException("Parent place decode failed", cause);
-        }
     }
 
     private static NativeMapGeometry read(byte[] response, IosRoadStyles styles, long[] split, int zoom) throws IOException {
@@ -421,25 +255,16 @@ public final class NativeTileClient {
         return g;
     }
 
-    /** Purpose: initialize JNI on both cold-base and cached-base enrichment paths.
-     * Invocation: workers before decode; never depends on GL surface callback ordering.
-     * Contract: idempotent JVM library load; missing library becomes a recoverable stage error.
-     * Verification: source reachability and host analysis; Android execution pending. */
-    private static void ensureDecoder() throws IOException {
-        try { System.loadLibrary("iosmaps_renderer"); }
-        catch (UnsatisfiedLinkError error) { throw new IOException("Native decoder unavailable", error); }
-    }
-
     // One tileset response for a key: disk cache first, then the network (written back to disk).
     // Reads the current credentials at call time, so a retry after refresh uses the new ones.
     private byte[] request(int style, TileKey key, StringBuilder trace) throws IOException {
         String address, tileVersion, auth;
-        Manifest current = manifest;
-        if (current == null) throw new IOException("Manifest unavailable");
-        Tileset set = style == 1 ? current.base : style == 20 ? current.roads
-                : style == 58 ? current.surface : style == 73 ? current.buildings : null;
-        if (set == null) throw new IOException("Tileset unavailable");
-        address = set.base; tileVersion = set.version; auth = set.authorization;
+        if (style == 1) { address = base; tileVersion = version; auth = authorization; }
+        else {
+            Tileset set = style == 20 ? roads : style == 58 ? surface : style == 73 ? buildings : null;
+            if (set == null) throw new IOException("Tileset unavailable");
+            address = set.base; tileVersion = set.version; auth = set.authorization;
+        }
         java.io.File dir = disk;
         java.io.File file = dir == null ? null
                 : new java.io.File(dir, "s" + style + "_" + tileVersion + "_" + key.z + "_" + key.x + "_" + key.y + ".vmp4");
@@ -452,7 +277,7 @@ public final class NativeTileClient {
                 return bytes;
             } catch (IOException unreadable) { file.delete(); }
         }
-        byte[] bytes = request(address, key, "style=" + style, tileVersion, auth, current);
+        byte[] bytes = request(address, key, "style=" + style, tileVersion, auth);
         trace.append(String.format(java.util.Locale.US, " s%d=net %.0fms %dB", style, (System.nanoTime() - t) / 1e6, bytes.length));
         if (file != null) storeOnDisk(file, bytes);
         return bytes;
@@ -482,163 +307,65 @@ public final class NativeTileClient {
         }
     }
 
-    private byte[] request(String address, TileKey key, String style, String tileVersion, String auth, Manifest selectedManifest)
+    private byte[] request(String address, TileKey key, String style, String tileVersion, String auth)
             throws IOException {
         if (closed) throw new IOException("Tile source closed");
-        java.util.function.BooleanSupplier wanted = key == null ? () -> !closed : interest.get();
-        if (wanted == null) wanted = () -> !closed;
-        if (!wanted.getAsBoolean()) throw new TileSkipped();
-        okhttp3.Request.Builder request = new okhttp3.Request.Builder().url(address);
-        if (key != null) {
-            request.header("Maps-Tile-X", Integer.toString(key.x));
-            request.header("Maps-Tile-Y", Integer.toString(key.y));
-            request.header("Maps-Tile-Z", Integer.toString(key.z));
-            String query = new URL(address).getQuery();
-            request.header("Maps-Tile-Style", (query == null ? "" : query + "&")
-                    + style + "&size=2&scale=0&v=" + tileVersion);
-            request.header("Maps-Auth-Token", auth);
-        }
+        HttpURLConnection connection = (HttpURLConnection) new URL(address).openConnection();
         int diagnosticId = diagnosticRequests.incrementAndGet();
-        long requestStarted = System.nanoTime();
-        okhttp3.Call call = HTTP.newCall(request.build());
-        RequestInterest requestInterest = new RequestInterest(wanted);
-        active.put(call, requestInterest);
+        int diagnosticGeneration = generation;
+        String tokenAtStart = diagnosticToken;
+        long diagnosticStarted = System.nanoTime();
+        active.add(connection);
         try {
-            if (closed || !wanted.getAsBoolean()) throw new TileSkipped();
-            try (okhttp3.Response response = call.execute()) {
-                int status = response.code();
-                boolean capture = status == 200 ? diagnosticSuccesses.getAndIncrement() < 4
-                        : diagnosticFailures.getAndIncrement() < 12;
-                if (capture) logHttpDiagnostic(diagnosticId, response, selectedManifest, manifest, key, style,
-                        tileVersion, auth, requestStarted, call.request().url().host());
-                if (status != 200) {
-                    DiagLog.log("tileHttp status=" + status + " " + style + " key="
-                            + (key == null ? "manifest" : key.z + "/" + key.x + "/" + key.y)
-                            + " version=" + tileVersion + " generation=" + generation + " protocol=" + response.protocol());
-                    if (status == 401 || status == 403) throw new AuthenticationExpired(status, response.header("Retry-After"));
-                    throw new HttpFailure(status, response.header("Retry-After"));
+            if (closed) throw new IOException("Tile source closed");
+            connection.setConnectTimeout(30000);
+            connection.setReadTimeout(30000);
+            if (key != null) {
+                connection.setRequestProperty("Maps-Tile-X", Integer.toString(key.x));
+                connection.setRequestProperty("Maps-Tile-Y", Integer.toString(key.y));
+                connection.setRequestProperty("Maps-Tile-Z", Integer.toString(key.z));
+                String query = new URL(address).getQuery();
+                connection.setRequestProperty("Maps-Tile-Style", (query == null ? "" : query + "&")
+                        + style + "&size=2&scale=0&v=" + tileVersion);
+                connection.setRequestProperty("Maps-Auth-Token", auth);
+            }
+            int status = connection.getResponseCode();
+            boolean capture = status == 200 ? diagnosticSuccesses.getAndIncrement() < 4
+                    : diagnosticFailures.getAndIncrement() < 12;
+            if (capture) logHttpDiagnostic(connection, status, diagnosticId, diagnosticGeneration,
+                    key, style, tileVersion, auth, tokenAtStart, diagnosticStarted);
+            if (status == 401 || status == 403) throw new AuthenticationExpired("HTTP " + status + " " + style + " "
+                    + (key == null ? "manifest" : key.z + "/" + key.x + "/" + key.y));
+            if (status != 200) throw new IOException("Native tile HTTP " + status);
+            try (InputStream input = connection.getInputStream();
+                 ByteArrayOutputStream output = new ByteArrayOutputStream()) {
+                byte[] buffer = new byte[8192];
+                int count;
+                while ((count = input.read(buffer)) != -1) {
+                    if (closed || Thread.currentThread().isInterrupted()) throw new IOException("Tile request cancelled");
+                    if (count > MAX_RESPONSE - output.size()) throw new IOException("Native response exceeds memory budget");
+                    output.write(buffer, 0, count);
                 }
-                if (response.body() == null) throw new IOException("Empty native response");
-                try (InputStream input = response.body().byteStream();
-                     ByteArrayOutputStream output = new ByteArrayOutputStream()) {
-                    byte[] buffer = new byte[8192];
-                    int count;
-                    while ((count = input.read(buffer)) != -1) {
-                        if (closed || Thread.currentThread().isInterrupted() || !wanted.getAsBoolean()) throw new TileSkipped();
-                        if (count > MAX_RESPONSE - output.size()) throw new IOException("Native response exceeds memory budget");
-                        output.write(buffer, 0, count);
-                    }
-                    return output.toByteArray();
-                }
+                return output.toByteArray();
             }
-        } catch (IOException failure) {
-            if (closed || requestInterest.abandoned || !wanted.getAsBoolean()) throw new TileSkipped();
-            throw failure;
-        } finally { active.remove(call); }
-    }
-
-    /** Purpose: identify server rejection without exposing credentials or consuming successful tiles.
-     * Invocation: request worker after headers, at most 12 errors and 4 successes per client lifetime.
-     * Contract: existing auto-upload queue; no URL query/auth/cookie logging. Error preview is at most
-     * 1024 bytes with a 100ms deadline that never extends an existing deadline. Preview failure cannot
-     * replace the original HTTP status. Separate lines remain under DiagLog's 600-character ceiling.
-     * Verification: source/type analysis; actual phone rejection capture still requires this diagnostic build. */
-    private static void logHttpDiagnostic(int id, okhttp3.Response response, Manifest selected, Manifest latest,
-            TileKey key, String style, String version, String auth, long started, String initialHost) {
-        try {
-            String prefix = "tileDiag id=" + id;
-            DiagLog.log(prefix + " status=" + response.code() + " " + style + " key="
-                    + (key == null ? "manifest" : key.z + "/" + key.x + "/" + key.y)
-                    + " version=" + version + " host=" + initialHost
-                    + " finalHost=" + response.request().url().host() + " protocol=" + response.protocol()
-                    + " elapsedMs=" + (System.nanoTime() - started) / 1_000_000
-                    + " authFp=" + diagnosticHash(auth == null ? null : auth.getBytes(StandardCharsets.UTF_8)));
-            DiagLog.log(prefix + " wallMs=" + System.currentTimeMillis() + " "
-                    + (selected == null ? "manifestFetch=true" : selected.diagnosticIdentity
-                    + " manifestAgeMs=" + Math.max(0, TileRetryPolicy.now() - selected.loadedAt)));
-            if (latest != null && latest != selected)
-                DiagLog.log(prefix + " current=" + latest.diagnosticIdentity);
-            if (response.code() == 200) return;
-            for (String name : new String[] {"Date", "Content-Type", "Content-Length", "Server",
-                    "Via", "Age", "X-Cache", "Retry-After", "WWW-Authenticate"}) {
-                String value = response.header(name);
-                if (value != null) DiagLog.log(prefix + " header=" + name + " value=" + diagnosticText(value, auth,
-                        selected == null ? null : selected.diagnosticToken, latest == null ? null : latest.diagnosticToken));
-            }
-            okio.Timeout timeout = response.body().source().timeout();
-            boolean hadDeadline = timeout.hasDeadline();
-            long previousDeadline = hadDeadline ? timeout.deadlineNanoTime() : 0;
-            long previewDeadline = System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(100);
-            timeout.deadlineNanoTime(hadDeadline ? Math.min(previousDeadline, previewDeadline) : previewDeadline);
-            try (okhttp3.ResponseBody preview = response.peekBody(1024)) {
-                byte[] bytes = preview.bytes();
-                DiagLog.log(prefix + " previewBytes=" + bytes.length + " previewFp=" + diagnosticHash(bytes)
-                        + " limitBytes=1024");
-                DiagLog.log(prefix + " body=" + diagnosticText(new String(bytes, StandardCharsets.UTF_8), auth,
-                        selected == null ? null : selected.diagnosticToken, latest == null ? null : latest.diagnosticToken));
-            } catch (IOException | RuntimeException unavailable) {
-                DiagLog.log(prefix + " previewUnavailable=" + unavailable.getClass().getSimpleName());
-            } finally {
-                if (hadDeadline) timeout.deadlineNanoTime(previousDeadline); else timeout.clearDeadline();
-            }
-        } catch (RuntimeException unavailable) {
-            DiagLog.log("tileDiag id=" + id + " metadataUnavailable=" + unavailable.getClass().getSimpleName());
-        }
-    }
-
-    /** Purpose/Invocation: correlate request/manifest bytes using truncated SHA-256, never raw credentials.
-     * Contract: diagnostic-only; a missing digest cannot change fetch behavior. Verification: Java analysis. */
-    private static String diagnosticHash(byte[] bytes) {
-        if (bytes == null) return "none";
-        try {
-            byte[] digest = MessageDigest.getInstance("SHA-256").digest(bytes);
-            StringBuilder result = new StringBuilder(16);
-            for (int i = 0; i < 8; i++) result.append(String.format(java.util.Locale.US, "%02x", digest[i] & 255));
-            return result.toString();
-        } catch (GeneralSecurityException unavailable) { return "unavailable"; }
-    }
-
-    /** Purpose/Invocation: minimize server-controlled text before it enters the automatic diagnostic queue.
-     * Contract: redact exact sent auth/known manifest tokens, credential fields, URLs, IPs, emails and opaque words BEFORE
-     * truncation; flatten control characters. No request headers or full URLs are dumped.
-     * Verification: Java analysis; this deliberately loses long server identifiers to protect credentials. */
-    private static String diagnosticText(String value, String auth, String... knownTokens) {
-        if (value == null) return "none";
-        String safe = auth == null || auth.isEmpty() ? value : value.replace(auth, "[redacted]");
-        for (String token : knownTokens)
-            if (token != null && !token.isEmpty()) safe = safe.replace(token, "[redacted]");
-        safe = safe.replaceAll("(?i)(?:bearer\\s+|(?:token|authorization|signature|cookie|secret|password|api[-_]?key)\\s*[:=]\\s*)[^\\s<>,;]+", "[redacted]")
-                .replaceAll("https?://[^\\s<>]+", "[url]")
-                .replaceAll("[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+", "[email]")
-                .replaceAll("\\b[0-9]{1,3}(?:\\.[0-9]{1,3}){3}\\b", "[ip]")
-                .replaceAll("[A-Za-z0-9_+/=%.-]{12,}", "[opaque]")
-                .replaceAll("[\\p{Cntrl}]+", " ");
-        return safe.length() > 384 ? safe.substring(0, 384) : safe;
+        } finally { connection.disconnect(); active.remove(connection); }
     }
 
     // Refresh credentials once per generation: workers that saw the same expired credentials wait here,
     // and only the first one re-reads the manifest; the rest reuse its result.
     private synchronized void refreshIfStale(int seen) throws IOException {
-        if (generation != seen && manifest != null) {
+        if (generation != seen && authorization != null) {
             DiagLog.log("tileDiag refresh=coalesced seen=" + seen + " current=" + generation);
             return;
         }
-        // Shared cooldown stops many different rejected tile keys repeatedly refreshing one manifest.
-        long now = TileRetryPolicy.now();
-        if (now < nextAuthRefresh) {
-            DiagLog.log("tileDiag refresh=cooldown generation=" + generation + " remainingMs=" + (nextAuthRefresh - now));
-            if (manifest == null) throw new IOException("Manifest retry pending");
-            return;
-        }
-        nextAuthRefresh = now + TileRetryPolicy.FIRST_RETRY_MS;
         DiagLog.log("tileDiag refresh=start generation=" + generation);
         refresh();
         generation++;
-        DiagLog.log("tileDiag refresh=done generation=" + generation + " " + manifest.diagnosticIdentity);
+        DiagLog.log("tileDiag refresh=done generation=" + generation + " " + diagnosticManifest);
     }
 
     private void refresh() throws IOException {
-        byte[] manifestBytes = request(MANIFEST, null, null, null, null, null);
+        byte[] manifestBytes = request(MANIFEST, null, null, null, null);
         CodedInputStream input = CodedInputStream.newInstance(manifestBytes);
         String token = null;
         List<byte[]> candidates = new ArrayList<>();
@@ -648,8 +375,11 @@ public final class NativeTileClient {
             else if (!input.skipField(tag)) throw new IOException("Invalid manifest field");
         }
         if (token == null) throw new IOException("Native manifest lacks authorization");
+        diagnosticToken = token;
+        diagnosticManifest = "manifestFp=" + diagnosticHash(manifestBytes)
+                + " tokenFp=" + diagnosticHash(token.getBytes(StandardCharsets.UTF_8));
         boolean baseFound = false;
-        Tileset baseSet = null, roadSet = null, surfaceSet = null, buildingSet = null;
+        Tileset roadSet = null, surfaceSet = null, buildingSet = null;
         for (byte[] candidate : candidates) {
             CodedInputStream tile = CodedInputStream.newInstance(candidate);
             String url = null;
@@ -708,47 +438,113 @@ public final class NativeTileClient {
             }
             if (isSurface) { surfaceSet = new Tileset(58, url, nextVersion, nextAuthorization, zooms); continue; }
             if (isBuildings) { buildingSet = new Tileset(73, url, nextVersion, nextAuthorization, zooms); continue; }
-            baseSet = new Tileset(1, url, nextVersion, nextAuthorization, zooms);
+            authorization = nextAuthorization;
+            base = url;
+            version = nextVersion;
+            levels = zooms.stream().mapToInt(Integer::intValue).toArray();
+            java.io.File dir = disk;
+            if (dir != null) {
+                try {
+                    java.nio.file.Files.write(new java.io.File(dir, "levels.txt").toPath(), zooms.stream()
+                            .map(String::valueOf).collect(java.util.stream.Collectors.joining(",")).getBytes(StandardCharsets.UTF_8));
+                } catch (IOException ignored) { }
+            }
             baseFound = true;
         }
         if (!baseFound) throw new IOException("No supported native vector tileset");
-        Manifest next = new Manifest(baseSet, roadSet, surfaceSet, buildingSet,
-                "manifestFp=" + diagnosticHash(manifestBytes) + " tokenFp="
-                        + diagnosticHash(token.getBytes(StandardCharsets.UTF_8)) + " generation=" + (generation + 1), token);
-        manifest = next;
-        levels = next.levels;
-        java.io.File dir = disk;
-        if (dir != null) {
-            try {
-                java.nio.file.Files.write(new java.io.File(dir, "levels.txt").toPath(), baseSet.zooms.stream()
-                        .map(String::valueOf).collect(java.util.stream.Collectors.joining(",")).getBytes(StandardCharsets.UTF_8));
-            } catch (IOException ignored) { }
-        }
+        roads = roadSet;
+        surface = surfaceSet;
+        buildings = buildingSet;
         DiagLog.log("manifest buildings s73 " + (buildingSet == null ? "absent" : "v" + buildingSet.version + " zooms " + buildingSet.zooms));
     }
 
-    // Legacy exception name retained for callers; status alone does not establish token expiration.
-    private static final class AuthenticationExpired extends HttpFailure {
-        AuthenticationExpired(int status, String retryAfter) { super(status, retryAfter); }
-    }
-
-    /** HTTP status is preserved without guessing its cause; Retry-After accepts seconds or RFC1123 dates. */
-    static class HttpFailure extends IOException {
-        final int status;
-        final long retryAfterMillis;
-        HttpFailure(int status, String retryAfter) {
-            super("Native tile HTTP " + status);
-            this.status = status;
-            long delay = 0;
-            if (retryAfter != null) {
-                try { delay = Math.multiplyExact(Long.parseLong(retryAfter), 1000L); }
-                catch (ArithmeticException | NumberFormatException numeric) {
-                    try { delay = java.time.ZonedDateTime.parse(retryAfter, java.time.format.DateTimeFormatter.RFC_1123_DATE_TIME)
-                            .toInstant().toEpochMilli() - System.currentTimeMillis(); }
-                    catch (java.time.format.DateTimeParseException invalid) { delay = 0; }
-                }
+    /** Purpose: observe the original HttpURLConnection failure without changing authentication or retries.
+     * Invocation: request worker, first 12 errors and four successes per client. Contract: successful
+     * bodies are untouched; errors read at most 1024 bytes with a 100ms scheduled stream cancellation.
+     * Cancellation affects only an already-rejected request; the original status/retry path is preserved.
+     * Sent auth and observed manifest tokens are removed before bounded text enters existing DiagLog.
+     * Generation values describe observations, not an atomic credential snapshot in this older variant.
+     * Verification: host source analysis; the phone rejection must still be captured in this variant. */
+    private void logHttpDiagnostic(HttpURLConnection connection, int status, int id, int startedGeneration,
+            TileKey key, String style, String tileVersion, String auth, String tokenAtStart, long started) {
+        String prefix = "tileDiag id=" + id;
+        try {
+            DiagLog.log(prefix + " transport=urlconnection status=" + status + " " + style + " key="
+                    + (key == null ? "manifest" : key.z + "/" + key.x + "/" + key.y)
+                    + " version=" + tileVersion + " finalHost=" + connection.getURL().getHost()
+                    + " startGen=" + startedGeneration + " currentGen=" + generation
+                    + " elapsedMs=" + (System.nanoTime() - started) / 1_000_000
+                    + " authFp=" + diagnosticHash(auth == null ? null : auth.getBytes(StandardCharsets.UTF_8)));
+            DiagLog.log(prefix + " wallMs=" + System.currentTimeMillis() + " observed=" + diagnosticManifest);
+            if (status == 200) return;
+            String latestToken = diagnosticToken;
+            for (String name : new String[] {"Date", "Content-Type", "Content-Length", "Server",
+                    "Via", "Age", "X-Cache", "Retry-After", "WWW-Authenticate"}) {
+                String value = connection.getHeaderField(name);
+                if (value != null) DiagLog.log(prefix + " header=" + name + " value="
+                        + diagnosticText(value, auth, tokenAtStart, latestToken));
             }
-            retryAfterMillis = Math.max(0, delay);
+            java.util.TimerTask cancelPreview = new java.util.TimerTask() {
+                @Override public void run() {
+                    try { connection.disconnect(); }
+                    catch (RuntimeException unavailable) {
+                        DiagLog.log(prefix + " previewCancelUnavailable=" + unavailable.getClass().getSimpleName());
+                    }
+                }
+            };
+            DIAGNOSTIC_DEADLINES.schedule(cancelPreview, DIAGNOSTIC_PREVIEW_MS);
+            long deadline = System.nanoTime() + DIAGNOSTIC_PREVIEW_MS * 1_000_000L;
+            ByteArrayOutputStream body = new ByteArrayOutputStream(1024);
+            try (InputStream input = connection.getErrorStream()) {
+                if (input == null) { DiagLog.log(prefix + " body=absent"); return; }
+                byte[] buffer = new byte[1024];
+                while (body.size() < 1024 && System.nanoTime() < deadline) {
+                    int count = input.read(buffer, 0, 1024 - body.size());
+                    if (count < 0) break;
+                    body.write(buffer, 0, count);
+                }
+            } catch (IOException | RuntimeException unavailable) {
+                DiagLog.log(prefix + " previewUnavailable=" + unavailable.getClass().getSimpleName());
+            } finally {
+                cancelPreview.cancel();
+                DIAGNOSTIC_DEADLINES.purge();
+            }
+            byte[] bytes = body.toByteArray();
+            DiagLog.log(prefix + " previewBytes=" + bytes.length + " previewFp=" + diagnosticHash(bytes));
+            DiagLog.log(prefix + " body=" + diagnosticText(
+                    new String(bytes, StandardCharsets.UTF_8), auth, tokenAtStart, latestToken));
+        } catch (RuntimeException unavailable) {
+            DiagLog.log(prefix + " metadataUnavailable=" + unavailable.getClass().getSimpleName());
         }
     }
+
+    /** Diagnostic-only fingerprint, shared format with the combined-variant diagnostics. */
+    private static String diagnosticHash(byte[] bytes) {
+        if (bytes == null) return "none";
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256").digest(bytes);
+            StringBuilder result = new StringBuilder(16);
+            for (int i = 0; i < 8; i++) result.append(String.format(java.util.Locale.US, "%02x", digest[i] & 255));
+            return result.toString();
+        } catch (GeneralSecurityException unavailable) { return "unavailable"; }
+    }
+
+    /** Remove both known credentials before generic scrubbing and truncation. Manifest tokens need
+     * exact removal too: the shared candidate's opaque-word-only token test failed on the real manifest.
+     * Invocation: bounded response headers/error previews only; never successful manifest/tile bodies. */
+    private static String diagnosticText(String value, String auth, String... knownTokens) {
+        if (value == null) return "none";
+        String safe = auth == null || auth.isEmpty() ? value : value.replace(auth, "[redacted]");
+        for (String token : knownTokens)
+            if (token != null && !token.isEmpty()) safe = safe.replace(token, "[redacted]");
+        safe = safe.replaceAll("(?i)(?:bearer\\s+|(?:token|authorization|signature|cookie|secret|password|api[-_]?key)\\s*[:=]\\s*)[^\\s<>,;]+", "[redacted]")
+                .replaceAll("https?://[^\\s<>]+", "[url]")
+                .replaceAll("[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+", "[email]")
+                .replaceAll("\\b[0-9]{1,3}(?:\\.[0-9]{1,3}){3}\\b", "[ip]")
+                .replaceAll("[A-Za-z0-9_+/=%.-]{12,}", "[opaque]")
+                .replaceAll("[\\p{Cntrl}]+", " ");
+        return safe.length() > 384 ? safe.substring(0, 384) : safe;
+    }
+
+    private static final class AuthenticationExpired extends IOException { AuthenticationExpired(String m) { super(m); } }
 }
