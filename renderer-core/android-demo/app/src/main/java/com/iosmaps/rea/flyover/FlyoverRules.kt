@@ -32,7 +32,7 @@ object FlyoverRules {
         source = "built-in",
     )
 
-    const val URL_RULES = "https://raw.githubusercontent.com/IvanChanPing/iosmaps-map/main/renderer-core/flyover-rules.json"
+    const val URL_RULES = "https://raw.githubusercontent.com/IvanChanPing/iosmaps-native-test/main/renderer-core/flyover-rules.json"
 
     @Volatile var current: Rules = DEFAULT
         private set
