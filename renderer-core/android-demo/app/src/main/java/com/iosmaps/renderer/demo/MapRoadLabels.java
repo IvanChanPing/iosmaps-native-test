@@ -117,7 +117,8 @@ final class MapRoadLabels {
             for (NativeMapGeometry.RoadLabel label : tile.geometry.labels) wanted.add(roadLook(appearance, label, zoom, iosAppearance).key(label.text, false));
         for (NativeGpuRenderer.Tile tile : tiles)
             for (NativeMapGeometry.PlaceLabel place : tile.geometry.places)
-                wanted.add(placeLook(appearance, place, zoom, iosAppearance).key(placeText(place, iosAppearance), true));
+                if (place.type != 190 || (iosAppearance && snapshot.mode == NativeMapView.MODE_MAP))
+                    wanted.add(placeLook(appearance, place, zoom, iosAppearance).key(placeText(place, iosAppearance), true));
         rasters.retain(wanted);
         if (wanted.isEmpty() && fades.isEmpty() && placeFades.isEmpty() && occlusion.isEmpty()) { trim(); return false; }
         initialize();
@@ -164,7 +165,8 @@ final class MapRoadLabels {
         ArrayList<PlaceCandidate> placeCandidates = new ArrayList<>();
         for (NativeGpuRenderer.Tile tile : tiles)
             for (NativeMapGeometry.PlaceLabel place : tile.geometry.places)
-                if (place.minZoom <= labelZoom && labelZoom < place.maxZoom())
+                if ((place.type != 190 || (snapshot.appleColors && snapshot.mode == NativeMapView.MODE_MAP))
+                        && place.minZoom <= labelZoom && labelZoom < place.maxZoom())
                     placeCandidates.add(new PlaceCandidate(tile, place));
         placeCandidates.sort((a, b) -> {
             int ap = a.label.type == 2 ? 0 : a.label.type == 187 ? 1 : 2;

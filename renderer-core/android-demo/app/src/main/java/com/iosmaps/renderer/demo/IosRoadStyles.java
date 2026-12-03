@@ -67,6 +67,8 @@ final class IosRoadStyles {
     private final int waterStyle;
     private final IosPalette palette;
     private final IosPalette.WidthTable widthPalette;
+    // Appearance is loaded with the sheet on its existing worker, before volatile publication.
+    final IosLabelAppearance labelAppearance;
     private final int[] labelVisible, labelText;
     private final float[] labelRank;
 
@@ -82,10 +84,11 @@ final class IosRoadStyles {
                 byte[] conditions = readAsset(assets, "ios_palette_conditions.bin", 1 << 20);
                 byte[] labels = readAsset(assets, "ios_label_visibility.bin", 1 << 20);
                 byte[] widthConditions = readAsset(assets, "ios_road_widths.bin", 1 << 20);
+                byte[] appearance = readAsset(assets, "ios_label_appearance.json", 1 << 20);
                 try {
                     byte[] digest = MessageDigest.getInstance("SHA-256").digest(roads);
                     instance = new IosRoadStyles(ByteBuffer.wrap(roads).order(ByteOrder.LITTLE_ENDIAN),
-                            conditions, labels, widthConditions, digest);
+                            conditions, labels, widthConditions, digest, appearance);
                 } catch (NoSuchAlgorithmException missing) {
                     throw new IOException("SHA-256 unavailable", missing);
                 }
@@ -107,7 +110,7 @@ final class IosRoadStyles {
     }
 
     private IosRoadStyles(ByteBuffer in, byte[] conditions, byte[] labels, byte[] widthConditions,
-            byte[] roadDigest) throws IOException {
+            byte[] roadDigest, byte[] appearance) throws IOException {
         // 'IRS2' little-endian (Claude 2026-11-30): IRS1 + per-zoom u8 PID104 draw order; colours now decoded as Apple's
         // gss::rgba8Decoder does (sheet bytes A,B,G,R -> ARGB), the IRS1 asset had red/blue swapped.
         if (in.getInt() != 0x32535249) throw new IOException("Not an IRS2 style asset");
@@ -149,6 +152,7 @@ final class IosRoadStyles {
             }
         }
         if (in.hasRemaining()) throw new IOException("Trailing road style data");
+        labelAppearance = new IosLabelAppearance(appearance, styles);
         palette = new IosPalette(conditions, styles, roadDigest);
         widthPalette = new IosPalette.WidthTable(widthConditions, styles, roadDigest);
         // Purpose: validate the label asset beside its palette before publishing the immutable sheet.
@@ -355,7 +359,7 @@ final class IosRoadStyles {
     // Contract: endpoints preserve the source ARGB byte exactly; only fractional RGB uses sRGB transfer.
     // Visual: avoids the old byte-space blend between Apple's per-zoom palette values.
     // Verification: native rgba8Decoder/styleSampledValueForKeyAtZ evidence; device transfer remains UNVERIFIED.
-    private static int sampleAppleColor(int[] colors, int offset, float zoom) {
+    static int sampleAppleColor(int[] colors, int offset, float zoom) {
         float z = Math.max(0f, Math.min(23f, zoom));
         int lower = Math.min(22, (int) z);
         float fraction = z - lower;
