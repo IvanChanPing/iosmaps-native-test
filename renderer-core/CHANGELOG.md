@@ -1,5 +1,10 @@
 # Changelog
 
+## 2026-12-03 buildings appear together with their tile
+- User: "the buildings layer is also async" (outlines appeared after their tile since the lazy-outline change).
+- In Map mode with the iOS look, a tile is now drawn only once its building fill/outline is on the GPU; until then the previous view stays (held tiles + tile fade), so the tile and its buildings fade in together. Outlines are still built off the tile-load path (2 threads, now normal priority) and not kept in the Java heap.
+- Phone not yet checked.
+
 ## 2026-12-03 street-name pass: skip names that cannot reach the screen
 - Phone log 2026-12-03 22:55-23:05: label pass ~10 ms per frame (median), worst 23-99 ms, with house numbers off; 15-27k road names per second were fully projected and then rejected (offPath). Frames over 33 ms in 46 of 102 one-second windows.
 - A road name whose anchor is farther off screen than its own length + text height is now skipped before its road line is projected (exactly the same names are shown). Road raster keys are cached per label instead of rebuilt every frame.

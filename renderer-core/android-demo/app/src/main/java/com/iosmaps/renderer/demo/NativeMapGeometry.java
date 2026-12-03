@@ -72,7 +72,7 @@ public final class NativeMapGeometry {
     private final java.util.concurrent.atomic.AtomicBoolean footprintsQueued = new java.util.concurrent.atomic.AtomicBoolean();
     private static final java.util.concurrent.ExecutorService FOOTPRINTS = java.util.concurrent.Executors.newFixedThreadPool(2, r -> {   // 2 of the 8 cores, background priority
         Thread t = new Thread(() -> {
-            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
+            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DEFAULT);   // tiles now wait for this
             r.run();
         }, "building-footprints");
         t.setDaemon(true);

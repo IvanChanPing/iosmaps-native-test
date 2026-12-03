@@ -364,6 +364,25 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             if (!uploadSome(item, g)) { deferredThisFrame++; return false; }
             item.uploaded = true;
         }
+        // Buildings are part of the tile (user 2026-12-03: "the buildings layer is also async"): in Map mode with the
+        // iOS look, a tile is not drawn until its building fill/outline is built and on the GPU. Until then the
+        // caller keeps showing what was there (held tiles / tile fade), so tile and buildings appear together.
+        // Footprints are still built off the tile-load path and their Java arrays freed after upload.
+        BuildingFootprints footprints = null;
+        IosBuildingAppearance buildingLook = IosBuildingAppearance.loaded();
+        if (s.mode == NativeMapView.MODE_MAP && s.appleColors && buildingLook != null && g.buildings.length > 0) {
+            footprints = item.footprints;
+            if (footprints == null) {
+                footprints = g.takeFootprints();
+                if (footprints == null) { g.requestFootprints(renderAgain); deferredThisFrame++; return false; }
+                item.footprints = footprints;
+            }
+            if (!(upload(item, footprints.fill) && upload(item, footprints.outline))) { deferredThisFrame++; return false; }
+            if (!item.footprintsUploaded) {
+                item.footprintsUploaded = true;
+                footprints.fill.releasePacked(); footprints.outline.releasePacked();
+            }
+        }
         float unit = (float) (s.unit * tile.span);
         float tx = (float) ((tile.x - s.x) * s.unit + width / 2.0);
         float ty = (float) ((tile.y + tile.span - s.y) * s.unit + height / 2.0);
@@ -392,22 +411,11 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         // Contract: immutable palette and geometry only; no decoding or allocation on the GL thread.
         // Visual: pale building roof fills with a thin zoom-scaled outline. Device pixels pending.
         IosBuildingAppearance buildings = IosBuildingAppearance.loaded();
-        // Lazy (2026-12-03): the tile itself never waits for footprints; they are requested here, built on a
-        // background thread, uploaded within the frame upload budget, then their Java arrays are freed.
-        if (s.mode == NativeMapView.MODE_MAP && s.appleColors && buildings != null && g.buildings.length > 0) {
-            BuildingFootprints f = item.footprints;
-            if (f == null) {
-                f = g.takeFootprints();
-                if (f != null) item.footprints = f; else g.requestFootprints(renderAgain);
-            }
-            if (f != null) {
-                if (upload(item, f.fill) && upload(item, f.outline)) {
-                    if (!item.footprintsUploaded) { item.footprintsUploaded = true; f.fill.releasePacked(); f.outline.releasePacked(); }
-                    path(item, f.fill, tile, tx, ty, unit, 0, buildings.fill(z), 0, 0, 0, 0);
-                    path(item, f.outline, tile, tx, ty, unit,
-                            buildings.width(z) * s.density / (2 * unit), buildings.outline(z), 0, 0, 0, 0);
-                } else deferredThisFrame++;   // upload budget spent this frame: draw them next frame
-            }
+        // Footprints were made ready above (the tile is not drawn without them in Map mode + iOS look).
+        if (footprints != null && buildings != null) {
+            path(item, footprints.fill, tile, tx, ty, unit, 0, buildings.fill(z), 0, 0, 0, 0);
+            path(item, footprints.outline, tile, tx, ty, unit,
+                    buildings.width(z) * s.density / (2 * unit), buildings.outline(z), 0, 0, 0, 0);
         }
         if (styles != null) {
             // Apple mode uses native conditional color/order for each full road attribute set.
