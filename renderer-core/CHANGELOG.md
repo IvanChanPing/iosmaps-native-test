@@ -1,5 +1,10 @@
 # Changelog
 
+## 2026-12-03 Flyover: coarse stand-ins load before the sharp tiles (branch claude/flyover-standin-first)
+- Phone log (diagnostics build 08f1fba): on a fresh area the coarse stand-in tiles waited a median 6.5 s behind every view tile, so 14-30 view tiles showed nothing (holes).
+- Now the 8 coarsest stand-ins download first, then the view, then the other stand-ins. Applies to both loader switch positions. Live key TESTAPP_STANDIN_FIRST (8; 0 = old order). Plan log line shows standInFirst=.
+- Not phone-checked yet.
+
 ## 2026-12-03 tiles no longer reload slowly because of building outlines
 - Phone log 2026-12-03 22:43 (build e724a84): the 64 MB tile memory cache evicted and reloaded visible tiles 660 times in 27 s; each reload took ~87 ms (was ~13 ms) because building outlines were rebuilt inside every tile load (up to 270 ms per tile), and tiles grew from ~2.2 MB to ~4.0 MB, so fewer fit. Tiles kept popping in.
 - Outlines are now built only for tiles drawn in Map mode with the iOS look ON, on 2 background-priority threads, after the tile is already shown; the GPU copy is kept and the Java copy freed right after upload. They are no longer part of tile size, tile loading or the disk cache. Outlines can appear a moment after their tile.

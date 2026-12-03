@@ -289,12 +289,18 @@ class LiveFlyover(context: Context, private val requestRender: () -> Unit) {
                 .sortedBy { k -> val s = 4096.0 / (1 shl k.z); hypot((k.x + 0.5) * s - cam.x, (k.y + 0.5) * s - cam.y) / s }
                 .take(preMax)
         } else emptyList()
-        // Priorities: the view first (nearest the screen centre first), then the stand-ins (coarsest first).
+        // Priorities: the STANDIN_FIRST coarsest stand-ins first, then the view (nearest the screen centre first), then the
+        // remaining stand-ins (coarsest first). Why (phone log 2026-12-03, session 08f1fba): stand-ins waited a median 6.5 s
+        // behind every view tile, leaving 14-30 holes on a fresh area; a few coarse tiles cover most of the screen at once.
+        // Both loader switch positions read this order. Live key TESTAPP_STANDIN_FIRST (8; 0 = the old view-first order).
         val tiers = HashMap<Key, Int>(); val ranks = HashMap<Key, Int>()
         val cx = cam.x; val cy = cam.y
+        val ancOrder = anc.sortedBy { it.z }
+        val lead = STANDIN_FIRST.coerceAtMost(ancOrder.size)
+        ancOrder.take(lead).forEachIndexed { i, k -> tiers[k] = 0; ranks[k] = i }
         keys.sortedBy { k -> val s = 4096.0 / (1 shl k.z); hypot((k.x + 0.5) * s - cx, (k.y + 0.5) * s - cy) / s }
-            .forEachIndexed { i, k -> tiers[k] = 0; ranks[k] = i }
-        anc.sortedBy { it.z }.forEachIndexed { i, k -> tiers[k] = 1; ranks[k] = i }
+            .forEachIndexed { i, k -> tiers[k] = 0; ranks[k] = lead + i }
+        ancOrder.drop(lead).forEachIndexed { i, k -> tiers[k] = 1; ranks[k] = i }
         // Ring loads right after the stand-ins (tier 1, ranked after them), so it no longer waits behind the whole view.
         pre.forEachIndexed { i, k -> tiers[k] = 1; ranks[k] = anc.size + i }
         synchronized(stateLock) {
@@ -320,7 +326,7 @@ class LiveFlyover(context: Context, private val requestRender: () -> Unit) {
         if (now - lastPlanLog > 2000) {
             lastPlanLog = now
             val byZ = keys.groupingBy { it.z }.eachCount().toSortedMap().entries.joinToString(",") { "z${it.key}:${it.value}" }
-            DiagLog.log("flyover plan tiles=${keys.size} [$byZ] standIns=${anc.size} prefetch=${pre.size} expand=$expand pitchDeg=${Math.round(Math.toDegrees(cam.pitch.toDouble()))} " +
+            DiagLog.log("flyover plan tiles=${keys.size} [$byZ] standIns=${anc.size} standInFirst=$lead prefetch=${pre.size} expand=$expand pitchDeg=${Math.round(Math.toDegrees(cam.pitch.toDouble()))} " +
                 "unit=${"%.1f".format(cam.unit)} view=${cam.w}x${cam.h}")
         }
         if (!pressureWatchScheduled) {
@@ -1206,6 +1212,8 @@ class LiveFlyover(context: Context, private val requestRender: () -> Unit) {
         val PREFETCH_EXPAND get() = com.iosmaps.rea.flyover.FlyoverRules.dbl("TESTAPP_PREFETCH_EXPAND", 4.0)   // off-screen ring: view widened this many times (<= 1 = off)
         val PREFETCH_COARSE get() = com.iosmaps.rea.flyover.FlyoverRules.dbl("TESTAPP_PREFETCH_COARSE", 4.0).coerceAtLeast(1.0)   // ring stops splitting at REFINE_PX x this (4 = ~2 levels coarser, 1 = view detail)
         val EVICT_FINE_FIRST get() = com.iosmaps.rea.flyover.FlyoverRules.int("TESTAPP_EVICT_FINE_FIRST", 1) == 1          // GPU full: drop finest tiles first (0 = old farthest-first)
+        /** Coarsest stand-ins loaded ahead of the view (both loader switch positions); 0 = old view-first order. */
+        val STANDIN_FIRST get() = com.iosmaps.rea.flyover.FlyoverRules.int("TESTAPP_STANDIN_FIRST", 8).coerceAtLeast(0)
         val PREFETCH_TILES get() = com.iosmaps.rea.flyover.FlyoverRules.int("TESTAPP_PREFETCH_TILES", 32)       // max extra tiles loaded beyond the view (0 = off)
         const val UPLOAD_BUDGET_MS = 4.0
         const val FADE_MS = 250L
