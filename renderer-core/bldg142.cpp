@@ -213,9 +213,14 @@ struct Sps { std::int32_t origin[3]{}; std::vector<AttrDesc> attrs; };
 
 Sps parse_sps(const std::uint8_t* b, std::size_t n) {
     Bits r(b, n); Sps s;
-    r.u(24); r.u(8); r.u(1);
-    for (auto& o : s.origin) o = r.se();
-    r.ue(); r.ue(); r.ue(); r.ue(); r.u(32); r.ue();
+    r.u(24); r.u(8);
+    // Bounding-box flag (Impl +0x34): when 0 the origin and the 4 box fields are absent and the origin stays 0.
+    // Verified 2026-12-04 by running iOS GeoServices gpcc Impl::decode (emu_gpcc_hdr.py) on s73 z15 9652/12303.
+    if (r.u(1)) {
+        for (auto& o : s.origin) o = r.se();
+        r.ue(); r.ue(); r.ue(); r.ue();
+    }
+    r.u(32); r.ue();
     const std::uint32_t count = r.ue();
     if (count > 64) throw DecodeError("bldg attribute count");
     for (std::uint32_t i = 0; i < count; ++i) {

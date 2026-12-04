@@ -1,5 +1,10 @@
 # Changelog
 
+## 2026-12-04 last building tile that would not decode ("bldg attribute index")
+- Apple building tile z15 9652/12303 (Manhattan/Brooklyn area) threw "bldg attribute index", so its buildings were missing.
+- Cause, proven with iOS's own decoder: GeoServices gcl::gpcc Impl::decode run under the emulator (emu_gpcc_hdr.py) on this tile reads 3 attributes and leaves the origin 0. The header's bounding-box flag was 0, which means the origin AND the 4 box fields are absent; our parser always read them, slid 4 fields out of place and found 0 attributes.
+- bldg142.cpp parse_sps now reads the origin + box fields only when the flag is set. Box check: 203 of 203 real sample tiles decode (the tile now gives a 4 KB mesh). Phone not yet checked.
+
 ## 2026-12-04 tile flash = fade layer ignored map rotation
 - User screen recording (737 frames, build 69bcd55): frames 165, 168, 175 (3.4-3.7 s) show cream wedges/blocks over the map for single frames; the map was turned 19-36 deg (log rotate events) and fadeUnderMiss stayed 0, so the previous fade-under fix was not this.
 - Cause (code): the tile fade layer was cleared to opaque land and blended back over a screen rectangle computed WITHOUT bearing/pitch, so the cleared land around a rotated fading tile washed over neighbouring tiles. Now the layer starts transparent, each fading tile paints its own ground through its rotated outline, and the blend uses only painted pixels inside the tile's projected bounds. Phone not yet checked.
