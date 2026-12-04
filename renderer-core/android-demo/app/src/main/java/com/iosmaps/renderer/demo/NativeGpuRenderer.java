@@ -541,8 +541,14 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         if (styles != null) {
             // Apple mode uses native conditional color/order for each full road attribute set.
             // Current mode retains feature-group order and the prior base IRS2 color sampler.
+            // iOS dashes (2026-12-04): STYL property 300 per style/zoom (assets/ios_road_dashes.bin.gz), iOS look only.
+            // Live key TESTAPP_DASH_SCALE: dash length multiplier, 1 = decoded values as points (unit UNVERIFIED),
+            // 0 = off. roadDash is read by path() and always reset to solid after the road loop.
+            float dashScale = (float) com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_DASH_SCALE", 1d);
             for (int pass = 0; pass < 2; pass++) for (int i = 0; i < g.roads.length; i++) {
                 NativeMapGeometry.RoadGroup road = g.roads[s.appleColors ? item.roads[i] : i];
+                if (s.appleColors && dashScale > 0 && styles.dash(road.style, z, dashScale * s.density / unit, roadDash)) perfDash++;
+                else java.util.Arrays.fill(roadDash, 0f);
                 // Purpose: use the existing group's worker-resolved widths in Apple appearance mode.
                 // Invocation: both road casing/fill passes; other engines and lane units are unchanged.
                 // Contract: no GL-thread matching/IO/allocation; Current colors keeps its prior base widths.
@@ -557,6 +563,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
                 if (w > 0 && (color >>> 24) != 0) path(item, road.path, tile, tx, ty, unit,
                         w * s.density / (2 * unit), color, 0, 0, 0, 0);
             }
+            java.util.Arrays.fill(roadDash, 0f);
             for (int i = 0; i < g.surfaces.length; i++) {
                 NativeMapGeometry.SurfaceGroup surface = g.surfaces[s.appleColors ? item.surfaces[i] : i];
                 int color = s.appleColors ? styles.appleFill(surface.style, surface.variant, z)
@@ -663,7 +670,8 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         boolean direct = (color >>> 24) == 255 && (path.isStroke() || path.isTriangles());
         long t = System.nanoTime();   // DEBUG: masked (stencil) vs direct draw submission time
         draw(owner, id, tx, ty, unit, tile.left, 1 - tile.bottom, tile.right, 1 - tile.top,
-                radius, color, a, b, c, stripe, direct);
+                radius, color, a, b, c, stripe, direct,
+                roadDash[0], roadDash[1], roadDash[2], roadDash[3], roadDash[4], roadDash[5]);
         if (direct) directNanosFrame += System.nanoTime() - t; else stencilNanosFrame += System.nanoTime() - t;
     }
 
@@ -672,6 +680,8 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
     // Contract: GL-thread only, no UI I/O; heap is Java-used bytes, separate from native/GPU memory.
     // Verification: Java parse and source review; new APK/phone telemetry remains untested.
     private long perfWindow, perfFrames, perfNanos, perfMax, perfDirect, perfStencil, perfTiles, perfDeferred;
+    private long perfDash;                              // road draws with an iOS dash pattern (gl line "dashRoads")
+    private final float[] roadDash = new float[6];      // current road's dash lengths in tile units, all 0 = solid
     private long perfLabelNanos, perfLabelMax, perfLabelAgain;
     private void perf(long started, int tiles) {
         long spent = System.nanoTime() - started;
@@ -695,12 +705,12 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             DiagLog.log(String.format(java.util.Locale.US,
                     "gl frames=%d avgMs=%.2f maxMs=%.2f tiles/f=%.1f direct/f=%.0f stencil/f=%.0f gpuCache=%d gpuMB=%d javaHeapMB=%d deferred=%d"
                     + " freshTiles=%d freshMaxMs=%.2f residentMaxMs=%.2f uploadMaxMs=%.2f stencilMaxMs=%.2f directMaxMs=%.2f"
-                    + " late=%d evicted=%d piecesMax=%d uploadKBMax=%d held=%d fadeUnderMiss=%d holdFrames=%d holdSwitches=%d holdTimeouts=%d holdNoCover=%d",
+                    + " late=%d evicted=%d piecesMax=%d uploadKBMax=%d held=%d fadeUnderMiss=%d holdFrames=%d holdSwitches=%d holdTimeouts=%d holdNoCover=%d dashRoads=%d",
                     perfFrames, perfNanos / 1e6 / perfFrames, perfMax / 1e6, (double) perfTiles / perfFrames,
                     (double) perfDirect / perfFrames, (double) perfStencil / perfFrames, cache.size(), gpuBytes >> 20, javaHeapMB, perfDeferred,
                     perfFreshTiles, perfFreshMaxNanos / 1e6, perfResidentMaxNanos / 1e6, perfUploadMax / 1e6,
-                    perfStencilMax / 1e6, perfDirectMax / 1e6, perfLate, perfEvicted, perfPiecesMax, perfUploadBytesMax >> 10, perfHeld, perfFadeUnderMiss, perfHoldFrames, perfHoldSwitches, perfHoldTimeouts, perfHoldNoCover));
-            perfHeld = 0; perfFadeUnderMiss = 0; perfHoldFrames = perfHoldSwitches = perfHoldTimeouts = perfHoldNoCover = 0;
+                    perfStencilMax / 1e6, perfDirectMax / 1e6, perfLate, perfEvicted, perfPiecesMax, perfUploadBytesMax >> 10, perfHeld, perfFadeUnderMiss, perfHoldFrames, perfHoldSwitches, perfHoldTimeouts, perfHoldNoCover, perfDash));
+            perfHeld = 0; perfFadeUnderMiss = 0; perfDash = 0; perfHoldFrames = perfHoldSwitches = perfHoldTimeouts = perfHoldNoCover = 0;
             perfPiecesMax = perfUploadBytesMax = 0;
             perfUploadMax = perfStencilMax = perfDirectMax = perfLate = perfEvicted = 0;
             perfDeferred = 0; perfFreshMaxNanos = perfFreshTiles = perfResidentMaxNanos = 0;
@@ -775,7 +785,8 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
                                           float left, float bottom, float right, float top, int color);
     private static native void draw(long owner, long item, float tx, float ty, float unit,
             float left, float bottom, float right, float top, float radius, int color,
-            float a, float b, float c, float stripe, boolean direct);
+            float a, float b, float c, float stripe, boolean direct,
+            float d0, float d1, float d2, float d3, float d4, float d5);
     private static native long stats(long owner);
     private static native long addBuildings(long owner, byte[] vertices);
     private static native void drawBuildings(long owner, long item, float tx, float ty, float unit, float lift);

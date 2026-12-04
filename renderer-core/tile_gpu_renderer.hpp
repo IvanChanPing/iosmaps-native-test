@@ -28,16 +28,19 @@ public:
         const char* vertex = R"(#version 300 es
 layout(location=0) in vec2 aPosition;
 layout(location=1) in vec2 aOffset;
-layout(location=2) in float aDisk;
+layout(location=2) in float aDist;   // uint16 along-path distance, tile units * 8192 (2026-12-04 iOS dashes)
 uniform vec4 uTransform;
 uniform float uRadius;
 uniform mat4 uMVP;   // map camera (Claude 2026-12-01 pitch); at pitch 0 it reproduces the flat mapping exactly
 out highp vec2 vTile;
 out highp vec2 vOffset;
 out highp float vDisk;
+out highp float vDist;
 void main() {
     vTile = aPosition + aOffset * uRadius;
-    vOffset = aOffset; vDisk = aDisk;
+    // Round-cap disk corners are the only vertices with both offsets at +-1 (segment normals have unit length).
+    vOffset = aOffset; vDisk = (abs(aOffset.x) > 0.99 && abs(aOffset.y) > 0.99) ? 1.0 : 0.0;
+    vDist = aDist / 8192.0;
     gl_Position = uMVP * vec4(vTile * uTransform.xy + uTransform.zw, 0.0, 1.0);
 })";
         const char* fragment = R"(#version 300 es
@@ -45,15 +48,25 @@ precision highp float;
 in vec2 vTile;
 in vec2 vOffset;
 in float vDisk;
+in float vDist;
 uniform vec4 uClip;
 uniform vec4 uColour;
 uniform vec4 uStripe;
+uniform float uDash[6];   // iOS dash lengths in tile units (on, off, on, off, on, off); uDash[0] == 0 = solid
 uniform int uCover;
 out vec4 colour;
 void main() {
     if (vTile.x < uClip.x || vTile.y < uClip.y || vTile.x >= uClip.z || vTile.y >= uClip.w) discard;
     if (vDisk > 0.5 && dot(vOffset, vOffset) > 1.0) discard;
     if (uCover != 0 && uStripe.w != 0.0 && fract(dot(vTile, uStripe.xy) + uStripe.z) >= 0.5) discard;
+    if (uDash[0] > 0.0) {   // set only around path geometry passes, zero for the stencil cover quad
+        float period = uDash[0] + uDash[1] + uDash[2] + uDash[3] + uDash[4] + uDash[5];
+        float d = mod(vDist, period), edge = 0.0;
+        for (int i = 0; i < 6; i++) {
+            edge += uDash[i];
+            if (d < edge) { if ((i & 1) == 1) discard; break; }
+        }
+    }
     colour = uColour;
 })";
         GLuint vs = shader(GL_VERTEX_SHADER, vertex);
@@ -69,7 +82,7 @@ void main() {
             }
             glDeleteShader(vs); vs = 0; glDeleteShader(fs); fs = 0;
             transform_ = location("uTransform"); radius_ = location("uRadius"); clip_ = location("uClip");
-            colour_ = location("uColour"); stripe_ = location("uStripe"); coverMode_ = location("uCover");
+            colour_ = location("uColour"); stripe_ = location("uStripe"); coverMode_ = location("uCover"); dash_ = location("uDash");
             mvpLoc_ = location("uMVP");
             const float quad[] = {0,0, 1,0, 0,1, 1,1};
             std::vector<std::uint8_t> bytes(4 * kStride, 0);
@@ -102,13 +115,14 @@ void main() {
             std::memcpy(out, v, 2 * sizeof(float));
             out[8] = static_cast<std::uint8_t>(static_cast<std::int8_t>(std::lround(std::max(-1.f, std::min(1.f, v[2])) * 127)));
             out[9] = static_cast<std::uint8_t>(static_cast<std::int8_t>(std::lround(std::max(-1.f, std::min(1.f, v[3])) * 127)));
-            out[10] = v[4] > 0.5f ? 1 : 0;
+            // bytes 10-11: along-path distance, 0 here (legacy host input has no dashes; disk is implied by offsets)
         }
         return add(std::move(packed), {}, false, stroke);
     }
 
     // Compact layout (Claude 2026-12-01, MapLibre-style: its LineLayoutVertex is 8 bytes + a triangle index buffer):
-    // 12-byte vertex = float x, float y, int8 offset x/y (normalized), uint8 disk flag, pad. Strokes come indexed
+    // 12-byte vertex = float x, float y, int8 offset x/y (normalized), uint16 along-path distance (2026-12-04;
+    // was uint8 disk flag + pad, the disk is now implied by offsets +-1). Strokes come indexed
     // (4 shared corners per quad instead of 6 copies) with 16- or 32-bit indices; fills are plain triangle lists.
     std::uint64_t add(std::vector<std::uint8_t> vertices, std::vector<std::uint8_t> indices, bool wideIndices, bool stroke) {
         if (vertices.size() % kStride != 0) throw std::invalid_argument("Invalid compact tile vertex stride");
@@ -182,7 +196,8 @@ void main() {
     // Only difference vs stencil mode: a triangle mesh whose overlapping triangles have opposite winding
     // is filled instead of cancelled. Translucent colours and polygon fans (water) keep the stencil path.
     void draw(std::uint64_t id, float tx, float ty, float unit, const float* clip,
-              float radius, std::uint32_t argb, const float* stripe, bool direct = false) {
+              float radius, std::uint32_t argb, const float* stripe, bool direct = false,
+              const float* dash = nullptr) {
         auto it = items_.find(id);
         if (it == items_.end()) throw std::invalid_argument("Missing retained tile resource");
         Item& item = *it->second;
@@ -199,7 +214,7 @@ void main() {
         if (direct && (argb >> 24) == 255) {
             glUniform4fv(stripe_, 1, stripe); setCover(1);
             setStencil(false); setMask(true);
-            geometry(item);
+            setDash(dash); geometry(item); setDash(nullptr);
             directDraws++;
             return;
         }
@@ -233,7 +248,7 @@ void main() {
             glStencilOpSeparate(GL_FRONT, GL_KEEP, GL_KEEP, GL_INCR_WRAP);
             glStencilOpSeparate(GL_BACK, GL_KEEP, GL_KEEP, GL_DECR_WRAP);
         }
-        geometry(item);
+        setDash(dash); geometry(item); setDash(nullptr);   // dash gaps leave no stencil, so the cover skips them
         setMask(true);
         glStencilFunc(GL_NOTEQUAL, 0, 0xff); glStencilOp(GL_ZERO, GL_ZERO, GL_ZERO);
         setCover(1); glUniform1f(radius_, 0);
@@ -620,16 +635,25 @@ void main() { vec4 t = texture(uLayer, vUv); colour = vec4(t.rgb, t.a > 0.0 ? uA
     bool stencilOn_ = true, maskOn_ = true; int coverShadow_ = -1;
     void setStencil(bool on) { if (on != stencilOn_) { if (on) glEnable(GL_STENCIL_TEST); else glDisable(GL_STENCIL_TEST); stencilOn_ = on; } }
     void setMask(bool on) { if (on != maskOn_) { const GLboolean v = on ? GL_TRUE : GL_FALSE; glColorMask(v, v, v, v); maskOn_ = on; } }
+    // iOS dash uniform (2026-12-04): shadowed like cover mode; nullptr = solid. Always solid outside draw().
+    float dashShadow_[6] = {0, 0, 0, 0, 0, 0};
+    void setDash(const float* d) {
+        static const float solid[6] = {0, 0, 0, 0, 0, 0};
+        if (!d) d = solid;
+        if (std::memcmp(d, dashShadow_, sizeof dashShadow_) == 0) return;
+        std::memcpy(dashShadow_, d, sizeof dashShadow_);
+        glUniform1fv(dash_, 6, dashShadow_);
+    }
     void setCover(int mode) { if (mode != coverShadow_) { glUniform1i(coverMode_, mode); coverShadow_ = mode; } }
     static void bind(GLuint name) {
         glBindBuffer(GL_ARRAY_BUFFER, name);
         glEnableVertexAttribArray(0); glEnableVertexAttribArray(1); glEnableVertexAttribArray(2);
         glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, kStride, nullptr);
         glVertexAttribPointer(1, 2, GL_BYTE, GL_TRUE, kStride, reinterpret_cast<void*>(8));
-        glVertexAttribPointer(2, 1, GL_UNSIGNED_BYTE, GL_FALSE, kStride, reinterpret_cast<void*>(10));
+        glVertexAttribPointer(2, 1, GL_UNSIGNED_SHORT, GL_FALSE, kStride, reinterpret_cast<void*>(10));
     }
     GLuint program_ = 0, vao_ = 0;
-    GLint transform_ = -1, radius_ = -1, clip_ = -1, colour_ = -1, stripe_ = -1, coverMode_ = -1;
+    GLint transform_ = -1, radius_ = -1, clip_ = -1, colour_ = -1, stripe_ = -1, coverMode_ = -1, dash_ = -1;
     int width_ = 1, height_ = 1;
     RetainedGpuBuffer cover_;
     std::unordered_map<std::uint64_t, std::unique_ptr<Item>> items_;

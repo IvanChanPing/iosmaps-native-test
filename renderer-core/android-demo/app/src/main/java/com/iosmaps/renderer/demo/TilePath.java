@@ -56,7 +56,8 @@ final class TilePath {
 
     // Purpose: compile immutable contour topology once, away from both frame threads.
     // Invocation: NativeMapGeometry.prepareGpu after style/layer composition finishes.
-    // Contract: stride is five float32 values: XY, expansion XY, disk flag. Repeated
+    // Contract: stride is five float32 values: XY, expansion XY, along-path distance (strokes; 0 for fills,
+    // 2026-12-04 iOS dashes; the round-cap disk flag is now implied by both offsets being +-1). Repeated
     // preparation with the same mode is free; a conflicting mode is an explicit error.
     // Verification: host compiles this exact Java owner and renders its real-data output.
     void prepare(boolean asStroke) {
@@ -106,19 +107,24 @@ final class TilePath {
                     at = put(at, c[i * 2 + 2], c[i * 2 + 3], 0, 0, 0);
                 }
             } else {
+                // along = distance from the contour start in tile units (dash phase; continuous across vertices).
+                double along = 0;
                 for (int i = 0; i < n; i++) {
                     float x = c[2 * i], y = c[2 * i + 1];
-                    at = put(at, x, y, -1, -1, 1); at = put(at, x, y, 1, -1, 1);
-                    at = put(at, x, y, -1, 1, 1); at = put(at, x, y, -1, 1, 1);
-                    at = put(at, x, y, 1, -1, 1); at = put(at, x, y, 1, 1, 1);
+                    float d0 = (float) along;
+                    at = put(at, x, y, -1, -1, d0); at = put(at, x, y, 1, -1, d0);
+                    at = put(at, x, y, -1, 1, d0); at = put(at, x, y, -1, 1, d0);
+                    at = put(at, x, y, 1, -1, d0); at = put(at, x, y, 1, 1, d0);
                     if (i + 1 == n) continue;
                     float bx = c[2 * i + 2], by = c[2 * i + 3];
                     double length = Math.hypot(bx - x, by - y);
                     float nx = length == 0 ? 0 : (float) ((y - by) / length);
                     float ny = length == 0 ? 0 : (float) ((bx - x) / length);
-                    at = put(at, x, y, nx, ny, 0); at = put(at, x, y, -nx, -ny, 0);
-                    at = put(at, bx, by, nx, ny, 0); at = put(at, bx, by, nx, ny, 0);
-                    at = put(at, x, y, -nx, -ny, 0); at = put(at, bx, by, -nx, -ny, 0);
+                    float d1 = (float) (along + length);
+                    at = put(at, x, y, nx, ny, d0); at = put(at, x, y, -nx, -ny, d0);
+                    at = put(at, bx, by, nx, ny, d1); at = put(at, bx, by, nx, ny, d1);
+                    at = put(at, x, y, -nx, -ny, d0); at = put(at, bx, by, -nx, -ny, d1);
+                    along += length;
                 }
             }
         }
@@ -163,17 +169,20 @@ final class TilePath {
         out.putFloat(vertices[f]); out.putFloat(vertices[f + 1]);
         out.put((byte) Math.round(Math.max(-1f, Math.min(1f, vertices[f + 2])) * 127f));
         out.put((byte) Math.round(Math.max(-1f, Math.min(1f, vertices[f + 3])) * 127f));
-        out.put((byte) (vertices[f + 4] > 0.5f ? 1 : 0));
-        out.put((byte) 0);
+        // Bytes 10-11 (2026-12-04): uint16 along-path distance in tile units * DIST_SCALE, wrapping every 8 tiles
+        // (the shader's dash phase restarts there). Was: uint8 disk flag + pad; the shader now derives the disk.
+        out.putShort((short) (Math.round(Math.max(0f, vertices[f + 4]) * DIST_SCALE) & 0xffff));
     }
+    /** Packed along-path distance units per tile unit; must equal the native shader's divisor (8192). */
+    static final float DIST_SCALE = 8192f;
     // A closed contour ends with a copy of its first point; that point only adds a zero-area fan triangle.
     private static int fillPoints(float[] c) {
         int n = c.length / 2;
         return n > 3 && c[0] == c[2 * n - 2] && c[1] == c[2 * n - 1] ? n - 1 : n;
     }
-    private int put(int at, float x, float y, float dx, float dy, float disk) {
+    private int put(int at, float x, float y, float dx, float dy, float along) {
         vertices[at++] = x; vertices[at++] = y; vertices[at++] = dx;
-        vertices[at++] = dy; vertices[at++] = disk; return at;
+        vertices[at++] = dy; vertices[at++] = along; return at;
     }
     float[] vertices() {   // host test only (keepLegacyForTest)
         if (vertices == null) throw new IllegalStateException("Legacy vertices not kept");
