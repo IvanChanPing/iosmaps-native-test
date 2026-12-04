@@ -501,7 +501,24 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             }
         }
         item.drawFootprints = footprints != null;
+        dbgBldg(tile, s, g, item, footprints, buildingLook);   // DBG/bldg
         return true;
+    }
+
+    // DBG/bldg (debug 2026-12-04, user: "some tiles' outlines never load"): one line per tile whenever its Map-mode
+    // building state changes - remove after diagnosis.
+    private final java.util.HashMap<Long, String> dbgBldgState = new java.util.HashMap<>();
+    private void dbgBldg(Tile tile, Scene s, NativeMapGeometry g, Cached item, BuildingFootprints f, IosBuildingAppearance look) {
+        if (s.mode != NativeMapView.MODE_MAP) return;
+        int z = 12 - (int) Math.round(Math.log(tile.span) / Math.log(2));
+        String state = "bldgBytes=" + g.buildings.length + " look=" + (look != null) + " apple=" + s.appleColors
+                + " fp=" + (f == null ? "null" : "fill" + f.fill.vertexCount() + "/out" + f.outline.vertexCount())
+                + " failed=" + g.footprintsFailed() + " uploaded=" + item.footprintsUploaded + " draw=" + item.drawFootprints;
+        if (state.equals(dbgBldgState.get(g.gpuId))) return;
+        if (dbgBldgState.size() > 4096) dbgBldgState.clear();
+        dbgBldgState.put(g.gpuId, state);
+        DiagLog.log("DBG/bldg draw key=" + z + "/" + Math.round(tile.x / tile.span) + "/" + Math.round(tile.y / tile.span)
+                + " gpuId=" + g.gpuId + " " + state);
     }
 
     private void drawPrepared(Tile tile, Scene s, IosRoadStyles styles, float z, NativeMapGeometry g, Cached item,

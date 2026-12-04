@@ -250,6 +250,9 @@ public final class TileStore {
                         geometry = source.fetch(key, () -> wantedSnapshot.contains(key));
                         long t = System.nanoTime(); geometry.prepareGpu(); prepared = System.nanoTime() - t;
                     }
+                    DiagLog.log("DBG/bldg load key=" + key.z + "/" + key.x + "/" + key.y + " gpuId=" + geometry.gpuId
+                            + " bldgBytes=" + geometry.buildings.length + " fromDisk=" + fromDecodedCache
+                            + " diskCacheable=" + geometry.diskCacheable);   // DBG/bldg
                 } catch (NativeTileClient.TileSkipped skip) { skippedTile = true; error = "skipped";
                 } catch (IOException | RuntimeException failure) {
                     if (failure instanceof NativeTileClient.HttpFailure)
