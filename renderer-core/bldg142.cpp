@@ -533,14 +533,22 @@ void building_mesh(const std::vector<std::uint8_t>& tile, const MeshPlacement& p
             need(4);
             const std::uint32_t rings = s[i]; const std::int32_t roofRaw = static_cast<std::int32_t>(s[i + 2]); i += 4;
             // Ground = lowest ring vertex of the part (vertex z follows terrain); roof = h0. Pass 1 finds the ground.
-            std::size_t scan = i; std::int32_t ground = INT32_MAX;
+            std::size_t scan = i; std::int32_t ground = INT32_MAX; bool anyZ = false;
             for (std::uint32_t r = 0; r <= rings; ++r) {
                 if (scan >= s.size()) throw DecodeError("bldg stream truncated");
                 const std::uint32_t nv = s[scan++];
                 if (std::size_t{nv} * 3 > s.size() - scan) throw DecodeError("bldg stream truncated");
-                for (std::uint32_t v = 0; v < nv; ++v) ground = std::min(ground, static_cast<std::int32_t>(s[scan + v * 3 + 2]));
+                for (std::uint32_t v = 0; v < nv; ++v) {
+                    ground = std::min(ground, static_cast<std::int32_t>(s[scan + v * 3 + 2]));
+                    if (s[scan + v * 3 + 2] != 0) anyZ = true;
+                }
                 scan += std::size_t{nv} * 3;
             }
+            // Parts whose ring vertices ALL have raw z 0 (no terrain height) are skipped (Claude 2026-12-04, user: tall thin
+            // grey "stick" in Central Park 3D, nothing in Flyover). Host scan: they are 3-vertex ~1 m triangles on exact 1/8-tile
+            // grid points with roof ~61 m (CP z15 9651/12312: 5 of 577; CN Tower tile: 4 of 107; 9651/12313: 0 of 1260); every
+            // real building carries terrain z. OUR filter from that evidence - iOS's own rule for them is NOT REA-confirmed.
+            if (!anyZ) { i = scan; continue; }
             const float roof = static_cast<float>(std::max(0.0, double(roofRaw - ground) * metresPerRaw));
             for (std::uint32_t r = 0; r <= rings; ++r) {
                 const std::uint32_t nv = s[i++];
