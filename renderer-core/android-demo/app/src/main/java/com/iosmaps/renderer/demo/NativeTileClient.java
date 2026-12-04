@@ -452,6 +452,25 @@ public final class NativeTileClient {
                 // used to drop all four children's buildings, and that building-less tile was then kept in the decoded
                 // disk cache for good. Failed children now only lose their own quarter, and the tile is not disk-cached.
                 java.io.ByteArrayOutputStream joined = new java.io.ByteArrayOutputStream();
+                // iOS 3D landmarks (Claude 2026-12-04, user: "CN Tower missing", Statue of Liberty): each s73 child's tag-147
+                // single renderables (DVas models, inline transforms) are drawn like trees (decodeTrees reads ch147 too).
+                java.util.List<NativeMapGeometry.TreeInstances> landmarkParts = new java.util.ArrayList<>();
+                landmarkParts.add(tile.trees);
+                int landmarks = 0;
+                for (int i = 0; i < 4; i++) {
+                    if (parts[i] == null) continue;
+                    try {
+                        NativeMapGeometry.TreeInstances lm = NativeMapGeometry.TreeInstances.readWire(new java.io.DataInputStream(
+                                new java.io.ByteArrayInputStream(decodeTrees(parts[i])))).placedIn(i & 1, i >> 1, 2);
+                        if (!lm.error.isEmpty()) trace.append(" s73child").append(i).append("=landmarkErr:").append(lm.error);
+                        landmarks += lm.count();
+                        if (lm.count() > 0) landmarkParts.add(lm);
+                    } catch (IOException bad) {
+                        trace.append(" s73child").append(i).append("=landmarkfail:").append(bad.getMessage());
+                    }
+                }
+                if (landmarkParts.size() > 1) tile = tile.withTrees(NativeMapGeometry.TreeInstances.merge(landmarkParts));
+                trace.append(" landmarks=").append(landmarks);
                 for (int i = 0; i < 4; i++) {
                     if (parts[i] == null) continue;
                     try {

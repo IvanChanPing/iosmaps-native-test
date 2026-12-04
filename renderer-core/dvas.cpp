@@ -164,17 +164,28 @@ DvasModel decode_dvas(const std::uint8_t* data, std::size_t size) {
                     }
                     // DVas faces do not share vertices (11e lod0: 1168 verts, 287 positions), so per-index
                     // normals were flat per face (faceted trees). Weld: sum normals of all vertices at the
-                    // same position (1 mm grid) so the canopy shades smooth.
+                    // same position (1 mm grid) whose face normals are within 60 degrees, so tree canopies shade smooth
+                    // while hard edges of landmark models (s73 ch147, e.g. CN Tower) stay sharp.
                     {
-                        std::unordered_map<std::uint64_t, std::array<float, 3>> acc; acc.reserve(nv);
-                        std::vector<std::uint64_t> keys(nv);
+                        std::vector<std::array<float, 3>> unit(nv);
+                        for (std::size_t v = 0; v < nv; ++v) {
+                            const float* n = &part.normals[v * 3];
+                            const float len = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+                            for (int k = 0; k < 3; ++k) unit[v][k] = len > 0 ? n[k] / len : 0.f;
+                        }
+                        std::unordered_map<std::uint64_t, std::vector<std::uint32_t>> at; at.reserve(nv);
                         for (std::size_t v = 0; v < nv; ++v) {
                             std::uint64_t key = 1469598103934665603ull;
                             for (int k = 0; k < 3; ++k) key = (key ^ static_cast<std::uint64_t>(static_cast<std::int64_t>(std::lround(part.positions[v * 3 + k] * 1000.f)))) * 1099511628211ull;
-                            keys[v] = key; auto& s = acc[key];
-                            for (int k = 0; k < 3; ++k) s[k] += part.normals[v * 3 + k];
+                            at[key].push_back(static_cast<std::uint32_t>(v));
                         }
-                        for (std::size_t v = 0; v < nv; ++v) { const auto& s = acc[keys[v]]; for (int k = 0; k < 3; ++k) part.normals[v * 3 + k] = s[k]; }
+                        std::vector<float> welded(part.normals.size(), 0.f);
+                        for (const auto& [key, group] : at)
+                            for (auto v : group)
+                                for (auto u : group)
+                                    if (unit[v][0] * unit[u][0] + unit[v][1] * unit[u][1] + unit[v][2] * unit[u][2] > 0.5f)
+                                        for (int k = 0; k < 3; ++k) welded[v * 3 + k] += part.normals[u * 3 + k];
+                        part.normals.swap(welded);
                     }
                     for (std::size_t v = 0; v < nv; ++v) {
                         float* nn = &part.normals[v * 3];

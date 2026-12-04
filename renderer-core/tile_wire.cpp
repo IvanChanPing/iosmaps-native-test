@@ -2,6 +2,7 @@
 #include "dv3d.hpp"
 #include "native_tile.hpp"
 #include <array>
+#include <cmath>
 #include <cstring>
 #include <map>
 #include <string>
@@ -269,6 +270,41 @@ void append_trees(std::vector<std::uint8_t>& out, const TreeResult& trees) {
 }
 }
 
+// iOS 3D landmarks (Claude 2026-12-04, user: "CN Tower missing"): style-73 tag-147 chapter = u32 version, u16 renderable
+// count, then the same renderable records as the tag-100 tail (dv3d.cpp; probe /tmp/treeprobe/probe.py parse147): u8 flags,
+// bit0 asset (u64 >= 0x11 else u32) + key2 (u64 > 0x14 else u16) | else u16 local mesh, bit1 u64 feature id, bit4 u8,
+// bit2 u16 count (else 1), bit3 inline transforms count x (10 f32: x, y, z, sx, sy, sz, qx, qy, qz, qw; + u16 if >= 0x14).
+// Box-verified 2026-12-04: CN Tower z15 9158/11960 -> DVas 0x1108af5648882e39 (552 m tall model) at x 0.0107 y 0.7922
+// (tile units, y up; geographic 0.0097 / 1-0.179), scale 0.0008 (~1/1223 m per z15 tile unit). Only kind-8 DVas models
+// are kept; z (ground elevation) is ignored like the flat s73 buildings. Errors land in trees.error, never thrown.
+void read_landmarks(const std::vector<std::uint8_t>& d, TreeResult& trees) {
+    std::size_t p = 0;
+    auto need = [&](std::size_t n) { if (n > d.size() - p) throw DecodeError("ch147 truncated"); };
+    auto u = [&](unsigned n) { need(n); std::uint64_t v = 0; for (unsigned i = 0; i < n; ++i) v |= std::uint64_t{d[p + i]} << (8 * i); p += n; return v; };
+    auto f32 = [&]() { const auto raw = static_cast<std::uint32_t>(u(4)); float f; std::memcpy(&f, &raw, 4); return f; };
+    const auto version = static_cast<std::uint32_t>(u(4));
+    const auto n = static_cast<unsigned>(u(2));
+    trees.renderables += n;
+    for (unsigned k = 0; k < n; ++k) {
+        const auto f = static_cast<unsigned>(u(1));
+        std::uint64_t asset = 0, key2 = 0;
+        if (f & 1) { asset = u(version >= 0x11 ? 8 : 4); if (version > 0x14) key2 = u(8); else u(2); } else u(2);
+        if (f & 2) u(8);
+        if (f & 0x10) u(1);
+        const unsigned count = (f & 4) ? static_cast<unsigned>(u(2)) : 1;
+        if (!(f & 8)) continue;   // ch147 landmarks always carry inline transforms; nothing to place otherwise
+        for (unsigned j = 0; j < count; ++j) {
+            float v[10];
+            for (auto& x : v) x = f32();
+            if (version >= 0x14) u(2);
+            if (((asset >> 48) & 0xff) != 8) continue;
+            TreeInstance t; t.assetKey = asset; t.materialMapKey = key2;
+            t.x = v[0]; t.y = v[1]; t.sx = v[3]; t.sy = v[4]; t.sz = v[5]; t.yaw = 2.f * std::atan2(v[8], v[9]);
+            trees.instances.push_back(t);
+        }
+    }
+}
+
 std::vector<std::uint8_t> tile_trees(const std::vector<std::uint8_t>& tile) {
     if (tile.size() < 8 || std::memcmp(tile.data(), "VMP4", 4) != 0) throw DecodeError("native tile is not VMP4");
     const auto count = le(tile, 6, 2);
@@ -279,11 +315,12 @@ std::vector<std::uint8_t> tile_trees(const std::vector<std::uint8_t>& tile) {
         const auto offset = le(tile, entry + 2, 4);
         const auto length = le(tile, entry + 6, 4);
         if (offset > tile.size() || length == 0 || length > tile.size() - offset) throw DecodeError("invalid chapter extent");
-        if (le(tile, entry, 2) != 100) continue;
+        const auto tag = le(tile, entry, 2);
+        if (tag != 100 && tag != 147) continue;
         std::vector<std::uint8_t> bytes;
         chapter_payload(tile, offset, length, bytes);
-        read_surface_meshes(bytes.data(), bytes.size(), &trees);
-        break;
+        if (tag == 100) { read_surface_meshes(bytes.data(), bytes.size(), &trees); continue; }
+        try { read_landmarks(bytes, trees); } catch (const DecodeError& e) { trees.instances.clear(); trees.error = e.what(); }
     }
     std::vector<std::uint8_t> out;
     append_trees(out, trees);
