@@ -135,16 +135,16 @@ public final class MapActivity extends Activity {
         navButton.setContentDescription("Open iOS turn-by-turn navigation");
         navButton.setOnClickListener(view -> {
             DiagLog.log("iosnav open");
-            controls.setVisibility(android.view.View.GONE);
-            status.setVisibility(android.view.View.GONE);
-            navView.setVisibility(android.view.View.VISIBLE);
+            // map -> nav: browse controls leave and nav chrome enters together, 0.25 s ease-in-out (iOS GroupAnimation default)
+            IosNavView.fade(controls, false);
+            IosNavView.fade(status, false);
             navView.start();
         });
         navView.setOnEnd(() -> {
             navView.stop();
-            navView.setVisibility(android.view.View.GONE);
-            controls.setVisibility(android.view.View.VISIBLE);
-            status.setVisibility(android.view.View.VISIBLE);
+            IosNavView.fade(navView, false);
+            IosNavView.fade(controls, true);
+            IosNavView.fade(status, true);
         });
         zoomRow.addView(navButton, new LinearLayout.LayoutParams(0, -2, 1f));
         root.setOnApplyWindowInsetsListener((view, insets) -> {
@@ -218,7 +218,7 @@ public final class MapActivity extends Activity {
     }
     @Override protected void onDestroy() {
         if (tiles != null) tiles.close();
-        if (navView != null) navView.stop();   // drop the demo clock's pending callbacks
+        if (navView != null) navView.release();   // drop the demo clock and shut down text-to-speech
         super.onDestroy();
     }
 }

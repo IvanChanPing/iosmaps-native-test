@@ -15,6 +15,11 @@ import android.view.View;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
+import android.content.SharedPreferences;
+import android.speech.tts.TextToSpeech;
+import android.transition.ChangeBounds;
+import android.transition.TransitionManager;
+import android.view.animation.PathInterpolator;
 
 /**
  * IosNavView — "iOS turn-by-turn" screen: a full-screen overlay drawn over the native map, opened with the
@@ -58,6 +63,22 @@ final class IosNavView extends FrameLayout {
             new DemoStep("arrival", "Destination", 120, null, -1),
     };
 
+    // ---- iOS animation timing (REA, Maps.app 24B156) ----
+    // GroupAnimation +defaultAnimationDuration returns 0.25 s; GroupAnimation init uses it, options 0 (UIKit default
+    // ease-in-out curve), no bounce damping unless a caller sets one. ChromeContextTransition (map -> nav), NavSignView
+    // setSignLayoutDelegate:withAnimation: (banner content change) and NavIndicatorsViewController setControlsHidden
+    // (0.25) all run through it. UIKit ease-in-out = cubic-bezier(0.42, 0, 0.58, 1).
+    static final long IOS_ANIM_MS = 250;
+    static final PathInterpolator IOS_EASE_IN_OUT = new PathInterpolator(0.42f, 0f, 0.58f, 1f);
+
+    // ---- Navigation settings: iOS NSUserDefaults key names (DrivePreferences / MapsSettings / AudioPreferences) ----
+    static final String KEY_AVOID_TOLLS = "MapsDefaultAvoidTollsKey";
+    static final String KEY_AVOID_HIGHWAYS = "MapsDefaultAvoidHighwaysKey";
+    static final String KEY_DISTANCE_UNITS = "DistanceUnits";                       // FromLocale | Metric | Imperial
+    static final String KEY_VOICE_LEVEL = "NavigationVoiceGuidanceLevelDriving";   // 0 all, 1 alerts only, 2 muted
+    // NavAudioControlFactory titles: unmuted / alerts only / muted
+    static final String[] VOICE_LEVEL_NAMES = {"All Voice Guidance", "Alerts Only", "No Voice Guidance"};
+
     // ---- UIKit light-mode system colours (UIColor documentation values) ----
     private static final int LABEL = 0xFF000000;                 // labelColor
     private static final int SECONDARY_LABEL = 0x993C3C43;       // secondaryLabelColor
@@ -75,6 +96,12 @@ final class IosNavView extends FrameLayout {
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final ArrowView bannerArrow;
     private final TextView distance, road, etaArrival, etaLeft, etaDistance;
+    private final LinearLayout bannerContent;   // arrow + text, cross-faded when the next maneuver comes up
+    private final TextView audioButton;
+    private final LinearLayout settingsPanel;
+    private final SharedPreferences prefs;
+    private TextToSpeech tts; private boolean ttsReady; private int spokenStep = -1; private boolean spokeNear;
+    private int shownStep = -1;
     private final LaneStrip lanes;
     private final LinearLayout tray, endRow;
     private Runnable onEnd;
@@ -86,6 +113,7 @@ final class IosNavView extends FrameLayout {
         dp = ctx.getResources().getDisplayMetrics().density;   // 1 iOS pt == 1 Android dp
         arrows = new IosNavArrows(ctx.getAssets());
         setClickable(false);   // map underneath keeps receiving pans/zooms
+        prefs = ctx.getSharedPreferences("ios-nav-settings", Context.MODE_PRIVATE);
 
         // ---------------- maneuverBanner: rounded card, top of screen ----------------
         LinearLayout banner = new LinearLayout(ctx);
@@ -95,11 +123,14 @@ final class IosNavView extends FrameLayout {
         // NavSignLayoutBase -contentSideMarginForSign: = 17.5 pt
         banner.setPadding(px(17.5f), 0, px(17.5f), 0);
         // NavManeverSignLayoutBase -maneuverViewSizeForSign: = 48 x 58; -maneuverViewTopMarginForSign: = 22.5
+        bannerContent = new LinearLayout(ctx);
+        bannerContent.setOrientation(LinearLayout.HORIZONTAL);
+        banner.addView(bannerContent, new LinearLayout.LayoutParams(-1, -2));
         bannerArrow = new ArrowView(ctx, 58f);
         LinearLayout.LayoutParams arrowLp = new LinearLayout.LayoutParams(px(48), px(58));
         arrowLp.topMargin = px(22.5f);
         arrowLp.bottomMargin = px(22.5f);
-        banner.addView(bannerArrow, arrowLp);
+        bannerContent.addView(bannerArrow, arrowLp);
         LinearLayout text = new LinearLayout(ctx);
         text.setOrientation(LinearLayout.VERTICAL);
         text.setPadding(px(12), 0, 0, 0);   // STAND-IN: arrow-to-text gap not extracted
@@ -112,7 +143,7 @@ final class IosNavView extends FrameLayout {
         text.addView(road);
         LinearLayout.LayoutParams textLp = new LinearLayout.LayoutParams(0, -2, 1f);
         textLp.gravity = Gravity.CENTER_VERTICAL;
-        banner.addView(text, textLp);
+        bannerContent.addView(text, textLp);
         FrameLayout.LayoutParams bannerLp = new FrameLayout.LayoutParams(-1, -2, Gravity.TOP);
         bannerLp.setMargins(px(8), px(8), px(8), 0);   // STAND-IN: sign container insets not extracted
         addView(banner, bannerLp);
@@ -130,7 +161,8 @@ final class IosNavView extends FrameLayout {
         column.addView(new SpeedSign(ctx, 35), new LinearLayout.LayoutParams(px(52), px(64)));
         // NavIndicatorsViewController: buttons 60x60 (constraintEqualToConstant 60), stack spacing 10,
         // corner radius 30, tint labelColor, shadow radius 1, background NavigationMaterialColor.
-        String[][] buttons = {{"⤢", "Overview"}, {"🔊", "Audio"}, {"⚠", "Report"}};
+        String[][] buttons = {{"⤢", "Overview"}, {"🔊", "Audio"}, {"⚙", "Settings"}, {"⚠", "Report"}};
+        TextView audio = null;
         for (String[] b : buttons) {
             TextView btn = label(ctx, 22, Typeface.DEFAULT, LABEL);   // STAND-IN glyphs: SF Symbols are not on Android
             btn.setText(b[0]);
@@ -138,11 +170,17 @@ final class IosNavView extends FrameLayout {
             btn.setContentDescription(b[1]);
             btn.setBackground(round(MATERIAL_STANDIN, 30, 30, 30, 30));
             btn.setElevation(1 * dp);
-            btn.setOnClickListener(v -> DiagLog.log("iosnav button " + b[1]));
+            btn.setOnClickListener(v -> {
+                DiagLog.log("iosnav button " + b[1]);
+                if (b[1].equals("Audio")) cycleVoiceLevel();
+                else if (b[1].equals("Settings")) toggleSettings();
+            });
+            if (b[1].equals("Audio")) audio = btn;
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(px(60), px(60));
             lp.topMargin = px(10);
             column.addView(btn, lp);
         }
+        audioButton = audio;
         FrameLayout.LayoutParams colLp = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.END);
         colLp.setMargins(0, px(8 + 103 + 6 + 41 + 8), px(16), 0);   // IOSRecenterButtonPadding = 16
         addView(column, colLp);
@@ -179,10 +217,118 @@ final class IosNavView extends FrameLayout {
         tray.addView(endRow);
         header.setOnClickListener(v -> {
             boolean open = endRow.getVisibility() != VISIBLE;
+            // etaTray open/close: card height change animated with the GroupAnimation default (0.25 s ease-in-out);
+            // NavTrayHeaderView -_updateLayout fades header parts between alpha 0.3 and 1 as it expands.
+            ChangeBounds grow = new ChangeBounds();
+            grow.setDuration(IOS_ANIM_MS);
+            grow.setInterpolator(IOS_EASE_IN_OUT);
+            TransitionManager.beginDelayedTransition(IosNavView.this, grow);
             endRow.setVisibility(open ? VISIBLE : GONE);
+            endRow.setAlpha(open ? 0.3f : 1f);
+            if (open) endRow.animate().alpha(1f).setDuration(IOS_ANIM_MS).setInterpolator(IOS_EASE_IN_OUT).start();
             DiagLog.log("iosnav tray " + (open ? "expanded" : "collapsed"));
         });
         addView(tray, new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM));
+
+        // ---------------- settingsPanel: white rounded card with the four driving/voice settings ----------------
+        // Settings names/values from Maps.app: DrivePreferences (avoid tolls / highways), MapsSettings DistanceUnits
+        // (FromLocale | Metric | Imperial), AudioPreferences guidance level (all / alerts only / muted).
+        // STAND-IN: this panel's layout/look is not iOS's settings screen (RoutePlanningPreferences UI not extracted).
+        settingsPanel = new LinearLayout(ctx);
+        settingsPanel.setOrientation(LinearLayout.VERTICAL);
+        settingsPanel.setBackground(round(0xFFFFFFFF, 14, 14, 14, 14));
+        settingsPanel.setElevation(10 * dp);
+        settingsPanel.setPadding(px(16), px(16), px(16), px(16));
+        settingsPanel.setVisibility(GONE);
+        addSettingRow(ctx, "Avoid Tolls", () -> prefs.getBoolean(KEY_AVOID_TOLLS, false) ? "On" : "Off",
+                () -> prefs.edit().putBoolean(KEY_AVOID_TOLLS, !prefs.getBoolean(KEY_AVOID_TOLLS, false)).apply());
+        addSettingRow(ctx, "Avoid Highways", () -> prefs.getBoolean(KEY_AVOID_HIGHWAYS, false) ? "On" : "Off",
+                () -> prefs.edit().putBoolean(KEY_AVOID_HIGHWAYS, !prefs.getBoolean(KEY_AVOID_HIGHWAYS, false)).apply());
+        addSettingRow(ctx, "Distances", () -> unitsLabel(prefs.getString(KEY_DISTANCE_UNITS, "FromLocale")),
+                () -> {
+                    String u = prefs.getString(KEY_DISTANCE_UNITS, "FromLocale");
+                    prefs.edit().putString(KEY_DISTANCE_UNITS, u.equals("FromLocale") ? "Metric" : u.equals("Metric") ? "Imperial" : "FromLocale").apply();
+                    show();
+                });
+        addSettingRow(ctx, "Voice", () -> VOICE_LEVEL_NAMES[voiceLevel()], this::cycleVoiceLevel);
+        FrameLayout.LayoutParams setLp = new FrameLayout.LayoutParams(-1, -2, Gravity.CENTER);
+        setLp.setMargins(px(24), 0, px(24), 0);
+        addView(settingsPanel, setLp);
+
+        // ---------------- voice: Android text-to-speech (iOS speaks from the navd process; voice NOT extracted) ----------------
+        tts = new TextToSpeech(ctx, status -> {
+            ttsReady = status == TextToSpeech.SUCCESS;
+            if (ttsReady) tts.setLanguage(java.util.Locale.US);
+            DiagLog.log("iosnav tts ready=" + ttsReady);
+        });
+        updateAudioButton();
+    }
+
+    private interface Label { String get(); }
+
+    // settingRow — one line in settingsPanel: setting name on the left, tappable current value on the right.
+    private void addSettingRow(Context ctx, String name, Label value, Runnable change) {
+        LinearLayout row = new LinearLayout(ctx);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setPadding(0, px(10), 0, px(10));
+        TextView n = label(ctx, 17, Typeface.DEFAULT, LABEL);
+        n.setText(name);
+        TextView v = label(ctx, 17, Typeface.DEFAULT, 0xFF007AFF);   // UIKit systemBlue
+        v.setText(value.get());
+        row.addView(n, new LinearLayout.LayoutParams(0, -2, 1f));
+        row.addView(v);
+        row.setOnClickListener(x -> { change.run(); v.setText(value.get()); DiagLog.log("iosnav setting " + name + "=" + value.get()); });
+        settingsPanel.addView(row);
+    }
+
+    private static String unitsLabel(String u) { return u.equals("Metric") ? "Kilometres" : u.equals("Imperial") ? "Miles" : "Region default"; }
+
+    private void toggleSettings() {
+        boolean open = settingsPanel.getVisibility() != VISIBLE;
+        fade(settingsPanel, open);
+    }
+
+    private int voiceLevel() { return Math.max(0, Math.min(2, prefs.getInt(KEY_VOICE_LEVEL, 0))); }
+
+    // Audio button cycles iOS's three NavAudioType levels: all -> alerts only -> muted.
+    private void cycleVoiceLevel() {
+        prefs.edit().putInt(KEY_VOICE_LEVEL, (voiceLevel() + 1) % 3).apply();
+        updateAudioButton();
+        if (tts != null && voiceLevel() != 0) tts.stop();
+        DiagLog.log("iosnav voice level=" + VOICE_LEVEL_NAMES[voiceLevel()]);
+    }
+
+    private void updateAudioButton() {
+        if (audioButton == null) return;
+        int l = voiceLevel();
+        audioButton.setText(l == 0 ? "🔊" : l == 1 ? "🔉" : "🔇");   // STAND-IN glyphs for iOS speaker symbols
+        audioButton.setContentDescription(VOICE_LEVEL_NAMES[l]);
+    }
+
+    /** 0.25 s ease-in-out show/hide used for every nav control (GroupAnimation default). */
+    static void fade(View v, boolean show) {
+        v.animate().cancel();
+        if (show) { v.setAlpha(0f); v.setVisibility(VISIBLE); v.animate().alpha(1f).setDuration(IOS_ANIM_MS).setInterpolator(IOS_EASE_IN_OUT).start(); }
+        else v.animate().alpha(0f).setDuration(IOS_ANIM_MS).setInterpolator(IOS_EASE_IN_OUT).withEndAction(() -> v.setVisibility(GONE)).start();
+    }
+
+    private void speak(String text) {
+        if (!ttsReady || voiceLevel() != 0) return;   // alerts-only / muted: no turn prompts
+        tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, "iosnav");
+        DiagLog.log("iosnav speak \"" + text + "\"");
+    }
+
+    private static String instruction(String arrow, String road) {
+        switch (arrow) {
+            case "right": return "Turn right onto " + road;
+            case "left": return "Turn left onto " + road;
+            case "merge_right": case "merge_left": return "Merge onto " + road;
+            case "exit_right": return "Take the exit on the right, " + road;
+            case "exit_left": return "Take the exit on the left, " + road;
+            case "uturn_rhd0": case "uturn_side1": return "Make a U-turn";
+            case "arrival": return "Arriving at your destination";
+            default: return "Continue on " + road;
+        }
     }
 
     void setOnEnd(Runnable r) { onEnd = r; }
@@ -192,13 +338,22 @@ final class IosNavView extends FrameLayout {
         step = 0; metersLeft = DEMO[0].meters; tripSeconds = 23 * 60; tripMeters = 12_400;
         endRow.setVisibility(GONE);
         running = true;
+        spokenStep = -1; shownStep = -1;
+        fade(this, true);   // map -> nav: ChromeContextTransition enter animation, 0.25 s ease-in-out
         DiagLog.log("iosnav start demo steps=" + DEMO.length + " arrowsLoaded=" + arrows.has("straight"));
         show();
         ui.removeCallbacks(tick);
         ui.postDelayed(tick, 100);
     }
 
-    void stop() { running = false; ui.removeCallbacks(tick); DiagLog.log("iosnav stop step=" + step); }
+    void stop() {
+        running = false; ui.removeCallbacks(tick);
+        if (tts != null) tts.stop();
+        DiagLog.log("iosnav stop step=" + step);
+    }
+
+    /** Called from MapActivity.onDestroy: release the text-to-speech engine. */
+    void release() { stop(); if (tts != null) { tts.shutdown(); tts = null; } }
 
     // 100 ms demo clock: ~25 m/s simulated speed, next step when the distance reaches 0.
     private final Runnable tick = new Runnable() {
@@ -218,17 +373,33 @@ final class IosNavView extends FrameLayout {
 
     private void show() {
         DemoStep s = DEMO[step];
-        bannerArrow.setKind(s.arrow);
+        if (shownStep != step) {
+            // Next maneuver: banner content (arrow + text) changes inside the 0.25 s ease-in-out GroupAnimation.
+            // The arrow itself is swapped, not morphed (GuidanceManeuverView -setManeuverArtwork: just redraws).
+            boolean first = shownStep < 0;
+            shownStep = step;
+            Runnable swap = () -> { bannerArrow.setKind(s.arrow); road.setText(s.road); lanes.setLanes(s.lanes, s.laneHighlight); };
+            if (first) swap.run();
+            else bannerContent.animate().alpha(0f).setDuration(IOS_ANIM_MS / 2).setInterpolator(IOS_EASE_IN_OUT).withEndAction(() -> {
+                swap.run();
+                bannerContent.animate().alpha(1f).setDuration(IOS_ANIM_MS / 2).setInterpolator(IOS_EASE_IN_OUT).start();
+            }).start();
+        }
         distance.setText(formatDistance(metersLeft));
-        road.setText(s.road);
-        lanes.setLanes(s.lanes, s.laneHighlight);
+        if (spokenStep != step) { spokenStep = step; spokeNear = false; speak(formatDistance(metersLeft).replace("ft", "feet").replace("mi", "miles") + ", " + instruction(s.arrow, s.road)); }
+        else if (!spokeNear && metersLeft < 60) { spokeNear = true; speak(instruction(s.arrow, s.road)); }
         long eta = System.currentTimeMillis() + tripSeconds * 1000L;
         etaArrival.setText(android.text.format.DateFormat.format("H:mm", eta));
         etaLeft.setText(String.valueOf(Math.max(1, tripSeconds / 60)));
         etaDistance.setText(String.format(java.util.Locale.US, "%.1f", tripMeters / 1609.344f));
     }
 
-    private static String formatDistance(float meters) {
+    private String formatDistance(float meters) {
+        String u = prefs.getString(KEY_DISTANCE_UNITS, "FromLocale");
+        boolean metric = u.equals("Metric") || (u.equals("FromLocale")
+                && !java.util.Locale.getDefault().getCountry().matches("US|LR|MM|GB"));
+        if (metric) return meters < 1000 ? Math.max(10, Math.round(meters / 10f) * 10) + " m"
+                : String.format(java.util.Locale.US, "%.1f km", meters / 1000f);
         float feet = meters * 3.28084f;
         if (feet < 1000) return Math.max(50, Math.round(feet / 50f) * 50) + " ft";
         return String.format(java.util.Locale.US, "%.1f mi", meters / 1609.344f);

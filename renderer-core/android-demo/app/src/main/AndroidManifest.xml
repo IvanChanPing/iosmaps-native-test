@@ -7,6 +7,10 @@
          Invocation: package compatibility check; no new permission or package ID.
          Verification: XML parsed; Android packaging/device acceptance pending. -->
     <uses-feature android:glEsVersion="0x00030000" android:required="true" />
+    <!-- iOS nav voice (IosNavView): Android 11+ package visibility needs this to find the text-to-speech engine. -->
+    <queries>
+        <intent><action android:name="android.intent.action.TTS_SERVICE" /></intent>
+    </queries>
     <application android:name=".RendererApp" android:label="Native Map" android:theme="@android:style/Theme.Material.Light.NoActionBar">
         <activity android:name=".MapActivity" android:exported="true">
             <intent-filter>
