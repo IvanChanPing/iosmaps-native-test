@@ -9,6 +9,7 @@ struct DvasPart {
     std::vector<float> positions;            // x,y,z per vertex, model units after the LOD node transforms (z up, ~0..1)
     std::vector<float> normals;              // x,y,z per vertex - OURS (area-weighted from the triangles), not Apple's
     std::vector<std::uint16_t> indices;      // triangle list
+    std::vector<float> uvs;                  // u,v per vertex (Apple's, dequantized; may exceed 0..1), empty if none
     std::uint32_t mesh = 0, group = 0;       // mesh index in the file, LOD group index
     std::vector<std::pair<std::uint8_t, std::uint16_t>> materials;  // this part's group bindings: (material-map index,
                                              // material index); draw the part for a map only if it is bound here

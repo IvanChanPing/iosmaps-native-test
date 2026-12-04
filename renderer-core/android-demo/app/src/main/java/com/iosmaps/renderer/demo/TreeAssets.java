@@ -33,9 +33,16 @@ import javax.crypto.spec.SecretKeySpec;
  * NOT verified: which DvMt material variant iOS picks by day (selected by style attributes). Default = sheet base
  * colour; live key TESTAPP_TREE_MATERIAL_VARIANT (index, -1 = sheet) picks a variant, TESTAPP_TREE_COLOUR_ZOOM picks
  * the zoom range of a ranged colour. Lighting in the shader is ours.
+ * Textures (Claude 2026-12-04): each DvMt ends with a texture table (u32 flags, u8 format, u8 tag, varint length, payload;
+ * VectorKit MaterialSheet::decodeMaterial, Codex inspect_materials.py consumed all 105 surveyed materials to the last
+ * byte). Format 1 = an .astc file (all surveyed: 8x8 blocks, square 128..1024). Texture 0 is used (statue host render:
+ * texture 0 + UVs = green statue, gold flame, beige pedestal); what texture 1 is for is NOT known. atlas() stacks the
+ * mesh's material textures vertically into one ASTC 8x8 file (block rows concatenate; narrower images pad each row with
+ * their last block) and returns per-material rects for buildMesh. Live key TESTAPP_TREE_TEXTURES (1 on, 0 off) in
+ * NativeGpuRenderer switches sampling off without a rebuild.
  * Invocation: NativeTileClient publishes the manifest token + style 59/60 versions; NativeGpuRenderer asks mesh() on
  * the GL thread (never blocks); one background worker downloads, caches on disk and builds meshes natively (dvas.cpp).
- * Contract: mesh() returns 20-byte-vertex bytes or null while loading/failed; failures retry after 30 s.
+ * Contract: mesh() returns 28-byte-vertex bytes or null while loading/failed; failures retry after 30 s.
  */
 final class TreeAssets {
     static final TreeAssets INSTANCE = new TreeAssets();
@@ -64,6 +71,7 @@ final class TreeAssets {
 
     private static final class Entry {
         volatile byte[][] lods;          // built meshes per LOD (null = not ready)
+        volatile byte[] atlas;           // ASTC 8x8 atlas of the materials' texture 0 (.astc file), null = untextured
         volatile boolean queued;
         volatile long failedAt;          // System.nanoTime() of the last failure, 0 = none
     }
@@ -100,6 +108,9 @@ final class TreeAssets {
         return null;
     }
 
+    /** GL thread: the atlas for a key whose mesh() is ready, or null (no textures). */
+    byte[] atlas(String key) { Entry e = entries.get(key); return e == null ? null : e.atlas; }
+
     private void build(Entry e, long asset, long map, int variant, int zoom) {
         long started = System.nanoTime();
         try {
@@ -108,13 +119,20 @@ final class TreeAssets {
             long[] materials = modelMaterials(model, map);
             if (materials == null || materials.length == 0) throw new IOException("Model " + Long.toHexString(asset) + " binds nothing for map " + Long.toHexString(map));
             int[] argb = new int[materials.length];
-            for (int i = 0; i < materials.length; i++) argb[i] = baseColour(fetch("material", materials[i], version60, 60), variant, zoom);
+            byte[][] textures = new byte[materials.length][];
+            for (int i = 0; i < materials.length; i++) {
+                byte[] material = fetch("material", materials[i], version60, 60);
+                argb[i] = baseColour(material, variant, zoom);
+                textures[i] = firstTexture(material);
+            }
+            float[] rects = new float[materials.length * 4];
+            byte[] atlas = atlas(textures, rects);
             byte[][] lods = new byte[LODS][];
             for (int lod = 0; lod < LODS; lod++) {
-                lods[lod] = buildMesh(model, map, lod, materials, argb);
+                lods[lod] = buildMesh(model, map, lod, materials, argb, rects);
                 if (lods[lod] == null) throw new IOException("Empty tree mesh lod " + lod);
             }
-            e.lods = lods; e.failedAt = 0;
+            e.atlas = atlas; e.lods = lods; e.failedAt = 0;
             built.incrementAndGet();
             buildMsMax.accumulateAndGet((System.nanoTime() - started) / 1_000_000, Math::max);
             Runnable again = renderAgain;
@@ -212,6 +230,80 @@ final class TreeAssets {
         } catch (java.nio.BufferUnderflowException | IllegalArgumentException bad) { throw new IOException("Truncated DvMt material", bad); }
     }
 
+    /** DvMt texture table entry 0 if it is an ASTC 8x8 file (magic 13 AB A1 5C), else null. Walks the same grammar as
+     *  baseColour, then the table: u8 count; per texture u32 flags, u8 format (1 = ASTC), u8 tag, varint length, bytes. */
+    static byte[] firstTexture(byte[] data) {
+        ByteBuffer in = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN);
+        try {
+            if (data.length < 20 || data[0] != 'D' || data[1] != 'v' || data[2] != 'M' || data[3] != 't') return null;
+            in.position(4);
+            int version = in.getInt();
+            in.getLong(); in.getShort();
+            properties(in, version, 16);
+            int count = in.getShort() & 0xffff;
+            for (int m = 0; m < count; m++) {
+                if (version >= 19) in.getShort();
+                int pairs = in.getShort() & 0xffff;
+                in.position(in.position() + pairs * 6);
+                properties(in, version, 16);
+                if (version >= 20) varint(in);
+            }
+            if (!in.hasRemaining()) return null;
+            int textures = in.get() & 0xff;
+            if (textures == 0) return null;
+            in.getInt();
+            int format = in.get() & 0xff;
+            in.get();
+            long length = varint(in);
+            if (format != 1 || length < 16 || length > in.remaining()) return null;
+            byte[] payload = new byte[(int) length];
+            in.get(payload);
+            boolean astc8 = (payload[0] & 0xff) == 0x13 && (payload[1] & 0xff) == 0xab && (payload[2] & 0xff) == 0xa1
+                    && (payload[3] & 0xff) == 0x5c && payload[4] == 8 && payload[5] == 8 && payload[6] == 1;
+            return astc8 ? payload : null;
+        } catch (IOException | java.nio.BufferUnderflowException | IllegalArgumentException bad) { return null; }
+    }
+
+    private static int le24(byte[] b, int o) { return (b[o] & 0xff) | (b[o + 1] & 0xff) << 8 | (b[o + 2] & 0xff) << 16; }
+
+    /** Stacks the ASTC 8x8 textures (null = none) top to bottom into one .astc file; rects[4i..] = u0, v0, du, dv of
+     *  texture i inset by half a texel (0 = untextured). Height capped at 8192 px (later textures stay untextured). */
+    static byte[] atlas(byte[][] textures, float[] rects) {
+        int width = 0, height = 0;
+        for (int i = 0; i < textures.length; i++) {
+            byte[] t = textures[i];
+            if (t == null) continue;
+            int w = le24(t, 7), h = le24(t, 10);
+            if (w <= 0 || h <= 0 || w % 8 != 0 || h % 8 != 0 || t.length != 16 + (w / 8) * (h / 8) * 16 || height + h > 8192) {
+                textures[i] = null; continue;
+            }
+            width = Math.max(width, w); height += h;
+        }
+        if (height == 0) return null;
+        int bw = width / 8;
+        byte[] out = new byte[16 + bw * (height / 8) * 16];
+        int y = 0;
+        for (int i = 0; i < textures.length; i++) {
+            byte[] t = textures[i];
+            if (t == null) continue;
+            if (y == 0) System.arraycopy(t, 0, out, 0, 16);
+            int w = le24(t, 7), h = le24(t, 10), tw = w / 8;
+            for (int r = 0; r < h / 8; r++) {
+                int src = 16 + r * tw * 16, dst = 16 + ((y / 8 + r) * bw) * 16;
+                System.arraycopy(t, src, out, dst, tw * 16);
+                for (int c = tw; c < bw; c++) System.arraycopy(t, src + (tw - 1) * 16, out, dst + c * 16, 16);
+            }
+            rects[i * 4] = 0.5f / width; rects[i * 4 + 1] = (y + 0.5f) / height;
+            rects[i * 4 + 2] = (w - 1f) / width; rects[i * 4 + 3] = (h - 1f) / height;
+            y += h;
+        }
+        for (int k = 0; k < 3; k++) {   // header dims: 24-bit LE width, height, depth 1
+            int v = k == 0 ? width : k == 1 ? height : 1;
+            out[7 + k * 3] = (byte) v; out[8 + k * 3] = (byte) (v >> 8); out[9 + k * 3] = (byte) (v >> 16);
+        }
+        return out;
+    }
+
     private static int properties(ByteBuffer in, int version, int zoom) throws IOException {
         int count = in.getShort() & 0xffff, colour = 0;
         for (int p = 0; p < count; p++) {
@@ -269,5 +361,5 @@ final class TreeAssets {
     }
 
     static native long[] modelMaterials(byte[] dvas, long mapKey) throws IOException;
-    static native byte[] buildMesh(byte[] dvas, long mapKey, int lod, long[] materialIds, int[] argb) throws IOException;
+    static native byte[] buildMesh(byte[] dvas, long mapKey, int lod, long[] materialIds, int[] argb, float[] rects) throws IOException;
 }

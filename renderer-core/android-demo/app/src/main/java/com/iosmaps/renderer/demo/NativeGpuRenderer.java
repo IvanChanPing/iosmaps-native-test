@@ -664,6 +664,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         int variant = TreeAssets.variant(), zoom = TreeAssets.colourZoom();
         double lod0 = com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_TREE_LOD0_PX", 60d);
         double lod1 = com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_TREE_LOD1_PX", 20d);
+        boolean textured = com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_TREE_TEXTURES", 1d) >= 0.5;   // DvMt textures on/off
         for (int i = 0; i < t.groupBytes.length; i++) {
             double px = t.groupMeanHeight[i] * unit;
             int lod = px >= lod0 ? 0 : px >= lod1 ? 1 : 2;
@@ -673,10 +674,10 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             if (mesh == null) {
                 byte[] bytes = TreeAssets.INSTANCE.mesh(key, t.groupAsset[i], t.groupMap[i], variant, zoom, lod);
                 if (bytes == null) { treeGroupsPending++; continue; }
-                mesh = addTreeMesh(owner, bytes);
+                mesh = addTreeMesh(owner, bytes, TreeAssets.INSTANCE.atlas(key));
                 treeMeshes.put(meshKey, mesh);
             }
-            drawTrees(owner, mesh, item.treeInstanceIds[i], tx, ty, unit, (float) (unit / distance));
+            drawTrees(owner, mesh, item.treeInstanceIds[i], tx, ty, unit, (float) (unit / distance), textured);
             treeGroupsDrawn++; treeLodDraws[lod]++; treeInstancesDrawn += t.groupBytes[i].length / 24;
         }
     }
@@ -850,9 +851,9 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
     private static native long addBuildings(long owner, byte[] vertices);
     private static native void drawBuildings(long owner, long item, float tx, float ty, float unit, float lift);
     private static native void endBuildings(long owner);
-    private static native long addTreeMesh(long owner, byte[] vertices);
+    private static native long addTreeMesh(long owner, byte[] vertices, byte[] atlas);
     private static native long addTreeInstances(long owner, byte[] instances);
-    private static native void drawTrees(long owner, long mesh, long instances, float tx, float ty, float unit, float lift);
+    private static native void drawTrees(long owner, long mesh, long instances, float tx, float ty, float unit, float lift, boolean textured);
     private static native long[] bench(int bytes);
     private static native void setPitch(long owner, float radians);
     private static native void setBearing(long owner, float radians);

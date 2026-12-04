@@ -145,6 +145,7 @@ void main() {
         auto it = items_.find(id);
         if (it == items_.end()) throw std::invalid_argument("Unknown tile resource");
         if (it->second->vao) glDeleteVertexArrays(1, &it->second->vao);
+        if (it->second->tex) glDeleteTextures(1, &it->second->tex);
         it->second->buffer.release(); it->second->indices.release(); items_.erase(it);
     }
 
@@ -283,15 +284,18 @@ void main() {
     }
     // iOS 3D trees (Claude 2026-12-04). Library models (dvas.cpp) drawn instanced in the building pass with the same
     // camera/height convention as drawBuildings, so trees and buildings share one depth buffer. Mesh vertex = 20 bytes:
-    // f32 x, y, z (model units, z up, ~0..1), snorm8 normal x, y, z + pad, unorm8 r, g, b + pad. Instance = 24 bytes:
+    // f32 x, y, z (model units, z up, ~0..1), snorm8 normal x, y, z + textured flag (127 = sample the atlas), unorm8
+    // r, g, b + pad, f32 u, v in the mesh's ASTC 8x8 atlas (TreeAssets.atlas: the parts' DvMt texture 0 stacked
+    // vertically, UV row 0 = data row 0, checked on the host with the statue). Instance = 24 bytes:
     // f32 x, y (tile units, y up), yaw (radians), sx, sy, sz (tile units). Height on screen = z * sz * unit px, i.e. the
     // same Mercator tile scale as x/y, so a tree keeps its proportions at every zoom (pass lift = unit / camera distance).
     // Lighting is OURS (fixed light, ambient + Lambert), not read from VectorKit.
-    std::uint64_t addTreeMesh(std::vector<std::uint8_t> vertices) {
+    std::uint64_t addTreeMesh(std::vector<std::uint8_t> vertices, std::vector<std::uint8_t> astc) {
         if (vertices.empty() || vertices.size() % kTreeStride != 0) throw std::invalid_argument("Invalid tree vertex stride");
         ensureTreeProgram();
         auto item = std::make_unique<Item>(false);
         item->tree = true; item->count = static_cast<GLsizei>(vertices.size() / kTreeStride);
+        item->astc = std::move(astc);
         item->buffer.replace(std::move(vertices));
         const auto id = ++next_; items_.emplace(id, std::move(item)); return id;
     }
@@ -302,7 +306,7 @@ void main() {
         item->buffer.replace(std::move(instances));
         const auto id = ++next_; items_.emplace(id, std::move(item)); return id;
     }
-    void drawTrees(std::uint64_t mesh, std::uint64_t instances, float tx, float ty, float unit, float lift) {
+    void drawTrees(std::uint64_t mesh, std::uint64_t instances, float tx, float ty, float unit, float lift, bool textured) {
         auto m = items_.find(mesh), in = items_.find(instances);
         if (m == items_.end() || !m->second->tree || in == items_.end() || !in->second->treeInstances)
             throw std::invalid_argument("Missing tree resource");
@@ -319,6 +323,9 @@ void main() {
         }
         glUniform4f(treeTransform_, 2 * unit / width_, 2 * unit / height_, 2 * tx / width_ - 1, 1 - 2 * ty / height_);
         glUniform1f(treeLift_, lift);
+        const bool sample = textured && treeTexture(mi);
+        glUniform1f(treeUseTex_, sample ? 1.f : 0.f);
+        if (sample) { glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, mi.tex); }
         if (treeVao_ == 0) glGenVertexArrays(1, &treeVao_);
         glBindVertexArray(treeVao_);
         glBindBuffer(GL_ARRAY_BUFFER, mi.buffer.name());
@@ -326,7 +333,9 @@ void main() {
         glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, kTreeStride, nullptr);
         glVertexAttribPointer(1, 4, GL_BYTE, GL_TRUE, kTreeStride, reinterpret_cast<void*>(12));
         glVertexAttribPointer(2, 4, GL_UNSIGNED_BYTE, GL_TRUE, kTreeStride, reinterpret_cast<void*>(16));
-        glVertexAttribDivisor(0, 0); glVertexAttribDivisor(1, 0); glVertexAttribDivisor(2, 0);
+        glEnableVertexAttribArray(5);
+        glVertexAttribPointer(5, 2, GL_FLOAT, GL_FALSE, kTreeStride, reinterpret_cast<void*>(20));
+        glVertexAttribDivisor(0, 0); glVertexAttribDivisor(1, 0); glVertexAttribDivisor(2, 0); glVertexAttribDivisor(5, 0);
         glBindBuffer(GL_ARRAY_BUFFER, ii.buffer.name());
         glEnableVertexAttribArray(3); glEnableVertexAttribArray(4);
         glVertexAttribPointer(3, 2, GL_FLOAT, GL_FALSE, kTreeInstanceStride, nullptr);
@@ -465,6 +474,8 @@ void main() {
         for (auto& pair : items_) {
             if (current && pair.second->vao) glDeleteVertexArrays(1, &pair.second->vao);
             pair.second->vao = 0;
+            if (current && pair.second->tex) glDeleteTextures(1, &pair.second->tex);
+            pair.second->tex = 0;
             if (current) { pair.second->buffer.release(); pair.second->indices.release(); }
             else { pair.second->buffer.contextLost(); pair.second->indices.contextLost(); }
         }
@@ -477,7 +488,7 @@ void main() {
         buildingProgram_ = 0; buildingsOn_ = false;
         if (current && treeProgram_) glDeleteProgram(treeProgram_);
         if (current && treeVao_) glDeleteVertexArrays(1, &treeVao_);
-        treeProgram_ = 0; treeVao_ = 0; treesOn_ = false;
+        treeProgram_ = 0; treeVao_ = 0; treesOn_ = false; astcSupport_ = 0;
         if (current) { cover_.release(); glDeleteVertexArrays(1, &vao_); glDeleteProgram(program_); }
         else cover_.contextLost();
         vao_ = program_ = 0;
@@ -533,7 +544,8 @@ private:
         explicit Item(bool value) : buffer(GL_ARRAY_BUFFER), indices(GL_ELEMENT_ARRAY_BUFFER), stroke(value) {}
         RetainedGpuBuffer buffer; RetainedGpuBuffer indices; bool stroke; bool indexed = false;
         bool building = false;   // 12-byte building vertices (bldg142.hpp), drawn only by drawBuildings
-        bool tree = false, treeInstances = false;   // iOS tree mesh (20 B/vertex) / instances (24 B), drawTrees only
+        bool tree = false, treeInstances = false;   // iOS tree mesh (28 B/vertex) / instances (24 B), drawTrees only
+        std::vector<std::uint8_t> astc; GLuint tex = 0;   // tree mesh atlas (.astc file) and its lazily made texture
         GLenum indexType = 0; GLsizei count = 0;
         GLuint vao = 0, vaoBuffer = 0, vaoIndices = 0;   // per-mesh vertex array (perf, 2026-12-01)
     };
@@ -567,9 +579,41 @@ private:
     static constexpr std::size_t kBuildingStride = 12;
     GLuint buildingProgram_ = 0; GLint buildingTransform_ = -1, buildingLift_ = -1, buildingMVP_ = -1, buildingDist_ = -1;
     bool buildingsOn_ = false;
-    static constexpr std::size_t kTreeStride = 20, kTreeInstanceStride = 24;
-    GLuint treeProgram_ = 0, treeVao_ = 0; GLint treeTransform_ = -1, treeLift_ = -1, treeMVP_ = -1, treeDist_ = -1;
+    static constexpr std::size_t kTreeStride = 28, kTreeInstanceStride = 24;
+    GLuint treeProgram_ = 0, treeVao_ = 0; GLint treeTransform_ = -1, treeLift_ = -1, treeMVP_ = -1, treeDist_ = -1, treeUseTex_ = -1;
     bool treesOn_ = false;
+    // Purpose: upload a tree mesh's ASTC 8x8 atlas once (lazily, GL thread). Contract: file = 16-byte .astc header
+    // (magic 13 AB A1 5C, block 8x8x1, 24-bit LE w/h/d) + blocks; false (draw untextured colour) if the GPU lacks ASTC
+    // LDR, the header is invalid, or the upload fails - the bytes are then dropped so it is not retried every frame.
+    bool treeTexture(Item& item) {
+        if (item.tex) return true;
+        if (item.astc.size() < 16) return false;
+        if (astcSupport_ == 0) {
+            const char* ext = reinterpret_cast<const char*>(glGetString(GL_EXTENSIONS));
+            const char* ver = reinterpret_cast<const char*>(glGetString(GL_VERSION));
+            const bool es32 = ver && (std::strstr(ver, "OpenGL ES 3.2") != nullptr);
+            astcSupport_ = (es32 || (ext && std::strstr(ext, "GL_KHR_texture_compression_astc_ldr"))) ? 1 : -1;
+        }
+        const auto* h = item.astc.data();
+        const auto le24 = [h](int o) { return int(h[o]) | (int(h[o + 1]) << 8) | (int(h[o + 2]) << 16); };
+        const int w = le24(7), ht = le24(10);
+        const bool valid = h[0] == 0x13 && h[1] == 0xAB && h[2] == 0xA1 && h[3] == 0x5C && h[4] == 8 && h[5] == 8 && h[6] == 1
+            && w > 0 && ht > 0 && item.astc.size() == 16 + std::size_t((w + 7) / 8) * std::size_t((ht + 7) / 8) * 16;
+        if (astcSupport_ < 0 || !valid) { item.astc.clear(); item.astc.shrink_to_fit(); return false; }
+        while (glGetError() != GL_NO_ERROR) {}
+        glGenTextures(1, &item.tex);
+        glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, item.tex);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glCompressedTexImage2D(GL_TEXTURE_2D, 0, 0x93B7 /* GL_COMPRESSED_RGBA_ASTC_8x8_KHR */, w, ht, 0,
+                               static_cast<GLsizei>(item.astc.size() - 16), item.astc.data() + 16);
+        if (glGetError() != GL_NO_ERROR) { glDeleteTextures(1, &item.tex); item.tex = 0; item.astc.clear(); item.astc.shrink_to_fit(); return false; }
+        uploadedBytes += item.astc.size() - 16;
+        return true;
+    }
+    int astcSupport_ = 0;   // 0 unknown, 1 yes, -1 no
     void ensureTreeProgram() {
         if (treeProgram_) return;
         const char* vertex = R"(#version 300 es
@@ -578,11 +622,14 @@ layout(location=1) in vec4 aNormal;   // snorm8
 layout(location=2) in vec4 aColour;   // unorm8 rgb
 layout(location=3) in vec2 iXY;       // tile units, y up
 layout(location=4) in vec4 iYawScale; // yaw radians, sx, sy, sz (tile units)
+layout(location=5) in vec2 aUV;       // atlas uv (TreeAssets.atlas)
 uniform vec4 uTransform;
 uniform float uLift;   // tile-unit height -> k (= unit px / camera distance)
 uniform mat4 uMVP;
 uniform float uDist;
 out vec3 vColour;
+out vec2 vUV;
+out float vTex, vLight;
 void main() {
     float c = cos(iYawScale.x), s = sin(iYawScale.x);
     vec2 q = aPos.xy * iYawScale.yz;
@@ -592,13 +639,21 @@ void main() {
     vec3 n = normalize(vec3(c * aNormal.x - s * aNormal.y, s * aNormal.x + c * aNormal.y, aNormal.z));
     float light = 0.62 + 0.38 * max(dot(n, normalize(vec3(-0.35, 0.45, 0.82))), 0.0);   // ours
     vColour = aColour.rgb * light;
+    vUV = aUV; vTex = aNormal.w; vLight = light;
     gl_Position = uMVP * vec4(ndc, k * uDist, 1.0);
 })";
         const char* fragment = R"(#version 300 es
 precision mediump float;
 in vec3 vColour;
+in vec2 vUV;
+in float vTex, vLight;
+uniform sampler2D uTex;
+uniform float uUseTex;
 out vec4 colour;
-void main() { colour = vec4(vColour, 1.0); })";
+void main() {
+    // Textured parts: DvMt texture 0 (opaque, all 104 surveyed) x our light; base colour is not mixed in (OURS).
+    colour = (vTex * uUseTex > 0.5) ? vec4(texture(uTex, vUV).rgb * vLight, 1.0) : vec4(vColour, 1.0);
+})";
         GLuint vs = shader(GL_VERTEX_SHADER, vertex), fs = 0;
         try { fs = shader(GL_FRAGMENT_SHADER, fragment); } catch (...) { glDeleteShader(vs); throw; }
         treeProgram_ = glCreateProgram();
@@ -614,7 +669,9 @@ void main() { colour = vec4(vColour, 1.0); })";
         treeLift_ = glGetUniformLocation(treeProgram_, "uLift");
         treeMVP_ = glGetUniformLocation(treeProgram_, "uMVP");
         treeDist_ = glGetUniformLocation(treeProgram_, "uDist");
-        if (treeTransform_ < 0 || treeLift_ < 0 || treeMVP_ < 0 || treeDist_ < 0) throw std::runtime_error("Missing tree uniform");
+        treeUseTex_ = glGetUniformLocation(treeProgram_, "uUseTex");
+        glUseProgram(treeProgram_); glUniform1i(glGetUniformLocation(treeProgram_, "uTex"), 0);
+        if (treeUseTex_ < 0 || treeTransform_ < 0 || treeLift_ < 0 || treeMVP_ < 0 || treeDist_ < 0) throw std::runtime_error("Missing tree uniform");
     }
     void ensureBuildingProgram() {
         if (buildingProgram_) return;

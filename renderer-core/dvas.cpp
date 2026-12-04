@@ -7,7 +7,9 @@
 // Central Park tree models to their exact last byte (claude-review/rea-trees/dvas_obj.cpp, models.png). Compressed meshes
 // (vertex format flag 1) are gcl tmesh blobs decoded by tmesh.cpp; raw meshes are MSB-first bit-packed. Node transforms
 // (T*R*S, quaternion x,y,z,w) are applied from each LOD's roots so parts come out in model space.
-// Not decoded: tmesh attribute chunks (normals/UVs) - normals are computed here (ours); UVs/textures are not used yet.
+// UVs: tmesh attribute chunks (tmesh.cpp decode_attributes) or raw bit-packed, dequantized as buildAssetMesh does
+// (dvas_parse.py build_mesh: uv = offset + q * scale; scale = explicit f32 (flag 0x10) else 1/(2^bits-1)). Normals stay
+// ours (computed below): Apple's normals are decoded but not used.
 // Embedded materials (varint != 0) are rejected: none of the six tree files has one.
 #include "dvas.hpp"
 #include "native_tile.hpp"
@@ -42,7 +44,7 @@ struct Bt {
     }
 };
 struct VF { std::uint16_t fl = 0; std::uint8_t pb[3]{}, nb = 0, ub[2]{}; };
-struct Mesh { std::vector<float> pos; std::vector<std::uint16_t> idx; };
+struct Mesh { std::vector<float> pos, uv; std::vector<std::uint16_t> idx; };
 }  // namespace
 
 DvasModel decode_dvas(const std::uint8_t* data, std::size_t size) {
@@ -74,8 +76,10 @@ DvasModel decode_dvas(const std::uint8_t* data, std::size_t size) {
         float off[3], sc[3];
         for (auto& v : off) v = r.get<float>();
         for (auto& v : sc) v = r.get<float>();
-        if (vf.fl & 8) { r.get<float>(); r.get<float>(); }
-        if (vf.fl & 16) for (int i = 0; i < 4; ++i) r.get<float>();
+        if (vf.fl & 8) { r.get<float>(); r.get<float>(); }   // normal min, scale (normals are ours)
+        float uo[2] = {0, 0}, us[2] = {1, 1};
+        if (vf.fl & 16) { uo[0] = r.get<float>(); uo[1] = r.get<float>(); us[0] = r.get<float>(); us[1] = r.get<float>(); }
+        else if (vf.fl & 4) for (int k = 0; k < 2; ++k) us[k] = vf.ub[k] ? 1.f / float((1u << vf.ub[k]) - 1) : 0.f;
         if (vf.fl & 1) {
             const auto len = static_cast<std::size_t>(r.varint());
             r.need(len);
@@ -83,13 +87,18 @@ DvasModel decode_dvas(const std::uint8_t* data, std::size_t size) {
             r.p += len;
             for (const auto& q : t.positions) for (int k = 0; k < 3; ++k) me.pos.push_back(off[k] + q[k] * sc[k]);
             for (const auto& tr : t.triangles) for (int c = 0; c < 3; ++c) me.idx.push_back(static_cast<std::uint16_t>(tr[c]));
+            for (const auto& at : t.attributes)
+                if (at.geo_type == 1 && at.components == 2 && at.values.size() == t.positions.size() * 2) {
+                    me.uv.resize(at.values.size());
+                    for (std::size_t i = 0; i < at.values.size(); ++i) me.uv[i] = uo[i & 1] + float(at.values[i]) * us[i & 1];
+                }
         } else {
             Bt b{data, size, r.p * 8};
             const std::uint32_t nv = b.get(16);
             if (nv == 0) throw DecodeError("dvas mesh has 0 vertex");
             for (std::uint32_t i = 0; i < nv; ++i) for (int k = 0; k < 3; ++k) me.pos.push_back(off[k] + b.get(vf.pb[k]) * sc[k]);
             if (vf.fl & 2) for (std::uint32_t i = 0; i < nv * 3; ++i) b.get(vf.nb);
-            if (vf.fl & 4) for (std::uint32_t i = 0; i < nv; ++i) { b.get(vf.ub[0]); b.get(vf.ub[1]); }
+            if (vf.fl & 4) for (std::uint32_t i = 0; i < nv; ++i) for (int k = 0; k < 2; ++k) me.uv.push_back(uo[k] + float(b.get(vf.ub[k])) * us[k]);
             const unsigned ib = b.get(8); const std::uint32_t ni = b.get(32);
             if (ni == 0 || ni % 3 != 0) throw DecodeError("dvas index count");
             for (std::uint32_t i = 0; i < ni; ++i) { const auto x = b.get(ib); if (x >= nv) throw DecodeError("dvas index range"); me.idx.push_back(static_cast<std::uint16_t>(x)); }
@@ -152,6 +161,7 @@ DvasModel decode_dvas(const std::uint8_t* data, std::size_t size) {
                     DvasPart part; part.mesh = me; part.group = gi; part.materials = groupMaterials[gi]; part.indices = src.idx;
                     const std::size_t nv = src.pos.size() / 3;
                     part.positions.resize(nv * 3); part.normals.assign(nv * 3, 0.f);
+                    if (src.uv.size() == nv * 2) part.uvs = src.uv;
                     for (std::size_t v = 0; v < nv; ++v) for (int i = 0; i < 3; ++i)
                         part.positions[v * 3 + i] = Wm[i * 4] * src.pos[v * 3] + Wm[i * 4 + 1] * src.pos[v * 3 + 1] + Wm[i * 4 + 2] * src.pos[v * 3 + 2] + Wm[i * 4 + 3];
                     for (std::size_t t = 0; t + 2 < part.indices.size(); t += 3) {

@@ -11,6 +11,10 @@ struct TMesh {
     std::vector<std::array<std::int32_t, 3>> triangles;  // vertex indices into positions
     // Native logical submesh IDs, parallel to stably grouped triangles; empty if unpartitioned.
     std::vector<std::int32_t> triangle_groups;
+    // Vertex attribute chunks after the positions chunk (magic 0xEEB6CC7F): geo_type 1 = UV (2 comps), 2 = normal (3).
+    // Quantized ints per vertex (components back to back); dequantize with the DVas mesh header ranges.
+    struct Attribute { int geo_type = 0, components = 0; std::vector<std::int32_t> values; };
+    std::vector<Attribute> attributes;
 };
 // One mesh-list-B blob (magic 0xFAA28E71). Throws DecodeError on malformed / unsupported input.
 TMesh decode_tmesh(const std::uint8_t* data, std::size_t size);

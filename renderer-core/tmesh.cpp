@@ -13,6 +13,7 @@
 #include "tmesh.hpp"
 #include "native_tile.hpp"
 #include <algorithm>
+#include <array>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
@@ -461,6 +462,131 @@ Polyline decode_polyline(const std::uint8_t* data, std::size_t size) {
     return out;
 }
 
+// Vertex attribute chunks (UVs / normals) that follow the positions chunk in one mesh blob.
+// Port of decompressVertexAttributes 0x1bfbd58bc + decodeVertexAttributesAC 0x1bfbd616c (prediction mode 2) and
+// decodeResidual 0x1bfbdbc1c (n components), from the Python twin dvas_parse.py decode_attribute, which Codex session
+// 01a242fb checked against GeoServices run under Unicorn (emu_tmesh.py): statue 1108ef63941704e8 and CN Tower, every
+// UV and normal integer equal. Predictions reuse the connectivity predictor tables (B0 = pred, C8 = pred2).
+// Any unsupported variant (pred mode != 2, flag, >3 components, bad CRC) stops attribute decoding; positions still stand.
+static std::uint32_t crc32_msb(const std::uint8_t* d, std::size_t n) {
+    std::uint32_t c = 0xffffffffu;
+    for (std::size_t i = 0; i < n; ++i) {
+        c ^= std::uint32_t(d[i]) << 24;
+        for (int k = 0; k < 8; ++k) c = (c & 0x80000000u) ? (c << 1) ^ 0x04C11DB7u : (c << 1);
+    }
+    return c;
+}
+
+static std::array<std::int32_t, 3> attr_residual(AC& ac, int binz, ACContext* acc, const std::uint8_t* bits, int nc) {
+    std::array<std::int32_t, 3> out{0, 0, 0};
+    if (binz == 3) {
+        for (int i = 0; i < nc; ++i) {
+            std::uint32_t v = 0;
+            for (int j = 0; j < bits[i]; ++j) v += std::uint32_t(ac.bypass()) << j;
+            out[i] = std::int32_t(v);
+        }
+        return out;
+    }
+    ACContext& a = *acc;
+    if (binz == 2) {
+        for (int i = 0; i < nc; ++i) {
+            const int k = a.K[i];
+            std::int32_t v = std::int32_t(ac.expgolomb(k, a.D[i]));
+            if (v && !ac.bit(a.B[i])) v = -v;
+            const std::int32_t t = std::abs(v) >> k;
+            if (k == 0 || t != 0) { if (t >= 2) a.K[i] = k + 1; } else a.K[i] = k - 1;
+            out[i] = v;
+        }
+        return out;
+    }
+    if (binz != 0 && binz != 4) throw DecodeError("tmesh attribute binarization");
+    for (int i = 0; i < nc; ++i) {
+        if (!ac.bit(a.A[i])) continue;
+        const int positive = ac.bit(a.B[i]);
+        std::uint32_t m = 0;
+        if (binz == 4) {
+            int node = 0;
+            for (int l = 0; l < 6; ++l) node = node * 2 + 1 + ac.bit(a.C[i][node]);
+            m = std::uint32_t(node - 63);
+            if (m == 63) {
+                const int k = a.K[i];
+                m = 63 + ac.expgolomb(k, a.D[i]);
+                const std::uint32_t t = m >> (k & 31);
+                if (k == 0 || t != 0) { if (t >= 2) a.K[i] = k + 1; } else a.K[i] = k - 1;
+            }
+        } else {
+            for (int dd = 0; dd < 6; ++dd) m |= std::uint32_t(ac.bit(a.C[i][(1 << dd) - 1 + int(m)])) << dd;
+            if (m == 63) m = 63 + ac.expgolomb(a.K[i], a.D[i]);
+        }
+        out[i] = positive ? std::int32_t(m + 1) : -std::int32_t(m + 1);
+    }
+    return out;
+}
+
+static void decode_attributes(const Decoder& d, const std::uint8_t* data, std::size_t off, std::size_t size, TMesh& out) {
+    const int nv = d.nV;
+    while (off + 0x20 <= size) {
+        const std::uint8_t* h = data + off;
+        if (le32(h) != 0xEEB6CC7Fu) return;
+        const std::uint32_t csize = le32(h + 0xc);
+        if (csize < 0x20 || csize > size - off) return;
+        if (crc32_msb(h + 8, csize - 8) != le32(h + 4)) return;
+        if (h[8] != 0 || h[9] < 5 || h[9] > 7) return;
+        if (int(le32(h + 0x10) & 0x7fffffffu) != nv) return;
+        static const int kGeo[18] = {1, 2, 3, 4, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 6, 7, 8};
+        const int t = h[0x14], nc = h[0x16], binz = h[0x17], pm = h[0x18], flag = h[0x1a];
+        if (nc < 1 || nc > 3 || pm != 2 || flag || binz == 0xff) return;
+        std::size_t p = off + 0x20;
+        if (p + 5 * std::size_t(nc) + 4 > off + csize) return;
+        std::int32_t offs[3] = {0, 0, 0};
+        for (int i = 0; i < nc; ++i) std::memcpy(&offs[i], data + p + 4 * i, 4);
+        p += 4 * nc;
+        const std::uint8_t* bits = data + p; p += nc;
+        for (int i = 0; i < nc; ++i) if (bits[i] > 28) return;
+        const std::uint32_t n = le32(data + p); p += 4;
+        if (n > off + csize - p) return;
+        AC ac; ac.init(data + p, n);
+        auto accs = std::make_unique<ACContext[]>(3);
+        std::uint16_t sel[3] = {0x8000, 0x8000, 0x8000};
+        std::vector<std::array<std::int32_t, 3>> A(std::size_t(nv), {0, 0, 0});
+        for (int v = 0; v < nv; ++v) {
+            const int a = d.B0[v][0], b = d.B0[v][1], c = d.B0[v][2];
+            const int dd = d.C8[v][0], e = d.C8[v][1], f = d.C8[v][2];
+            std::array<std::int64_t, 3> pr{0, 0, 0}; ACContext* acc;
+            if (f != -1) {
+                const int b0 = ac.bit(sel[0]); const int b1 = ac.bit(sel[1 + b0]); const int s = b0 | (b1 << 1);
+                for (int i = 0; i < nc; ++i) {
+                    const std::int64_t Aa = A[a][i], Ab = A[b][i], Ac = A[c][i], Ad = A[dd][i], Ae = A[e][i], Af = A[f][i];
+                    if (s == 0) pr[i] = Aa + Ab - Ac;
+                    else if (s == 1) pr[i] = Ad + Ae - Af;
+                    else if (s == 2) pr[i] = Ab + Ae - (Aa + Ad) / 2;
+                    else pr[i] = ((Ab + Ae) * 2 + (Aa + Ad) / 2 - (Ac + Af)) / 3;
+                }
+                acc = &accs[2];
+            } else if (c != -1) {
+                for (int i = 0; i < nc; ++i) pr[i] = std::int64_t(A[a][i]) + A[b][i] - A[c][i];
+                acc = &accs[2];
+            } else if (b != -1) {
+                for (int i = 0; i < nc; ++i) pr[i] = (std::int64_t(A[a][i]) + A[b][i]) / 2;
+                acc = &accs[1];
+            } else if (a != -1) {
+                for (int i = 0; i < nc; ++i) pr[i] = A[a][i];
+                acc = &accs[0];
+            } else {
+                A[v] = attr_residual(ac, 3, nullptr, bits, nc);
+                continue;
+            }
+            const auto r = attr_residual(ac, binz, acc, bits, nc);
+            for (int i = 0; i < nc; ++i) A[v][i] = std::int32_t(pr[i] + r[i]);
+        }
+        TMesh::Attribute at; at.geo_type = (t >= 1 && t <= 18) ? kGeo[t - 1] : 0; at.components = nc;
+        at.values.reserve(std::size_t(nv) * nc);
+        for (int v = 0; v < nv; ++v) for (int i = 0; i < nc; ++i) at.values.push_back(A[v][i] + offs[i]);
+        out.attributes.push_back(std::move(at));
+        off += csize;
+    }
+}
+
 TMesh decode_tmesh(const std::uint8_t* data, std::size_t size) {
     if (size < 0x20 || le32(data) != 0xFAA28E71u) throw DecodeError("tmesh magic");
     if (data[8] != 0 || (data[9] & 0xfc) != 4) throw DecodeError("tmesh header variant");
@@ -493,6 +619,7 @@ TMesh decode_tmesh(const std::uint8_t* data, std::size_t size) {
     for (int v = 0; v < d.nV; ++v)
         for (int i = 0; i < 3; ++i) out.positions[v][i] = std::int32_t(std::uint32_t(d.pos[v][i]) + std::uint32_t(d.offset[i]));
     out.triangles = std::move(d.tri);
+    try { decode_attributes(d, data, total, size, out); } catch (const DecodeError&) { out.attributes.clear(); }
     // Purpose: preserve native submesh ownership instead of colouring a whole compressed mesh.
     // Invocation: positions/connectivity stream flag bit0, before material assignment.
     // Contract: cumulative signed IDs and stable counting-sort match retained native
