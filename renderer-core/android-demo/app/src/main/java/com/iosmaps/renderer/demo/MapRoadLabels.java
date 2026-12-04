@@ -56,7 +56,7 @@ final class MapRoadLabels {
     };
     private int diagPlaced, diagBent, diagOffPath, diagCulled, diagNumbersMax, diagNumbersShownMax;
     // GL-thread time split of the label pass (roadLabelDiag v=2): word-image upload, staged display layout, exits.
-    private long diagUploadNs, diagEntriesNs, diagExitsNs; private int diagUploads;
+    private long diagUploadNs, diagEntriesNs, diagExitsNs, diagOcclusionNs; private int diagUploads;
     private long diagWindow;
     private FloatBuffer quad = ByteBuffer.allocateDirect(1024 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer();
     private final float[] vertices = new float[16];
@@ -208,7 +208,10 @@ final class MapRoadLabels {
             if (glyph == null) continue;
             double wx = tile.x + label.x * tile.span, wy = tile.y + tile.span - label.y * tile.span;
             // Native antenna admission tests shared mesh depth; unknown first results wait.
-            if (!occlusion.visible(e.key, wx, wy, pixelsPerMetre(snapshot, tile))) { hiddenEntries.put(e.key, e); continue; }
+            long occlusionStarted = System.nanoTime();
+            boolean seen = occlusion.visible(e.key, wx, wy, pixelsPerMetre(snapshot, tile));
+            diagOcclusionNs += System.nanoTime() - occlusionStarted;
+            if (!seen) { hiddenEntries.put(e.key, e); continue; }
             float opacity = fades.opacity(e.key, wx, wy, label.dx * tile.span, -label.dy * tile.span);
             if (opacity < 1f) deferred = true;
             fades.shape(e.key, wx, wy, label, tile.x, tile.y, tile.span);
@@ -272,6 +275,8 @@ final class MapRoadLabels {
                     + " glUploadMs=" + String.format(java.util.Locale.ROOT, "%.1f", diagUploadNs / 1e6) + " glUploads=" + diagUploads
                     + " glEntriesMs=" + String.format(java.util.Locale.ROOT, "%.1f", diagEntriesNs / 1e6)
                     + " glExitsMs=" + String.format(java.util.Locale.ROOT, "%.1f", diagExitsNs / 1e6)
+                    + " glOcclusionMs=" + String.format(java.util.Locale.ROOT, "%.1f", diagOcclusionNs / 1e6)
+                    + " projVerts=" + gl.diagProjected + " places=" + gl.diagPlaces
                     + " fillRings=" + TilePath.FILL_RINGS.get() + " fillFallbackPaths=" + TilePath.FILL_FALLBACK_PATHS.get()
                     + " footprintTiles=" + BuildingFootprints.diagTiles
                     + " footprintMsMax=" + String.format(java.util.Locale.ROOT, "%.1f", BuildingFootprints.diagNanosMax / 1e6)
@@ -281,7 +286,8 @@ final class MapRoadLabels {
                     + " heapMB=" + (Runtime.getRuntime().totalMemory() - Runtime.getRuntime().freeMemory()) / (1 << 20));
             diagWindow = rasterStarted; diagPlaced = diagBent = diagOffPath = diagCulled = diagNumbersMax = diagNumbersShownMax = 0;
             stager.diagStages = 0; stager.diagStageNanosMax = 0;
-            diagUploadNs = diagEntriesNs = diagExitsNs = 0; diagUploads = 0;
+            diagUploadNs = diagEntriesNs = diagExitsNs = diagOcclusionNs = 0; diagUploads = 0;
+            gl.diagProjected = 0; gl.diagPlaces = 0;
             BuildingFootprints.diagTiles = 0; BuildingFootprints.diagNanosMax = 0; BuildingFootprints.diagBytes = 0;
             FootprintDiskCache.diagHits = 0; FootprintDiskCache.diagMisses = 0; FootprintDiskCache.diagReadNanosMax = 0;
         }

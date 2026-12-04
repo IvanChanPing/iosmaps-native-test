@@ -13,6 +13,8 @@ final class LabelProjector {
     final float[] anchor = new float[2], tangent = new float[2];
     private final float[] vertex = new float[2];
     private float[] pathX = new float[64], pathY = new float[64];
+    // Diagnostics (roadLabelDiag projVerts/places): road vertices projected per placed name.
+    long diagProjected, diagPlaces;
     private NativeGpuRenderer.Scene scene;
     private int width, height;
     private double distance, cb, sb, cp, sp;
@@ -45,24 +47,53 @@ final class LabelProjector {
 
     // Project one label's road polyline and anchor, then run the iOS layout on it. Vertices behind the camera
     // (pitched view) cut the road; only the contiguous projected run around the anchor segment is walked.
+    // Window (Claude 2026-12-04, phone log a9555e3: name entries 35-343 ms/s on the GL thread, ~5,000 placements/s,
+    // exits up to 132 ms/s): every placement projected EVERY vertex of its whole road. The layout only reads the
+    // road within half the word's width of the anchor (start/end/tangents), so projection now walks outward from
+    // the anchor segment until that arc is covered (plus one vertex), stopping at a hidden vertex or the road end
+    // exactly as before. Same visible run inside the window, same result; the rest of the road is never touched.
     int place(double tileX, double tileY, double span, NativeMapGeometry.RoadLabel label, float[] cut, float scale,
               boolean reverse, float bendShort, float bendLong) {
         int n = label.path.length / 2;
         if (pathX.length < n) { pathX = new float[Math.max(n, pathX.length * 2)]; pathY = new float[pathX.length]; }
-        for (int i = 0; i < n; i++) {
-            boolean seen = projectWorld(tileX + label.path[2 * i] * span, tileY + span - label.path[2 * i + 1] * span, vertex);
-            pathX[i] = seen ? vertex[0] : Float.NaN; pathY[i] = vertex[1];
-        }
         int seg = label.seg;
-        if (Float.isNaN(pathX[seg]) || Float.isNaN(pathX[seg + 1])) return RoadLabelPath.OFF_PATH;
+        diagPlaces++;
+        if (!projectVertex(tileX, tileY, span, label, seg) || !projectVertex(tileX, tileY, span, label, seg + 1))
+            return RoadLabelPath.OFF_PATH;
+        if (!projectWorld(tileX + label.x * span, tileY + span - label.y * span, anchor)) return RoadLabelPath.OFF_PATH;
+        float half = cut[cut.length - 1] * scale * 0.5f;
         int lo = seg, hi = seg + 1;
-        while (lo > 0 && !Float.isNaN(pathX[lo - 1])) lo--;
-        while (hi < n - 1 && !Float.isNaN(pathX[hi + 1])) hi++;
+        // Arc from the anchor back to vertex lo / forward to vertex hi; extend until it reaches past half the word.
+        float back = dist(anchor[0], anchor[1], pathX[seg], pathY[seg]);
+        float ahead = dist(anchor[0], anchor[1], pathX[seg + 1], pathY[seg + 1]);
+        boolean backExtra = false, aheadExtra = false;
+        while (lo > 0 && !backExtra) {
+            if (back > half) backExtra = true;   // one vertex beyond the word's start, then stop
+            if (!projectVertex(tileX, tileY, span, label, lo - 1)) break;
+            lo--; back += dist(pathX[lo], pathY[lo], pathX[lo + 1], pathY[lo + 1]);
+        }
+        while (hi < n - 1 && !aheadExtra) {
+            if (ahead > half) aheadExtra = true;
+            if (!projectVertex(tileX, tileY, span, label, hi + 1)) break;
+            hi++; ahead += dist(pathX[hi - 1], pathY[hi - 1], pathX[hi], pathY[hi]);
+        }
         if (lo > 0) {
             System.arraycopy(pathX, lo, pathX, 0, hi - lo + 1); System.arraycopy(pathY, lo, pathY, 0, hi - lo + 1);
         }
-        if (!projectWorld(tileX + label.x * span, tileY + span - label.y * span, anchor)) return RoadLabelPath.OFF_PATH;
         float along = layout.arcAt(pathX, pathY, seg - lo, anchor[0], anchor[1]);
         return layout.layout(pathX, pathY, hi - lo + 1, along, cut, cut.length - 1, scale, reverse, bendShort, bendLong);
+    }
+
+    // Projects road vertex i into pathX/pathY[i]; false (NaN) when it is behind the camera.
+    private boolean projectVertex(double tileX, double tileY, double span, NativeMapGeometry.RoadLabel label, int i) {
+        diagProjected++;
+        boolean seen = projectWorld(tileX + label.path[2 * i] * span, tileY + span - label.path[2 * i + 1] * span, vertex);
+        pathX[i] = seen ? vertex[0] : Float.NaN; pathY[i] = vertex[1];
+        return seen;
+    }
+
+    private static float dist(float ax, float ay, float bx, float by) {
+        float dx = bx - ax, dy = by - ay;
+        return (float) Math.sqrt(dx * dx + dy * dy);
     }
 }

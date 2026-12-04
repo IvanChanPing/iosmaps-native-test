@@ -40,12 +40,13 @@ final class RoadLabelPath {
         if (n < 2 || count < 1) return OFF_PATH;
         if (cum.length < n) cum = new float[Math.max(n, cum.length * 2)];
         cum[0] = 0;
-        for (int i = 1; i < n; i++) cum[i] = cum[i - 1] + (float) Math.hypot(xs[i] - xs[i - 1], ys[i] - ys[i - 1]);
+        // sqrt, not Math.hypot (slow strict fdlibm on ART); screen-pixel values cannot overflow.
+        for (int i = 1; i < n; i++) { float dx = xs[i] - xs[i - 1], dy = ys[i] - ys[i - 1]; cum[i] = cum[i - 1] + (float) Math.sqrt(dx * dx + dy * dy); }
         float width = cuts[count] * scale, start = anchorS - width / 2, end = anchorS + width / 2;
         if (!(width > 0) || start < 0 || end > cum[n - 1]) return OFF_PATH;
         // findLineLayoutDirection: three tangents plus the chord weighted 3 (3 / |chord|).
         float sx = at(xs, n, start), sy = at(ys, n, start), ex = at(xs, n, end), ey = at(ys, n, end);
-        float cx = ex - sx, cy = ey - sy, chord = (float) Math.hypot(cx, cy);
+        float cx = ex - sx, cy = ey - sy, chord = (float) Math.sqrt(cx * cx + cy * cy);
         if (chord == 0) return OFF_PATH;
         float ax = cx * 3 / chord, ay = cy * 3 / chord;
         for (int sample = 0; sample < 3; sample++) {
@@ -53,7 +54,7 @@ final class RoadLabelPath {
             float len = cum[k + 1] - cum[k];
             ax += (xs[k + 1] - xs[k]) / len; ay += (ys[k + 1] - ys[k]) / len;
         }
-        float norm = (float) Math.hypot(ax, ay);
+        float norm = (float) Math.sqrt(ax * ax + ay * ay);
         if (norm == 0) return OFF_PATH;
         dirX = ax / norm; dirY = ay / norm;
         if (gx.length < count) { int c = Math.max(count, gx.length * 2); gx = new float[c]; gy = new float[c]; tx = new float[c]; ty = new float[c]; }
@@ -92,7 +93,8 @@ final class RoadLabelPath {
     /** Screen arc length of a point lying on segment seg at fraction t (perspective keeps it on the segment). */
     float arcAt(float[] xs, float[] ys, int seg, float px, float py) {
         float d = 0;
-        for (int i = 1; i <= seg; i++) d += (float) Math.hypot(xs[i] - xs[i - 1], ys[i] - ys[i - 1]);
-        return d + (float) Math.hypot(px - xs[seg], py - ys[seg]);
+        for (int i = 1; i <= seg; i++) { float dx = xs[i] - xs[i - 1], dy = ys[i] - ys[i - 1]; d += (float) Math.sqrt(dx * dx + dy * dy); }
+        float dx = px - xs[seg], dy = py - ys[seg];
+        return d + (float) Math.sqrt(dx * dx + dy * dy);
     }
 }

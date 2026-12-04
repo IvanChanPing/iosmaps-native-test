@@ -1,5 +1,11 @@
 # Changelog
 
+## 2026-12-04 street names: lay out only the road under the word (name drawing time)
+- Phone log (a9555e3): the GL-thread label pass spent 35-343 ms per second re-laying staged names (glEntriesMs, ~5,000 placements/s) and up to 132 ms/s on fading names (glExitsMs). Every placement projected EVERY vertex of the name's whole road and measured every segment with Math.hypot.
+- LabelProjector.place: projects outward from the anchor segment only until the road covers half the word's width on each side (plus one vertex), stopping at a hidden vertex or the road end exactly as before. RoadLabelPath uses sqrt instead of Math.hypot (screen pixels cannot overflow). Applies to the GL pass, fading names and the background stager.
+- Host check (WindowTest, 193,385 random roads with hidden-vertex gaps, both reading directions): windowed result identical to whole-road result in every case (0 mismatches); sqrt vs hypot moves letters <= 0.0005 px; vertices projected 29.3M -> 1.48M on those synthetic roads.
+- roadLabelDiag adds glOcclusionMs (depth-test time inside entries), projVerts and places (road vertices projected per placed name). Android javac error count unchanged. Not phone-checked.
+
 ## 2026-12-04 tiles and their outlines switch together even when part of the view is new
 - User: building outlines "don't load all at once ... one tile's outline and then the next, you can see it swipe across the screen". Phone log (a9555e3): holdNoCover 7-20 per second, holdTimeouts 0 - the whole-view hold (iOS PendingSceneLogic) was dropped for the entire screen whenever any single incoming tile reached past the old view (pan edge, zoom), so every tile then appeared on its own as its outlines finished.
 - NativeGpuRenderer.holdOrSwitch: with partial cover the hold continues. The old complete view keeps drawing on top; incoming tiles outside it (ready or not) are drawn under it through the existing per-tile no-flash path; when every incoming tile is ready the whole view switches at once. TESTAPP_SCENE_HOLD_MS (1500 ms) still bounds the hold; holdNoCover now counts partial-cover holds. Host: Android javac error count unchanged. Not phone-checked.
