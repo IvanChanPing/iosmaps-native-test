@@ -171,8 +171,9 @@ final class IosNavView extends FrameLayout {
     private static final int SECONDARY_LABEL = 0x993C3C43;       // secondaryLabelColor
     private static final int TERTIARY_FILL = 0x1F767680;         // tertiarySystemFillColor
     private static final int SYSTEM_RED = 0xFFFF3B30;            // systemRedColor
-    // STAND-IN: NavigationMaterialColor (asset catalog) was not extracted.
-    private static final int MATERIAL_STANDIN = 0xEBF2F2F7;
+    // NavigationMaterialColor from Maps.app Assets.car (24B156, read with /tmp/navslice/tools/carcolors.py):
+    // light (0.9686, 0.9686, 0.9686) = #F7F7F7, dark (0.1098, 0.1098, 0.1176) = #1C1C1E; this screen is light-only.
+    private static final int MATERIAL_STANDIN = 0xFFF7F7F7;
 
     private final IosNavArrows arrows;
     private final float dp;
@@ -317,7 +318,7 @@ final class IosNavView extends FrameLayout {
         thenArrow = new ArrowView(ctx, MD_THEN_ARROW, SIGN_TEXT);
         thenArrow.setAlpha(MD_THEN_ALPHA);
         thenRow.addView(thenArrow, new LinearLayout.LayoutParams(px(MD_THEN_ARROW), px(MD_THEN_ARROW)));
-        thenText = label(ctx, MD_THEN_FONT, Typeface.create("sans-serif-medium", Typeface.NORMAL), applyAlpha(SIGN_TEXT, MD_THEN_ALPHA));   // weight STAND-IN
+        thenText = label(ctx, MD_THEN_FONT, Typeface.create("sans-serif-medium", Typeface.NORMAL), applyAlpha(SIGN_TEXT, MD_THEN_ALPHA));   // REA MapsDesign 0x216db55d4: systemFont(22, UIFontWeightMedium 0.23)
         thenText.setText("Then");
         LinearLayout.LayoutParams thenLp = new LinearLayout.LayoutParams(0, -2, 1f);
         thenLp.leftMargin = px(MD_THEN_SPACING);
@@ -481,7 +482,7 @@ final class IosNavView extends FrameLayout {
         trayLp.setMargins(px(17), 0, px(17), px(20));
         addView(tray, trayLp);
         // ---------------- searchAlongRouteList: stop categories card (NavCategoryListViewController) ----------------
-        // Background NavigationMaterialColor (STAND-IN value), header padding 16; rows (NavCategoryCell) >= 78 pt,
+        // Background NavigationMaterialColor (#F7F7F7, Maps Assets.car), header padding 16; rows (NavCategoryCell) >= 78 pt,
         // 54x54 round icons (corner 27), icon leading 12, icon-to-text 10, content corner 10.
         categoryList = new LinearLayout(ctx);
         categoryList.setOrientation(LinearLayout.VERTICAL);
