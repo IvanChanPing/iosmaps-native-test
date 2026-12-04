@@ -126,6 +126,16 @@ final class IosNavView extends FrameLayout {
     static final String KEY_VOICE_LEVEL = "NavigationVoiceGuidanceLevelDriving";   // 0 all, 1 alerts only, 2 muted
     // NavAudioControlFactory titles: unmuted / alerts only / muted
     static final String[] VOICE_LEVEL_NAMES = {"All Voice Guidance", "Alerts Only", "No Voice Guidance"};
+    // Voice volume — Navigation.framework 24B156 config defaults (static disassembly of each NavigationConfig
+    // initializer): SpokenGuidanceVolumeSoft 0.3, VolumeNormal 1.0, VolumeLoud 2.0, VolumeUserChoice default 1
+    // (Normal); MNSpeechResourceController _volumeFromUserPreference maps choice 0/1/2 -> Soft/Normal/Loud
+    // (anything else -> Normal) and passes it to SiriTTSSpeechRequest setPlaybackVolume.
+    // Android TTS KEY_PARAM_VOLUME is 0..1, so Loud (2.0) is capped at 1.0 here: Loud and Normal sound the same.
+    static final String KEY_VOICE_VOLUME = "SpokenGuidanceVolumeUserChoice";
+    static final String[] VOICE_VOLUME_NAMES = {"Soft", "Normal", "Loud"};
+    static final float[] VOICE_VOLUMES = {0.3f, 1.0f, 2.0f};
+    // SpokenGuidancePauseSpokenAudio default TRUE on iOS (other spoken audio pauses during a prompt).
+    static final String KEY_PAUSE_SPOKEN_AUDIO = "SpokenGuidancePauseSpokenAudio";
 
     // ---- UIKit light-mode system colours (UIColor documentation values) ----
     private static final int LABEL = 0xFF000000;                 // labelColor
@@ -455,6 +465,10 @@ final class IosNavView extends FrameLayout {
                     show();
                 });
         addSettingRow(ctx, "Voice", () -> VOICE_LEVEL_NAMES[voiceLevel()], this::cycleVoiceLevel);
+        addSettingRow(ctx, "Voice Volume", () -> VOICE_VOLUME_NAMES[voiceVolumeChoice()],
+                () -> prefs.edit().putInt(KEY_VOICE_VOLUME, (voiceVolumeChoice() + 1) % 3).apply());
+        addSettingRow(ctx, "Pause Spoken Audio", () -> prefs.getBoolean(KEY_PAUSE_SPOKEN_AUDIO, true) ? "On" : "Off",
+                () -> prefs.edit().putBoolean(KEY_PAUSE_SPOKEN_AUDIO, !prefs.getBoolean(KEY_PAUSE_SPOKEN_AUDIO, true)).apply());
         FrameLayout.LayoutParams setLp = new FrameLayout.LayoutParams(-1, -2, Gravity.CENTER);
         setLp.setMargins(px(24), 0, px(24), 0);
         addView(settingsPanel, setLp);
@@ -462,7 +476,15 @@ final class IosNavView extends FrameLayout {
         // ---------------- voice: Android text-to-speech (iOS speaks from the navd process; voice NOT extracted) ----------------
         tts = new TextToSpeech(ctx, status -> {
             ttsReady = status == TextToSpeech.SUCCESS;
-            if (ttsReady) tts.setLanguage(java.util.Locale.US);
+            if (ttsReady) {
+                tts.setLanguage(java.util.Locale.US);
+                tts.setAudioAttributes(NAV_SPEECH);
+                tts.setOnUtteranceProgressListener(new android.speech.tts.UtteranceProgressListener() {
+                    @Override public void onStart(String id) { }
+                    @Override public void onDone(String id) { releaseFocus(); }
+                    @Override public void onError(String id) { releaseFocus(); DiagLog.log("iosnav tts error id=" + id); }
+                });
+            }
             DiagLog.log("iosnav tts ready=" + ttsReady);
         });
         updateAudioButton();
@@ -522,10 +544,38 @@ final class IosNavView extends FrameLayout {
         else v.animate().alpha(0f).setDuration(IOS_ANIM_MS).setInterpolator(IOS_EASE_IN_OUT).withEndAction(() -> v.setVisibility(GONE)).start();
     }
 
+    private int voiceVolumeChoice() {
+        int c = prefs.getInt(KEY_VOICE_VOLUME, 1);   // VolumeUserChoice default 1 = Normal
+        return c >= 0 && c <= 2 ? c : 1;              // out of range -> Normal (as _volumeFromUserPreference)
+    }
+
+    // Prompts play as navigation guidance speech. Focus is transient + may-duck; with Pause Spoken Audio on,
+    // apps that play speech and opted in (setWillPauseWhenDucked) pause instead of ducking. Exact parity with
+    // iOS's AVAudioSession handling is UNVERIFIED.
+    private static final android.media.AudioAttributes NAV_SPEECH = new android.media.AudioAttributes.Builder()
+            .setUsage(android.media.AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE)
+            .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SPEECH).build();
+    private android.media.AudioFocusRequest focus;
+
+    private void releaseFocus() {
+        if (focus == null) return;
+        ((android.media.AudioManager) getContext().getSystemService(Context.AUDIO_SERVICE)).abandonAudioFocusRequest(focus);
+        focus = null;
+    }
+
     private void speak(String text) {
         if (!ttsReady || voiceLevel() != 0) return;   // alerts-only / muted: no turn prompts
-        tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, "iosnav");
-        DiagLog.log("iosnav speak \"" + text + "\"");
+        android.media.AudioManager am = (android.media.AudioManager) getContext().getSystemService(Context.AUDIO_SERVICE);
+        releaseFocus();
+        focus = new android.media.AudioFocusRequest.Builder(android.media.AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+                .setAudioAttributes(NAV_SPEECH).build();
+        int granted = am.requestAudioFocus(focus);
+        float vol = Math.min(1f, VOICE_VOLUMES[voiceVolumeChoice()]);
+        android.os.Bundle params = new android.os.Bundle();
+        params.putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, vol);
+        tts.speak(text, TextToSpeech.QUEUE_FLUSH, params, "iosnav");
+        DiagLog.log("iosnav speak vol=" + VOICE_VOLUME_NAMES[voiceVolumeChoice()] + "(" + vol + ") focus=" + granted
+                + " pauseSpoken=" + prefs.getBoolean(KEY_PAUSE_SPOKEN_AUDIO, true) + " \"" + text + "\"");
     }
 
     private static String instruction(String arrow, String road) {
