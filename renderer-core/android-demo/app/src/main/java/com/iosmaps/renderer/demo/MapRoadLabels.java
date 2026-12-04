@@ -55,6 +55,8 @@ final class MapRoadLabels {
         @Override protected boolean removeEldestEntry(Map.Entry<String, float[]> eldest) { return size() > 4096; }
     };
     private int diagPlaced, diagBent, diagOffPath, diagCulled, diagNumbersMax, diagNumbersShownMax;
+    // GL-thread time split of the label pass (roadLabelDiag v=2): word-image upload, staged display layout, exits.
+    private long diagUploadNs, diagEntriesNs, diagExitsNs; private int diagUploads;
     private long diagWindow;
     private FloatBuffer quad = ByteBuffer.allocateDirect(1024 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer();
     private final float[] vertices = new float[16];
@@ -178,6 +180,7 @@ final class MapRoadLabels {
             if (occlusion.visible(e.key, tile.x + lx * tile.span, tile.y + tile.span - ly * tile.span, pixelsPerMetre(snapshot, tile)))
                 it.remove();
         }
+        long entriesStarted = System.nanoTime();
         if (staged != null) for (LabelStager.Entry e : staged.entries) {
             NativeGpuRenderer.Tile tile = tileOf.get(e.geometry);
             if (tile == null) continue;
@@ -217,6 +220,8 @@ final class MapRoadLabels {
             drawLetters(glyph, e.cut, opacity, e.scale);
             diagPlaced++;
         }
+        long exitsStarted = System.nanoTime();
+        diagEntriesNs += exitsStarted - entriesStarted;
         hidden = hiddenEntries.isEmpty() ? java.util.Collections.emptySet() : new HashSet<>(hiddenEntries.keySet());
         for (RoadLabelFade.Placement place : placeFades.endFrame()) {
             wanted.add(place.text);
@@ -249,6 +254,7 @@ final class MapRoadLabels {
                     (float) Math.toDegrees(Math.atan2(vy, vx)),
                     (gl.cosBearing() * label.dx + gl.sinBearing() * label.dy) / Math.hypot(label.dx, label.dy), deadband), label.opacity);
         }
+        diagExitsNs += System.nanoTime() - exitsStarted;
         deferred |= occlusion.endFrame();
         if (staged != null) {
             diagBent = Math.max(diagBent, staged.bent); diagOffPath = Math.max(diagOffPath, staged.offPath);
@@ -263,6 +269,9 @@ final class MapRoadLabels {
                     + " stages=" + stager.diagStages
                     + " stageMsMax=" + String.format(java.util.Locale.ROOT, "%.1f", stager.diagStageNanosMax / 1e6)
                     + " staged=" + (staged == null ? 0 : staged.entries.size()) + " hidden=" + hiddenEntries.size()
+                    + " glUploadMs=" + String.format(java.util.Locale.ROOT, "%.1f", diagUploadNs / 1e6) + " glUploads=" + diagUploads
+                    + " glEntriesMs=" + String.format(java.util.Locale.ROOT, "%.1f", diagEntriesNs / 1e6)
+                    + " glExitsMs=" + String.format(java.util.Locale.ROOT, "%.1f", diagExitsNs / 1e6)
                     + " footprintTiles=" + BuildingFootprints.diagTiles
                     + " footprintMsMax=" + String.format(java.util.Locale.ROOT, "%.1f", BuildingFootprints.diagNanosMax / 1e6)
                     + " footprintKB=" + BuildingFootprints.diagBytes / 1024
@@ -271,6 +280,7 @@ final class MapRoadLabels {
                     + " heapMB=" + (Runtime.getRuntime().totalMemory() - Runtime.getRuntime().freeMemory()) / (1 << 20));
             diagWindow = rasterStarted; diagPlaced = diagBent = diagOffPath = diagCulled = diagNumbersMax = diagNumbersShownMax = 0;
             stager.diagStages = 0; stager.diagStageNanosMax = 0;
+            diagUploadNs = diagEntriesNs = diagExitsNs = 0; diagUploads = 0;
             BuildingFootprints.diagTiles = 0; BuildingFootprints.diagNanosMax = 0; BuildingFootprints.diagBytes = 0;
             FootprintDiskCache.diagHits = 0; FootprintDiskCache.diagMisses = 0; FootprintDiskCache.diagReadNanosMax = 0;
         }
@@ -301,8 +311,9 @@ final class MapRoadLabels {
             if (callback != null) callback.run();
             return null;
         }
+        long uploadStarted = System.nanoTime();
         LabelRasterQueue.Raster raster = rasters.poll(key, text, place, maxTexture, look);
-        if (raster == null) return null;
+        if (raster == null) { diagUploadNs += System.nanoTime() - uploadStarted; return null; }
         Bitmap bitmap = raster.bitmap;
         int w = bitmap.getWidth(), h = bitmap.getHeight();
         try {
@@ -319,9 +330,9 @@ final class MapRoadLabels {
             GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, page.texture);
             GLUtils.texSubImage2D(GLES30.GL_TEXTURE_2D, 0, slot[0], slot[1], bitmap);
             Glyph value = new Glyph(page, slot[0], slot[1], w, h, raster.left, raster.top, look.height);
-            glyphs.put(key, value); rasterCount++;
+            glyphs.put(key, value); rasterCount++; diagUploads++;
             return value;
-        } finally { bitmap.recycle(); }
+        } finally { bitmap.recycle(); diagUploadNs += System.nanoTime() - uploadStarted; }
     }
 
     private volatile Runnable renderAgain;

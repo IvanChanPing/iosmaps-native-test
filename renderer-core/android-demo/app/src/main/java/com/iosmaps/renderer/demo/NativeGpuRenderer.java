@@ -365,7 +365,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         double hw = width / 2.0 / s.unit, hh = height / 2.0 / s.unit;
         prevX0 = s.x - hw; prevX1 = s.x + hw; prevY0 = s.y - hh; prevY1 = s.y + hh;
     }
-    private long perfHeld, perfFadeUnderMiss, perfHoldFrames, perfHoldSwitches, perfHoldTimeouts;
+    private long perfHeld, perfFadeUnderMiss, perfHoldFrames, perfHoldSwitches, perfHoldTimeouts, perfHoldNoCover;
 
     // Whole-view switch (iOS md::PendingSceneLogic, user 2026-12-04 "switches to the new view all at once"): every tile
     // of the incoming view is prepared first (uploads within the frame budget, buildings ready) without being drawn.
@@ -388,28 +388,52 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         if (holdSince == 0) holdSince = now;
         boolean expired = !(holdMs > 0d) || now - holdSince > (long) (holdMs * 1_000_000d);
         if (expired) { if (holdMs > 0d && complete != null) perfHoldTimeouts++; complete = null; return incoming; }
-        if (complete == null || !covers(complete, waiting)) return incoming;
+        if (complete == null) return incoming;
+        if (!covers(complete, waiting)) { perfHoldNoCover++; return incoming; }
         for (Tile t : complete) if (!prepare(t, incoming)) return incoming;   // complete view must still be drawable
         perfHoldFrames++;
         deferredThisFrame++;   // keep frames coming until the new view is ready
-        return new Scene(complete, incoming.x, incoming.y, incoming.unit, incoming.density, incoming.pitch, incoming.mode,
-                incoming.bearing, incoming.appleColors);
+        // Ready incoming tiles that reach past the complete view (pan edges) are drawn first, under it, so the held
+        // frame never shows bare background where the new view already has a drawable tile.
+        java.util.ArrayList<Tile> held = new java.util.ArrayList<>(complete.length + 4);
+        java.util.List<Tile> completeList = java.util.Arrays.asList(complete);
+        for (Tile t : incoming.tiles) if (!waiting.contains(t) && !coveredBy(t, completeList)) held.add(t);
+        java.util.Collections.addAll(held, complete);
+        return new Scene(held.toArray(new Tile[0]), incoming.x, incoming.y, incoming.unit, incoming.density, incoming.pitch,
+                incoming.mode, incoming.bearing, incoming.appleColors);
     }
-    /** True when the tiles in {@code view} tile their bounding box without gaps and every waiting tile lies inside it. */
+    /** True when every waiting tile's area is covered by the union of the tiles in {@code view}.
+     *  Fix 2026-12-04 (user video 01:47:41, 4.4-4.6 s, rotated pinch): the old test required {@code view} to fill its
+     *  whole bounding rectangle. A rotated view's tile set is an L/staircase shape, never a full rectangle, so the
+     *  whole-view hold was refused every time (log holdFrames=0) and each tile faded in on its own: a pale half-faded
+     *  tile with a slanted (rotated) edge next to the old view. Now the exact union is tested (rectangle subtraction). */
     private static boolean covers(Tile[] view, java.util.List<Tile> waiting) {
-        double x0 = Double.MAX_VALUE, y0 = Double.MAX_VALUE, x1 = -Double.MAX_VALUE, y1 = -Double.MAX_VALUE, area = 0;
-        for (Tile t : view) {
-            double a0 = t.x + t.left * t.span, a1 = t.x + t.right * t.span, b0 = t.y + t.top * t.span, b1 = t.y + t.bottom * t.span;
-            x0 = Math.min(x0, a0); x1 = Math.max(x1, a1); y0 = Math.min(y0, b0); y1 = Math.max(y1, b1);
-            area += (a1 - a0) * (b1 - b0);
-        }
-        if (view.length == 0 || area < (x1 - x0) * (y1 - y0) * (1 - 1e-6)) return false;
-        double eps = (x1 - x0) * 1e-9;
-        for (Tile t : waiting) {
-            if (t.x + t.left * t.span < x0 - eps || t.x + t.right * t.span > x1 + eps
-                    || t.y + t.top * t.span < y0 - eps || t.y + t.bottom * t.span > y1 + eps) return false;
-        }
+        if (view.length == 0) return false;
+        java.util.List<Tile> list = java.util.Arrays.asList(view);
+        for (Tile t : waiting) if (!coveredBy(t, list)) return false;
         return true;
+    }
+    /** World-space area of {@code t} (its clip) lies inside the union of the clips of {@code view}. */
+    private static boolean coveredBy(Tile t, java.util.List<Tile> view) {
+        java.util.ArrayList<double[]> rest = new java.util.ArrayList<>();
+        rest.add(new double[] { t.x + t.left * t.span, t.y + t.top * t.span, t.x + t.right * t.span, t.y + t.bottom * t.span });
+        double eps = t.span * 1e-9;
+        for (Tile v : view) {
+            if (rest.isEmpty()) return true;
+            double vx0 = v.x + v.left * v.span, vy0 = v.y + v.top * v.span, vx1 = v.x + v.right * v.span, vy1 = v.y + v.bottom * v.span;
+            java.util.ArrayList<double[]> next = new java.util.ArrayList<>();
+            for (double[] r : rest) {
+                if (vx1 <= r[0] + eps || vx0 >= r[2] - eps || vy1 <= r[1] + eps || vy0 >= r[3] - eps) { next.add(r); continue; }
+                // r minus v: up to four strips (left, right, top, bottom of the overlap)
+                double ix0 = Math.max(r[0], vx0), ix1 = Math.min(r[2], vx1), iy0 = Math.max(r[1], vy0), iy1 = Math.min(r[3], vy1);
+                if (ix0 - r[0] > eps) next.add(new double[] { r[0], r[1], ix0, r[3] });
+                if (r[2] - ix1 > eps) next.add(new double[] { ix1, r[1], r[2], r[3] });
+                if (iy0 - r[1] > eps) next.add(new double[] { ix0, r[1], ix1, iy0 });
+                if (r[3] - iy1 > eps) next.add(new double[] { ix0, iy1, ix1, r[3] });
+            }
+            rest = next;
+        }
+        return rest.isEmpty();
     }   // fadeUnderMiss: fading-tile predecessors that could not draw (= background showed)
     private boolean render(Tile tile, Scene s, IosRoadStyles styles, float z) {
         NativeMapGeometry g = tile.geometry;
@@ -667,12 +691,12 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             DiagLog.log(String.format(java.util.Locale.US,
                     "gl frames=%d avgMs=%.2f maxMs=%.2f tiles/f=%.1f direct/f=%.0f stencil/f=%.0f gpuCache=%d gpuMB=%d javaHeapMB=%d deferred=%d"
                     + " freshTiles=%d freshMaxMs=%.2f residentMaxMs=%.2f uploadMaxMs=%.2f stencilMaxMs=%.2f directMaxMs=%.2f"
-                    + " late=%d evicted=%d piecesMax=%d uploadKBMax=%d held=%d fadeUnderMiss=%d holdFrames=%d holdSwitches=%d holdTimeouts=%d",
+                    + " late=%d evicted=%d piecesMax=%d uploadKBMax=%d held=%d fadeUnderMiss=%d holdFrames=%d holdSwitches=%d holdTimeouts=%d holdNoCover=%d",
                     perfFrames, perfNanos / 1e6 / perfFrames, perfMax / 1e6, (double) perfTiles / perfFrames,
                     (double) perfDirect / perfFrames, (double) perfStencil / perfFrames, cache.size(), gpuBytes >> 20, javaHeapMB, perfDeferred,
                     perfFreshTiles, perfFreshMaxNanos / 1e6, perfResidentMaxNanos / 1e6, perfUploadMax / 1e6,
-                    perfStencilMax / 1e6, perfDirectMax / 1e6, perfLate, perfEvicted, perfPiecesMax, perfUploadBytesMax >> 10, perfHeld, perfFadeUnderMiss, perfHoldFrames, perfHoldSwitches, perfHoldTimeouts));
-            perfHeld = 0; perfFadeUnderMiss = 0; perfHoldFrames = perfHoldSwitches = perfHoldTimeouts = 0;
+                    perfStencilMax / 1e6, perfDirectMax / 1e6, perfLate, perfEvicted, perfPiecesMax, perfUploadBytesMax >> 10, perfHeld, perfFadeUnderMiss, perfHoldFrames, perfHoldSwitches, perfHoldTimeouts, perfHoldNoCover));
+            perfHeld = 0; perfFadeUnderMiss = 0; perfHoldFrames = perfHoldSwitches = perfHoldTimeouts = perfHoldNoCover = 0;
             perfPiecesMax = perfUploadBytesMax = 0;
             perfUploadMax = perfStencilMax = perfDirectMax = perfLate = perfEvicted = 0;
             perfDeferred = 0; perfFreshMaxNanos = perfFreshTiles = perfResidentMaxNanos = 0;

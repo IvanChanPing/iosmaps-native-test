@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-12-04 rotated zoom: whole view switches at once again; faster cold start; label time split
+- User videos 01:47:41 / 01:48:03 (build aed7bbe). Frames 4.4-4.6 s: the new detailed tile faded in semi-transparent over the old zoomed-out view with a slanted (rotated) edge, while the corner beyond it still showed only the old view = the pale "wedge". Log: holdFrames=0 the whole time.
+- Cause (code): NativeGpuRenderer.covers() allowed the iOS-style whole-view hold only when the old view's tiles filled their full bounding rectangle. A rotated view's tile set is an L/staircase shape, never a rectangle, so the hold was refused on every rotated zoom and each tile faded in on its own. Now the exact union is tested (rectangle subtraction, host-checked on 7 cases: L shape, gaps, 4/3 children, clipped tiles, straddling). While holding, ready new tiles that reach past the old view are drawn under it, so a pan edge never shows bare background. gl log adds holdNoCover.
+- Cold start after "Clear data": the first tile fetch waited for the 1.2 s style load before even asking for the manifest ("styles loaded ms=1227" and "refresh=start" in the same ms). NativeTileClient now fetches manifest + tile while styles load and waits for styles only right before decoding.
+- roadLabelDiag v=2 adds glUploadMs/glUploads/glEntriesMs/glExitsMs (GL-thread label time split), to target the remaining label cost.
+- Grey dots in the videos: Android "Show taps" developer option (follows fingers, 2 during pinches); not drawn by the app.
+- Phone not yet checked.
+
 ## 2026-12-04 street/place names chosen off the GL thread (iOS label staging)
 - User: "more dropped frames". Phone log on e05c8b5: with 10+ tiles on screen frames fall to ~41/s (avg 17.6 ms, max 32 ms), and the label pass alone took ~0.4 s of every second on the GL thread (labelPassDiag wallTotalUs up to 626k/s while pinching). Thermal 0, battery 37 C: not heat. Earlier builds show the same (not a regression of e05c8b5).
 - iOS (VectorKit 24B156 symbols): md::LabelManager::layoutForStaging / StandardLabeler::layoutLabelsForStaging choose and collide labels in the background (tryWaitForBkgdUpdateComplete) every updateIntervalInMs (fallback 100 ms, `mov w0,#0x64` at 0x1b6677158); md::Label::layoutForDisplay re-lays only the staged labels each frame.

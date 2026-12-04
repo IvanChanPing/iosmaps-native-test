@@ -269,8 +269,10 @@ public final class NativeTileClient {
         if (closed) throw new IOException("Tile source closed");
         if (!stillWanted.getAsBoolean()) throw new TileSkipped();
         ensureDecoder();
-        IosRoadStyles styles = IosRoadStyles.load(assets);
-        IosBuildingAppearance.load(assets);
+        // Cold-start fix (phone log 2026-12-04 after "Clear data", build aed7bbe): the manifest refresh started only
+        // once the 1.2 s style load finished ("styles loaded ms=1227" and "refresh=start" in the same millisecond), so
+        // the first tiles waited for styles, then the manifest (0.4 s), then the download. Styles are needed only to
+        // decode, so the manifest and the download now run while the styles load; the wait moved to just before read().
         if (manifest == null) refreshIfStale(generation);
         String sourceIdentity = versionKey();
         StringBuilder trace = new StringBuilder("tile ").append(key.z).append('/').append(key.x).append('/').append(key.y);
@@ -281,6 +283,8 @@ public final class NativeTileClient {
         try { response = request(1, key, trace); }
         catch (AuthenticationExpired expired) { refreshIfStale(seen); response = request(1, key, trace); }
         if (!stillWanted.getAsBoolean()) throw new TileSkipped();
+        IosRoadStyles styles = IosRoadStyles.load(assets);   // decode needs the styles (usually loaded by now)
+        IosBuildingAppearance.load(assets);
         long t = System.nanoTime();
         NativeMapGeometry tile = read(response, styles, split, key.z);
         decodeNanos += System.nanoTime() - t;
