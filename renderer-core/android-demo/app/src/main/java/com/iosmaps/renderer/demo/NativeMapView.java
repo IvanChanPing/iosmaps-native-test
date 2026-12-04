@@ -235,17 +235,43 @@ public final class NativeMapView extends GLSurfaceView {
             int right = (int) Math.floor((centerX + exR / unit()) / span);
             int top = Math.max(0, (int) Math.floor((centerY + exT / unit()) / span));
             int bottom = Math.min(extent - 1, (int) Math.floor((centerY + exB / unit()) / span));
-            boolean windowChanged = z != coverageLevel || left != coverageLeft
-                    || right != coverageRight || top != coverageTop || bottom != coverageBottom;
-            if (windowChanged) {
-                visible.clear();
-                for (int y = top; y <= bottom; y++) for (int x = left; x <= right; x++) {
-                    int wrapped = Math.floorMod(x, extent);
-                    visible.add(new Placement(new TileKey(z, wrapped, y), x * span, y * span, span));
+            boolean windowChanged;
+            int borderZ = z, borderL = left, borderR = right, borderT = top, borderB = bottom;
+            double borderSpan = span;
+            if (rule("TESTAPP_LOD", 1d) > 0d) {
+                // iOS per-tile level of detail (selectLod). coverageLevel -2 marks "selected by LOD" so switching
+                // the live key either way rebuilds the list.
+                List<Placement> next = selectLod(exL, exR, exT, exB);
+                windowChanged = coverageLevel != -2 || !samePlacements(next, visible);
+                if (windowChanged) { visible.clear(); visible.addAll(next); coverageLevel = -2; }
+                // Border prefetch ring: around the finest selected tiles (the part nearest the camera), at their
+                // level. A flat view has one level, so this is the same ring as before.
+                int fz = -1;
+                for (Placement placement : visible) fz = Math.max(fz, placement.key.z);
+                if (fz >= 0) {
+                    double fs = Math.scalb(1.0, 12 - fz);
+                    int bl = Integer.MAX_VALUE, br = Integer.MIN_VALUE, bt = Integer.MAX_VALUE, bb = Integer.MIN_VALUE;
+                    for (Placement placement : visible) {
+                        if (placement.key.z != fz) continue;
+                        int px = (int) Math.round(placement.x / fs), py = (int) Math.round(placement.y / fs);
+                        bl = Math.min(bl, px); br = Math.max(br, px); bt = Math.min(bt, py); bb = Math.max(bb, py);
+                    }
+                    borderZ = fz; borderSpan = fs; borderL = bl; borderR = br; borderT = bt; borderB = bb;
                 }
-                coverageLevel = z;
-                coverageLeft = left; coverageRight = right;
-                coverageTop = top; coverageBottom = bottom;
+            } else {
+                lodInfo = "";
+                windowChanged = z != coverageLevel || left != coverageLeft
+                        || right != coverageRight || top != coverageTop || bottom != coverageBottom;
+                if (windowChanged) {
+                    visible.clear();
+                    for (int y = top; y <= bottom; y++) for (int x = left; x <= right; x++) {
+                        int wrapped = Math.floorMod(x, extent);
+                        visible.add(new Placement(new TileKey(z, wrapped, y), x * span, y * span, span));
+                    }
+                    coverageLevel = z;
+                    coverageLeft = left; coverageRight = right;
+                    coverageTop = top; coverageBottom = bottom;
+                }
             }
             List<Placement> priority = new ArrayList<>(visible);
             priority.sort((a, b) -> Double.compare(a.distance(centerX, centerY), b.distance(centerX, centerY)));
@@ -271,8 +297,8 @@ public final class NativeMapView extends GLSurfaceView {
                     if (!primary.contains(key)) primary.add(key);
                 }
             }
-            tiles.update(TileRequestPlan.withBorder(primary, z, left, right, top, bottom,
-                    centerX, centerY, span, tiles.requestCapacity()), visibleKeys);
+            tiles.update(TileRequestPlan.withBorder(primary, borderZ, borderL, borderR, borderT, borderB,
+                    centerX, centerY, borderSpan, tiles.requestCapacity()), visibleKeys);
             List<TileKey> requests = new ArrayList<>();
             for (Placement placement : visible) requests.add(placement.key);
             List<TileStore.DrawTile> coverage = tiles.coverage(requests);
@@ -331,7 +357,7 @@ public final class NativeMapView extends GLSurfaceView {
         if (traceWindow == 0) traceWindow = now;
         if (now - traceWindow >= 1000) {
             DiagLog.log("view z=" + z + " zoom=" + zoom + " refreshes=" + traceFrames + " blankRefreshes=" + traceBlankFrames
-                    + " maxBlankTiles=" + traceMaxBlank + "/" + visibleCount
+                    + " maxBlankTiles=" + traceMaxBlank + "/" + visibleCount + lodInfo
                     + String.format(java.util.Locale.US, " uiAvgMs=%.2f uiMaxMs=%.2f",
                     uiNanosSum / 1e6 / Math.max(1, traceFrames), uiNanosMax / 1e6) + thermalDiag());
             traceWindow = now; traceFrames = traceBlankFrames = traceMaxBlank = 0; uiNanosSum = uiNanosMax = 0;
@@ -478,6 +504,162 @@ public final class NativeMapView extends GLSurfaceView {
             double dx = x + span / 2 - cx, dy = y + span / 2 - cy;
             return dx * dx + dy * dy;
         }
+    }
+
+    // iOS tile selection (Claude 2026-12-04; user: the zoomed-out tilted view dropped to 9-25 fps drawing 25-34 tiles).
+    // Port of VectorKit gdc::FlatTileSelector (REA, VectorKit sha 306f8547: tilesInView 0x1b65b9c68, processTile
+    // 0x1b65b3b70): walk the tile tree from a coarse level and split a tile into its 4 children only while its quad,
+    // projected on screen, covers more than exp2(1.98 - 2*bias) * size^2 (VectorKit MapEngine builds two selectors:
+    // size 256 bias 0, size 256 bias 0.5). A tile with a corner behind the camera is split, as in iOS; tiles wholly off
+    // screen are dropped. Far tiles of a tilted view look small, so they stay coarse; a flat view still gets one level
+    // (tile edges 254-508 px vs the old rectangle's 256-512 px) but only the tiles actually on screen.
+    // Each accepted level maps to a level the server has (levelFor; style 1 serves 1-8,10,12,14). Where that makes a
+    // coarse tile overlap finer ones, the coarse tile is replaced by its on-screen children at the finer level.
+    // Live keys: TESTAPP_LOD (1 = this, 0 = old single-level rectangle), TESTAPP_LOD_TILE_PX (256),
+    // TESTAPP_LOD_BIAS (0), TESTAPP_LOD_MAX_TILES (160). The view log line gains "lod=<tiles>@z<min>-<max>".
+    private int lodVisits, lodCap, lodVMax;
+    private double lodLimit;
+    private final java.util.LinkedHashMap<Long, Placement> lodOut = new java.util.LinkedHashMap<>();
+    private String lodInfo = "";
+    private static double rule(String key, double fallback) {
+        return com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl(key, fallback);
+    }
+    private List<Placement> selectLod(double exL, double exR, double exT, double exB) {
+        double size = rule("TESTAPP_LOD_TILE_PX", 256d), bias = rule("TESTAPP_LOD_BIAS", 0d);
+        lodLimit = Math.pow(2, 1.98 - 2 * bias) * size * size;
+        lodCap = (int) rule("TESTAPP_LOD_MAX_TILES", 160d);
+        lodVMax = Math.min(22, tiles.levelFor(64));
+        int zc = (int) Math.floor(12 + Math.log(zoom) / Math.log(2));
+        int v0 = Math.max(1, Math.min(zc, lodVMax) - 6);
+        double sp = Math.scalb(1.0, 12 - v0);
+        int extent = 1 << v0;
+        int l = (int) Math.floor((centerX + exL / unit()) / sp), r = (int) Math.floor((centerX + exR / unit()) / sp);
+        int t = Math.max(0, (int) Math.floor((centerY + exT / unit()) / sp));
+        int b = Math.min(extent - 1, (int) Math.floor((centerY + exB / unit()) / sp));
+        // Ground footprint of the screen (world units): the 4 screen corners on the ground, same rays as the old
+        // rectangle. A tile is kept only if it touches this quad - this also drops tiles behind the camera, which a
+        // projected-corner test cannot judge (iOS: geo::Intersect::encloses against the view frustum).
+        double[] g = new double[2];
+        for (int corner = 0; corner < 4; corner++) {
+            groundOffset(corner == 1 || corner == 2 ? getWidth() : 0, corner >= 2 ? getHeight() : 0, g);
+            lodTrap[2 * corner] = centerX + g[0] / unit();
+            lodTrap[2 * corner + 1] = centerY + g[1] / unit();
+        }
+        lodOut.clear();
+        lodVisits = 0;
+        for (int y = t; y <= b; y++) for (int x = l; x <= r; x++) lodVisit(v0, x, y);
+        int fixes = lodResolve();
+        int minZ = 99, maxZ = -1;
+        for (Placement placement : lodOut.values()) { minZ = Math.min(minZ, placement.key.z); maxZ = Math.max(maxZ, placement.key.z); }
+        lodInfo = " lod=" + lodOut.size() + "@z" + minZ + "-" + maxZ + " lodVisits=" + lodVisits + " lodFixes=" + fixes;
+        return new ArrayList<>(lodOut.values());
+    }
+    // processTile: c = 4 projected corners (x,y pairs, clockwise from top-left).
+    private void lodVisit(int vz, int x, int y) {
+        lodVisits++;
+        double sp = Math.scalb(1.0, 12 - vz);
+        double[] c = new double[8];
+        int front = 0;
+        if (project(x * sp, y * sp, c, 0)) front++;
+        if (project((x + 1) * sp, y * sp, c, 2)) front++;
+        if (project((x + 1) * sp, (y + 1) * sp, c, 4)) front++;
+        if (project(x * sp, (y + 1) * sp, c, 6)) front++;
+        if (!rectTouchesGround(x * sp, y * sp, (x + 1) * sp, (y + 1) * sp)) return;
+        boolean split;
+        if (front == 4) {
+            double area = Math.abs((c[0] * c[3] - c[2] * c[1]) + (c[2] * c[5] - c[4] * c[3])
+                    + (c[4] * c[7] - c[6] * c[5]) + (c[6] * c[1] - c[0] * c[7])) * 0.5;
+            split = area > lodLimit;
+        } else split = true;
+        if (split && vz < lodVMax && lodOut.size() < lodCap && lodVisits < 4096) {
+            for (int j = 0; j < 2; j++) for (int i = 0; i < 2; i++) lodVisit(vz + 1, 2 * x + i, 2 * y + j);
+            return;
+        }
+        int a = tiles.levelFor(vz), f = vz - a;
+        lodPut(a, Math.floorDiv(x, 1 << f), y >> f);
+    }
+    private final double[] lodTrap = new double[8];
+    // Separating-axis test: axis-aligned tile rectangle vs the convex ground footprint quad (lodTrap).
+    private boolean rectTouchesGround(double x0, double y0, double x1, double y1) {
+        double minX = Double.MAX_VALUE, maxX = -Double.MAX_VALUE, minY = Double.MAX_VALUE, maxY = -Double.MAX_VALUE;
+        for (int i = 0; i < 4; i++) {
+            minX = Math.min(minX, lodTrap[2 * i]); maxX = Math.max(maxX, lodTrap[2 * i]);
+            minY = Math.min(minY, lodTrap[2 * i + 1]); maxY = Math.max(maxY, lodTrap[2 * i + 1]);
+        }
+        if (x1 < minX || x0 > maxX || y1 < minY || y0 > maxY) return false;
+        for (int i = 0; i < 4; i++) {
+            double ax = lodTrap[2 * i], ay = lodTrap[2 * i + 1], bx = lodTrap[(2 * i + 2) % 8], by = lodTrap[(2 * i + 3) % 8];
+            double nx = ay - by, ny = bx - ax;
+            double inside = Math.signum((lodTrap[(2 * i + 4) % 8] - ax) * nx + (lodTrap[(2 * i + 5) % 8] - ay) * ny);
+            double best = Math.max(Math.max(((x0 - ax) * nx + (y0 - ay) * ny) * inside, ((x1 - ax) * nx + (y0 - ay) * ny) * inside),
+                    Math.max(((x1 - ax) * nx + (y1 - ay) * ny) * inside, ((x0 - ax) * nx + (y1 - ay) * ny) * inside));
+            if (best < 0) return false;
+        }
+        return true;
+    }
+    private boolean tileOnScreen(int z, int x, int y) {
+        double sp = Math.scalb(1.0, 12 - z);
+        return rectTouchesGround(x * sp, y * sp, (x + 1) * sp, (y + 1) * sp);
+    }
+    // ax is the unwrapped column (world copies stay distinct); the key wraps it.
+    private void lodPut(int a, int ax, int ay) {
+        long id = ((long) a << 56) ^ (((long) ax & 0xffffffL) << 28) ^ ay;
+        if (lodOut.containsKey(id)) return;
+        double sp = Math.scalb(1.0, 12 - a);
+        lodOut.put(id, new Placement(new TileKey(a, Math.floorMod(ax, 1 << a), ay), ax * sp, ay * sp, sp));
+    }
+    // A coarse server tile that contains finer selected tiles is replaced by its on-screen children at the coarsest
+    // finer level it contains (repeat for cascades). Returns how many coarse tiles were replaced.
+    private int lodResolve() {
+        int fixes = 0;
+        for (int pass = 0; pass < 4; pass++) {
+            List<Long> drop = new ArrayList<>();
+            List<int[]> add = new ArrayList<>();
+            for (java.util.Map.Entry<Long, Placement> entry : lodOut.entrySet()) {
+                Placement p = entry.getValue();
+                int finer = 99;
+                for (Placement q : lodOut.values()) {
+                    if (q.key.z <= p.key.z || q.key.z >= finer) continue;
+                    if (q.x >= p.x && q.x + q.span <= p.x + p.span + 1e-9 && q.y >= p.y && q.y + q.span <= p.y + p.span + 1e-9) finer = q.key.z;
+                }
+                if (finer == 99) continue;
+                drop.add(entry.getKey());
+                double fs = Math.scalb(1.0, 12 - finer);
+                int n = 1 << (finer - p.key.z), x0 = (int) Math.round(p.x / fs), y0 = (int) Math.round(p.y / fs);
+                for (int j = 0; j < n; j++) for (int i = 0; i < n; i++)
+                    if (tileOnScreen(finer, x0 + i, y0 + j)) add.add(new int[] {finer, x0 + i, y0 + j});
+            }
+            if (drop.isEmpty()) break;
+            for (Long key : drop) lodOut.remove(key);
+            for (int[] k : add) lodPut(k[0], k[1], k[2]);
+            fixes += drop.size();
+        }
+        return fixes;
+    }
+    private static boolean samePlacements(List<Placement> a, List<Placement> b) {
+        if (a.size() != b.size()) return false;
+        for (int i = 0; i < a.size(); i++) {
+            Placement p = a.get(i), q = b.get(i);
+            if (!p.key.equals(q.key) || p.x != q.x || p.y != q.y) return false;
+        }
+        return true;
+    }
+    // World point (tile units, y down) -> screen px; the inverse of groundOffset (same camera: perspective(FOV) *
+    // translate(0,0,-D) * rotateX(-pitch) * rotateZ(bearing)). False when the point is behind the camera.
+    private boolean project(double wx, double wy, double[] out, int o) {
+        int w = getWidth(), h = getHeight();
+        double dx = (wx - centerX) * unit(), upMap = -(wy - centerY) * unit();
+        double cb = Math.cos(bearing), sb = Math.sin(bearing);
+        double gx = cb * dx - sb * upMap, gy = sb * dx + cb * upMap;   // screen-aligned, y up (inverse of unrotate)
+        if (pitch == 0f) { out[o] = w / 2.0 + gx; out[o + 1] = h / 2.0 - gy; return true; }
+        double tanH = Math.tan(Math.toRadians(NativeGpuRenderer.BUILDING_FOV_DEG) / 2), d = (h / 2.0) / tanH;
+        double c = Math.cos(pitch), s = Math.sin(pitch);
+        double vy = gy + d * s, vf = vy * s + d * c * c, vu = vy * c - d * c * s;   // eye (0,-d s,d c); f=(0,s,-c), u=(0,c,s)
+        if (vf <= 1e-3 * d) return false;
+        double ex = gx / vf, ey = vu / vf;
+        out[o] = (ex * h / (tanH * w) + 1) * w / 2.0;
+        out[o + 1] = (1 - ey / tanH) * h / 2.0;
+        return true;
     }
 
     // Purpose: avoid replaying the same fallback tile for adjacent child rectangles.

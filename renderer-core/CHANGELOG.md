@@ -1,5 +1,12 @@
 # Changelog
 
+## 2026-12-04 iOS per-tile level of detail (VectorKit FlatTileSelector port)
+- gpuTime log (3ba9a9c): pinch-out tilted 60 deg drew 25-34 tiles, 2,400-4,400 draws, 30-100 ms GPU per frame (roads ~100 ms on a split frame). NativeMapView picked ONE level (camera centre) for the bounding box of the tilted view, including off-screen corners.
+- REA (VectorKit sha 306f8547): gdc::FlatTileSelector::tilesInView 0x1b65b9c68 + processTile 0x1b65b3b70 walk the tile tree from a coarse level and split a tile only while its projected screen area > exp2(1.98 - 2*bias) * size^2 (stub = _exp2). MapEngine builds size 256 / bias 0 and size 256 / bias 0.5.
+- NativeMapView.selectLod ports that: projected quad area per tile, split while too big, any corner behind the camera -> split, tiles must touch the screen's ground footprint. Accepted levels map to server levels (levelFor); a coarse tile that contains finer selected tiles is replaced by its on-screen children. Border prefetch ring follows the finest selected tiles. View log adds lod=<n>@z<min>-<max> lodVisits lodFixes.
+- Live keys: TESTAPP_LOD (1 on, 0 = old rectangle), TESTAPP_LOD_TILE_PX (256), TESTAPP_LOD_BIAS (0), TESTAPP_LOD_MAX_TILES (160).
+- Host check (copied math, OP12 1080x2236): new screen projection inverts groundOffset to 1.3e-9 px over 20,000 random cameras. Flat views select the same tiles as before (zoom 1, 7.49, 10.8). Tilted: zoom 7.49 / 60 deg 28 -> 18 tiles; 4.43 / 60 deg / 25 deg bearing 77 -> 28; but 2.04 / 60 deg 18 -> 31 (nearby tiles go to z14). Whether iOS measures size in points (x2.6) is open; TESTAPP_LOD_TILE_PX can be tuned live. Android javac error count unchanged. Not phone-checked.
+
 ## 2026-12-04 GPU time per drawing step + two cheap GPU savings
 - User trace (OP12, 32 s): 22% of frames over the 90 Hz budget; the GL thread waits on the GPU (fence waits >11 ms in 433 frames) but the trace had no per-step GPU timing. User agreed: measure first, then cheap safe changes.
 - New GpuPassTimer (GL_EXT_disjoint_timer_query TIME_ELAPSED, non-nested, polled without blocking, results dropped on GPU_DISJOINT). Logs "gpuTime" once per second as avg/max ms per frame/frames-measured for fadeLayer, tiles, pass3d, fadeComposite, labels; every 30th frame the tile draws are split instead into ground (land, parks, water), buildings (outline/fill), roads, other (surfaces, lanes, crosswalks, points). Logs "gpuTime supported=" once. Live keys TESTAPP_GPU_TIMERS (1), TESTAPP_GPU_SPLIT_EVERY (30).
