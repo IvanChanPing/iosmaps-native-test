@@ -255,6 +255,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             boolean fromDrawn = com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_FADE_FROM_DRAWN", 1d) > 0d;
             if (tileFade) rememberFrame(value, fromDrawn ? shown : java.util.Arrays.asList(value.tiles)); else prevTiles = null;
             lastDrawn = drawn;
+            dbgDrawn(value, drawn, fading);   // DBG/bldg
             // Purpose: keep road names attached to the map frame actually being presented.
             // Invocation: final drawing pass, after map/building/Flyover/fade composition.
             // Contract: use this exact camera and drawn/held tiles; no later native draw before swap.
@@ -311,6 +312,28 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
     // See docs/IOSMAPS_RENDERER_IOS_LOOK_PLAN_CLAUDE.md for these preexisting limits.
     // Verification: formulas compared to preimage NativeMapView painter owners.
     private java.util.List<Tile> lastDrawn = java.util.Collections.emptyList();
+    // DBG/bldg (debug 2026-12-04): what is actually drawn where, logged whenever the drawn set changes.
+    // Tokens: z/x/y[l,t,r,b] clip in tile units; S = scene tile, H = held stand-in (not in the scene), F = fading.
+    private String dbgDrawnLast = "";
+    private void dbgDrawn(Scene value, java.util.List<Tile> drawn, java.util.List<Tile> fading) {
+        java.util.IdentityHashMap<NativeMapGeometry, Boolean> inScene = new java.util.IdentityHashMap<>();
+        for (Tile t : value.tiles) inScene.put(t.geometry, Boolean.TRUE);
+        StringBuilder b = new StringBuilder();
+        for (Tile t : drawn) dbgTile(b, t, inScene.containsKey(t.geometry) ? 'S' : 'H');
+        for (Tile t : fading) dbgTile(b, t, 'F');
+        String sig = b.toString();
+        if (sig.equals(dbgDrawnLast)) return;
+        dbgDrawnLast = sig;
+        String[] parts = sig.trim().split(" ");
+        for (int i = 0; i < parts.length; i += 10)
+            DiagLog.log("DBG/bldg drawn " + (i / 10) + "/" + ((parts.length + 9) / 10) + " mode=" + value.mode + " "
+                    + String.join(" ", java.util.Arrays.copyOfRange(parts, i, Math.min(parts.length, i + 10))));
+    }
+    private static void dbgTile(StringBuilder b, Tile t, char kind) {
+        int z = 12 - (int) Math.round(Math.log(t.span) / Math.log(2));
+        b.append(kind).append(z).append('/').append(Math.round(t.x / t.span)).append('/').append(Math.round(t.y / t.span))
+         .append(String.format(java.util.Locale.ROOT, "[%.2f,%.2f,%.2f,%.2f]", t.left, t.top, t.right, t.bottom)).append(' ');
+    }
     /** Tile cross-fade: parked 2026-12-01 (build-10 log 10-20 ms, worst 107.6 ms per fading frame), user liked it and
      *  felt no lag; re-enabled 2026-12-03 on request, live key TESTAPP_TILE_FADE_MS (0 = off). */
     private long fadeNs = 300_000_000L;
