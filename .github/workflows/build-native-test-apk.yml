@@ -69,6 +69,7 @@ jobs:
         env:
           NATIVE_TEST_DIAGNOSTIC_URL: ${{ inputs.diagnostics && secrets.NATIVE_TEST_DIAGNOSTIC_URL || '' }}
           DIAGNOSTICS_REQUESTED: ${{ inputs.diagnostics || false }}
+          NAV_TTS_TOKEN: ${{ secrets.NAV_TTS_TOKEN }}
         run: |
           if [ "$DIAGNOSTICS_REQUESTED" = true ]; then test -n "$NATIVE_TEST_DIAGNOSTIC_URL"; fi
           bash ./gradlew --no-daemon --max-workers=2 \
