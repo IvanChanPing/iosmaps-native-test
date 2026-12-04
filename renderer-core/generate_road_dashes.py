@@ -1,7 +1,7 @@
-"""Generate assets/ios_road_dashes.bin.gz (IRD1): iOS dash lengths (STYL property 300) per road style and zoom.
+"""Generate assets/ios_road_dashes.igz (IRD1, gzip; not ".gz": the APK packager strips that suffix): iOS dash lengths (STYL property 300) per road style and zoom.
 
 Purpose: let the native road pass draw Apple's dashed lines (trails, borders, ferries, private paths).
-Invocation: python3 generate_road_dashes.py PATTERN_EVIDENCE_JSON OUTPUT.bin.gz
+Invocation: python3 generate_road_dashes.py PATTERN_EVIDENCE_JSON OUTPUT.igz
   PATTERN_EVIDENCE_JSON = verification/roads-land-slices-20261203/pattern-texture-evidence.json (Codex roa lane,
   decoded from native-default-58552.styl: each little-endian uint16 / 4).
 Format (little endian): magic 'IRD1'; uint32 entry count; per entry uint16 style index (= STYL style order, the
@@ -51,5 +51,5 @@ def main(evidence_path, output_path):
 
 if __name__ == "__main__":
     if len(sys.argv) != 3:
-        raise SystemExit("usage: generate_road_dashes.py PATTERN_EVIDENCE_JSON OUTPUT.bin.gz")
+        raise SystemExit("usage: generate_road_dashes.py PATTERN_EVIDENCE_JSON OUTPUT.igz")
     main(sys.argv[1], sys.argv[2])

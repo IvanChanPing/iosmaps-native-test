@@ -546,7 +546,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             // Contract: reuse retained geometry and translucent stencil union; no engine replacement.
             // Visual: outer-only trails and native halos remain visible at their source zoom widths.
             // Verification: native style/source checks; actual UI comparison pending.
-            // iOS dashes (2026-12-04): STYL property 300 per style/zoom (assets/ios_road_dashes.bin.gz), iOS look only.
+            // iOS dashes (2026-12-04): STYL property 300 per style/zoom (assets/ios_road_dashes.igz), iOS look only.
             // Live key TESTAPP_DASH_SCALE: dash length multiplier, 1 = decoded values as points (unit UNVERIFIED),
             // 0 = off. roadDash is read by path() and always reset to solid after the road loop.
             float dashScale = (float) com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_DASH_SCALE", 1d);

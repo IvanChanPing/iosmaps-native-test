@@ -14,7 +14,7 @@ import java.util.Map;
  * IosRoadStyles — Apple's road styling from the native iOS stylesheet (Claude 2026-11-30, plan B2/B4).
  *
  * What it is: the style lookup for road widths and switchable native colors of roads, surfaces and polygons.
- * Data: assets/ios_road_styles.bin (IRS2), ios_palette_conditions.bin.gz (IPC4), and ios_label_visibility.bin
+ * Data: assets/ios_road_styles.bin (IRS2), ios_palette_conditions.igz (IPC4, gzip), and ios_label_visibility.bin
  * (ILV1), derived from native-default-58552.styl; renderer-core/generate_palette_conditions.py emits the latter two using
  * the existing compile_styles.py port. Nothing is hand-picked: the matching graph is
  * STYL chapter 30, the scores chapter 21, and the per-zoom values are chapter 20 sets resolved with a port of
@@ -83,10 +83,10 @@ final class IosRoadStyles {
         synchronized (IosRoadStyles.class) {
             if (instance == null) {
                 byte[] roads = readAsset(assets, "ios_road_styles.bin", 16 << 20);
-                byte[] conditions = readAsset(assets, "ios_palette_conditions.bin.gz", 2 << 20);
+                byte[] conditions = readAsset(assets, "ios_palette_conditions.igz", 2 << 20);
                 byte[] labels = readAsset(assets, "ios_label_visibility.bin", 1 << 20);
                 byte[] appearance = readAsset(assets, "ios_label_appearance.json", 1 << 20);
-                byte[] dashes = readAsset(assets, "ios_road_dashes.bin.gz", 1 << 20);
+                byte[] dashes = readAsset(assets, "ios_road_dashes.igz", 1 << 20);
                 try {
                     byte[] digest = MessageDigest.getInstance("SHA-256").digest(roads);
                     instance = new IosRoadStyles(ByteBuffer.wrap(roads).order(ByteOrder.LITTLE_ENDIAN),
@@ -105,7 +105,9 @@ final class IosRoadStyles {
         // Contract: close raw input even if gzip construction fails; malformed data reaches the existing error.
         // Verification: deterministic gzip roundtrip and Android build; UI pixels checked separately.
         try (InputStream raw = assets.open(name);
-                InputStream in = name.endsWith(".gz") ? new java.util.zip.GZIPInputStream(raw) : raw) {
+                InputStream in = name.endsWith(".igz") ? new java.util.zip.GZIPInputStream(raw) : raw) {
+            // ".igz" not ".gz" (2026-12-04): the APK packager strips ".gz" from asset names, so open("x.gz") failed
+            // on the phone with FileNotFoundException ("Tile unavailable"). Gzip bytes are unchanged.
             ByteArrayOutputStream out = new ByteArrayOutputStream();
             byte[] buf = new byte[65536];
             for (int n; (n = in.read(buf)) != -1;) {
