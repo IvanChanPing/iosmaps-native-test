@@ -58,6 +58,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         long buildingsId;   // retained 3D building mesh (0 = none / not uploaded yet)
         BuildingFootprints footprints;   // flat-map fill/outline taken from the geometry once built (Java arrays freed after upload)
         boolean footprintsUploaded;
+        boolean drawFootprints;   // set by prepare(): this frame's draw includes the building fill/outline
         IosRoadStyles orderStyles;
         float orderZoom = Float.NaN;
         int[] polygons, roads, surfaces;
@@ -163,6 +164,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             float z = (float) (Math.log(16.0 * value.unit / value.density) / Math.log(2));
             uploadedThisFrame = 0; deferredThisFrame = 0; freshNanosFrame = residentNanosFrame = freshTilesFrame = 0;
             uploadNanosFrame = stencilNanosFrame = directNanosFrame = 0; uploadPiecesFrame = 0;
+            value = holdOrSwitch(value);
             // No-flash hand-over (Claude 2026-12-01, user: "noticeable flash when it switches from one tile to the next";
             // build-11 log: 125 tile-frames where a chosen tile was still uploading and drew NOTHING -> bare land).
             // Like Apple's pending scene, keep showing what was on screen there until the new tile is GPU-ready:
@@ -361,12 +363,72 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         double hw = width / 2.0 / s.unit, hh = height / 2.0 / s.unit;
         prevX0 = s.x - hw; prevX1 = s.x + hw; prevY0 = s.y - hh; prevY1 = s.y + hh;
     }
-    private long perfHeld, perfFadeUnderMiss;   // fadeUnderMiss: fading-tile predecessors that could not draw (= background showed)
+    private long perfHeld, perfFadeUnderMiss, perfHoldFrames, perfHoldSwitches, perfHoldTimeouts;
+
+    // Whole-view switch (iOS md::PendingSceneLogic, user 2026-12-04 "switches to the new view all at once"): every tile
+    // of the incoming view is prepared first (uploads within the frame budget, buildings ready) without being drawn.
+    // While any is not ready, the last COMPLETE view keeps being drawn with the new camera; when all are ready the
+    // whole view switches at once (the tile fade then runs from what was on screen). The hold is only used while the
+    // complete view fully covers the area still loading - otherwise its edge would be blank - and at most
+    // TESTAPP_SCENE_HOLD_MS (live key, default 1500, 0 = off); past that, the per-tile hold below takes over.
+    private Tile[] complete;
+    private long holdSince;
+    private Scene holdOrSwitch(Scene incoming) {
+        double holdMs = com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_SCENE_HOLD_MS", 1500d);
+        java.util.ArrayList<Tile> waiting = new java.util.ArrayList<>();
+        for (Tile t : incoming.tiles) if (!prepare(t, incoming)) waiting.add(t);
+        if (waiting.isEmpty()) {
+            if (holdSince != 0) perfHoldSwitches++;
+            complete = incoming.tiles; holdSince = 0;
+            return incoming;
+        }
+        long now = System.nanoTime();
+        if (holdSince == 0) holdSince = now;
+        boolean expired = !(holdMs > 0d) || now - holdSince > (long) (holdMs * 1_000_000d);
+        if (expired) { if (holdMs > 0d && complete != null) perfHoldTimeouts++; complete = null; return incoming; }
+        if (complete == null || !covers(complete, waiting)) return incoming;
+        for (Tile t : complete) if (!prepare(t, incoming)) return incoming;   // complete view must still be drawable
+        perfHoldFrames++;
+        deferredThisFrame++;   // keep frames coming until the new view is ready
+        return new Scene(complete, incoming.x, incoming.y, incoming.unit, incoming.density, incoming.pitch, incoming.mode,
+                incoming.bearing, incoming.appleColors);
+    }
+    /** True when the tiles in {@code view} tile their bounding box without gaps and every waiting tile lies inside it. */
+    private static boolean covers(Tile[] view, java.util.List<Tile> waiting) {
+        double x0 = Double.MAX_VALUE, y0 = Double.MAX_VALUE, x1 = -Double.MAX_VALUE, y1 = -Double.MAX_VALUE, area = 0;
+        for (Tile t : view) {
+            double a0 = t.x + t.left * t.span, a1 = t.x + t.right * t.span, b0 = t.y + t.top * t.span, b1 = t.y + t.bottom * t.span;
+            x0 = Math.min(x0, a0); x1 = Math.max(x1, a1); y0 = Math.min(y0, b0); y1 = Math.max(y1, b1);
+            area += (a1 - a0) * (b1 - b0);
+        }
+        if (view.length == 0 || area < (x1 - x0) * (y1 - y0) * (1 - 1e-6)) return false;
+        double eps = (x1 - x0) * 1e-9;
+        for (Tile t : waiting) {
+            if (t.x + t.left * t.span < x0 - eps || t.x + t.right * t.span > x1 + eps
+                    || t.y + t.top * t.span < y0 - eps || t.y + t.bottom * t.span > y1 + eps) return false;
+        }
+        return true;
+    }   // fadeUnderMiss: fading-tile predecessors that could not draw (= background showed)
     private boolean render(Tile tile, Scene s, IosRoadStyles styles, float z) {
+        NativeMapGeometry g = tile.geometry;
+        Cached before = cache.get(g.gpuId);
+        boolean fresh = before == null || !before.uploaded;
+        long tileStart = System.nanoTime();   // DEBUG perf: split frame time into first-draw (upload) vs resident tiles
+        if (!prepare(tile, s)) return false;
+        Cached item = cache.get(g.gpuId);
+        BuildingFootprints footprints = item.drawFootprints ? item.footprints : null;
+        drawPrepared(tile, s, styles, z, g, item, footprints);
+        long spent = System.nanoTime() - tileStart;
+        if (fresh) { freshNanosFrame += spent; freshTilesFrame++; } else residentNanosFrame += spent;
+        return true;
+    }
+
+    /** Uploads (within the frame budget) and readies buildings for one tile without drawing it. True = drawable now.
+     *  Used by render() and by the whole-view hold pre-pass (iOS PendingSceneLogic: prepare the new view off-screen). */
+    private boolean prepare(Tile tile, Scene s) {
         NativeMapGeometry g = tile.geometry;
         Cached item = cache.get(g.gpuId);
         boolean fresh = item == null || !item.uploaded;
-        long tileStart = System.nanoTime();   // DEBUG perf: split frame time into first-draw (upload) vs resident tiles
         if (item == null) { item = new Cached(); cache.put(g.gpuId, item); }
         item.frame = frame;
         // Codex #2 (Claude 2026-12-01): a new tile is sent to the GPU path by path, at most ~2 MB per frame across
@@ -406,6 +468,12 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
                 footprints.fill.releasePacked(); footprints.outline.releasePacked();
             }
         }
+        item.drawFootprints = footprints != null;
+        return true;
+    }
+
+    private void drawPrepared(Tile tile, Scene s, IosRoadStyles styles, float z, NativeMapGeometry g, Cached item,
+                              BuildingFootprints footprints) {
         float unit = (float) (s.unit * tile.span);
         float tx = (float) ((tile.x - s.x) * s.unit + width / 2.0);
         float ty = (float) ((tile.y + tile.span - s.y) * s.unit + height / 2.0);
@@ -481,9 +549,6 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
                     -(a * crosswalk.originX + b * crosswalk.originY), stripe ? 1 : 0);
         }
         path(item, g.pointPath, tile, tx, ty, unit, 3f / unit, 0xff276fc0, 0, 0, 0, 0);
-        long spent = System.nanoTime() - tileStart;
-        if (fresh) { freshNanosFrame += spent; freshTilesFrame++; } else residentNanosFrame += spent;
-        return true;
     }
     private boolean uploadSome(Cached item, NativeMapGeometry g) {
         boolean done = upload(item, g.water) && upload(item, g.pointPath);
@@ -600,12 +665,12 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             DiagLog.log(String.format(java.util.Locale.US,
                     "gl frames=%d avgMs=%.2f maxMs=%.2f tiles/f=%.1f direct/f=%.0f stencil/f=%.0f gpuCache=%d gpuMB=%d javaHeapMB=%d deferred=%d"
                     + " freshTiles=%d freshMaxMs=%.2f residentMaxMs=%.2f uploadMaxMs=%.2f stencilMaxMs=%.2f directMaxMs=%.2f"
-                    + " late=%d evicted=%d piecesMax=%d uploadKBMax=%d held=%d fadeUnderMiss=%d",
+                    + " late=%d evicted=%d piecesMax=%d uploadKBMax=%d held=%d fadeUnderMiss=%d holdFrames=%d holdSwitches=%d holdTimeouts=%d",
                     perfFrames, perfNanos / 1e6 / perfFrames, perfMax / 1e6, (double) perfTiles / perfFrames,
                     (double) perfDirect / perfFrames, (double) perfStencil / perfFrames, cache.size(), gpuBytes >> 20, javaHeapMB, perfDeferred,
                     perfFreshTiles, perfFreshMaxNanos / 1e6, perfResidentMaxNanos / 1e6, perfUploadMax / 1e6,
-                    perfStencilMax / 1e6, perfDirectMax / 1e6, perfLate, perfEvicted, perfPiecesMax, perfUploadBytesMax >> 10, perfHeld, perfFadeUnderMiss));
-            perfHeld = 0; perfFadeUnderMiss = 0;
+                    perfStencilMax / 1e6, perfDirectMax / 1e6, perfLate, perfEvicted, perfPiecesMax, perfUploadBytesMax >> 10, perfHeld, perfFadeUnderMiss, perfHoldFrames, perfHoldSwitches, perfHoldTimeouts));
+            perfHeld = 0; perfFadeUnderMiss = 0; perfHoldFrames = perfHoldSwitches = perfHoldTimeouts = 0;
             perfPiecesMax = perfUploadBytesMax = 0;
             perfUploadMax = perfStencilMax = perfDirectMax = perfLate = perfEvicted = 0;
             perfDeferred = 0; perfFreshMaxNanos = perfFreshTiles = perfResidentMaxNanos = 0;

@@ -1,5 +1,10 @@
 # Changelog
 
+## 2026-12-04 whole-view switch (iOS pending scene)
+- User asked for iOS's way: "switches to the new view all at once". iOS (VectorKit md::PendingSceneLogic, decompiled) prepares the new view's tiles off-screen and keeps showing the old view until they are ready.
+- Each frame now first prepares every tile of the incoming view (GPU upload within the frame budget, buildings ready) without drawing it. While any is not ready, the last COMPLETE view keeps being drawn with the new camera; when all are ready the whole view switches at once and the tile fade runs from what was on screen. Held only while the complete view fully covers the area still loading (else its edge would be blank), and at most TESTAPP_SCENE_HOLD_MS (live key, default 1500 ms, 0 = off); then the per-tile hold takes over.
+- render() split into prepare() + drawPrepared() (same drawing). gl log adds holdFrames/holdSwitches/holdTimeouts. Phone not yet checked.
+
 ## 2026-12-04 missing buildings in Brooklyn: one bad building piece no longer drops a whole tile
 - User: "no buildings in Brooklyn" (screenshots: none at z18; some areas with, some without at z13).
 - Each z14 map tile takes its buildings from four z15 Apple building tiles (style 73). One child that failed to download or decode threw away all four children's buildings, and the building-less tile was then kept in the decoded disk cache for good (it is never re-fetched).
