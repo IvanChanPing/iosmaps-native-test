@@ -32,8 +32,65 @@ import javax.crypto.spec.SecretKeySpec;
  * both tiles of a key and keeps style-1 polygons/water/place names with the style-20 roads, each road matched
  * to its Apple style by IosRoadStyles. Box-side: python fetch_tile.py got s20 z15/9647/12320 HTTP200
  * (320 roads); this Java path is compile-only.
+ * Server pause (Claude 2026-12-04, user: "1,000 refusals in 2 minutes? It needs to not go so hard"): phone log
+ * 06:18-06:20 UTC showed 1,071 tile 403s for 248 keys (up to 134/s) while the same key replayed from the box got 200;
+ * per-key retries never slowed the app as a whole. Any refusal (401/403/429/5xx) now pauses ALL tile requests app-wide
+ * (10 s, doubling with jitter, max 5 min, longer if the server sends Retry-After); when the pause ends exactly one probe
+ * request goes out, and only its success resumes normal traffic. A refusal no longer triggers an immediate re-request
+ * unless the manifest refresh really produced new credentials. Logged as "tilePause ..." (auto-uploaded DiagLog).
  */
 public final class NativeTileClient {
+    // App-wide server pause state (all clients share one phone/IP as far as Apple's edge is concerned).
+    private static final Object PAUSE_LOCK = new Object();
+    static final long PAUSE_FIRST_MS = 10_000, PAUSE_MAX_MS = 300_000, PAUSE_PROBE_WAIT_MS = 2_000;
+    private static long pauseUntil;
+    private static int pauseStrikes, pauseSkipped;
+    private static boolean probeInFlight;
+
+    /** Paused: tile requests are refused locally (no network) until pauseUntil; then one probe at a time. */
+    static final class ServerPause extends HttpFailure {
+        ServerPause(long waitMs) {
+            super("Apple tile server refused requests; paused, retry in " + (waitMs + 999) / 1000 + " s", 0, waitMs);
+        }
+    }
+
+    // Returns true when this request is the single probe sent after a pause; throws ServerPause while paused.
+    private static boolean admitThroughPause() throws ServerPause {
+        synchronized (PAUSE_LOCK) {
+            if (pauseStrikes == 0) return false;
+            long now = TileRetryPolicy.now();
+            if (now < pauseUntil) { pauseSkipped++; throw new ServerPause(pauseUntil - now); }
+            if (probeInFlight) { pauseSkipped++; throw new ServerPause(PAUSE_PROBE_WAIT_MS); }
+            probeInFlight = true;
+            DiagLog.log("tilePause probe strikes=" + pauseStrikes + " skipped=" + pauseSkipped);
+            return true;
+        }
+    }
+
+    // One strike per pause: requests already in flight when a pause began do not lengthen it.
+    private static void serverAnswered(int status, boolean probe, String retryAfter) {
+        boolean refused = status == 401 || status == 403 || status == 429 || status >= 500;
+        synchronized (PAUSE_LOCK) {
+            if (probe) probeInFlight = false;
+            if (!refused) {
+                if (probe) {
+                    DiagLog.log("tilePause resumed status=" + status + " strikes=" + pauseStrikes + " skipped=" + pauseSkipped);
+                    pauseStrikes = 0; pauseUntil = 0;
+                }
+                return;
+            }
+            if (!probe && pauseStrikes > 0) return;
+            pauseStrikes = Math.min(10, pauseStrikes + 1);
+            long delay = Math.min(PAUSE_MAX_MS, PAUSE_FIRST_MS << Math.min(5, pauseStrikes - 1));
+            delay = (long) (delay * (0.8 + 0.4 * java.util.concurrent.ThreadLocalRandom.current().nextDouble()));
+            delay = Math.max(delay, new HttpFailure(status, retryAfter).retryAfterMillis);
+            pauseUntil = TileRetryPolicy.now() + delay;
+            DiagLog.log("tilePause start status=" + status + " strikes=" + pauseStrikes + " pauseMs=" + delay
+                    + " probe=" + probe + " skipped=" + pauseSkipped);
+        }
+    }
+
+    private static void releaseProbe() { synchronized (PAUSE_LOCK) { probeInFlight = false; } }
     private static final String MANIFEST = "https://gspe35-ssl.ls.apple.com/geo_manifest/dynamic/config?application=geod&application_version=1&country_code=US&hardware=iPhone17,1&os=ios&os_build=24B156&os_version=27.2.1";
     private static final int MAX_RESPONSE = 32 * 1024 * 1024;
     // Parallel loading (Claude 2026-12-01): TileStore now runs several fetch() calls at once, so every
@@ -281,7 +338,7 @@ public final class NativeTileClient {
         byte[] response;
         int seen = generation;
         try { response = request(1, key, trace); }
-        catch (AuthenticationExpired expired) { refreshIfStale(seen); response = request(1, key, trace); }
+        catch (AuthenticationExpired expired) { if (!refreshIfStale(seen)) throw expired; response = request(1, key, trace); }
         if (!stillWanted.getAsBoolean()) throw new TileSkipped();
         IosRoadStyles styles = IosRoadStyles.load(assets);   // decode needs the styles (usually loaded by now)
         IosBuildingAppearance.load(assets);
@@ -293,7 +350,7 @@ public final class NativeTileClient {
             byte[] roadResponse;
             seen = generation;
             try { roadResponse = request(20, key, trace); }
-            catch (AuthenticationExpired expired) { refreshIfStale(seen); roadResponse = request(20, key, trace); }
+            catch (AuthenticationExpired expired) { if (!refreshIfStale(seen)) throw expired; roadResponse = request(20, key, trace); }
             if (!stillWanted.getAsBoolean()) throw new TileSkipped();
             t = System.nanoTime();
             tile = tile.withRoads(read(roadResponse, styles, split, key.z));
@@ -305,7 +362,7 @@ public final class NativeTileClient {
             byte[] surfaceResponse;
             seen = generation;
             try { surfaceResponse = request(58, key, trace); }
-            catch (AuthenticationExpired expired) { refreshIfStale(seen); surfaceResponse = request(58, key, trace); }
+            catch (AuthenticationExpired expired) { if (!refreshIfStale(seen)) throw expired; surfaceResponse = request(58, key, trace); }
             if (!stillWanted.getAsBoolean()) throw new TileSkipped();
             t = System.nanoTime();
             tile = tile.withSurface(read(surfaceResponse, styles, split, key.z));
@@ -324,7 +381,7 @@ public final class NativeTileClient {
                 try {
                     seen = generation;
                     try { parts[i] = request(73, child, trace); }
-                    catch (AuthenticationExpired expired) { refreshIfStale(seen); parts[i] = request(73, child, trace); }
+                    catch (AuthenticationExpired expired) { if (!refreshIfStale(seen)) throw expired; parts[i] = request(73, child, trace); }
                     got++;
                 } catch (IOException missing) {
                     // one child failing must not lose the map tile; the trace records it (auto-uploaded DiagLog)
@@ -431,7 +488,7 @@ public final class NativeTileClient {
             byte[] response;
             int seen = generation;
             try { response = request(1, key, trace); }
-            catch (AuthenticationExpired expired) { refreshIfStale(seen); response = request(1, key, trace); }
+            catch (AuthenticationExpired expired) { if (!refreshIfStale(seen)) throw expired; response = request(1, key, trace); }
             NativeMapGeometry.PlaceLabel[] names = read(response, styles, split, key.z).places;
             if (!java.util.Objects.equals(sourceIdentity, versionKey())) throw new TileSkipped();
             return names;
@@ -547,6 +604,7 @@ public final class NativeTileClient {
                     + style + "&size=2&scale=0&v=" + tileVersion);
             request.header("Maps-Auth-Token", auth);
         }
+        boolean probe = key != null && admitThroughPause();
         int diagnosticId = diagnosticRequests.incrementAndGet();
         long requestStarted = System.nanoTime();
         okhttp3.Call call = HTTP.newCall(request.build());
@@ -556,6 +614,7 @@ public final class NativeTileClient {
             if (closed || !wanted.getAsBoolean()) throw new TileSkipped();
             try (okhttp3.Response response = call.execute()) {
                 int status = response.code();
+                if (key != null) serverAnswered(status, probe, response.header("Retry-After"));
                 boolean capture = status == 200 ? diagnosticSuccesses.getAndIncrement() < 4
                         : diagnosticFailures.getAndIncrement() < 12;
                 if (capture) logHttpDiagnostic(diagnosticId, response, selectedManifest, manifest, key, style,
@@ -583,7 +642,7 @@ public final class NativeTileClient {
         } catch (IOException failure) {
             if (closed || requestInterest.abandoned || !wanted.getAsBoolean()) throw new TileSkipped();
             throw failure;
-        } finally { active.remove(call); }
+        } finally { active.remove(call); if (probe) releaseProbe(); }
     }
 
     /** Purpose: identify server rejection without exposing credentials or consuming successful tiles.
@@ -667,23 +726,25 @@ public final class NativeTileClient {
 
     // Refresh credentials once per generation: workers that saw the same expired credentials wait here,
     // and only the first one re-reads the manifest; the rest reuse its result.
-    private synchronized void refreshIfStale(int seen) throws IOException {
+    // Returns true when newer credentials exist than the ones the caller used (worth one re-request).
+    private synchronized boolean refreshIfStale(int seen) throws IOException {
         if (generation != seen && manifest != null) {
             DiagLog.log("tileDiag refresh=coalesced seen=" + seen + " current=" + generation);
-            return;
+            return true;
         }
         // Shared cooldown stops many different rejected tile keys repeatedly refreshing one manifest.
         long now = TileRetryPolicy.now();
         if (now < nextAuthRefresh) {
             DiagLog.log("tileDiag refresh=cooldown generation=" + generation + " remainingMs=" + (nextAuthRefresh - now));
             if (manifest == null) throw new IOException("Manifest retry pending");
-            return;
+            return false;
         }
         nextAuthRefresh = now + TileRetryPolicy.FIRST_RETRY_MS;
         DiagLog.log("tileDiag refresh=start generation=" + generation);
         refresh();
         generation++;
         DiagLog.log("tileDiag refresh=done generation=" + generation + " " + manifest.diagnosticIdentity);
+        return true;
     }
 
     private void refresh() throws IOException {
@@ -798,6 +859,11 @@ public final class NativeTileClient {
                 }
             }
             retryAfterMillis = Math.max(0, delay);
+        }
+        HttpFailure(String message, int status, long retryAfterMillis) {
+            super(message);
+            this.status = status;
+            this.retryAfterMillis = retryAfterMillis;
         }
     }
 }
