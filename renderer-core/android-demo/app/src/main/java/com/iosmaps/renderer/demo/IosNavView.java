@@ -1,0 +1,928 @@
+package com.iosmaps.renderer.demo;
+
+import android.content.Context;
+import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.Paint;
+import android.graphics.Path;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.os.Handler;
+import android.os.Looper;
+import android.util.TypedValue;
+import android.view.Gravity;
+import android.view.View;
+import android.widget.FrameLayout;
+import android.widget.LinearLayout;
+import android.widget.TextView;
+import android.content.SharedPreferences;
+import android.view.GestureDetector;
+import android.view.MotionEvent;
+import android.transition.ChangeBounds;
+import android.transition.TransitionManager;
+import android.view.animation.PathInterpolator;
+
+/**
+ * IosNavView — "iOS turn-by-turn" screen: a full-screen overlay drawn over the native map, opened with the
+ * "Nav" button in MapActivity's bottom row and closed with the red "End" button in its bottom tray.
+ *
+ * What it shows (iOS 26 Maps navigation look; values from REA reverse slice of Maps.app 24B156 + MapKit,
+ * see Codex scaffold NAV_LOOK_DATA_SLICE.md):
+ *  - maneuverBanner      — rounded card at the top: big turn arrow on the left (MapKit arrow outlines,
+ *                          IosNavArrows), distance line + road-name line on the right.
+ *  - pageDots            — small white dots under the sign text, one per route step; swipe the sign left/right
+ *                          to look at other steps (iOS 26 video frames, user 2026-12-04).
+ *  - routeShield          — small blue route-number badge at the sign's top-right (US-101 step in the demo).
+ *  - startPill           — dark pill "Getting directions to … avoiding tolls…" shown over the sign at start.
+ *  - speedLimitSign      — white rounded sign, right column top.
+ *  - floatingButtons     — round 60x60 buttons, right column (overview, audio, report), 10 pt apart.
+ *  - etaTray             — bottom glass card: grabber, "To <destination>" + time left; tap it to expand and show
+ *                          the destination row, "Details" (route steps) and the red "End Route" capsule.
+ *  - voice               — NavVoice: Gemini voice (via the box relay) with the best phone Google voice as fallback.
+ * Data: a built-in demo guidance sequence (DemoStep) that steps through every maneuver kind so the look can be
+ * judged without a route. Real route data (open-source routing) plugs into the same NavState later.
+ *
+ * Every number below is tagged with where it came from. Things NOT extracted from iOS are marked STAND-IN
+ * (grep STAND-IN) and are open items, not iOS values.
+ * Logging: DiagLog lines "iosnav ..." (auto-uploaded by the existing DiagLog pipeline in diagnostics builds).
+ * Status: compile-only; phone look and taps UNVERIFIED.
+ */
+final class IosNavView extends FrameLayout {
+
+    /** One guidance instruction (the "data" the screens need). */
+    static final class DemoStep {
+        final String arrow, road; final float meters; final String[] lanes; final int laneHighlight;
+        DemoStep(String arrow, String road, float meters, String[] lanes, int laneHighlight) {
+            this.arrow = arrow; this.road = road; this.meters = meters; this.lanes = lanes; this.laneHighlight = laneHighlight;
+        }
+    }
+
+    private static final DemoStep[] DEMO = {
+            new DemoStep("right", "Market St", 400, new String[]{"straight", "straight", "right"}, 2),
+            new DemoStep("straight", "Van Ness Ave", 800, new String[]{"left", "straight", "straight"}, 1),
+            new DemoStep("left", "Geary Blvd", 300, new String[]{"left", "left", "straight"}, 0),
+            new DemoStep("merge_right", "US-101 N", 600, null, -1),
+            new DemoStep("exit_right", "Exit 433B · Lombard St", 900, new String[]{"straight", "straight", "exit_right"}, 2),
+            new DemoStep("merge_left", "Lombard St", 250, null, -1),
+            new DemoStep("reroute", "Rerouting…", 120, null, -1),
+            new DemoStep("uturn_rhd0", "Lombard St", 150, null, -1),
+            new DemoStep("arrival", "Destination", 120, null, -1),
+    };
+
+    // ---- iOS animation timing (REA, Maps.app 24B156) ----
+    // GroupAnimation +defaultAnimationDuration returns 0.25 s; GroupAnimation init uses it, options 0 (UIKit default
+    // ease-in-out curve), no bounce damping unless a caller sets one. ChromeContextTransition (map -> nav), NavSignView
+    // setSignLayoutDelegate:withAnimation: (banner content change) and NavIndicatorsViewController setControlsHidden
+    // (0.25) all run through it. UIKit ease-in-out = cubic-bezier(0.42, 0, 0.58, 1).
+    static final long IOS_ANIM_MS = 250;
+    static final PathInterpolator IOS_EASE_IN_OUT = new PathInterpolator(0.42f, 0f, 0.58f, 1f);
+
+    // ---- ETA card (CardAnimation type 2 "default") timing — REA/disassembly of iOS 24B156 ----
+    // Maps CardAnimation -applyWithAnimations: type 2 calls +[UIView _animateUsingDefaultDampedSpringWithDelay:
+    // initialSpringVelocity:options:animations:completion:] (selref read via REA). UIKitCore reads its defaults
+    // _UIViewDefaultSpringMass/Stiffness/Damping = 3 / 1000 / 500 (only overridden by a user-defaults debug key) and
+    // gets the duration from _durationOfSpringAnimation: for damping ratio >= 1 it uses the critically-damped settle
+    // time to 0.1% (ln 1000) = 0.5058 s at velocity 0. The spring state never sets _allowsOverdamping (stays NO), so the
+    // motion is the critically damped curve x(t) = 1 - (1 + w t) e^(-w t), w = sqrt(1000/3) = 18.257 /s.
+    // We play that exact curve as a fixed timing curve (sampled path, tween-style — no physics animation).
+    // UNVERIFIED: Maps' initialVelocity for the tray (assumed 0) and the curve on a real iPhone screen.
+    static final long IOS_CARD_MS = 506;
+    static final PathInterpolator IOS_CARD_CURVE = critCurve(Math.sqrt(1000.0 / 3.0), 0.5058237870785645);
+
+    // ---- iOS 26 MapsDesign (SwiftUI) sign/list motion ----
+    // MapsDesign ManeuverList / Maneuver transitions use Animation.spring(response: 0.5, dampingFraction: 1)
+    // (decompiled MapsDesign 24B156, md-modifiers list). dampingFraction 1 = critically damped, w = 2*pi/0.5;
+    // played as a fixed timing curve until 99.9 % (w t = 9.23 -> 0.735 s). No physics animation.
+    static final long MD_SIGN_MS = 735;
+    static final PathInterpolator MD_SIGN_CURVE = critCurve(2 * Math.PI / 0.5, 0.735);
+    // NavigationTray.Metrics value changes: Animation.easeInOut(duration: 0.33) (UIKit/SwiftUI ease-in-out curve).
+    static final long MD_METRIC_MS = 330;
+
+    // MapsDesign geometry (VERIFIED from decompiled SwiftUI bodies, see NAV_LOOK_DATA_SLICE "MapsDesign nav values").
+    static final float MD_SIGN_RADIUS = 38f;          // Maneuver / SecondaryManeuver / JunctionView rounded rect radius
+    static final float MD_SIGN_PAD_H = 24f, MD_SIGN_PAD_TOP = 24f, MD_SIGN_PAD_BOTTOM = 24f, MD_SIGN_SPACING = 16f;
+    static final float MD_COMPLETED_ALPHA = 0.33f;    // Maneuver opacity when isCompleted
+    static final float MD_THEN_ARROW = 56f, MD_THEN_SPACING = 18f, MD_THEN_FONT = 22f, MD_THEN_ALPHA = 0.64f;
+    static final float MD_THEN_PAD_H = 26f, MD_THEN_PAD_TOP = 2f, MD_THEN_PAD_BOTTOM = 6f;
+    static final float MD_LIST_SPACING = 8f;          // ManeuverList VStack spacing
+    static final float MD_TRAY_PAD_H = 16f;   // NavigationTray.Metrics horizontal padding
+    // STAND-IN: Liquid Glass (SwiftUI glassEffect) has no Android equivalent; a translucent white fill stands in.
+    private static final int GLASS_STANDIN = 0xE6FFFFFF;
+    // SwiftUI HierarchicalShapeStyle.quinary on light background: STAND-IN approximation (label at ~5 %).
+    private static final int QUINARY_STANDIN = 0x0D000000;
+    // iOS 26 nav sign colour MEASURED from the user's iOS screen-recording frames (median of card pixels ~RGB 16,26,43,
+    // 2026-12-04). STAND-IN: video-frame measurement, not a value read from MapsDesign; text on it is white.
+    private static final int SIGN_NAVY = 0xFF101A2B;
+    private static final int SIGN_TEXT = 0xFFFFFFFF;
+    // Demo destination name for the tray title "To <destination>" (STAND-IN: the demo route has no real place).
+    private static final String DEST = "Pier 39";
+
+    /** Timing curve of a critically damped motion x(t) = 1 - (1 + w t) e^(-w t), normalised to end at 1 at d s. */
+    private static PathInterpolator critCurve(double w, double d) {
+        double end = 1 - (1 + w * d) * Math.exp(-w * d);
+        Path p = new Path();
+        p.moveTo(0f, 0f);
+        for (int i = 1; i <= 64; i++) {
+            double t = d * i / 64.0;
+            p.lineTo(i / 64f, (float) ((1 - (1 + w * t) * Math.exp(-w * t)) / end));
+        }
+        return new PathInterpolator(p);
+    }
+
+    // ---- Navigation settings: iOS NSUserDefaults key names (DrivePreferences / MapsSettings / AudioPreferences) ----
+    static final String KEY_AVOID_TOLLS = "MapsDefaultAvoidTollsKey";
+    static final String KEY_AVOID_HIGHWAYS = "MapsDefaultAvoidHighwaysKey";
+    static final String KEY_DISTANCE_UNITS = "DistanceUnits";                       // FromLocale | Metric | Imperial
+    static final String KEY_VOICE_LEVEL = "NavigationVoiceGuidanceLevelDriving";   // 0 all, 1 alerts only, 2 muted
+    // NavAudioControlFactory titles: unmuted / alerts only / muted
+    static final String[] VOICE_LEVEL_NAMES = {"All Voice Guidance", "Alerts Only", "No Voice Guidance"};
+    // Voice volume — Navigation.framework 24B156 config defaults (static disassembly of each NavigationConfig
+    // initializer): SpokenGuidanceVolumeSoft 0.3, VolumeNormal 1.0, VolumeLoud 2.0, VolumeUserChoice default 1
+    // (Normal); MNSpeechResourceController _volumeFromUserPreference maps choice 0/1/2 -> Soft/Normal/Loud
+    // (anything else -> Normal) and passes it to SiriTTSSpeechRequest setPlaybackVolume.
+    // Android TTS KEY_PARAM_VOLUME is 0..1, so Loud (2.0) is capped at 1.0 here: Loud and Normal sound the same.
+    static final String KEY_VOICE_VOLUME = "SpokenGuidanceVolumeUserChoice";
+    // Row labels from iOS 24B156 MapsSettings.bundle Localizable.loctable (en): "Voice Volume" with
+    // "Softer Volume" / "Normal Volume" / "Louder Volume".
+    static final String[] VOICE_VOLUME_NAMES = {"Softer Volume", "Normal Volume", "Louder Volume"};
+    static final float[] VOICE_VOLUMES = {0.3f, 1.0f, 2.0f};
+    // SpokenGuidancePauseSpokenAudio default TRUE on iOS (other spoken audio pauses during a prompt).
+    static final String KEY_PAUSE_SPOKEN_AUDIO = "SpokenGuidancePauseSpokenAudio";
+    // Our own setting (not an iOS key): which voice speaks — a Gemini voice name or "Google" (NavVoice.CHOICES).
+    static final String KEY_SPOKEN_VOICE = "NavSpokenVoice";
+    // iOS Settings > Maps > Spoken Directions rows (MapsSettings.bundle Localizable.loctable, en):
+    //  "Directions Wake Device" — "When driving or cycling, spoken directions wake the display if the device is locked."
+    //    Default UNVERIFIED (not found in Navigation.framework or the shared-cache strings); On used here.
+    //  "Directions on Radio" — "On cars that support it, hear spoken directions when you're listening to the radio."
+    //    = NavigationConfig SpokenGuidanceUseHFP, default false (Navigation 24B156 config initializer).
+    static final String KEY_WAKE_DEVICE = "SpokenDirectionsWakeDevice";
+    static final String KEY_DIRECTIONS_ON_RADIO = "SpokenGuidanceUseHFP";
+
+    // ---- UIKit light-mode system colours (UIColor documentation values) ----
+    private static final int LABEL = 0xFF000000;                 // labelColor
+    private static final int SECONDARY_LABEL = 0x993C3C43;       // secondaryLabelColor
+    private static final int TERTIARY_FILL = 0x1F767680;         // tertiarySystemFillColor
+    private static final int SYSTEM_RED = 0xFFFF3B30;            // systemRedColor
+    // STAND-IN: NavigationMaterialColor (asset catalog) was not extracted.
+    private static final int MATERIAL_STANDIN = 0xEBF2F2F7;
+
+    private final IosNavArrows arrows;
+    private final float dp;
+    private final Handler ui = new Handler(Looper.getMainLooper());
+    private final ArrowView bannerArrow;
+    private final TextView distance, road, trayTitle, traySub;
+    private final LinearLayout bannerContent;   // arrow + text, cross-faded when the next maneuver comes up
+    private final TextView audioButton;
+    private final LinearLayout settingsPanel;
+    private final SharedPreferences prefs;
+    private final NavVoice voice; private int spokenStep = -1; private boolean spokeNear;
+    private int shownStep = -1;
+    private LinearLayout rerouteRow;        // reroutingBanner content: spinner + "Rerouting…"
+    private LinearLayout incidentCard;      // trafficIncidentCard
+    private boolean incidentShown;
+    private final LinearLayout pageDots;      // row of small dots under the sign text (one per step)
+    private final TextView shield;            // blue route-number badge, sign top-right
+    private final TextView startPill;         // dark "Getting directions…" pill shown at start
+    private int previewStep = -1;             // step shown while the user swipes the sign; -1 = live step
+    private final LinearLayout banner;          // MapsDesign Maneuver sign (dark navy, radius 38)
+    private final LinearLayout thenRow;         // MapsDesign SecondaryManeuver ("Then" sign) under the main sign
+    private final ArrowView thenArrow; private final TextView thenText;
+    private final LinearLayout stepList;        // MapsDesign ManeuverList expanded: every route step
+    private boolean listExpanded;
+    private final LinearLayout tray, endRow;
+    private Runnable onEnd;
+    private int step; private float metersLeft; private long tripSeconds = 23 * 60; private float tripMeters = 12_400;
+    private boolean running;
+
+    IosNavView(Context ctx) {
+        super(ctx);
+        dp = ctx.getResources().getDisplayMetrics().density;   // 1 iOS pt == 1 Android dp
+        arrows = new IosNavArrows(ctx.getAssets());
+        setClickable(false);   // map underneath keeps receiving pans/zooms
+        prefs = ctx.getSharedPreferences("ios-nav-settings", Context.MODE_PRIVATE);
+        // ---------------- voice: NavVoice (Gemini via the box relay, best phone Google voice as fallback) ----------------
+        voice = new NavVoice(ctx, NAV_SPEECH);
+
+        // ---------------- maneuverSign: iOS 26 MapsDesign Maneuver sign at the top of the ManeuverList ----------------
+        // Glass card, rounded-rect radius 38 (bottom radius 0 when the "Then" sign is attached below), content
+        // padding 24 / 24 / 24, arrow-to-text spacing 16, lane guidance inside with padding 20 / 20 / 16.
+        LinearLayout signStack = new LinearLayout(ctx);
+        signStack.setOrientation(LinearLayout.VERTICAL);
+        banner = new LinearLayout(ctx);
+        banner.setOrientation(LinearLayout.VERTICAL);
+        banner.setBackground(round(SIGN_NAVY, MD_SIGN_RADIUS, MD_SIGN_RADIUS, MD_SIGN_RADIUS, MD_SIGN_RADIUS));
+        banner.setElevation(6 * dp);
+        banner.setPadding(px(MD_SIGN_PAD_H), px(MD_SIGN_PAD_TOP), px(MD_SIGN_PAD_H), px(MD_SIGN_PAD_BOTTOM));
+        bannerContent = new LinearLayout(ctx);
+        bannerContent.setOrientation(LinearLayout.HORIZONTAL);
+        banner.addView(bannerContent, new LinearLayout.LayoutParams(-1, -2));
+        // Arrow box 48 x 58 at reference 58 (NavManeverSignLayoutBase; MapsDesign arrow image size not read yet).
+        bannerArrow = new ArrowView(ctx, 58f, SIGN_TEXT);
+        bannerContent.addView(bannerArrow, new LinearLayout.LayoutParams(px(48), px(58)));
+        LinearLayout text = new LinearLayout(ctx);
+        text.setOrientation(LinearLayout.VERTICAL);
+        // distanceLine / roadNameLine: Maps builds these attributed strings (fonts 27 Heavy / 24 Medium from the
+        // NavManeverSignLayoutBase path; the MapsDesign attributed fonts are not read yet).
+        distance = label(ctx, 27, Typeface.create("sans-serif", Typeface.BOLD), SIGN_TEXT);
+        road = label(ctx, 24, Typeface.create("sans-serif-medium", Typeface.NORMAL), SIGN_TEXT);
+        road.setMaxLines(2);
+        text.addView(distance);
+        text.addView(road);
+        LinearLayout.LayoutParams textLp = new LinearLayout.LayoutParams(0, -2, 1f);
+        textLp.gravity = Gravity.CENTER_VERTICAL;
+        textLp.leftMargin = px(MD_SIGN_SPACING);
+        bannerContent.addView(text, textLp);
+        // routeShield — small blue rounded badge with a white route number at the sign's top-right (iOS shows the
+        // road's shield there, e.g. the I-90 shield in the video). STAND-IN artwork: iOS draws VectorKit shields.
+        shield = label(ctx, 15, Typeface.create("sans-serif", Typeface.BOLD), SIGN_TEXT);
+        shield.setGravity(Gravity.CENTER);
+        GradientDrawable sh = round(0xFF1E5BC6, 8, 8, 8, 8);
+        sh.setStroke(px(2), SIGN_TEXT);
+        shield.setBackground(sh);
+        shield.setPadding(px(7), px(3), px(7), px(3));
+        shield.setVisibility(GONE);
+        LinearLayout.LayoutParams shLp = new LinearLayout.LayoutParams(-2, -2);
+        shLp.gravity = Gravity.TOP;
+        bannerContent.addView(shield, shLp);
+        // reroutingBanner — replaces arrow + text while a new route is fetched (NavManeuverReroutingView):
+        // 30x30 activity spinner, 16 pt gap, "Rerouting…" system 30 pt (weight STAND-IN medium), shrinks to 70% to fit.
+        rerouteRow = new LinearLayout(ctx);
+        rerouteRow.setOrientation(LinearLayout.HORIZONTAL);
+        rerouteRow.setGravity(Gravity.CENTER_VERTICAL);
+        android.widget.ProgressBar spin = new android.widget.ProgressBar(ctx);
+        rerouteRow.addView(spin, new LinearLayout.LayoutParams(px(30), px(30)));
+        TextView rr = label(ctx, 30, Typeface.create("sans-serif-medium", Typeface.NORMAL), SIGN_TEXT);
+        rr.setText("Rerouting…");
+        rr.setAutoSizeTextTypeUniformWithConfiguration(21, 30, 1, TypedValue.COMPLEX_UNIT_DIP);   // min scale 0.7
+        rr.setMaxLines(1);
+        LinearLayout.LayoutParams rrLp = new LinearLayout.LayoutParams(0, -2, 1f);
+        rrLp.leftMargin = px(16);
+        rerouteRow.addView(rr, rrLp);
+        rerouteRow.setVisibility(GONE);
+        banner.addView(rerouteRow, new LinearLayout.LayoutParams(-1, px(58)));
+        // pageDots — row of small white dots under the text, one per route step; the shown step is solid white,
+        // the rest white at 35 %. Swiping the sign left/right shows the other steps (returns to live after 5 s);
+        // a plain tap still opens the step list. (iOS 26 video frames, user 2026-12-04; dot size/spacing STAND-IN.)
+        pageDots = new LinearLayout(ctx);
+        pageDots.setOrientation(LinearLayout.HORIZONTAL);
+        pageDots.setGravity(Gravity.CENTER);
+        for (int i = 0; i < DEMO.length; i++) {
+            View d = new View(ctx);
+            d.setBackground(round(SIGN_TEXT, 3, 3, 3, 3));
+            LinearLayout.LayoutParams dl = new LinearLayout.LayoutParams(px(6), px(6));
+            dl.leftMargin = dl.rightMargin = px(3);
+            pageDots.addView(d, dl);
+        }
+        LinearLayout.LayoutParams dotsLp = new LinearLayout.LayoutParams(-1, -2);
+        dotsLp.topMargin = px(14);
+        banner.addView(pageDots, dotsLp);
+        GestureDetector swipe = new GestureDetector(ctx, new GestureDetector.SimpleOnGestureListener() {
+            @Override public boolean onDown(MotionEvent e) { return true; }
+            @Override public boolean onSingleTapUp(MotionEvent e) { toggleStepList(); return true; }
+            @Override public boolean onFling(MotionEvent a, MotionEvent b, float vx, float vy) {
+                if (Math.abs(vx) < Math.abs(vy)) return false;
+                int from = previewStep >= 0 ? previewStep : step;
+                previewSign(Math.max(0, Math.min(DEMO.length - 1, from + (vx < 0 ? 1 : -1))));
+                return true;
+            }
+        });
+        banner.setOnTouchListener((v, e) -> swipe.onTouchEvent(e));
+        signStack.addView(banner, new LinearLayout.LayoutParams(-1, -2));
+        // thenSign — MapsDesign SecondaryManeuver: HStack spacing 18, arrow 56 x 56, text system 22 pt in
+        // primary at 64 % opacity, padding h 26 / top 2 / bottom 6, quinary background, bottom radius 38.
+        // Appears/disappears with scale + blur(10) (blur STAND-IN: scale + fade only on Android).
+        thenRow = new LinearLayout(ctx);
+        thenRow.setOrientation(LinearLayout.HORIZONTAL);
+        thenRow.setGravity(Gravity.CENTER_VERTICAL);
+        thenRow.setPadding(px(MD_THEN_PAD_H), px(MD_THEN_PAD_TOP), px(MD_THEN_PAD_H), px(MD_THEN_PAD_BOTTOM));
+        android.graphics.drawable.LayerDrawable thenBg = new android.graphics.drawable.LayerDrawable(new android.graphics.drawable.Drawable[]{
+                round(SIGN_NAVY, 0, 0, MD_SIGN_RADIUS, MD_SIGN_RADIUS), round(0x14FFFFFF, 0, 0, MD_SIGN_RADIUS, MD_SIGN_RADIUS)});   // quinary on dark
+        thenRow.setBackground(thenBg);
+        thenRow.setElevation(6 * dp);
+        thenArrow = new ArrowView(ctx, MD_THEN_ARROW, SIGN_TEXT);
+        thenArrow.setAlpha(MD_THEN_ALPHA);
+        thenRow.addView(thenArrow, new LinearLayout.LayoutParams(px(MD_THEN_ARROW), px(MD_THEN_ARROW)));
+        thenText = label(ctx, MD_THEN_FONT, Typeface.create("sans-serif-medium", Typeface.NORMAL), applyAlpha(SIGN_TEXT, MD_THEN_ALPHA));   // weight STAND-IN
+        thenText.setText("Then");
+        LinearLayout.LayoutParams thenLp = new LinearLayout.LayoutParams(0, -2, 1f);
+        thenLp.leftMargin = px(MD_THEN_SPACING);
+        thenRow.addView(thenText, thenLp);
+        thenRow.setVisibility(GONE);
+        signStack.addView(thenRow, new LinearLayout.LayoutParams(-1, -2));
+        // stepList — MapsDesign ManeuverList expanded (tap the sign): ScrollView, VStack spacing 8, one rounded
+        // sign per step; completed steps at 0.33 opacity. Expand/collapse with the 0.5 s critically damped curve.
+        android.widget.ScrollView listScroll = new android.widget.ScrollView(ctx);
+        stepList = new LinearLayout(ctx);
+        stepList.setOrientation(LinearLayout.VERTICAL);
+        listScroll.addView(stepList);
+        listScroll.setVisibility(GONE);
+        signStack.addView(listScroll, new LinearLayout.LayoutParams(-1, px(360)));   // STAND-IN list height
+        FrameLayout.LayoutParams stackLp = new FrameLayout.LayoutParams(-1, -2, Gravity.TOP);
+        stackLp.setMargins(px(8), px(8), px(8), 0);   // STAND-IN: sign container insets not extracted
+        addView(signStack, stackLp);
+        // startPill — dark rounded pill over the top of the sign: "Getting directions to <dest> [avoiding tolls]…",
+        // fades out after 2.5 s (iOS 26 video frame, user 2026-12-04; size/timing STAND-IN).
+        startPill = label(ctx, 15, Typeface.create("sans-serif-medium", Typeface.NORMAL), SIGN_TEXT);
+        startPill.setGravity(Gravity.CENTER);
+        startPill.setBackground(round(0xF0060A12, 20, 20, 20, 20));
+        startPill.setPadding(px(16), px(8), px(16), px(8));
+        startPill.setElevation(8 * dp);
+        startPill.setVisibility(GONE);
+        FrameLayout.LayoutParams pillLp = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+        pillLp.topMargin = px(2);
+        addView(startPill, pillLp);
+
+        // ---------------- right column: speedLimitSign + floatingButtons ----------------
+        LinearLayout column = new LinearLayout(ctx);
+        column.setOrientation(LinearLayout.VERTICAL);
+        column.setGravity(Gravity.CENTER_HORIZONTAL);
+        column.addView(new SpeedSign(ctx, 35), new LinearLayout.LayoutParams(px(52), px(64)));
+        // NavIndicatorsViewController: buttons 60x60 (constraintEqualToConstant 60), stack spacing 10,
+        // corner radius 30, tint labelColor, shadow radius 1, background NavigationMaterialColor.
+        String[][] buttons = {{"⤢", "Overview"}, {"🔊", "Audio"}, {"⚙", "Settings"}, {"⚠", "Report"}};
+        TextView audio = null;
+        for (String[] b : buttons) {
+            TextView btn = label(ctx, 22, Typeface.DEFAULT, LABEL);   // STAND-IN glyphs: SF Symbols are not on Android
+            btn.setText(b[0]);
+            btn.setGravity(Gravity.CENTER);
+            btn.setContentDescription(b[1]);
+            btn.setBackground(round(MATERIAL_STANDIN, 30, 30, 30, 30));
+            btn.setElevation(1 * dp);
+            btn.setOnClickListener(v -> {
+                DiagLog.log("iosnav button " + b[1]);
+                if (b[1].equals("Audio")) cycleVoiceLevel();
+                else if (b[1].equals("Settings")) toggleSettings();
+            });
+            if (b[1].equals("Audio")) audio = btn;
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(px(60), px(60));
+            lp.topMargin = px(10);
+            column.addView(btn, lp);
+        }
+        audioButton = audio;
+        FrameLayout.LayoutParams colLp = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.END);
+        colLp.setMargins(0, px(8 + 24 + 58 + 14 + 6 + 24 + 16), px(16), 0);   // under the sign; IOSRecenterButtonPadding = 16
+        addView(column, colLp);
+
+        // ---------------- etaTray: bottom glass card (iOS 26 video frames, user 2026-12-04) ----------------
+        // Collapsed: small grey grabber bar on top, "To <destination>" (bold) over the time left (secondary).
+        // Tap: expands with the CardAnimation default curve to show a destination row (orange round icon, name,
+        // round phone button), a "Details" row (list icon; opens the route steps) and the red "End Route" capsule.
+        // STAND-IN: card radius/inset, row sizes and colours measured by eye from the video (not read from Maps);
+        // Liquid Glass is a translucent white fill.
+        tray = new LinearLayout(ctx);
+        tray.setOrientation(LinearLayout.VERTICAL);
+        tray.setBackground(round(GLASS_STANDIN, MD_SIGN_RADIUS, MD_SIGN_RADIUS, MD_SIGN_RADIUS, MD_SIGN_RADIUS));
+        tray.setElevation(8 * dp);
+        tray.setPadding(px(MD_TRAY_PAD_H + 4), px(6), px(MD_TRAY_PAD_H + 4), px(18));
+        LinearLayout header = new LinearLayout(ctx);
+        header.setOrientation(LinearLayout.VERTICAL);
+        View grabber = new View(ctx);   // trayGrabber — 36 x 5 grey capsule centred at the top
+        grabber.setBackground(round(0x4D3C3C43, 2.5f, 2.5f, 2.5f, 2.5f));
+        LinearLayout.LayoutParams gLp = new LinearLayout.LayoutParams(px(36), px(5));
+        gLp.gravity = Gravity.CENTER_HORIZONTAL;
+        gLp.bottomMargin = px(10);
+        header.addView(grabber, gLp);
+        trayTitle = label(ctx, 20, Typeface.create("sans-serif", Typeface.BOLD), LABEL);
+        trayTitle.setText("To " + DEST);
+        trayTitle.setMaxLines(1);
+        trayTitle.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        header.addView(trayTitle);
+        traySub = label(ctx, 17, Typeface.DEFAULT, SECONDARY_LABEL);
+        LinearLayout.LayoutParams subLp = new LinearLayout.LayoutParams(-2, -2);
+        subLp.topMargin = px(4);
+        header.addView(traySub, subLp);
+        tray.addView(header, new LinearLayout.LayoutParams(-1, -2));
+        endRow = new LinearLayout(ctx);
+        endRow.setOrientation(LinearLayout.VERTICAL);
+        // destinationRow — rounded light-grey row: orange round fork-and-knife icon, place name, round phone button.
+        LinearLayout destRow = trayRow(ctx);
+        TextView destIcon = label(ctx, 18, Typeface.DEFAULT, 0xFFFFFFFF);
+        destIcon.setText("🍴");
+        destIcon.setGravity(Gravity.CENTER);
+        destIcon.setBackground(round(0xFFFF8A1F, 18, 18, 18, 18));
+        destRow.addView(destIcon, new LinearLayout.LayoutParams(px(36), px(36)));
+        TextView destName = label(ctx, 17, Typeface.DEFAULT, LABEL);
+        destName.setText(DEST);
+        LinearLayout.LayoutParams dnLp = new LinearLayout.LayoutParams(0, -2, 1f);
+        dnLp.leftMargin = px(12);
+        destRow.addView(destName, dnLp);
+        TextView call = label(ctx, 16, Typeface.DEFAULT, 0xFF007AFF);
+        call.setText("✆");
+        call.setGravity(Gravity.CENTER);
+        call.setBackground(round(TERTIARY_FILL, 16, 16, 16, 16));
+        call.setOnClickListener(v -> DiagLog.log("iosnav tray call"));
+        destRow.addView(call, new LinearLayout.LayoutParams(px(32), px(32)));
+        endRow.addView(destRow, trayRowLp(14));
+        // detailsRow — rounded light-grey row: list icon + "Details"; opens the route step list.
+        LinearLayout details = trayRow(ctx);
+        TextView listIcon = label(ctx, 22, Typeface.DEFAULT, LABEL);
+        listIcon.setText("☰");
+        listIcon.setGravity(Gravity.CENTER);
+        details.addView(listIcon, new LinearLayout.LayoutParams(px(36), px(36)));
+        TextView detailsText = label(ctx, 17, Typeface.DEFAULT, LABEL);
+        detailsText.setText("Details");
+        LinearLayout.LayoutParams dtLp = new LinearLayout.LayoutParams(0, -2, 1f);
+        dtLp.leftMargin = px(12);
+        details.addView(detailsText, dtLp);
+        details.setOnClickListener(v -> { DiagLog.log("iosnav tray Details"); if (!listExpanded) toggleStepList(); });
+        endRow.addView(details, trayRowLp(8));
+        // endRouteButton — full-width red capsule "End Route" (white bold 17), systemRed.
+        TextView end = label(ctx, 17, Typeface.create("sans-serif", Typeface.BOLD), 0xFFFFFFFF);
+        end.setText("End Route");
+        end.setGravity(Gravity.CENTER);
+        end.setBackground(round(SYSTEM_RED, 25, 25, 25, 25));
+        end.setOnClickListener(v -> { DiagLog.log("iosnav end tapped"); if (onEnd != null) onEnd.run(); });
+        LinearLayout.LayoutParams endLp = new LinearLayout.LayoutParams(-1, px(50));
+        endLp.topMargin = px(14);
+        endRow.addView(end, endLp);
+        endRow.setVisibility(GONE);
+        tray.addView(endRow);
+        header.setOnClickListener(v -> {
+            boolean open = endRow.getVisibility() != VISIBLE;
+            // etaTray open/close: card height change uses the CardAnimation default curve (IOS_CARD_MS / IOS_CARD_CURVE);
+            // NavTrayHeaderView -_updateLayout fades header parts between alpha 0.3 and 1 as it expands.
+            ChangeBounds grow = new ChangeBounds();
+            grow.setDuration(IOS_CARD_MS);
+            grow.setInterpolator(IOS_CARD_CURVE);
+            TransitionManager.beginDelayedTransition(IosNavView.this, grow);
+            endRow.setVisibility(open ? VISIBLE : GONE);
+            endRow.setAlpha(open ? 0.3f : 1f);
+            if (open) endRow.animate().alpha(1f).setDuration(IOS_CARD_MS).setInterpolator(IOS_CARD_CURVE).start();
+            DiagLog.log("iosnav tray " + (open ? "expanded" : "collapsed"));
+        });
+        FrameLayout.LayoutParams trayLp = new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM);
+        trayLp.setMargins(px(8), 0, px(8), px(8));
+        addView(tray, trayLp);
+
+        // ---------------- trafficIncidentCard: white card for a report ahead (NavTrafficIncident*) ----------------
+        // Card corner 30; header: 50x50 artwork, title system 25 pt labelColor, subtitle system 17 pt secondaryLabel,
+        // insets 10 / 27 / 22; action buttons row 75 pt tall.
+        incidentCard = new LinearLayout(ctx);
+        incidentCard.setOrientation(LinearLayout.VERTICAL);
+        incidentCard.setBackground(round(0xFFFFFFFF, 30, 30, 30, 30));
+        incidentCard.setElevation(12 * dp);
+        incidentCard.setPadding(px(22), px(27), px(22), px(10));
+        incidentCard.setVisibility(GONE);
+        LinearLayout incHead = new LinearLayout(ctx);
+        incHead.setOrientation(LinearLayout.HORIZONTAL);
+        TextView art = label(ctx, 28, Typeface.DEFAULT, 0xFFFFFFFF);
+        art.setText("⚠");
+        art.setGravity(Gravity.CENTER);
+        art.setBackground(round(0xFFFF9F0A, 25, 25, 25, 25));   // STAND-IN artwork (incident icons not extracted)
+        incHead.addView(art, new LinearLayout.LayoutParams(px(50), px(50)));
+        LinearLayout incText = new LinearLayout(ctx);
+        incText.setOrientation(LinearLayout.VERTICAL);
+        TextView incTitle = label(ctx, 25, Typeface.create("sans-serif-medium", Typeface.NORMAL), LABEL);   // weight STAND-IN
+        incTitle.setText("Crash Ahead");
+        TextView incSub = label(ctx, 17, Typeface.DEFAULT, SECONDARY_LABEL);
+        incSub.setText("Reported 5 min ago");
+        incText.addView(incTitle); incText.addView(incSub);
+        LinearLayout.LayoutParams itLp = new LinearLayout.LayoutParams(0, -2, 1f);
+        itLp.leftMargin = px(10);
+        incHead.addView(incText, itLp);
+        incidentCard.addView(incHead);
+        LinearLayout incButtons = new LinearLayout(ctx);
+        incButtons.setOrientation(LinearLayout.HORIZONTAL);
+        for (String bt : new String[]{"Cleared", "Still Here"}) {
+            TextView b = label(ctx, 17, Typeface.create("sans-serif-medium", Typeface.NORMAL), 0xFF007AFF);
+            b.setText(bt);
+            b.setGravity(Gravity.CENTER);
+            b.setOnClickListener(v -> { DiagLog.log("iosnav incident " + bt); fade(incidentCard, false); });
+            incButtons.addView(b, new LinearLayout.LayoutParams(0, -1, 1f));
+        }
+        incidentCard.addView(incButtons, new LinearLayout.LayoutParams(-1, px(75)));
+        FrameLayout.LayoutParams incLp = new FrameLayout.LayoutParams(-1, -2, Gravity.CENTER);
+        incLp.setMargins(px(16), 0, px(16), 0);
+        addView(incidentCard, incLp);
+
+        // ---------------- settingsPanel: white rounded card with the four driving/voice settings ----------------
+        // Settings names/values from Maps.app: DrivePreferences (avoid tolls / highways), MapsSettings DistanceUnits
+        // (FromLocale | Metric | Imperial), AudioPreferences guidance level (all / alerts only / muted).
+        // STAND-IN: this panel's layout/look is not iOS's settings screen (RoutePlanningPreferences UI not extracted).
+        settingsPanel = new LinearLayout(ctx);
+        settingsPanel.setOrientation(LinearLayout.VERTICAL);
+        settingsPanel.setBackground(round(0xFFFFFFFF, 14, 14, 14, 14));
+        settingsPanel.setElevation(10 * dp);
+        settingsPanel.setPadding(px(16), px(16), px(16), px(16));
+        settingsPanel.setVisibility(GONE);
+        addSettingRow(ctx, "Avoid Tolls", () -> prefs.getBoolean(KEY_AVOID_TOLLS, false) ? "On" : "Off",
+                () -> prefs.edit().putBoolean(KEY_AVOID_TOLLS, !prefs.getBoolean(KEY_AVOID_TOLLS, false)).apply());
+        addSettingRow(ctx, "Avoid Highways", () -> prefs.getBoolean(KEY_AVOID_HIGHWAYS, false) ? "On" : "Off",
+                () -> prefs.edit().putBoolean(KEY_AVOID_HIGHWAYS, !prefs.getBoolean(KEY_AVOID_HIGHWAYS, false)).apply());
+        addSettingRow(ctx, "Distances", () -> unitsLabel(prefs.getString(KEY_DISTANCE_UNITS, "FromLocale")),
+                () -> {
+                    String u = prefs.getString(KEY_DISTANCE_UNITS, "FromLocale");
+                    prefs.edit().putString(KEY_DISTANCE_UNITS, u.equals("FromLocale") ? "Metric" : u.equals("Metric") ? "Imperial" : "FromLocale").apply();
+                    show();
+                });
+        addSettingRow(ctx, "Voice", () -> VOICE_LEVEL_NAMES[voiceLevel()], this::cycleVoiceLevel);
+        addSettingRow(ctx, "Spoken Voice", () -> spokenVoice().equals("Google") ? "Google (phone)" : "Gemini · " + spokenVoice(),
+                () -> {
+                    java.util.List<String> c = java.util.Arrays.asList(NavVoice.CHOICES);
+                    prefs.edit().putString(KEY_SPOKEN_VOICE, NavVoice.CHOICES[(c.indexOf(spokenVoice()) + 1) % c.size()]).apply();
+                    if (running) voice.prefetch(spokenVoice(), routeLines());
+                });
+        addSettingRow(ctx, "Voice Volume", () -> VOICE_VOLUME_NAMES[voiceVolumeChoice()],
+                () -> prefs.edit().putInt(KEY_VOICE_VOLUME, (voiceVolumeChoice() + 1) % 3).apply());
+        addSettingRow(ctx, "Directions Wake Device", () -> prefs.getBoolean(KEY_WAKE_DEVICE, true) ? "On" : "Off",
+                () -> prefs.edit().putBoolean(KEY_WAKE_DEVICE, !prefs.getBoolean(KEY_WAKE_DEVICE, true)).apply());
+        addSettingRow(ctx, "Directions on Radio", () -> prefs.getBoolean(KEY_DIRECTIONS_ON_RADIO, false) ? "On" : "Off",
+                () -> prefs.edit().putBoolean(KEY_DIRECTIONS_ON_RADIO, !prefs.getBoolean(KEY_DIRECTIONS_ON_RADIO, false)).apply());
+        addSettingRow(ctx, "Directions Pause Spoken Audio", () -> prefs.getBoolean(KEY_PAUSE_SPOKEN_AUDIO, true) ? "On" : "Off",
+                () -> prefs.edit().putBoolean(KEY_PAUSE_SPOKEN_AUDIO, !prefs.getBoolean(KEY_PAUSE_SPOKEN_AUDIO, true)).apply());
+        FrameLayout.LayoutParams setLp = new FrameLayout.LayoutParams(-1, -2, Gravity.CENTER);
+        setLp.setMargins(px(24), 0, px(24), 0);
+        addView(settingsPanel, setLp);
+
+        updateAudioButton();
+    }
+
+    private interface Label { String get(); }
+
+    // settingRow — one line in settingsPanel: setting name on the left, tappable current value on the right.
+    private void addSettingRow(Context ctx, String name, Label value, Runnable change) {
+        LinearLayout row = new LinearLayout(ctx);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setPadding(0, px(10), 0, px(10));
+        TextView n = label(ctx, 17, Typeface.DEFAULT, LABEL);
+        n.setText(name);
+        TextView v = label(ctx, 17, Typeface.DEFAULT, 0xFF007AFF);   // UIKit systemBlue
+        v.setText(value.get());
+        row.addView(n, new LinearLayout.LayoutParams(0, -2, 1f));
+        row.addView(v);
+        row.setOnClickListener(x -> { change.run(); v.setText(value.get()); DiagLog.log("iosnav setting " + name + "=" + value.get()); });
+        settingsPanel.addView(row);
+    }
+
+    private static String unitsLabel(String u) { return u.equals("Metric") ? "Kilometres" : u.equals("Imperial") ? "Miles" : "Region default"; }
+
+    private void toggleSettings() {
+        boolean open = settingsPanel.getVisibility() != VISIBLE;
+        fade(settingsPanel, open);
+    }
+
+    private void showIncident() {
+        if (incidentCard.getVisibility() != VISIBLE) fade(incidentCard, true);
+        speak("Crash reported ahead");
+        DiagLog.log("iosnav incident shown");
+    }
+
+    private int voiceLevel() { return Math.max(0, Math.min(2, prefs.getInt(KEY_VOICE_LEVEL, 0))); }
+
+    // Audio button cycles iOS's three NavAudioType levels: all -> alerts only -> muted.
+    private void cycleVoiceLevel() {
+        prefs.edit().putInt(KEY_VOICE_LEVEL, (voiceLevel() + 1) % 3).apply();
+        updateAudioButton();
+        if (voiceLevel() != 0) voice.stop();
+        DiagLog.log("iosnav voice level=" + VOICE_LEVEL_NAMES[voiceLevel()]);
+    }
+
+    private void updateAudioButton() {
+        if (audioButton == null) return;
+        int l = voiceLevel();
+        audioButton.setText(l == 0 ? "🔊" : l == 1 ? "🔉" : "🔇");   // STAND-IN glyphs for iOS speaker symbols
+        audioButton.setContentDescription(VOICE_LEVEL_NAMES[l]);
+    }
+
+    /** 0.25 s ease-in-out show/hide used for every nav control (GroupAnimation default). */
+    static void fade(View v, boolean show) {
+        v.animate().cancel();
+        if (show) { v.setAlpha(0f); v.setVisibility(VISIBLE); v.animate().alpha(1f).setDuration(IOS_ANIM_MS).setInterpolator(IOS_EASE_IN_OUT).start(); }
+        else v.animate().alpha(0f).setDuration(IOS_ANIM_MS).setInterpolator(IOS_EASE_IN_OUT).withEndAction(() -> v.setVisibility(GONE)).start();
+    }
+
+    private int voiceVolumeChoice() {
+        int c = prefs.getInt(KEY_VOICE_VOLUME, 1);   // VolumeUserChoice default 1 = Normal
+        return c >= 0 && c <= 2 ? c : 1;              // out of range -> Normal (as _volumeFromUserPreference)
+    }
+
+    // Prompts play as navigation guidance speech. Focus is transient + may-duck; with Pause Spoken Audio on,
+    // apps that play speech and opted in (setWillPauseWhenDucked) pause instead of ducking. Exact parity with
+    // iOS's AVAudioSession handling is UNVERIFIED.
+    private static final android.media.AudioAttributes NAV_SPEECH = new android.media.AudioAttributes.Builder()
+            .setUsage(android.media.AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE)
+            .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SPEECH).build();
+    private android.media.AudioFocusRequest focus;
+
+    private void releaseFocus() {
+        if (focus == null) return;
+        ((android.media.AudioManager) getContext().getSystemService(Context.AUDIO_SERVICE)).abandonAudioFocusRequest(focus);
+        focus = null;
+    }
+
+    private String spokenVoice() {
+        String v = prefs.getString(KEY_SPOKEN_VOICE, NavVoice.CHOICES[0]);
+        return java.util.Arrays.asList(NavVoice.CHOICES).contains(v) ? v : NavVoice.CHOICES[0];
+    }
+
+    private void speak(String text) {
+        if (voiceLevel() != 0) return;   // alerts-only / muted: no turn prompts
+        android.media.AudioManager am = (android.media.AudioManager) getContext().getSystemService(Context.AUDIO_SERVICE);
+        releaseFocus();
+        focus = new android.media.AudioFocusRequest.Builder(android.media.AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+                .setAudioAttributes(NAV_SPEECH).build();
+        int granted = am.requestAudioFocus(focus);
+        float vol = Math.min(1f, VOICE_VOLUMES[voiceVolumeChoice()]);
+        wakeForPrompt();
+        voice.speak(spokenVoice(), text, vol, () -> post(this::releaseFocus));
+        DiagLog.log("iosnav speak vol=" + VOICE_VOLUME_NAMES[voiceVolumeChoice()] + "(" + vol + ") focus=" + granted
+                + " pauseSpoken=" + prefs.getBoolean(KEY_PAUSE_SPOKEN_AUDIO, true) + " \"" + text + "\"");
+    }
+
+    /**
+     * "Directions Wake Device": when the screen is off, light it for the prompt (10 s) so the sign is visible.
+     * Uses a screen wake lock with ACQUIRE_CAUSES_WAKEUP (deprecated API but still honoured; needs WAKE_LOCK).
+     */
+    @SuppressWarnings("deprecation")
+    private void wakeForPrompt() {
+        if (!prefs.getBoolean(KEY_WAKE_DEVICE, true)) return;
+        android.os.PowerManager pm = (android.os.PowerManager) getContext().getSystemService(Context.POWER_SERVICE);
+        if (pm == null || pm.isInteractive()) return;
+        android.os.PowerManager.WakeLock wl = pm.newWakeLock(android.os.PowerManager.SCREEN_BRIGHT_WAKE_LOCK
+                | android.os.PowerManager.ACQUIRE_CAUSES_WAKEUP, "iosmaps:navprompt");
+        wl.acquire(10_000);
+        DiagLog.log("iosnav wake device for prompt");
+    }
+
+    /** First prompt of a step (spoken as the step starts): "<distance>, <instruction>". */
+    private String farLine(DemoStep s, float meters) {
+        return formatDistance(meters).replace("ft", "feet").replace("mi", "miles") + ", " + instruction(s.arrow, s.road);
+    }
+
+    /** Every line the demo route can speak, so NavVoice can make the Gemini audio before it is needed. */
+    private java.util.List<String> routeLines() {
+        java.util.List<String> l = new java.util.ArrayList<>();
+        for (DemoStep s : DEMO) {
+            if (s.arrow.equals("reroute")) { l.add("Rerouting"); continue; }
+            l.add(farLine(s, s.meters));
+            l.add(instruction(s.arrow, s.road));
+        }
+        l.add("Crash reported ahead");
+        return l;
+    }
+
+    private static String instruction(String arrow, String road) {
+        switch (arrow) {
+            case "right": return "Turn right onto " + road;
+            case "left": return "Turn left onto " + road;
+            case "merge_right": case "merge_left": return "Merge onto " + road;
+            case "exit_right": return "Take the exit on the right, " + road;
+            case "exit_left": return "Take the exit on the left, " + road;
+            case "uturn_rhd0": case "uturn_side1": return "Make a U-turn";
+            case "arrival": return "Arriving at your destination";
+            default: return "Continue on " + road;
+        }
+    }
+
+    void setOnEnd(Runnable r) { onEnd = r; }
+
+    /** Starts the demo guidance from the first step. */
+    void start() {
+        step = 0; metersLeft = DEMO[0].meters; tripSeconds = 23 * 60; tripMeters = 12_400;
+        endRow.setVisibility(GONE);
+        running = true;
+        spokenStep = -1; shownStep = -1; incidentShown = false;
+        fade(this, true);   // map -> nav: ChromeContextTransition enter animation, 0.25 s ease-in-out
+        previewStep = -1;
+        voice.prefetch(spokenVoice(), routeLines());
+        startPill.setText("Getting directions to " + DEST + (prefs.getBoolean(KEY_AVOID_TOLLS, false) ? " avoiding tolls…" : "…"));
+        fade(startPill, true);
+        ui.postDelayed(() -> fade(startPill, false), 2500);
+        DiagLog.log("iosnav start demo steps=" + DEMO.length + " arrowsLoaded=" + arrows.has("straight"));
+        show();
+        ui.removeCallbacks(tick);
+        ui.postDelayed(tick, 100);
+    }
+
+    void stop() {
+        running = false; ui.removeCallbacks(tick);
+        voice.stop();
+        DiagLog.log("iosnav stop step=" + step);
+    }
+
+    /** Called from MapActivity.onDestroy: release the text-to-speech engine. */
+    void release() { stop(); voice.release(); }
+
+    // 100 ms demo clock: ~25 m/s simulated speed, next step when the distance reaches 0.
+    private final Runnable tick = new Runnable() {
+        @Override public void run() {
+            if (!running) return;
+            metersLeft -= 2.5f; tripMeters = Math.max(0, tripMeters - 2.5f);
+            if (tripSeconds > 0 && Math.random() < 0.1) tripSeconds--;
+            if (metersLeft <= 0) {
+                step = (step + 1) % DEMO.length;
+                metersLeft = DEMO[step].meters;
+                DiagLog.log("iosnav step=" + step + " arrow=" + DEMO[step].arrow);
+            }
+            show();
+            ui.postDelayed(this, 100);
+        }
+    };
+
+    private void show() {
+        DemoStep s = DEMO[step];
+        if (shownStep != step) {
+            // Next maneuver: banner content (arrow + text) changes inside the 0.25 s ease-in-out GroupAnimation.
+            // The arrow itself is swapped, not morphed (GuidanceManeuverView -setManeuverArtwork: just redraws).
+            boolean first = shownStep < 0;
+            shownStep = step;
+            Runnable swap = () -> {
+                if (previewStep < 0) applySign(step);
+                updateThenSign(step);
+                if (listExpanded) rebuildStepList();
+            };
+            if (first) swap.run();
+            else bannerContent.animate().alpha(0f).setDuration(IOS_ANIM_MS / 2).setInterpolator(IOS_EASE_IN_OUT).withEndAction(() -> {
+                swap.run();
+                bannerContent.animate().alpha(1f).setDuration(IOS_ANIM_MS / 2).setInterpolator(IOS_EASE_IN_OUT).start();
+            }).start();
+        }
+        distance.setText(formatDistance(previewStep >= 0 ? DEMO[previewStep].meters : metersLeft));
+        if (step == 3 && !incidentShown) { incidentShown = true; showIncident(); }   // demo: one incident alert per run
+        if (s.arrow.equals("reroute")) { if (spokenStep != step) { spokenStep = step; speak("Rerouting"); } }
+        else if (spokenStep != step) { spokenStep = step; spokeNear = false; speak(farLine(s, metersLeft)); }
+        else if (!spokeNear && metersLeft < 60) { spokeNear = true; speak(instruction(s.arrow, s.road)); }
+        setMetric(traySub, Math.max(1, tripSeconds / 60) + " min");
+    }
+
+    /** Puts step idx's arrow, road, route shield and reroute state on the sign and lights its page dot. */
+    private void applySign(int idx) {
+        DemoStep s = DEMO[idx];
+        boolean rerouting = s.arrow.equals("reroute");
+        bannerContent.setVisibility(rerouting ? GONE : VISIBLE);
+        rerouteRow.setVisibility(rerouting ? VISIBLE : GONE);
+        if (!rerouting) { bannerArrow.setKind(s.arrow); road.setText(s.road); }
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile("\\b(?:US|I|CA|SR)-(\\d+)").matcher(s.road);
+        if (m.find()) { shield.setText(m.group(1)); shield.setVisibility(VISIBLE); } else shield.setVisibility(GONE);
+        for (int i = 0; i < pageDots.getChildCount(); i++) pageDots.getChildAt(i).setAlpha(i == idx ? 1f : 0.35f);
+    }
+
+    private final Runnable endPreview = () -> { previewStep = -1; applySign(step); show(); };
+
+    /** Swipe on the sign: show another step for 5 s, then go back to the live step. */
+    private void previewSign(int idx) {
+        previewStep = idx == step ? -1 : idx;
+        ui.removeCallbacks(endPreview);
+        bannerContent.animate().alpha(0f).setDuration(IOS_ANIM_MS / 2).setInterpolator(IOS_EASE_IN_OUT).withEndAction(() -> {
+            applySign(idx);
+            show();
+            bannerContent.animate().alpha(1f).setDuration(IOS_ANIM_MS / 2).setInterpolator(IOS_EASE_IN_OUT).start();
+        }).start();
+        if (previewStep >= 0) ui.postDelayed(endPreview, 5000);
+        DiagLog.log("iosnav sign swipe to step=" + idx);
+    }
+
+    /** Rounded light-grey row used in the expanded tray (destination / Details). */
+    private LinearLayout trayRow(Context ctx) {
+        LinearLayout r = new LinearLayout(ctx);
+        r.setOrientation(LinearLayout.HORIZONTAL);
+        r.setGravity(Gravity.CENTER_VERTICAL);
+        r.setBackground(round(TERTIARY_FILL, 20, 20, 20, 20));
+        r.setPadding(px(12), px(10), px(14), px(10));
+        return r;
+    }
+
+    private LinearLayout.LayoutParams trayRowLp(float top) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, px(60));
+        lp.topMargin = px(top);
+        return lp;
+    }
+
+    private String formatDistance(float meters) {
+        String u = prefs.getString(KEY_DISTANCE_UNITS, "FromLocale");
+        boolean metric = u.equals("Metric") || (u.equals("FromLocale")
+                && !java.util.Locale.getDefault().getCountry().matches("US|LR|MM|GB"));
+        if (metric) return meters < 1000 ? Math.max(10, Math.round(meters / 10f) * 10) + " m"
+                : String.format(java.util.Locale.US, "%.1f km", meters / 1000f);
+        float feet = meters * 3.28084f;
+        if (feet < 1000) return Math.max(50, Math.round(feet / 50f) * 50) + " ft";
+        return String.format(java.util.Locale.US, "%.1f mi", meters / 1609.344f);
+    }
+
+    private TextView label(Context ctx, float pt, Typeface tf, int color) {
+        TextView v = new TextView(ctx);
+        v.setTextSize(TypedValue.COMPLEX_UNIT_DIP, pt);   // pt -> dp, not scaled by the user's font size
+        v.setTypeface(tf);
+        v.setTextColor(color);
+        v.setIncludeFontPadding(false);
+        return v;
+    }
+
+    private GradientDrawable round(int color, float tl, float tr, float br, float bl) {
+        GradientDrawable g = new GradientDrawable();
+        g.setColor(color);
+        g.setCornerRadii(new float[]{tl * dp, tl * dp, tr * dp, tr * dp, br * dp, br * dp, bl * dp, bl * dp});
+        return g;
+    }
+
+    private int px(float pt) { return Math.round(pt * dp); }
+
+    private static int applyAlpha(int color, float a) { return (Math.round(Color.alpha(color) * a) << 24) | (color & 0xFFFFFF); }
+
+    /** Tap on the sign: expand/collapse the MapsDesign ManeuverList (every step as its own rounded sign). */
+    private void toggleStepList() {
+        listExpanded = !listExpanded;
+        View scroll = (View) stepList.getParent();
+        if (listExpanded) rebuildStepList();
+        ChangeBounds cb = new ChangeBounds();
+        cb.setDuration(MD_SIGN_MS);
+        cb.setInterpolator(MD_SIGN_CURVE);
+        TransitionManager.beginDelayedTransition(IosNavView.this, cb);
+        scroll.setVisibility(listExpanded ? VISIBLE : GONE);
+        DiagLog.log(listExpanded ? "iosnav [ManeuverList] Expand route steps" : "iosnav [ManeuverList] Collapse route steps");
+    }
+
+    private void rebuildStepList() {
+        stepList.removeAllViews();
+        Context ctx = getContext();
+        for (int i = 0; i < DEMO.length; i++) {
+            DemoStep d = DEMO[i];
+            LinearLayout row = new LinearLayout(ctx);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setBackground(round(SIGN_NAVY, MD_SIGN_RADIUS, MD_SIGN_RADIUS, MD_SIGN_RADIUS, MD_SIGN_RADIUS));
+            row.setPadding(px(MD_SIGN_PAD_H), px(16), px(MD_SIGN_PAD_H), px(16));   // vertical STAND-IN (list rows)
+            ArrowView a = new ArrowView(ctx, 58f, SIGN_TEXT);
+            a.setKind(d.arrow);
+            row.addView(a, new LinearLayout.LayoutParams(px(48), px(58)));
+            TextView t = label(ctx, 24, Typeface.create("sans-serif-medium", Typeface.NORMAL), SIGN_TEXT);
+            t.setText(formatDistance(d.meters) + "\n" + d.road);
+            LinearLayout.LayoutParams tl = new LinearLayout.LayoutParams(0, -2, 1f);
+            tl.leftMargin = px(MD_SIGN_SPACING);
+            row.addView(t, tl);
+            row.setAlpha(i < step ? MD_COMPLETED_ALPHA : 1f);   // isCompleted -> opacity 0.33
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+            lp.topMargin = px(MD_LIST_SPACING);
+            stepList.addView(row, lp);
+        }
+    }
+
+    /**
+     * "Then" sign: shown when the step after this one comes soon (STAND-IN rule — iOS shows it when the
+     * guidance sign info carries a secondary sign; that rule lives in navd, not extracted). The main sign's
+     * bottom corners go square while it is attached.
+     */
+    private void updateThenSign(int stepIdx) {
+        DemoStep next = stepIdx + 1 < DEMO.length ? DEMO[stepIdx + 1] : null;
+        boolean show = next != null && !next.arrow.equals("reroute") && next.meters <= 300;
+        if (show) { thenArrow.setKind(next.arrow); thenText.setText("Then"); }
+        boolean was = thenRow.getVisibility() == VISIBLE;
+        if (show == was) return;
+        banner.setBackground(show ? round(SIGN_NAVY, MD_SIGN_RADIUS, MD_SIGN_RADIUS, 0, 0)
+                : round(SIGN_NAVY, MD_SIGN_RADIUS, MD_SIGN_RADIUS, MD_SIGN_RADIUS, MD_SIGN_RADIUS));
+        thenRow.animate().cancel();
+        if (show) {
+            thenRow.setVisibility(VISIBLE); thenRow.setAlpha(0f); thenRow.setScaleX(0.5f); thenRow.setScaleY(0.5f);
+            thenRow.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(MD_SIGN_MS).setInterpolator(MD_SIGN_CURVE).start();
+        } else {
+            thenRow.animate().alpha(0f).scaleX(0.5f).scaleY(0.5f).setDuration(MD_SIGN_MS).setInterpolator(MD_SIGN_CURVE)
+                    .withEndAction(() -> thenRow.setVisibility(GONE)).start();
+        }
+        DiagLog.log("iosnav then-sign " + (show ? "show " + next.arrow : "hide"));
+    }
+
+    /** Metric value change: easeInOut 0.33 s (numericText transition stand-in: quick fade of the new digits). */
+    private static void setMetric(TextView v, String value) {
+        if (value.contentEquals(v.getText())) return;
+        v.setText(value);
+        v.setAlpha(0.4f);
+        v.animate().alpha(1f).setDuration(MD_METRIC_MS).setInterpolator(IOS_EASE_IN_OUT).start();
+    }
+
+    /** maneuverArrow — the big white turn arrow on the dark sign (MapKit outline). */
+    private final class ArrowView extends View {
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final float refPt; private String kind = "straight"; private Path cached; private int cw, ch;
+        ArrowView(Context c, float refPt, int color) { super(c); this.refPt = refPt; paint.setColor(color); }
+        void setKind(String k) { if (!k.equals(kind)) { kind = k; cached = null; invalidate(); } }
+        @Override protected void onDraw(Canvas c) {
+            if (cached == null || cw != getWidth() || ch != getHeight()) {
+                cw = getWidth(); ch = getHeight();
+                cached = arrows.fitCentered(kind, refPt * dp, cw, ch);
+            }
+            if (cached != null) c.drawPath(cached, paint);
+        }
+    }
+
+    /**
+     * speedLimitSign — white rounded rectangle with "SPEED LIMIT" and the number (US style).
+     * STAND-IN: iOS draws this with a VectorKit shield image (SpeedLimitView shieldSize 4); artwork not extracted.
+     */
+    private final class SpeedSign extends View {
+        private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG), stroke = new Paint(Paint.ANTI_ALIAS_FLAG), txt = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final int limit;
+        SpeedSign(Context c, int limit) {
+            super(c); this.limit = limit;
+            fill.setColor(0xFFFFFFFF); stroke.setColor(0xFF000000); stroke.setStyle(Paint.Style.STROKE); stroke.setStrokeWidth(2 * dp);
+            txt.setColor(0xFF000000); txt.setTextAlign(Paint.Align.CENTER); txt.setTypeface(Typeface.create("sans-serif", Typeface.BOLD));
+            setElevation(2 * dp);
+        }
+        @Override protected void onDraw(Canvas c) {
+            float w = getWidth(), h = getHeight(), r = 6 * dp, i = 2 * dp;
+            c.drawRoundRect(i, i, w - i, h - i, r, r, fill);
+            c.drawRoundRect(i + 2 * dp, i + 2 * dp, w - i - 2 * dp, h - i - 2 * dp, r - 2 * dp, r - 2 * dp, stroke);
+            txt.setTextSize(8 * dp); c.drawText("SPEED", w / 2, 16 * dp, txt); c.drawText("LIMIT", w / 2, 25 * dp, txt);
+            txt.setTextSize(24 * dp); c.drawText(String.valueOf(limit), w / 2, h - 12 * dp, txt);
+        }
+    }
+}

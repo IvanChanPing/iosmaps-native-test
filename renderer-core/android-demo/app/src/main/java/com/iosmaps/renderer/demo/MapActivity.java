@@ -20,6 +20,7 @@ import android.widget.TextView;
 public final class MapActivity extends Activity {
     private TileStore tiles;
     private NativeMapView map;
+    private IosNavView navView;   // iOS turn-by-turn overlay, opened by the "Nav" button
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
@@ -122,6 +123,30 @@ public final class MapActivity extends Activity {
         }
         showMode(modeButtons, map.mode());
         root.addView(controls, new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL));
+        // Purpose: open the iOS turn-by-turn screen (IosNavView) over the map (user 2026-12-04: new view behind a button).
+        // Invocation: "Nav" button at the end of the bottom zoom row; the red "End" button in the nav tray closes it.
+        // Contract: overlay only — map, tiles and camera stay live underneath; normal controls/status hide while open.
+        // Verification: compile-only; tap path on phone UNVERIFIED.
+        navView = new IosNavView(this);
+        navView.setVisibility(android.view.View.GONE);
+        root.addView(navView, new FrameLayout.LayoutParams(-1, -1));
+        Button navButton = new Button(this);
+        navButton.setText("Nav");
+        navButton.setContentDescription("Open iOS turn-by-turn navigation");
+        navButton.setOnClickListener(view -> {
+            DiagLog.log("iosnav open");
+            // map -> nav: browse controls leave and nav chrome enters together, 0.25 s ease-in-out (iOS GroupAnimation default)
+            IosNavView.fade(controls, false);
+            IosNavView.fade(status, false);
+            navView.start();
+        });
+        navView.setOnEnd(() -> {
+            navView.stop();
+            IosNavView.fade(navView, false);
+            IosNavView.fade(controls, true);
+            IosNavView.fade(status, true);
+        });
+        zoomRow.addView(navButton, new LinearLayout.LayoutParams(0, -2, 1f));
         root.setOnApplyWindowInsetsListener((view, insets) -> {
             view.setPadding(insets.getSystemWindowInsetLeft(), insets.getSystemWindowInsetTop(),
                     insets.getSystemWindowInsetRight(), insets.getSystemWindowInsetBottom());
@@ -193,6 +218,7 @@ public final class MapActivity extends Activity {
     }
     @Override protected void onDestroy() {
         if (tiles != null) tiles.close();
+        if (navView != null) navView.release();   // drop the demo clock and shut down text-to-speech
         super.onDestroy();
     }
 }

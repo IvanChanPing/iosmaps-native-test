@@ -4,6 +4,9 @@ plugins { id("com.android.application") }
 val diagnosticUrl = providers.environmentVariable("NATIVE_TEST_DIAGNOSTIC_URL").orElse("").get()
 require(diagnosticUrl.isEmpty() || diagnosticUrl.matches(Regex("https://[A-Za-z0-9._:/-]+/iosmaps-renderer-perf")))
 val diagnosticBuildId = providers.environmentVariable("GITHUB_SHA").orElse("local").get().take(40)
+// Nav voice relay token (GitHub secret NAV_TTS_TOKEN); empty = Google voice only. The Gemini key itself stays on the box.
+val navTtsToken = providers.environmentVariable("NAV_TTS_TOKEN").orElse("").get()
+require(navTtsToken.matches(Regex("[0-9a-f]*")))
 
 android {
     namespace = "com.iosmaps.renderer.demo"
@@ -16,6 +19,7 @@ android {
         versionName = "0.1.2-diagnostics"
         buildConfigField("String", "DIAGNOSTIC_URL", "\"$diagnosticUrl\"")
         buildConfigField("String", "DIAGNOSTIC_BUILD_ID", "\"$diagnosticBuildId\"")
+        buildConfigField("String", "NAV_TTS_TOKEN", "\"$navTtsToken\"")
         externalNativeBuild { cmake { cppFlags += "-std=c++17" } }
     }
     buildFeatures { buildConfig = true }
