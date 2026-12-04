@@ -318,7 +318,11 @@ std::vector<std::uint32_t> decode_topology(const std::uint8_t* payload, std::siz
 }
 
 std::vector<std::uint8_t> inflate_chapter(const std::uint8_t* b, std::size_t n) {
+    // Byte 0 is the chapter's compression flag: 1 = zlib (size + stream follow), 0 = stored as-is. Seen 2026-12-04 on
+    // z15 9659/12311 (1981-byte chapter, flag 0, payload starts with the same header as inflated chapters).
+    if (n >= 1 && b[0] == 0) return std::vector<std::uint8_t>(b + 1, b + n);
     if (n < 5) throw DecodeError("bldg chapter prefix");
+    if (b[0] != 1) throw DecodeError("bldg chapter compression");
     std::size_t capacity = std::max<std::size_t>(le32(b + 1), 4096);
     if (capacity > (64u << 20)) capacity = 64u << 20;
     for (int attempt = 0; attempt < 6; ++attempt) {

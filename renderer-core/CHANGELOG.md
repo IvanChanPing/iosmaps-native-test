@@ -1,5 +1,11 @@
 # Changelog
 
+## 2026-12-04 missing buildings in Brooklyn: one bad building piece no longer drops a whole tile
+- User: "no buildings in Brooklyn" (screenshots: none at z18; some areas with, some without at z13).
+- Each z14 map tile takes its buildings from four z15 Apple building tiles (style 73). One child that failed to download or decode threw away all four children's buildings, and the building-less tile was then kept in the decoded disk cache for good (it is never re-fetched).
+- Box check on 204 current Apple z15 building tiles around Bed-Stuy/Crown Heights/Manhattan: Bed-Stuy 14/4826/6161 and Crown Heights 14/4827/6162 decode fine today (355k/328k vertices), so the phone's gaps come from saved building-less tiles. Two real decoder gaps found: (1) chapter 142 stored uncompressed (flag byte 0, e.g. z15 9659/12311) failed "bldg chapter inflate" - now read as stored; (2) z15 9652/12303 still fails "bldg attribute index" (needs Apple's own decoder to resolve; separate task).
+- Now: each child decodes on its own (a failure only loses its quarter); a tile with any failed building child is not written to the decoded disk cache, so it is retried next time; CACHE_FORMAT 11 clears saved tiles so building-less copies are rebuilt from the raw tiles once. Phone not yet checked.
+
 ## 2026-12-04 tile flash: fades start from what was on screen
 - User: "a tile flash sometimes". Code read: a new tile faded in over the previous frame's SCENE list, which also names tiles that were never drawn (still uploading, or waiting for their buildings; phone log bd46dc7 had up to 220 held tile-draws/s). If those could not draw, that area showed only background during the fade. Fades now start from the tiles actually drawn last frame (plus fades already showing); a held tile that becomes ready now fades in over what was there instead of popping.
 - New gl log field fadeUnderMiss counts fade frames whose underlying tile could not draw. Live key TESTAPP_FADE_FROM_DRAWN (1 default, 0 = old behaviour) for comparison. Cause not yet proven on the phone.

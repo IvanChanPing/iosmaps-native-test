@@ -46,6 +46,8 @@ public final class NativeMapGeometry {
     boolean placeSourcesComplete;
     /** Exact source versions captured by the worker, including when restoring an offline decoded tile. */
     String sourceVersion;
+    /** False when a building child failed to download/decode: keep in memory, never in the decoded disk cache. */
+    volatile boolean diskCacheable = true;
     /** Line shapes whose attributes matched no Apple style (logged by NativeMapView, not drawn). */
     final int unmatchedRoads;
     /** PINECrosswalk meshes (NXYP/4 material {5:19,100:11}) of the style-58 street-surface tile; empty before NXYP/4. */
@@ -688,7 +690,8 @@ public final class NativeMapGeometry {
     // Appearance group style/attrs are serialized explicitly: composed base-label groups may not be drawn roads.
     // Readback interns groups within a tile; no per-label 24-row appearance array is allocated.
     // Verification: source/reader order and real NXYP/7 labels checked; Android presentation remains separate.
-    static final int CACHE_FORMAT = 10;  // 10: merge of road-label polyline/anchor (main 9) + source building-number points (numbers 9)
+    static final int CACHE_FORMAT = 11;  // 11: drops tiles saved without buildings after a failed building child (2026-12-04)
+    // was 10:  // 10: merge of road-label polyline/anchor (main 9) + source building-number points (numbers 9)
     void writeCache(java.io.DataOutputStream out) throws IOException {
         if (!gpuPrepared) throw new IllegalStateException("Prepare before caching");
         out.writeInt(0x4e4d4731); out.writeInt(CACHE_FORMAT);

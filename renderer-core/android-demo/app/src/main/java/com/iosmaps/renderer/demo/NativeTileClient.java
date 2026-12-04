@@ -190,7 +190,7 @@ public final class NativeTileClient {
         java.io.File file = decodedFile(key);
         // Base geometry is complete independently of names. Never stamp old bytes with a new manifest.
         String current = g.sourceVersion;
-        if (file == null || current == null || !current.equals(versionKey())) return;
+        if (file == null || current == null || !current.equals(versionKey()) || !g.diskCacheable) return;
         java.io.File temp = new java.io.File(file.getPath() + "." + Thread.currentThread().getId() + ".tmp");
         try (java.io.DataOutputStream out = new java.io.DataOutputStream(new java.io.BufferedOutputStream(
                 new java.io.FileOutputStream(temp), 1 << 16))) {
@@ -307,6 +307,7 @@ public final class NativeTileClient {
             tile = tile.withSurface(read(surfaceResponse, styles, split, key.z));
             decodeNanos += System.nanoTime() - t;
         }
+        boolean buildingsIncomplete = false;   // local: tile workers fetch in parallel
         Tileset buildingSet = manifest.buildings;
         if (buildingSet != null && key.z == BUILDING_MAP_LEVEL && buildingSet.zooms.contains(key.z + 1)) {
             byte[][] parts = new byte[4][];
@@ -324,21 +325,35 @@ public final class NativeTileClient {
                 } catch (IOException missing) {
                     // one child failing must not lose the map tile; the trace records it (auto-uploaded DiagLog)
                     trace.append(" s73child").append(i).append("=fail:").append(missing.getMessage());
+                    buildingsIncomplete = true;
                 }
             }
             if (!stillWanted.getAsBoolean()) throw new TileSkipped();
             if (got > 0) {
                 t = System.nanoTime();
-                try {
-                    byte[] mesh = decodeBuildings(parts, placement);
-                    tile = tile.withBuildings(mesh);
-                    trace.append(" buildings=").append(mesh == null ? 0 : mesh.length / 12).append("v");
-                } catch (IOException bad) { trace.append(" buildings=fail:").append(bad.getMessage()); }
+                // Each z15 child decodes on its own (2026-12-04, user: "no buildings in Brooklyn"): one undecodable child
+                // used to drop all four children's buildings, and that building-less tile was then kept in the decoded
+                // disk cache for good. Failed children now only lose their own quarter, and the tile is not disk-cached.
+                java.io.ByteArrayOutputStream joined = new java.io.ByteArrayOutputStream();
+                for (int i = 0; i < 4; i++) {
+                    if (parts[i] == null) continue;
+                    try {
+                        byte[] part = decodeBuildings(new byte[][] { parts[i] }, java.util.Arrays.copyOfRange(placement, 3 * i, 3 * i + 3));
+                        if (part != null) joined.write(part, 0, part.length);
+                    } catch (IOException bad) {
+                        buildingsIncomplete = true;
+                        trace.append(" s73child").append(i).append("=decodefail:").append(bad.getMessage());
+                    }
+                }
+                byte[] mesh = joined.toByteArray();
+                tile = tile.withBuildings(mesh.length == 0 ? null : mesh);
+                trace.append(" buildings=").append(mesh.length / 12).append("v");
                 decodeNanos += System.nanoTime() - t;
             }
         }
         if (!java.util.Objects.equals(sourceIdentity, versionKey())) throw new TileSkipped();
         tile.sourceVersion = sourceIdentity;
+        tile.diskCacheable = !buildingsIncomplete;   // retry missing buildings next time instead of saving the gap
         DiagLog.log(trace.append(String.format(java.util.Locale.US, " decodeMs=%.1f nativeMs=%.1f javaMs=%.1f",
                 decodeNanos / 1e6, split[0] / 1e6, split[1] / 1e6)).toString());
         return tile;
