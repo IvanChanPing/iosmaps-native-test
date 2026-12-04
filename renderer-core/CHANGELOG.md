@@ -1,5 +1,9 @@
 # Changelog
 
+## 2026-12-04 tile flash: fades start from what was on screen
+- User: "a tile flash sometimes". Code read: a new tile faded in over the previous frame's SCENE list, which also names tiles that were never drawn (still uploading, or waiting for their buildings; phone log bd46dc7 had up to 220 held tile-draws/s). If those could not draw, that area showed only background during the fade. Fades now start from the tiles actually drawn last frame (plus fades already showing); a held tile that becomes ready now fades in over what was there instead of popping.
+- New gl log field fadeUnderMiss counts fade frames whose underlying tile could not draw. Live key TESTAPP_FADE_FROM_DRAWN (1 default, 0 = old behaviour) for comparison. Cause not yet proven on the phone.
+
 ## 2026-12-04 buildings come back from disk, styles start loading at launch
 - Phone log (a4a23b1): all tiles came from the decoded disk cache (~0.1 s each), but each still rebuilt its building fill/outline (up to 228 ms per tile on 2 threads) while the tile waited for it (held up to 45/s). Built footprints are now saved per tile (file keyed by the building data: length + CRC32 + Adler32) and read back on the next load; 256 MB budget, oldest trimmed. Host check FootprintDiskCacheHostTest: byte-identical reread, damaged file rebuilt.
 - Startup: the first six visible tiles from disk all finished together at 1.1-1.25 s (later ones ~0.1 s); the tile workers wait on the shared map-style load. That load now starts when the tile client is created and logs its time ("styles loaded ms="), so the next log shows whether it is the cause.

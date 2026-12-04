@@ -190,7 +190,10 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             java.util.ArrayList<Tile> drawn = new java.util.ArrayList<>(value.tiles.length);
             for (Tile tile : value.tiles) {
                 Fade fade = fading.isEmpty() ? null : fades.get(tile.geometry);
-                if (fade != null) { for (Tile under : fade.under) if (render(under, value, styles, z)) drawn.add(under); continue; }
+                if (fade != null) {
+                    for (Tile under : fade.under) { if (render(under, value, styles, z)) drawn.add(under); else perfFadeUnderMiss++; }
+                    continue;
+                }
                 if (render(tile, value, styles, z)) { drawn.add(tile); continue; }
                 perfHeld++;
                 double x0 = tile.x + tile.left * tile.span, x1 = tile.x + tile.right * tile.span;
@@ -222,10 +225,13 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
                 if (value.mode == NativeMapView.MODE_3D) drawBuildingPass(value, drawn);
             }
             boolean animating = false;
+            // What the user actually sees this frame: drawn/held tiles plus every fade already composited.
+            java.util.ArrayList<Tile> shown = new java.util.ArrayList<>(drawn);
             for (Tile tile : fading) {
                 Fade f = fades.get(tile.geometry);
                 if (f == null) continue;
                 if (f.start < 0) { animating = true; continue; }
+                shown.add(tile);
                 float t = Math.min(1f, (now - f.start) / (float) fadeNs);
                 float unit = (float) (value.unit * tile.span);
                 float tx = (float) ((tile.x - value.x) * value.unit + width / 2.0);
@@ -237,7 +243,12 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
                 composite(owner, FADE_EASE.getInterpolation(t), x0, y0, x1 - x0, y1 - y0);
                 if (t >= 1f) fades.remove(tile.geometry); else animating = true;
             }
-            if (tileFade) rememberFrame(value); else prevTiles = null;
+            // Flash fix (user 2026-12-04 "a tile flash sometimes"): a new tile used to fade in over the previous SCENE
+            // list, which can name tiles that were never drawn (still uploading / waiting for buildings). If those
+            // could not draw either, that area showed only background for the fade -> a flash. Fades now start from
+            // what was actually on screen. Live key TESTAPP_FADE_FROM_DRAWN (1 default, 0 = old scene-list behaviour).
+            boolean fromDrawn = com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_FADE_FROM_DRAWN", 1d) > 0d;
+            if (tileFade) rememberFrame(value, fromDrawn ? shown : java.util.Arrays.asList(value.tiles)); else prevTiles = null;
             lastDrawn = drawn;
             // Purpose: keep road names attached to the map frame actually being presented.
             // Invocation: final drawing pass, after map/building/Flyover/fade composition.
@@ -306,7 +317,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         Fade(java.util.List<Tile> under) { this.under = under; }
     }
     private final IdentityHashMap<NativeMapGeometry, Fade> fades = new IdentityHashMap<>();
-    private Tile[] prevTiles;
+    private java.util.List<Tile> prevTiles;
     private final IdentityHashMap<NativeMapGeometry, Boolean> prevGeometries = new IdentityHashMap<>();
     private double prevX0, prevY0, prevX1, prevY1;
     private java.util.ArrayList<Tile> classifyFades(Scene s, long now) {
@@ -344,13 +355,13 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         double w = Math.min(ax1, bx1) - Math.max(ax0, bx0), h = Math.min(ay1, by1) - Math.max(ay0, by0);
         return w > 0 && h > 0 ? w * h : 0;
     }
-    private void rememberFrame(Scene s) {
-        prevTiles = s.tiles; prevGeometries.clear();
-        for (Tile t : s.tiles) prevGeometries.put(t.geometry, Boolean.TRUE);
+    private void rememberFrame(Scene s, java.util.List<Tile> visible) {
+        prevTiles = visible; prevGeometries.clear();
+        for (Tile t : visible) prevGeometries.put(t.geometry, Boolean.TRUE);
         double hw = width / 2.0 / s.unit, hh = height / 2.0 / s.unit;
         prevX0 = s.x - hw; prevX1 = s.x + hw; prevY0 = s.y - hh; prevY1 = s.y + hh;
     }
-    private long perfHeld;
+    private long perfHeld, perfFadeUnderMiss;   // fadeUnderMiss: fading-tile predecessors that could not draw (= background showed)
     private boolean render(Tile tile, Scene s, IosRoadStyles styles, float z) {
         NativeMapGeometry g = tile.geometry;
         Cached item = cache.get(g.gpuId);
@@ -589,12 +600,12 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             DiagLog.log(String.format(java.util.Locale.US,
                     "gl frames=%d avgMs=%.2f maxMs=%.2f tiles/f=%.1f direct/f=%.0f stencil/f=%.0f gpuCache=%d gpuMB=%d javaHeapMB=%d deferred=%d"
                     + " freshTiles=%d freshMaxMs=%.2f residentMaxMs=%.2f uploadMaxMs=%.2f stencilMaxMs=%.2f directMaxMs=%.2f"
-                    + " late=%d evicted=%d piecesMax=%d uploadKBMax=%d held=%d",
+                    + " late=%d evicted=%d piecesMax=%d uploadKBMax=%d held=%d fadeUnderMiss=%d",
                     perfFrames, perfNanos / 1e6 / perfFrames, perfMax / 1e6, (double) perfTiles / perfFrames,
                     (double) perfDirect / perfFrames, (double) perfStencil / perfFrames, cache.size(), gpuBytes >> 20, javaHeapMB, perfDeferred,
                     perfFreshTiles, perfFreshMaxNanos / 1e6, perfResidentMaxNanos / 1e6, perfUploadMax / 1e6,
-                    perfStencilMax / 1e6, perfDirectMax / 1e6, perfLate, perfEvicted, perfPiecesMax, perfUploadBytesMax >> 10, perfHeld));
-            perfHeld = 0;
+                    perfStencilMax / 1e6, perfDirectMax / 1e6, perfLate, perfEvicted, perfPiecesMax, perfUploadBytesMax >> 10, perfHeld, perfFadeUnderMiss));
+            perfHeld = 0; perfFadeUnderMiss = 0;
             perfPiecesMax = perfUploadBytesMax = 0;
             perfUploadMax = perfStencilMax = perfDirectMax = perfLate = perfEvicted = 0;
             perfDeferred = 0; perfFreshMaxNanos = perfFreshTiles = perfResidentMaxNanos = 0;
