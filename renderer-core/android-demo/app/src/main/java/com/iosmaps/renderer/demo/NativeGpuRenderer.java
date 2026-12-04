@@ -644,6 +644,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
     // Meshes come from TreeAssets (background download + native build); missing meshes are skipped and counted.
     private final java.util.HashMap<String, Long> treeMeshes = new java.util.HashMap<>();
     private final java.util.Set<Long> landmarkLogged = new java.util.HashSet<>();   // DBG/landmark (debug only)
+    private final java.util.HashMap<Long, Long> landmarkFrameAt = new java.util.HashMap<>();   // DBG/landmark (debug only)
     private long treeDiagAt, treeTilesSeen, treeInstancesDrawn, treeGroupsDrawn, treeGroupsPending, treeTileErrors;
     private final long[] treeLodDraws = new long[TreeAssets.LODS];
     private String treeFirstError = "";
@@ -678,6 +679,18 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
                 treeMeshes.put(meshKey, mesh);
             }
             drawTrees(owner, mesh, item.treeInstanceIds[i], tx, ty, unit, (float) (unit / distance));
+            if (((t.groupAsset[i] >>> 12) & 0xfffffffffL) != 0) {   // DBG/landmark per-second frame probe (debug only)
+                int glErr = android.opengl.GLES30.glGetError();
+                long nowMs = System.nanoTime() / 1_000_000L; Long last = landmarkFrameAt.get(t.groupAsset[i]);
+                if (last == null || nowMs - last > 1000) {
+                    landmarkFrameAt.put(t.groupAsset[i], nowMs);
+                    java.nio.ByteBuffer b = java.nio.ByteBuffer.wrap(t.groupBytes[i]).order(java.nio.ByteOrder.nativeOrder());
+                    float ix = b.getFloat(0), iy = b.getFloat(4), isz = b.getFloat(20);
+                    DiagLog.log("DBG/landmark frame asset=" + Long.toHexString(t.groupAsset[i]) + " x=" + ix + " y=" + iy + " sz=" + isz
+                            + " screenX=" + (tx + ix * unit) + " screenY=" + (ty - iy * unit) + " px100m=" + (isz * 100 * unit)
+                            + " view=" + width + "x" + height + " unit=" + unit + " lift=" + (unit / distance) + " glErr=" + glErr);
+                }
+            }
             if (((t.groupAsset[i] >>> 12) & 0xfffffffffL) != 0 && landmarkLogged.add(t.groupAsset[i])) DiagLog.log("DBG/landmark drawn asset=" + Long.toHexString(t.groupAsset[i]) + " n=" + t.groupBytes[i].length / 24 + " meanH=" + t.groupMeanHeight[i] + " lod=" + lod + " unit=" + unit + " tx=" + tx + " ty=" + ty);
             treeGroupsDrawn++; treeLodDraws[lod]++; treeInstancesDrawn += t.groupBytes[i].length / 24;
         }
