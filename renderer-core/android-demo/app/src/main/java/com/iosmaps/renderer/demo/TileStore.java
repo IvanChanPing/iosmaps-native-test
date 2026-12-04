@@ -94,6 +94,12 @@ public final class TileStore {
     private boolean closed;
     private String revision;
     private final Runnable retry = this::pump;
+    // Prefetch hold (Claude 2026-12-04, user: "not make so many requests in the first place"): phone log 05:48 had
+    // 471 tile requests in 19 s (up to 70/s) for 41 visible tiles; 73 prefetch tiles downloaded and 69 started tiles
+    // were abandoned as the camera moved. Prefetch/border keys now start only after every visible key is loaded and
+    // the wanted list has not changed for TESTAPP_PREFETCH_IDLE_MS (live key, default 400; 0 = old behaviour).
+    private long lastWantedChange;
+    private int prefetchHeld;
     private final Runnable retryPlaces = this::pumpPlaces;
 
     public TileStore(AssetManager assets, java.io.File diskCache, Listener listener) {
@@ -168,6 +174,7 @@ public final class TileStore {
     // Offscreen arrivals/failures do not trigger visible frames or replace UI status.
     // Verification: caller/parse checks and host plan regression; APK run pending.
     public void update(List<TileKey> keys, List<TileKey> visible) {
+        if (!keys.equals(wanted)) lastWantedChange = SystemClock.uptimeMillis();
         wanted = new ArrayList<>(keys);
         wantedSnapshot = java.util.Collections.unmodifiableSet(new java.util.HashSet<>(keys));
         visibleWanted = new ArrayList<>(visible);
@@ -185,7 +192,9 @@ public final class TileStore {
             DiagLog.log("cacheDiag v=1 bytes=" + cache.size() + " maxBytes=" + cache.maxSize()
                     + " hits=" + cache.hitCount() + " misses=" + cache.missCount() + " evictions=" + cache.evictionCount()
                     + " reloadAfterEvict=" + diagnosticReloads + " wanted=" + wanted.size()
-                    + " visible=" + visibleWanted.size() + " pinned=" + pinned.size() + " inFlight=" + inFlight.size());
+                    + " visible=" + visibleWanted.size() + " pinned=" + pinned.size() + " inFlight=" + inFlight.size()
+                    + " prefetchHeld=" + prefetchHeld);
+            prefetchHeld = 0;
         }
         main.removeCallbacks(retry);
         long now = TileRetryPolicy.now();
@@ -194,17 +203,28 @@ public final class TileStore {
         // evicted wanted and even visible tiles; 1154 reloads in 38 s). Visible tiles always load; a prefetch tile
         // loads only if it and every higher-priority wanted tile fit, so prefetch never evicts what is wanted.
         long budgetUsed = 0;
+        long idleMs = (long) com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_PREFETCH_IDLE_MS", 400d);
+        long sinceChange = SystemClock.uptimeMillis() - lastWantedChange;
+        boolean visiblePending = false;
         for (TileKey key : wanted) {
             if (inFlight.size() >= WORKERS) break;
+            boolean isVisible = visibleSnapshot.contains(key);
+            if (!isVisible && idleMs > 0 && (visiblePending || sinceChange < idleMs)) {
+                // Hold all non-visible keys; a visible completion re-pumps, motion ending is a timed re-pump.
+                prefetchHeld++;
+                if (!visiblePending) wait = Math.min(wait, idleMs - sinceChange);
+                break;
+            }
             NativeMapGeometry resident = get(key);
             budgetUsed += resident != null ? resident.byteSize() : typicalTileBytes;
             if (budgetUsed > cache.maxSize() && !visibleSnapshot.contains(key)) continue;
             String expected = source.versionKey();
-            if ((resident != null && (expected == null || expected.equals(resident.sourceVersion)))
-                    || inFlight.contains(key)) continue;
+            if (resident != null && (expected == null || expected.equals(resident.sourceVersion))) continue;
+            if (inFlight.contains(key)) { if (isVisible) visiblePending = true; continue; }
             TileRetryPolicy priorFailure = failures.get(key);
             long until = priorFailure == null ? 0 : priorFailure.until;
             if (until > now) { wait = Math.min(wait, until - now); continue; }
+            if (isVisible) visiblePending = true;
             inFlight.add(key);
             Long evictedAt = diagnosticEvicted.remove(key);
             if (evictedAt != null) {
