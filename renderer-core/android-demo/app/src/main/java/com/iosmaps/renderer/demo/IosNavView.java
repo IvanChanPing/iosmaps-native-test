@@ -76,6 +76,7 @@ final class IosNavView extends FrameLayout {
     // setSignLayoutDelegate:withAnimation: (banner content change) and NavIndicatorsViewController setControlsHidden
     // (0.25) all run through it. UIKit ease-in-out = cubic-bezier(0.42, 0, 0.58, 1).
     static final long IOS_ANIM_MS = 250;
+    static final long IOS_NAV_ENTER_MS = 450;   // ModeTransitionController.transitionDuration (REA 0x10076521c)
     static final PathInterpolator IOS_EASE_IN_OUT = new PathInterpolator(0.42f, 0f, 0.58f, 1f);
 
     // ---- ETA card (CardAnimation type 2 "default") timing — REA/disassembly of iOS 24B156 ----
@@ -120,6 +121,8 @@ final class IosNavView extends FrameLayout {
     private static final int SYSTEM_BLUE = 0xFF1766DF;   // road-name pill text measured from the screenshot (23,102,223)
     // Demo destination name for the tray title "To <destination>" (STAND-IN: the demo route has no real place).
     private static final String DEST = "Pier 39";
+    // Road the demo starts on (shown in the road pill before the first turn). STAND-IN demo data.
+    private static final String START_ROAD = "Mission St";
 
     /** Timing curve of a critically damped motion x(t) = 1 - (1 + w t) e^(-w t), normalised to end at 1 at d s. */
     private static PathInterpolator critCurve(double w, double d) {
@@ -177,7 +180,7 @@ final class IosNavView extends FrameLayout {
     private final ArrowView bannerArrow;
     private final TextView distance, road, etaArrival, etaLeft, etaDistance;
     private final LinearLayout bannerContent;   // arrow + text, cross-faded when the next maneuver comes up
-    private final TextView audioButton;
+    private final NavIcon audioButton;
     private final LinearLayout settingsPanel;
     private final SharedPreferences prefs;
     private final NavVoice voice; private int spokenStep = -1; private boolean spokeNear;
@@ -353,12 +356,10 @@ final class IosNavView extends FrameLayout {
         LinearLayout column = new LinearLayout(ctx);
         column.setOrientation(LinearLayout.VERTICAL);
         column.setGravity(Gravity.CENTER_HORIZONTAL);
-        String[][] buttons = {{"⤳", "Overview"}, {"🔊", "Audio"}, {"❗", "Report"}};
-        TextView audio = null;
+        String[][] buttons = {{"route", "Overview"}, {"audio0", "Audio"}, {"report", "Report"}};
+        NavIcon audio = null;
         for (String[] b : buttons) {
-            TextView btn = label(ctx, 28, Typeface.DEFAULT_BOLD, LABEL);
-            btn.setText(b[0]);
-            btn.setGravity(Gravity.CENTER);
+            NavIcon btn = new NavIcon(ctx, b[0]);
             btn.setContentDescription(b[1]);
             btn.setBackground(round(0xFFFFFFFF, 30, 30, 30, 30));
             btn.setElevation(2 * dp);
@@ -377,6 +378,16 @@ final class IosNavView extends FrameLayout {
         FrameLayout.LayoutParams colLp = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.END);
         colLp.setMargins(0, px(8 + 24 + 58 + 14 + 5 + 10), px(16), 0);
         addView(column, colLp);
+        // Follow the sign's real bottom edge: the sign grows when lanes or the "Then" row show, so the speed sign and the
+        // buttons are placed 12 / 10 pt below wherever it ends (fixed offsets overlapped it on the phone, user 2026-12-04).
+        View speedView = getChildAt(getChildCount() - 2);
+        signStack.addOnLayoutChangeListener((v, l, t, r, bt, ol, ot, or, ob) -> {
+            if (bt == ob) return;
+            FrameLayout.LayoutParams a = (FrameLayout.LayoutParams) speedView.getLayoutParams();
+            FrameLayout.LayoutParams c = (FrameLayout.LayoutParams) column.getLayoutParams();
+            a.topMargin = bt + px(12); c.topMargin = bt + px(10 - 10);
+            speedView.setLayoutParams(a); column.setLayoutParams(c);
+        });
 
         // ---------------- etaTray: bottom glass pill (iOS screenshot, user 2026-12-04) ----------------
         // Collapsed: small grey grabber bar on top, then three equal columns: arrival time / minutes left / miles left
@@ -632,7 +643,7 @@ final class IosNavView extends FrameLayout {
     private void updateAudioButton() {
         if (audioButton == null) return;
         int l = voiceLevel();
-        audioButton.setText(l == 0 ? "🔊" : l == 1 ? "🔉" : "🔇");   // STAND-IN glyphs for iOS speaker symbols
+        audioButton.setKind("audio" + l);   // speaker + waves / speaker + warning (alerts only) / speaker slashed
         audioButton.setContentDescription(VOICE_LEVEL_NAMES[l]);
     }
 
@@ -734,7 +745,10 @@ final class IosNavView extends FrameLayout {
         endRow.setVisibility(GONE);
         running = true;
         spokenStep = -1; shownStep = -1; incidentShown = false;
-        fade(this, true);   // map -> nav: ChromeContextTransition enter animation, 0.25 s ease-in-out
+        // map -> nav: REA Maps 24B156 ModeTransitionController.transitionDuration = 0.45 s, animateTransition sets alpha
+        // 0 then UIView-animates to 1.0 (default options = ease-in-out). (Was 0.25 s; user reported the fade-in wrong.)
+        animate().cancel(); setAlpha(0f); setVisibility(VISIBLE);
+        animate().alpha(1f).setDuration(IOS_NAV_ENTER_MS).setInterpolator(IOS_EASE_IN_OUT).start();
         previewStep = -1;
         voice.prefetch(spokenVoice(), routeLines());
         startPill.setText("Getting directions to " + DEST + (prefs.getBoolean(KEY_AVOID_TOLLS, false) ? " avoiding tolls…" : "…"));
@@ -798,7 +812,7 @@ final class IosNavView extends FrameLayout {
         setMetric(etaArrival, android.text.format.DateFormat.format("h:mm", eta).toString());
         setMetric(etaLeft, String.valueOf(Math.max(1, tripSeconds / 60)));
         setMetric(etaDistance, String.format(java.util.Locale.US, "%.1f", tripMeters / 1609.344f));
-        String cur = DEMO[(step + DEMO.length - 1) % DEMO.length].road;
+        String cur = step == 0 ? START_ROAD : DEMO[step - 1].road;
         if (!cur.contentEquals(roadPill.getText())) roadPill.setText(cur);
     }
 
@@ -835,10 +849,12 @@ final class IosNavView extends FrameLayout {
         box.setOrientation(LinearLayout.VERTICAL);
         box.setGravity(Gravity.CENTER_HORIZONTAL);
         TextView value = label(ctx, 24, Typeface.create("sans-serif-medium", Typeface.BOLD), LABEL);
+        value.setGravity(Gravity.CENTER_HORIZONTAL);
         TextView t = label(ctx, 17, Typeface.DEFAULT, SECONDARY_LABEL);
+        t.setGravity(Gravity.CENTER_HORIZONTAL);
         t.setText(title);
-        box.addView(value);
-        LinearLayout.LayoutParams tl = new LinearLayout.LayoutParams(-2, -2);
+        box.addView(value, new LinearLayout.LayoutParams(-1, -2));
+        LinearLayout.LayoutParams tl = new LinearLayout.LayoutParams(-1, -2);
         tl.topMargin = px(4);
         box.addView(t, tl);
         row.addView(box, new LinearLayout.LayoutParams(0, -2, 1f));
@@ -1006,6 +1022,59 @@ final class IosNavView extends FrameLayout {
                     new float[]{0f, Math.min(0.5f, f), Math.max(0.5f, 1f - f), 1f}, android.graphics.Shader.TileMode.CLAMP));
             c.drawRect(0, 0, getWidth(), getHeight(), fade);
             c.restoreToCount(layer);
+        }
+    }
+
+    /**
+     * NavIcon — white 60 pt round floating button with a black drawn symbol (iOS uses SF Symbols, not on Android;
+     * shapes drawn to match the user's iOS screenshot): "route" = two dots joined by an S curve (overview),
+     * "audio0/1/2" = speaker with two waves / with a small warning triangle (alerts only) / slashed (muted),
+     * "report" = filled speech bubble with a white "!".
+     */
+    private final class NavIcon extends View {
+        private final Paint ink = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private String kind;
+        NavIcon(Context c, String kind) { super(c); this.kind = kind; ink.setColor(LABEL); }
+        void setKind(String k) { if (!k.equals(kind)) { kind = k; invalidate(); } }
+        @Override protected void onDraw(Canvas c) {
+            float w = getWidth(), h = getHeight(), u = Math.min(w, h) / 60f;   // 1 unit = 1 pt of the 60 pt button
+            c.save(); c.translate((w - 60 * u) / 2, (h - 60 * u) / 2); c.scale(u, u);
+            ink.setStyle(Paint.Style.FILL); ink.setStrokeCap(Paint.Cap.ROUND); ink.setStrokeJoin(Paint.Join.ROUND);
+            switch (kind) {
+                case "route": {
+                    ink.setStyle(Paint.Style.STROKE); ink.setStrokeWidth(2.6f);
+                    c.drawCircle(21, 19, 3.2f, ink);
+                    Path p = new Path(); p.moveTo(23, 22); p.cubicTo(30, 30, 26, 34, 33, 37); p.cubicTo(37, 39, 38, 40, 39, 41);
+                    c.drawPath(p, ink);
+                    ink.setStyle(Paint.Style.FILL); c.drawCircle(40, 42, 4.2f, ink);
+                    break;
+                }
+                case "report": {
+                    Path b = new Path(); b.addRoundRect(17, 18, 43, 37, 5, 5, Path.Direction.CW);
+                    b.moveTo(22, 36); b.lineTo(22, 43); b.lineTo(29, 36); b.close();
+                    c.drawPath(b, ink);
+                    ink.setColor(0xFFFFFFFF); c.drawRoundRect(28.6f, 21.5f, 31.4f, 30, 1.4f, 1.4f, ink); c.drawCircle(30, 33.2f, 1.6f, ink);
+                    ink.setColor(LABEL);
+                    break;
+                }
+                default: {   // audio0 / audio1 / audio2
+                    Path sp = new Path(); sp.moveTo(17, 26); sp.lineTo(22, 26); sp.lineTo(29, 20); sp.lineTo(29, 40); sp.lineTo(22, 34);
+                    sp.lineTo(17, 34); sp.close(); c.drawPath(sp, ink);
+                    ink.setStyle(Paint.Style.STROKE); ink.setStrokeWidth(2.4f);
+                    if (kind.equals("audio0")) {
+                        c.drawArc(26, 24, 36, 36, -50, 100, false, ink);
+                        c.drawArc(25, 19, 43, 41, -50, 100, false, ink);
+                    } else if (kind.equals("audio1")) {
+                        ink.setStyle(Paint.Style.FILL);
+                        Path t = new Path(); t.moveTo(38, 23); t.lineTo(45, 37); t.lineTo(31, 37); t.close(); c.drawPath(t, ink);
+                        ink.setColor(0xFFFFFFFF); c.drawRect(37.3f, 27.5f, 38.7f, 32.5f, ink); c.drawCircle(38, 34.6f, 0.9f, ink);
+                        ink.setColor(LABEL);
+                    } else {
+                        c.drawLine(16, 18, 44, 42, ink);
+                    }
+                }
+            }
+            c.restore();
         }
     }
 
