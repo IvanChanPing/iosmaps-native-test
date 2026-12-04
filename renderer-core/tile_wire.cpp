@@ -6,6 +6,10 @@
 #include <cstring>
 #include <map>
 #include <string>
+#include <algorithm>
+#include <functional>
+#include <limits>
+#include <unordered_map>
 #include <zlib.h>
 
 namespace iosmaps {
@@ -487,3 +491,154 @@ std::vector<std::uint8_t> tile_geometry(const std::vector<std::uint8_t>& tile, u
     return out;
 }
 }
+
+namespace iosmaps {
+// iOS raised bridge/ramp roads in 3D (Claude 2026-12-04, user: "piece of bridge missing", Queensboro ramp).
+// Heights: inline tail of the tag-20 vertex chapter after the XY stage, ported from GeoServices 24B156
+// geo::codec::decodeVerticesAfterPreamble 0x192f91d94 (REA transit session, evidence claude-elev-vafter): 1 bit,
+// byte-align, u8 flag (0 = no heights), f64 scale, LEB128 varint64 offset, then MSB bits: sign of offset, 6 bits
+// first-width-1, 6 bits step-width-width-1; per shape 1 bit has-height, first (unsigned), step width, (count-1) signed
+// steps; z = scale * (offset + value) metres above sea level. Present in style-66 road tiles (style 20 has flag 0).
+// Host check /tmp/elev/z20.cpp: decode ends exactly at the chapter end (s66 15/9651/12314 3545/3545 bytes).
+// Which roads rise: -[GEOFeatureStyleAttributes isBridge] 0x1914e562c = style attribute 14 == 2 (REA, verified); on
+// the Queensboro tile every 14:2 shape is 20-41 m, every 14:0 street 14-20 m.
+// OURS (not Apple's): our ground is flat at 0, so a bridge is raised by z minus the height of the street it starts
+// from (min z of its end points shared with non-bridge roads, per connected group of bridge shapes; tile median of
+// street heights if a group touches no street); strip width/deck thickness/colour come from the caller.
+// Output: 12-byte building vertices (bldg142.hpp contract), tile units of THIS tile, y up; empty if no heights.
+std::vector<std::uint8_t> bridge_mesh(const std::vector<std::uint8_t>& tile, float halfWidth, float deckMetres,
+                                      std::uint32_t rgb, std::string* diag) {
+    std::vector<std::uint8_t> out;
+    if (tile.size() < 8 || le(tile, 0, 4) != 0x34504d56u) throw DecodeError("bridge tile magic");
+    const auto count = le(tile, 6, 2);
+    std::vector<std::uint8_t> c20, c31, c10;
+    for (std::uint32_t i = 0; i < count; ++i) {
+        const std::size_t e = 8 + std::size_t(i) * 10;
+        if (e + 10 > tile.size()) throw DecodeError("bridge chapter table");
+        const auto tag = le(tile, e, 2), offset = le(tile, e + 2, 4), length = le(tile, e + 6, 4);
+        if (offset > tile.size() || length > tile.size() - offset || length == 0) throw DecodeError("bridge chapter range");
+        if (tag == 20 && c20.empty()) chapter_payload(tile, offset, length, c20);
+        else if (tag == 31 && c31.empty()) chapter_payload(tile, offset, length, c31);
+        else if (tag == 10 && c10.empty()) chapter_payload(tile, offset, length, c10);
+    }
+    if (c20.empty() || c31.empty()) { if (diag) *diag = "noRoads"; return out; }
+    const XYPool pool = decode_xy_pool(c20.data(), c20.size());
+    std::size_t bit = pool.end_bit_offset;
+    auto bits = [&](unsigned w) {
+        std::uint32_t v = 0;
+        for (unsigned i = 0; i < w; ++i, ++bit) {
+            if (bit / 8 >= c20.size()) throw DecodeError("bridge heights truncated");
+            v = (v << 1) | ((c20[bit / 8] >> (7 - (bit & 7))) & 1u);
+        }
+        return v;
+    };
+    bits(1);
+    std::size_t at = (bit + 7) / 8;
+    if (at >= c20.size() || c20[at] == 0) { if (diag) *diag = "noHeights"; return out; }
+    ++at;
+    if (at + 8 > c20.size()) throw DecodeError("bridge height scale");
+    double scale; std::memcpy(&scale, &c20[at], 8); at += 8;
+    std::uint64_t magnitude = 0;
+    for (unsigned shift = 0;; shift += 7) {
+        if (at >= c20.size() || shift > 63) throw DecodeError("bridge height offset");
+        const auto b = c20[at++]; magnitude |= std::uint64_t(b & 127u) << shift;
+        if (b < 128) break;
+    }
+    bit = at * 8;
+    std::int64_t offset = std::int64_t(magnitude);
+    if (bits(1)) offset = -offset;
+    const unsigned firstWidth = bits(6) + 1, stepWidthWidth = bits(6) + 1;
+    std::vector<float> z(pool.vertices.size(), std::numeric_limits<float>::quiet_NaN());
+    for (const auto& s : pool.shapes) {
+        if (!bits(1)) continue;
+        if (std::size_t(s.start) + s.count > z.size()) throw DecodeError("bridge height shape range");
+        std::int64_t value = std::int32_t(bits(firstWidth));
+        const unsigned w = bits(stepWidthWidth);
+        if (w > 32) throw DecodeError("bridge height step width");
+        for (std::uint32_t k = 0; k < s.count; ++k) {
+            if (k && w) { const auto raw = bits(w); value += std::int32_t(raw << (32 - w)) >> (32 - w); }
+            z[s.start + k] = static_cast<float>(scale * double(offset + value));
+        }
+    }
+    const auto features = road_shape_attributes(c31, pool.shapes.size(), c10.empty() ? nullptr : &c10);
+    auto isBridge = [&](std::size_t s) { auto it = features.attributes[s].find(14); return it != features.attributes[s].end() && it->second == 2; };
+    auto keyOf = [&](const Vertex& v) { return (std::uint64_t(std::uint32_t(v.quantized_x)) << 32) | std::uint32_t(v.quantized_y); };
+    std::unordered_map<std::uint64_t, float> street;
+    std::vector<float> streetHeights;
+    for (std::size_t s = 0; s < pool.shapes.size(); ++s) {
+        if (isBridge(s)) continue;
+        for (std::uint32_t k = 0; k < pool.shapes[s].count; ++k) {
+            const auto i = pool.shapes[s].start + k;
+            if (std::isnan(z[i])) continue;
+            auto [it, fresh] = street.emplace(keyOf(pool.vertices[i]), z[i]);
+            if (!fresh) it->second = std::min(it->second, z[i]);
+            streetHeights.push_back(z[i]);
+        }
+    }
+    float fallback = 0;
+    if (!streetHeights.empty()) {
+        std::nth_element(streetHeights.begin(), streetHeights.begin() + streetHeights.size() / 2, streetHeights.end());
+        fallback = streetHeights[streetHeights.size() / 2];
+    }
+    // Connected groups of bridge shapes (shared end points), each anchored to the lowest street it touches.
+    std::vector<std::size_t> bridges, parent;
+    for (std::size_t s = 0; s < pool.shapes.size(); ++s)
+        if (isBridge(s) && pool.shapes[s].count >= 2 && !std::isnan(z[pool.shapes[s].start])) bridges.push_back(s);
+    parent.resize(bridges.size());
+    for (std::size_t i = 0; i < parent.size(); ++i) parent[i] = i;
+    std::function<std::size_t(std::size_t)> root = [&](std::size_t i) { return parent[i] == i ? i : parent[i] = root(parent[i]); };
+    std::unordered_map<std::uint64_t, std::size_t> endOwner;
+    for (std::size_t b = 0; b < bridges.size(); ++b) {
+        const auto& s = pool.shapes[bridges[b]];
+        for (auto i : {s.start, s.start + s.count - 1}) {
+            auto [it, fresh] = endOwner.emplace(keyOf(pool.vertices[i]), b);
+            if (!fresh) parent[root(b)] = root(it->second);
+        }
+    }
+    std::vector<float> ground(bridges.size(), std::numeric_limits<float>::infinity());
+    for (std::size_t b = 0; b < bridges.size(); ++b) {
+        const auto& s = pool.shapes[bridges[b]];
+        for (auto i : {s.start, s.start + s.count - 1}) {
+            auto it = street.find(keyOf(pool.vertices[i]));
+            if (it != street.end()) ground[root(b)] = std::min(ground[root(b)], it->second);
+        }
+    }
+    const std::uint8_t colour[3] = {std::uint8_t(rgb >> 16), std::uint8_t(rgb >> 8), std::uint8_t(rgb)};
+    auto put = [&](float x, float y, float h, std::uint8_t face, float shade) {
+        auto q16 = [](double v) { return static_cast<std::int16_t>(std::lround(std::max(-32768.0, std::min(32767.0, v * 16384)))); };
+        const std::int16_t qx = q16(x), qy = q16(y);
+        const std::uint16_t dm = static_cast<std::uint16_t>(std::lround(std::max(0.f, std::min(6553.5f, h)) * 10));
+        const std::size_t o = out.size(); out.resize(o + 12);
+        std::memcpy(out.data() + o, &qx, 2); std::memcpy(out.data() + o + 2, &qy, 2); std::memcpy(out.data() + o + 4, &dm, 2);
+        out[o + 6] = face; out[o + 7] = 0;
+        for (int k = 0; k < 3; ++k) out[o + 8 + k] = static_cast<std::uint8_t>(std::min(255.f, colour[k] * shade + 0.5f));
+        out[o + 11] = 0;
+    };
+    std::size_t segments = 0;
+    for (std::size_t b = 0; b < bridges.size(); ++b) {
+        const auto& s = pool.shapes[bridges[b]];
+        const float base = std::isfinite(ground[root(b)]) ? ground[root(b)] : fallback;
+        for (std::uint32_t k = 0; k + 1 < s.count; ++k) {
+            const auto& p = pool.vertices[s.start + k]; const auto& q = pool.vertices[s.start + k + 1];
+            const float h0 = std::max(0.f, z[s.start + k] - base), h1 = std::max(0.f, z[s.start + k + 1] - base);
+            if (std::isnan(h0) || std::isnan(h1) || (h0 < 0.5f && h1 < 0.5f)) continue;   // on the street: flat road covers it
+            const float dx = q.x - p.x, dy = q.y - p.y, len = std::sqrt(dx * dx + dy * dy);
+            if (len <= 0) continue;
+            const float nx = -dy / len * halfWidth, ny = dx / len * halfWidth;
+            const float l0x = p.x + nx, l0y = p.y + ny, r0x = p.x - nx, r0y = p.y - ny;
+            const float l1x = q.x + nx, l1y = q.y + ny, r1x = q.x - nx, r1y = q.y - ny;
+            put(l0x, l0y, h0, 0, 1.f); put(r0x, r0y, h0, 0, 1.f); put(r1x, r1y, h1, 0, 1.f);   // deck top
+            put(l0x, l0y, h0, 0, 1.f); put(r1x, r1y, h1, 0, 1.f); put(l1x, l1y, h1, 0, 1.f);
+            const float b0 = std::max(0.f, h0 - deckMetres), b1 = std::max(0.f, h1 - deckMetres);
+            for (int side = 0; side < 2; ++side) {                                                // deck edges
+                const float ax = side ? r0x : l0x, ay = side ? r0y : l0y, bx = side ? r1x : l1x, by = side ? r1y : l1y;
+                put(ax, ay, b0, 1, 0.82f); put(bx, by, b1, 1, 0.82f); put(bx, by, h1, 1, 0.82f);
+                put(ax, ay, b0, 1, 0.82f); put(bx, by, h1, 1, 0.82f); put(ax, ay, h0, 1, 0.82f);
+            }
+            ++segments;
+        }
+    }
+    if (diag) *diag = "shapes=" + std::to_string(bridges.size()) + " segments=" + std::to_string(segments);
+    return out;
+}
+}  // namespace iosmaps

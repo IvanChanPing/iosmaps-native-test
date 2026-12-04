@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <string>
 #include <vector>
 
 namespace iosmaps {
@@ -15,4 +16,9 @@ std::vector<std::uint8_t> tile_geometry(const std::vector<std::uint8_t>& tile, u
 // iOS 3D trees only (Claude 2026-12-04): the style-58 tag-100 tree instances of one VMP4 tile, in the NXYP/9 trailer
 // layout tile_geometry appends (empty trailer when the tile has no tag 100). Used for finer child tiles.
 std::vector<std::uint8_t> tile_trees(const std::vector<std::uint8_t>& tile);
+// iOS raised bridge/ramp roads (Claude 2026-12-04): style-66 road tile -> 12-byte building vertices (bldg142.hpp) for
+// road shapes with style attribute 14 == 2 (GEOFeatureStyleAttributes isBridge), raised by their tag-20 heights.
+// halfWidth in tile units, deckMetres = deck edge height, rgb 0xRRGGBB. See tile_wire.cpp for the full contract.
+std::vector<std::uint8_t> bridge_mesh(const std::vector<std::uint8_t>& tile, float halfWidth, float deckMetres,
+                                      std::uint32_t rgb, std::string* diag);
 }

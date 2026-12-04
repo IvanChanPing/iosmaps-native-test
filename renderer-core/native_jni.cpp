@@ -56,6 +56,27 @@ Java_com_iosmaps_renderer_demo_NativeTileClient_decodeTrees(JNIEnv* env, jclass,
 
 // Apple 3D buildings (Claude 2026-12-01): style-73 VMP4 tiles -> one 12-byte-vertex triangle list (bldg142.hpp).
 // tiles[i] is placed by placement[3i..3i+2] = scale, offsetX, offsetY into the map tile's units. Worker thread only.
+// iOS raised bridges (Claude 2026-12-04): style-66 tile -> 12-byte building vertices (tile_wire.cpp bridge_mesh).
+extern "C" JNIEXPORT jbyteArray JNICALL
+Java_com_iosmaps_renderer_demo_NativeTileClient_bridgeMesh(JNIEnv* env, jclass, jbyteArray tile, jfloat halfWidth,
+        jfloat deckMetres, jint rgb) {
+    try {
+        if (tile == nullptr) throw std::invalid_argument("Missing bridge tile");
+        std::vector<std::uint8_t> bytes(static_cast<std::size_t>(env->GetArrayLength(tile)));
+        if (!bytes.empty()) env->GetByteArrayRegion(tile, 0, static_cast<jsize>(bytes.size()), reinterpret_cast<jbyte*>(bytes.data()));
+        if (env->ExceptionCheck()) return nullptr;
+        std::string diag;
+        const auto mesh = iosmaps::bridge_mesh(bytes, halfWidth, deckMetres, static_cast<std::uint32_t>(rgb) & 0xffffffu, &diag);
+        auto output = env->NewByteArray(static_cast<jsize>(mesh.size()));
+        if (output != nullptr && !mesh.empty())
+            env->SetByteArrayRegion(output, 0, static_cast<jsize>(mesh.size()), reinterpret_cast<const jbyte*>(mesh.data()));
+        return output;
+    } catch (const std::exception& error) {
+        auto type = env->FindClass("java/io/IOException");
+        if (type != nullptr) env->ThrowNew(type, error.what());
+        return nullptr;
+    }
+}
 extern "C" JNIEXPORT jbyteArray JNICALL
 Java_com_iosmaps_renderer_demo_NativeTileClient_decodeBuildings(JNIEnv* env, jclass, jobjectArray tiles, jdoubleArray placement) {
     try {

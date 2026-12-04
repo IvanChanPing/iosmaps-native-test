@@ -141,6 +141,7 @@ public final class NativeTileClient {
     private final java.util.concurrent.ConcurrentHashMap<String, TileRetryPolicy> placeFailures = new java.util.concurrent.ConcurrentHashMap<>();
     private static native byte[] decode(byte[] tile, int zoom) throws IOException;
     private static native byte[] decodeBuildings(byte[][] tiles, double[] placement) throws IOException;
+    private static native byte[] bridgeMesh(byte[] tile, float halfWidth, float deckMetres, int rgb) throws IOException;
     /** iOS 3D trees of one finer style-58 tile: NXYP/9 tree trailer only (tile_wire.hpp tile_trees). */
     private static native byte[] decodeTrees(byte[] tile) throws IOException;
     /** Finer-tile tree fetches run in parallel so 4-16 child requests do not serialise a map tile's load. */
@@ -279,6 +280,7 @@ public final class NativeTileClient {
      * Verification: source ownership checks; live phone manifest renewal remains pending. */
     private static final class Manifest {
         final Tileset base, roads, surface, buildings;
+        Tileset elevated;   // style 66: roads with tag-20 heights (raised bridges/ramps in 3D), null if absent
         final int[] levels;
         final String identity;
         // Diagnostic identity belongs to this exact immutable credential snapshot, not the latest global one.
@@ -481,6 +483,29 @@ public final class NativeTileClient {
                         trace.append(" s73child").append(i).append("=decodefail:").append(bad.getMessage());
                     }
                 }
+                // iOS raised bridges/ramps (Claude 2026-12-04, user: Queensboro ramp missing): style-66 road shapes with
+                // attribute 14 == 2 (Apple isBridge) raised by their tag-20 heights (tile_wire.cpp bridge_mesh), drawn as
+                // building geometry so they share the 3D depth buffer. Live keys: TESTAPP_BRIDGES (1 on / 0 off),
+                // TESTAPP_BRIDGE_WIDTH_M (9), TESTAPP_BRIDGE_DECK_M (1.5), TESTAPP_BRIDGE_RGB (0xd0cec8) - all OURS.
+                Tileset elevated = manifest.elevated;
+                com.iosmaps.rea.flyover.FlyoverRules rules = com.iosmaps.rea.flyover.FlyoverRules.INSTANCE;
+                if (rules.dbl("TESTAPP_BRIDGES", 1d) >= 0.5 && elevated != null && elevated.zooms.contains(key.z)) {
+                    try {
+                        seen = generation;
+                        byte[] roads66;
+                        try { roads66 = request(66, key, trace); }
+                        catch (AuthenticationExpired expired) { if (!refreshIfStale(seen)) throw expired; roads66 = request(66, key, trace); }
+                        double n = Math.pow(2, key.z), lat = Math.atan(Math.sinh(Math.PI * (1 - 2 * (key.y + 0.5) / n)));
+                        double metresPerTile = 40075016.686 * Math.cos(lat) / n;
+                        byte[] bridges = bridgeMesh(roads66, (float) (rules.dbl("TESTAPP_BRIDGE_WIDTH_M", 9d) / 2 / metresPerTile),
+                                (float) rules.dbl("TESTAPP_BRIDGE_DECK_M", 1.5d), (int) rules.dbl("TESTAPP_BRIDGE_RGB", 0xd0cec8));
+                        if (bridges != null) joined.write(bridges, 0, bridges.length);
+                        trace.append(" bridges=").append(bridges == null ? 0 : bridges.length / 12).append("v");
+                    } catch (IOException bad) {
+                        buildingsIncomplete = true;
+                        trace.append(" s66=fail:").append(bad.getMessage());
+                    }
+                }
                 byte[] mesh = joined.toByteArray();
                 tile = tile.withBuildings(mesh.length == 0 ? null : mesh);
                 trace.append(" buildings=").append(mesh.length / 12).append("v");
@@ -618,7 +643,7 @@ public final class NativeTileClient {
         Manifest current = manifest;
         if (current == null) throw new IOException("Manifest unavailable");
         Tileset set = style == 1 ? current.base : style == 20 ? current.roads
-                : style == 58 ? current.surface : style == 73 ? current.buildings : null;
+                : style == 58 ? current.surface : style == 73 ? current.buildings : style == 66 ? current.elevated : null;
         if (set == null) throw new IOException("Tileset unavailable");
         address = set.base; tileVersion = set.version; auth = set.authorization;
         java.io.File dir = disk;
@@ -835,6 +860,7 @@ public final class NativeTileClient {
         if (token == null) throw new IOException("Native manifest lacks authorization");
         boolean baseFound = false;
         Tileset baseSet = null, roadSet = null, surfaceSet = null, buildingSet = null;
+        Tileset elevatedSet = null;
         String treeModels = null, treeMaterials = null;   // style 59 / 60 asset tileset versions (iOS trees, 2026-12-04)
         for (byte[] candidate : candidates) {
             CodedInputStream tile = CodedInputStream.newInstance(candidate);
@@ -867,7 +893,8 @@ public final class NativeTileClient {
             boolean isRoads = roadSet == null && style == 20;
             boolean isSurface = surfaceSet == null && style == 58;   // manifest: gspe19 tile.vf, scale0 size2 requestStyle0
             boolean isBuildings = buildingSet == null && style == 73;   // manifest: gspe19 tile.vf, scale0 size2, z12-15
-            if ((!isBase && !isRoads && !isSurface && !isBuildings) || scale != 0 || size != 2 || url == null || versions.isEmpty()) continue;
+            boolean isElevated = elevatedSet == null && style == 66;   // roads + heights (raised bridges), box probe 2026-12-04
+            if ((!isBase && !isRoads && !isSurface && !isBuildings && !isElevated) || scale != 0 || size != 2 || url == null || versions.isEmpty()) continue;
             URL selected = new URL(url);
             if (!"https".equals(selected.getProtocol()) || !selected.getHost().endsWith(".ls.apple.com")) {
                 throw new IOException("Unsupported native tileset host");
@@ -905,6 +932,7 @@ public final class NativeTileClient {
             }
             if (isSurface) { surfaceSet = new Tileset(58, url, nextVersion, nextAuthorization, zooms); continue; }
             if (isBuildings) { buildingSet = new Tileset(73, url, nextVersion, nextAuthorization, zooms); continue; }
+            if (isElevated) { elevatedSet = new Tileset(66, url, nextVersion, nextAuthorization, zooms); continue; }
             baseSet = new Tileset(1, url, nextVersion, nextAuthorization, zooms);
             baseFound = true;
         }
@@ -912,6 +940,7 @@ public final class NativeTileClient {
         Manifest next = new Manifest(baseSet, roadSet, surfaceSet, buildingSet,
                 "manifestFp=" + diagnosticHash(manifestBytes) + " tokenFp="
                         + diagnosticHash(token.getBytes(StandardCharsets.UTF_8)) + " generation=" + (generation + 1), token);
+        next.elevated = elevatedSet;
         manifest = next;
         levels = next.levels;
         java.io.File dir = disk;
