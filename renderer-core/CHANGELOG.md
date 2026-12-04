@@ -1,5 +1,11 @@
 # Changelog
 
+## 2026-12-04 street/place names chosen off the GL thread (iOS label staging)
+- User: "more dropped frames". Phone log on e05c8b5: with 10+ tiles on screen frames fall to ~41/s (avg 17.6 ms, max 32 ms), and the label pass alone took ~0.4 s of every second on the GL thread (labelPassDiag wallTotalUs up to 626k/s while pinching). Thermal 0, battery 37 C: not heat. Earlier builds show the same (not a regression of e05c8b5).
+- iOS (VectorKit 24B156 symbols): md::LabelManager::layoutForStaging / StandardLabeler::layoutLabelsForStaging choose and collide labels in the background (tryWaitForBkgdUpdateComplete) every updateIntervalInMs (fallback 100 ms, `mov w0,#0x64` at 0x1b6677158); md::Label::layoutForDisplay re-lays only the staged labels each frame.
+- Now the same split: new LabelStager (worker thread "label-stage") walks every drawn tile's names, applies the same zoom gates, house-number gate, curved-road layout/bend limits and collision grid, and publishes the admitted names in order + the raster wanted set. MapRoadLabels.draw (GL) re-projects only those names with the frame's camera, uploads words, runs the depth test, fades and draws. Names hidden by 3D geometry stay out of staging until the depth test sees them again. Projection/layout code moved unchanged into LabelProjector (one per thread). Live key TESTAPP_LABEL_STAGE_MS (default 100, 0 = as soon as idle). roadLabelDiag v=2 adds stages, stageMsMax, staged, hidden.
+- Behaviour change (as on iOS): which names win a collision can lag the camera by up to one staging interval; positions still follow the camera every frame. Host javac against android.jar: no errors in the changed files. Phone not yet checked.
+
 ## 2026-12-04 last building tile that would not decode ("bldg attribute index")
 - Apple building tile z15 9652/12303 (Manhattan/Brooklyn area) threw "bldg attribute index", so its buildings were missing.
 - Cause, proven with iOS's own decoder: GeoServices gcl::gpcc Impl::decode run under the emulator (emu_gpcc_hdr.py) on this tile reads 3 attributes and leaves the origin 0. The header's bounding-box flag was 0, which means the origin AND the 4 box fields are absent; our parser always read them, slid 4 fields out of place and found 0 attributes.

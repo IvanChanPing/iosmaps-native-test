@@ -36,24 +36,25 @@ final class MapRoadLabels {
     private final Paint placeFill = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint placeHalo = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final IosLabelAppearance.Profile legacyRoad, legacyPlace;
-    private final LabelCollisionGrid occupied = new LabelCollisionGrid();
-    private final float[] anchor = new float[2], tangent = new float[2];
+    // GL-thread projection/layout scratch; the background LabelStager owns its own (2026-12-04, iOS staging split).
+    private final LabelProjector gl = new LabelProjector();
+    private final float[] anchor = gl.anchor;
+    private final LabelStager stager;
+    private final java.util.IdentityHashMap<NativeMapGeometry, NativeGpuRenderer.Tile> tileOf = new java.util.IdentityHashMap<>();
+    // Staged names the depth test last found hidden: re-tested every frame, kept out of staging until visible.
+    private final java.util.HashMap<String, LabelStager.Entry> hiddenEntries = new java.util.HashMap<>();
+    private java.util.Set<String> hidden = java.util.Collections.emptySet();
     private final LinkedHashMap<String, Glyph> glyphs = new LinkedHashMap<>(32, 0.75f, true);
     private final HashSet<String> wanted = new HashSet<>();
     private final RoadLabelFade fades = new RoadLabelFade();
     private final RoadLabelFade placeFades = new RoadLabelFade();
     private final RoadLabelOcclusion occlusion = new RoadLabelOcclusion();
-    // iOS curved-name layout scratch (RoadLabelPath): projected road vertices, per-letter cut cache.
-    private final RoadLabelPath layout = new RoadLabelPath();
-    private float[] pathX = new float[64], pathY = new float[64], widths = new float[32];
-    private final float[] vertex = new float[2];
+    // iOS curved-name layout result of the GL projector; letter cuts of drawn names (from staging) for exits.
+    private final RoadLabelPath layout = gl.layout;
     private final LinkedHashMap<String, float[]> letterCuts = new LinkedHashMap<String, float[]>(64, 0.75f, true) {
         @Override protected boolean removeEldestEntry(Map.Entry<String, float[]> eldest) { return size() > 4096; }
     };
     private int diagPlaced, diagBent, diagOffPath, diagCulled, diagNumbersMax, diagNumbersShownMax;
-    // Building numbers (type 190) on screen this frame; filled while building the wanted set.
-    private final ArrayList<PlaceCandidate> visibleNumbers = new ArrayList<>();
-    private final float[] numberAnchor = new float[2];
     private long diagWindow;
     private FloatBuffer quad = ByteBuffer.allocateDirect(1024 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer();
     private final float[] vertices = new float[16];
@@ -98,11 +99,12 @@ final class MapRoadLabels {
         legacyPlace = new IosLabelAppearance.Profile(-3, placeFill.getColor(), placeHalo.getColor(),
                 10f, placeFill.getTypeface(), placeFill.getTextScaleX());
         rasters = new LabelRasterQueue(fill, halo, placeFill, placeHalo);
+        stager = new LabelStager(fill, placeFill, legacyRoad, legacyPlace);
     }
 
     // Purpose/invocation: share on-demand GL wakeups with completed CPU word preparation.
     // Contract: road/place styles remain separate; callback only requests a frame. Source-reviewed.
-    void setRenderAgain(Runnable callback) { renderAgain = callback; rasters.setWake(callback); }
+    void setRenderAgain(Runnable callback) { renderAgain = callback; rasters.setWake(callback); stager.setWake(callback); }
 
     // Purpose: submit names in the same surface buffer as their roads.
     // Invocation: final pass in NativeGpuRenderer.onDrawFrame; true requests pending upload/query/fade frames.
@@ -124,42 +126,33 @@ final class MapRoadLabels {
         IosRoadStyles sheet = IosRoadStyles.loaded();
         if (sheet == null) return false;
         IosLabelAppearance appearance = sheet.labelAppearance;
-        final boolean iosAppearance = snapshot.appleColors;
-        wanted.clear();
-        double distance = height * 0.5 / Math.tan(Math.toRadians(NativeGpuRenderer.BUILDING_FOV_DEG) / 2);
-        double cb = Math.cos(snapshot.bearing), sb = Math.sin(snapshot.bearing);
-        double cp = Math.cos(snapshot.pitch), sp = Math.sin(snapshot.pitch);
-        for (NativeGpuRenderer.Tile tile : tiles)
-            for (NativeMapGeometry.RoadLabel label : tile.geometry.labels) wanted.add(roadKey(roadLook(appearance, label, zoom, iosAppearance), label));
-        // Building numbers (type 190, up to ~6.5k OSM numbers per z14 tile) only count at/after their z16 minimum
-        // in Map mode with the iOS appearance ON, and only the ones on screen (plus a margin) go further: one
-        // projection each here, instead of a key string, wanted-set entry and candidate object for every number
-        // in every drawn tile every frame. visibleNumbers feeds the admission loop below. Other classes unchanged.
-        visibleNumbers.clear();
-        boolean numbersOn = iosAppearance && snapshot.mode == NativeMapView.MODE_MAP;
-        // User 2026-12-04 (screenshot at ~z18.2, E 61st-62nd St): numbers only from this zoom, later than iOS's z16.
-        // Live key TESTAPP_NUMBER_MIN_ZOOM (default 18); a number's own minZoom still applies if higher.
+        double fadeMillis = com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_LABEL_FADE_MS", 300d);
+        // TESTAPP_LABEL_TEXT_SP controls displayed road-name size (native10 fallback); rasters stay 13sp.
+        double textSp = com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_LABEL_TEXT_SP", NATIVE_DEFAULT_TEXT_SP);
+        textScale = Double.isFinite(textSp) && textSp > 0d && textSp <= Float.MAX_VALUE
+                ? (float) textSp / RASTER_TEXT_SP : NATIVE_DEFAULT_TEXT_SP / RASTER_TEXT_SP;
+        double placeSp = com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_PLACE_TEXT_SP", 10d);
+        placeScale = Double.isFinite(placeSp) && placeSp > 0d && placeSp <= Float.MAX_VALUE
+                ? (float) placeSp / RASTER_TEXT_SP : 10f / RASTER_TEXT_SP;
+        double deadband = Math.max(0d, com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_LABEL_DIRECTION_EPS", 0.01d));
+        // iOS placeGlyphsOnRoadPath bend limits (VectorKit 0.8 / 0.6; <= 0 disables), live keys.
+        float bendShort = (float) com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_LABEL_BEND_SHORT", 0.8d);
+        float bendLong = (float) com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_LABEL_BEND_LONG", 0.6d);
+        // User 2026-12-04: building numbers only from this zoom (live key, default 18).
         float numberMinZoom = (float) com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_NUMBER_MIN_ZOOM", 18d);
-        int numbersSeen = 0;
-        for (NativeGpuRenderer.Tile tile : tiles)
-            for (NativeMapGeometry.PlaceLabel place : tile.geometry.places) {
-                if (place.type == 190) {
-                    if (!numbersOn || Math.max(place.minZoom, numberMinZoom) > zoom) continue;
-                    numbersSeen++;
-                    float down = 1f - place.y;
-                    if (place.x < tile.left || place.x > tile.right || down < tile.top || down > tile.bottom
-                            || !project(snapshot, tile, place.x, place.y, distance, cb, sb, cp, sp, numberAnchor)
-                            || numberAnchor[0] < -NUMBER_MARGIN_PX || numberAnchor[0] > width + NUMBER_MARGIN_PX
-                            || numberAnchor[1] < -NUMBER_MARGIN_PX || numberAnchor[1] > height + NUMBER_MARGIN_PX) continue;
-                    visibleNumbers.add(new PlaceCandidate(tile, place));
-                }
-                wanted.add(placeKey(placeLook(appearance, place, zoom, iosAppearance), place, iosAppearance));
-            }
-        diagNumbersMax = Math.max(diagNumbersMax, numbersSeen);
-        diagNumbersShownMax = Math.max(diagNumbersShownMax, visibleNumbers.size());
+        // iOS staging/display split (LabelStager header): choosing + colliding names runs in the background on a
+        // snapshot (layoutForStaging); this GL pass only re-lays the staged names with this frame's camera
+        // (layoutForDisplay), uploads their words, runs the depth test, fades and draws.
+        boolean stagingDue = stager.request(new LabelStager.Input(snapshot, tiles, width, height, zoom, textScale,
+                placeScale, bendShort, bendLong, numberMinZoom, appearance, hidden));
+        LabelStager.Staged staged = stager.latest();
+        wanted.clear();
+        if (staged != null) wanted.addAll(staged.wanted);
         rasters.retain(wanted);
-        if (wanted.isEmpty() && fades.isEmpty() && placeFades.isEmpty() && occlusion.isEmpty()) { trim(); return false; }
+        if ((staged == null || staged.entries.isEmpty()) && fades.isEmpty() && placeFades.isEmpty()
+                && occlusion.isEmpty() && hiddenEntries.isEmpty()) { trim(); return stagingDue; }
         initialize();
+        gl.begin(snapshot, width, height);
         occlusion.beginFrame(snapshot, camera, depthVersion, width, height);
         GLES30.glDisable(GLES30.GL_DEPTH_TEST); GLES30.glDisable(GLES30.GL_STENCIL_TEST);
         GLES30.glDisable(GLES30.GL_SCISSOR_TEST); GLES30.glDisable(GLES30.GL_CULL_FACE);
@@ -169,161 +162,68 @@ final class MapRoadLabels {
         GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, vbo); GLES30.glActiveTexture(GLES30.GL_TEXTURE0);
         rasterStarted = System.nanoTime(); rasterCount = 0;
         quad.clear(); runs.clear();
-        double fadeMillis = com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_LABEL_FADE_MS", 300d);
-        // Purpose: reduce road-name coverage without admitting additional labels into the freed space.
-        // Invocation: every map frame through the existing live rules reader, including outgoing fades.
-        // Contract: retain 13sp cached rasters; TESTAPP_LABEL_TEXT_SP controls displayed size (native10 fallback).
-        // Collision footprints never shrink below their original size. No new zoom eligibility rule.
-        // Visual: smaller text and halo stay attached to the same road anchor throughout both fades.
-        // Verification: Java parsing and call-site/diff review; phone presentation remains unverified.
-        double textSp = com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_LABEL_TEXT_SP", NATIVE_DEFAULT_TEXT_SP);
-        textScale = Double.isFinite(textSp) && textSp > 0d && textSp <= Float.MAX_VALUE
-                ? (float) textSp / RASTER_TEXT_SP : NATIVE_DEFAULT_TEXT_SP / RASTER_TEXT_SP;
-        double placeSp = com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_PLACE_TEXT_SP", 10d);
-        placeScale = Double.isFinite(placeSp) && placeSp > 0d && placeSp <= Float.MAX_VALUE
-                ? (float) placeSp / RASTER_TEXT_SP : 10f / RASTER_TEXT_SP;
-        double deadband = Math.max(0d, com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_LABEL_DIRECTION_EPS", 0.01d));
-        // iOS placeGlyphsOnRoadPath bend limits: min neighbouring-letter tangent dot, <=3 letters / >=4 letters.
-        // Live hooks; a value <= 0 disables that limit. Defaults are the VectorKit constants 0.8 / 0.6.
-        float bendShort = (float) com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_LABEL_BEND_SHORT", 0.8d);
-        float bendLong = (float) com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_LABEL_BEND_LONG", 0.6d);
         fades.beginFrame(rasterStarted, (long) (Math.max(0d, fadeMillis) * 1_000_000d));
         placeFades.beginFrame(rasterStarted, (long) (Math.max(0d, fadeMillis) * 1_000_000d));
-        boolean deferred = false;
-        occupied.reset(fill.getTextSize() * Math.max(1f, Math.max(textScale, placeScale)), width, height);
-        float labelZoom = Math.max(0f, Math.round(zoom * 100f) * 0.01f);
-        // Purpose: source-anchored settlement names use Positron's point-class zoom hierarchy.
-        // Invocation: before road candidates so a city/state can reserve its screen footprint.
-        // Contract: Apple text/XY stay authoritative; OpenMapTiles rules control class, size,
-        // capitalization and collision. Source appearance selects font/color/size; only country/state names
-        // are uppercased. Appearance-qualified fade keys avoid road/place and same-name style collisions.
-        // Visual: names stay horizontal while the map pans, rotates and tilts; both fades track world anchors.
-        // Verification: source tile classification/host decode and Java parse; phone pixels pending.
-        ArrayList<PlaceCandidate> placeCandidates = new ArrayList<>();
-        for (NativeGpuRenderer.Tile tile : tiles)
-            for (NativeMapGeometry.PlaceLabel place : tile.geometry.places)
-                if (place.type != 190 && place.minZoom <= labelZoom && labelZoom < place.maxZoom())
-                    placeCandidates.add(new PlaceCandidate(tile, place));
-        for (PlaceCandidate number : visibleNumbers)   // already gated: Map mode, iOS appearance ON, on screen
-            if (number.label.minZoom <= labelZoom && labelZoom < number.label.maxZoom()) placeCandidates.add(number);
-        placeCandidates.sort((a, b) -> {
-            int ap = a.label.type == 2 ? 0 : a.label.type == 187 ? 1 : 2;
-            int bp = b.label.type == 2 ? 0 : b.label.type == 187 ? 1 : 2;
-            int order = Integer.compare(ap, bp);
-            return order != 0 ? order : Integer.compare(a.label.rank, b.label.rank);
-        });
-        for (PlaceCandidate candidate : placeCandidates) {
-            NativeGpuRenderer.Tile tile = candidate.tile;
-            NativeMapGeometry.PlaceLabel place = candidate.label;
-            float down = 1f - place.y;
-            if (place.x < tile.left || place.x > tile.right || down < tile.top || down > tile.bottom
-                    || !project(snapshot, tile, place.x, place.y, distance, cb, sb, cp, sp, anchor)) continue;
-            IosLabelAppearance.Profile look = placeLook(appearance, place, zoom, iosAppearance);
-            if (look.height <= 0f) continue;
-            String text = placeText(place, iosAppearance), key = placeKey(look, place, iosAppearance);
-            // Measured once per appearance (phone log 2026-12-04: up to 3093 numbers on screen re-measured every frame).
-            if (place.measuredLook != look) {
-                IosLabelAppearance.apply(placeFill, null, look);
-                place.measuredWidth = placeFill.measureText(text); place.measuredSize = placeFill.getTextSize();
-                place.measuredLook = look;
-            }
-            float labelScale = placeScale * look.height / 10f;
-            float boxWidth = place.measuredWidth * Math.max(1f, labelScale);
-            float boxHeight = place.measuredSize * Math.max(1f, labelScale);
-            RectF box = new RectF(anchor[0] - boxWidth / 2 - 3, anchor[1] - boxHeight / 2 - 3,
-                    anchor[0] + boxWidth / 2 + 3, anchor[1] + boxHeight / 2 + 3);
-            if (box.right < 0 || box.left > width || box.bottom < 0 || box.top > height) continue;
-            if (occupied.intersects(box.left, box.top, box.right, box.bottom)) continue;
-            Glyph glyph = glyph(key, text, true, look);
-            // Pending word: keep its space (iOS collides on layout, not on texture readiness). Without this, every
-            // overlapping number also asked for an image; 32 outstanding slots then recycled finished images before
-            // they were drawn (phone log 2026-12-04: ~5000 rasters/s, 2-16 used) and numbers barely appeared.
-            if (glyph == null) { occupied.insert(box.left, box.top, box.right, box.bottom); continue; }
-            double wx = tile.x + place.x * tile.span, wy = tile.y + tile.span - place.y * tile.span;
-            double lat = Math.atan(Math.sinh(Math.PI * (1 - 2 * (tile.y + tile.span / 2) / 4096.0)));
-            double ppm = snapshot.unit * 4096.0 / (40075016.686 * Math.cos(lat));
-            if (!occlusion.visible(key, wx, wy, ppm)) continue;
-            occupied.insert(box.left, box.top, box.right, box.bottom);
-            float opacity = placeFades.opacity(key, wx, wy, 0, 0);
-            if (opacity < 1f) deferred = true;
-            drawGlyph(glyph, 0f, opacity, labelScale);
+        boolean deferred = stagingDue;
+        // A staged name belongs to its decoded tile (geometry), found again in this frame's drawn tiles even when
+        // the Scene was rebuilt since staging; a tile no longer drawn drops its names until the next staging.
+        tileOf.clear();
+        for (NativeGpuRenderer.Tile tile : tiles) tileOf.putIfAbsent(tile.geometry, tile);
+        // Names hidden behind 3D geometry stay out of staging until the depth test sees them again.
+        for (Iterator<Map.Entry<String, LabelStager.Entry>> it = hiddenEntries.entrySet().iterator(); it.hasNext(); ) {
+            LabelStager.Entry e = it.next().getValue();
+            NativeGpuRenderer.Tile tile = tileOf.get(e.geometry);
+            if (tile == null) { it.remove(); continue; }
+            float lx = e.road ? e.roadLabel.x : e.placeLabel.x, ly = e.road ? e.roadLabel.y : e.placeLabel.y;
+            if (occlusion.visible(e.key, tile.x + lx * tile.span, tile.y + tile.span - ly * tile.span, pixelsPerMetre(snapshot, tile)))
+                it.remove();
         }
-        for (NativeGpuRenderer.Tile tile : tiles) {
-            for (NativeMapGeometry.RoadLabel label : tile.geometry.labels) {
-                if (!(label.minZoom <= labelZoom && labelZoom < label.maxZoom)) continue;
-                float down = 1f - label.y; // coverage clips are Y-down; decoded road coordinates are Y-up
-                if (label.x < tile.left || label.x > tile.right || down < tile.top || down > tile.bottom)
-                    continue;
-                // iOS curved layout: letters walk this label's own road on screen (RoadLabelPath). A name that
-                // runs off its road or crosses a bend sharper than the VectorKit limits is not shown.
-                IosLabelAppearance.Profile look = roadLook(appearance, label, zoom, iosAppearance);
-                if (look.height <= 0f) continue;
-                IosLabelAppearance.apply(fill, null, look);
-                String key = roadKey(look, label);
-                float labelScale = textScale * look.height / 10f;
-                float[] cut = cuts(key, label.text);
-                // Exact early skip (phone log 2026-12-03: 15-27k failed road placements/s, label pass ~10 ms/frame):
-                // every letter centre lies on the road within half the word's length of the anchor, and every letter
-                // box adds at most its half width + half height, so a word whose anchor is farther off screen than
-                // its full length + text height can never produce an on-screen box. Same result as the box test
-                // below, without projecting the whole road polyline.
-                float reach = (cut[cut.length - 1] + fill.getTextSize()) * Math.max(1f, labelScale) + 4f;
-                if (!projectWorld(snapshot, tile.x + label.x * tile.span, tile.y + tile.span - label.y * tile.span,
-                        distance, cb, sb, cp, sp, anchor)
-                        || anchor[0] < -reach || anchor[0] > width + reach || anchor[1] < -reach || anchor[1] > height + reach) {
-                    diagCulled++;
-                    continue;
-                }
-                int placed = place(snapshot, tile.x, tile.y, tile.span, label, cut, labelScale, false,
-                        bendShort, bendLong, distance, cb, sb, cp, sp);
-                if (placed != RoadLabelPath.OK) {
-                    if (placed == RoadLabelPath.BENT) diagBent++; else diagOffPath++;
-                    continue;
-                }
-                // Collision footprint: union of every letter box (never smaller than the 13sp raster).
-                float spacingScale = Math.max(1f, labelScale);
-                float halfHeight = fill.getTextSize() * spacingScale / 2;
-                float left = Float.MAX_VALUE, top = Float.MAX_VALUE, right = -Float.MAX_VALUE, bottom = -Float.MAX_VALUE;
-                for (int i = 0; i < layout.glyphs; i++) {
-                    float halfWidth = (cut[i + 1] - cut[i]) * spacingScale / 2;
-                    float ex = Math.abs(layout.tx[i]) * halfWidth + Math.abs(layout.ty[i]) * halfHeight;
-                    float ey = Math.abs(layout.ty[i]) * halfWidth + Math.abs(layout.tx[i]) * halfHeight;
-                    left = Math.min(left, layout.gx[i] - ex); right = Math.max(right, layout.gx[i] + ex);
-                    top = Math.min(top, layout.gy[i] - ey); bottom = Math.max(bottom, layout.gy[i] + ey);
-                }
-                RectF box = new RectF(left - 3, top - 3, right + 3, bottom + 3);
-                if (box.right < 0 || box.left > width || box.bottom < 0 || box.top > height) continue;
-                if (occupied.intersects(box.left, box.top, box.right, box.bottom)) continue;
-                Glyph glyph = glyph(key, label.text, false, look);
-                // Pending word keeps its space, as for places above (startup log: 329 road rasters, 291 recycled).
-                if (glyph == null) { occupied.insert(box.left, box.top, box.right, box.bottom); continue; }
-                double wx = tile.x + label.x * tile.span, wy = tile.y + tile.span - label.y * tile.span;
-                double lat = Math.atan(Math.sinh(Math.PI * (1 - 2 * (tile.y + tile.span / 2) / 4096.0)));
-                double ppm = snapshot.unit * 4096.0 / (40075016.686 * Math.cos(lat));
-                // Native antenna admission tests shared mesh depth, with color/depth writes disabled.
-                // Unknown first results wait; occluded placements use the existing fade-out path.
-                boolean visible = occlusion.visible(key, wx, wy, ppm);
-                if (!visible) continue;
-                occupied.insert(box.left, box.top, box.right, box.bottom);
-                float opacity = fades.opacity(key, tile.x + label.x * tile.span,
-                        tile.y + tile.span - label.y * tile.span, label.dx * tile.span, -label.dy * tile.span);
+        if (staged != null) for (LabelStager.Entry e : staged.entries) {
+            NativeGpuRenderer.Tile tile = tileOf.get(e.geometry);
+            if (tile == null) continue;
+            if (!e.road) {
+                NativeMapGeometry.PlaceLabel place = e.placeLabel;
+                float down = 1f - place.y;
+                if (place.x < tile.left || place.x > tile.right || down < tile.top || down > tile.bottom
+                        || !gl.project(tile, place.x, place.y, anchor)) continue;
+                Glyph glyph = glyph(e.key, e.text, true, e.look);
+                if (glyph == null) continue;   // word still rasterizing: its space was kept by staging
+                double wx = tile.x + place.x * tile.span, wy = tile.y + tile.span - place.y * tile.span;
+                if (!occlusion.visible(e.key, wx, wy, pixelsPerMetre(snapshot, tile))) { hiddenEntries.put(e.key, e); continue; }
+                float opacity = placeFades.opacity(e.key, wx, wy, 0, 0);
                 if (opacity < 1f) deferred = true;
-                fades.shape(key, wx, wy, label, tile.x, tile.y, tile.span);
-                // Reading direction: iOS findLineLayoutDirection vector, kept through the +/-0.01 deadband.
-                float forward = (float) Math.toDegrees(Math.atan2(layout.dirY, layout.dirX));
-                if (fades.angle(key, wx, wy, forward, layout.dirX, deadband) != forward)
-                    place(snapshot, tile.x, tile.y, tile.span, label, cut, labelScale, true, 0f, 0f,
-                            distance, cb, sb, cp, sp);
-                drawLetters(glyph, cut, opacity, labelScale);
-                diagPlaced++;
+                drawGlyph(glyph, 0f, opacity, e.scale);
+                continue;
             }
+            NativeMapGeometry.RoadLabel label = e.roadLabel;
+            float down = 1f - label.y; // coverage clips are Y-down; decoded road coordinates are Y-up
+            if (label.x < tile.left || label.x > tile.right || down < tile.top || down > tile.bottom) continue;
+            // layoutForDisplay: the staged name's letters walk its road again with this frame's camera; a name
+            // that no longer fits its road or now crosses a sharp bend is not drawn this frame.
+            if (gl.place(tile.x, tile.y, tile.span, label, e.cut, e.scale, false, bendShort, bendLong) != RoadLabelPath.OK) continue;
+            Glyph glyph = glyph(e.key, label.text, false, e.look);
+            if (glyph == null) continue;
+            double wx = tile.x + label.x * tile.span, wy = tile.y + tile.span - label.y * tile.span;
+            // Native antenna admission tests shared mesh depth; unknown first results wait.
+            if (!occlusion.visible(e.key, wx, wy, pixelsPerMetre(snapshot, tile))) { hiddenEntries.put(e.key, e); continue; }
+            float opacity = fades.opacity(e.key, wx, wy, label.dx * tile.span, -label.dy * tile.span);
+            if (opacity < 1f) deferred = true;
+            fades.shape(e.key, wx, wy, label, tile.x, tile.y, tile.span);
+            // Reading direction: iOS findLineLayoutDirection vector, kept through the +/-0.01 deadband.
+            float forward = (float) Math.toDegrees(Math.atan2(layout.dirY, layout.dirX));
+            if (fades.angle(e.key, wx, wy, forward, layout.dirX, deadband) != forward)
+                gl.place(tile.x, tile.y, tile.span, label, e.cut, e.scale, true, 0f, 0f);
+            letterCuts.put(e.key, e.cut);   // exiting name keeps its curved letters
+            drawLetters(glyph, e.cut, opacity, e.scale);
+            diagPlaced++;
         }
+        hidden = hiddenEntries.isEmpty() ? java.util.Collections.emptySet() : new HashSet<>(hiddenEntries.keySet());
         for (RoadLabelFade.Placement place : placeFades.endFrame()) {
             wanted.add(place.text);
             deferred = true;
             Glyph glyph = glyphs.get(place.text);
             if (glyph == null) throw new IllegalStateException("Missing fading place texture");
-            if (projectWorld(snapshot, place.x, place.y, distance, cb, sb, cp, sp, anchor))
+            if (gl.projectWorld(place.x, place.y, anchor))
                 drawGlyph(glyph, 0f, place.opacity, placeScale * glyph.sourceHeight / 10f);
         }
         for (RoadLabelFade.Placement label : fades.endFrame()) {
@@ -334,28 +234,35 @@ final class MapRoadLabels {
             // Exiting names keep their curved letters while their road still fits on screen (no bend limit).
             float[] cut = label.shape == null ? null : letterCuts.get(label.text);
             float exitScale = textScale * glyph.sourceHeight / 10f;
-            if (cut != null && place(snapshot, label.tileX, label.tileY, label.span, label.shape, cut, exitScale,
-                    false, 0f, 0f, distance, cb, sb, cp, sp) == RoadLabelPath.OK) {
+            if (cut != null && gl.place(label.tileX, label.tileY, label.span, label.shape, cut, exitScale,
+                    false, 0f, 0f) == RoadLabelPath.OK) {
                 float forward = (float) Math.toDegrees(Math.atan2(layout.dirY, layout.dirX));
                 if (RoadLabelFade.angle(label, forward, layout.dirX, deadband) != forward)
-                    place(snapshot, label.tileX, label.tileY, label.span, label.shape, cut, exitScale, true, 0f, 0f,
-                            distance, cb, sb, cp, sp);
+                    gl.place(label.tileX, label.tileY, label.span, label.shape, cut, exitScale, true, 0f, 0f);
                 drawLetters(glyph, cut, label.opacity, exitScale);
                 continue;
             }
-            if (!projectWorld(snapshot, label.x, label.y, distance, cb, sb, cp, sp, anchor)
-                    || !projectWorld(snapshot, label.x + label.dx, label.y + label.dy,
-                            distance, cb, sb, cp, sp, tangent)) continue;
-            float vx = tangent[0] - anchor[0], vy = tangent[1] - anchor[1];
+            if (!gl.projectWorld(label.x, label.y, anchor)
+                    || !gl.projectWorld(label.x + label.dx, label.y + label.dy, gl.tangent)) continue;
+            float vx = gl.tangent[0] - anchor[0], vy = gl.tangent[1] - anchor[1];
             if (vx * vx + vy * vy >= 1f) drawGlyph(glyph, RoadLabelFade.angle(label,
                     (float) Math.toDegrees(Math.atan2(vy, vx)),
-                    (cb * label.dx + sb * label.dy) / Math.hypot(label.dx, label.dy), deadband), label.opacity);
+                    (gl.cosBearing() * label.dx + gl.sinBearing() * label.dy) / Math.hypot(label.dx, label.dy), deadband), label.opacity);
         }
         deferred |= occlusion.endFrame();
+        if (staged != null) {
+            diagBent = Math.max(diagBent, staged.bent); diagOffPath = Math.max(diagOffPath, staged.offPath);
+            diagCulled = Math.max(diagCulled, staged.culled);
+            diagNumbersMax = Math.max(diagNumbersMax, staged.numbersSeen);
+            diagNumbersShownMax = Math.max(diagNumbersShownMax, staged.numbersShown);
+        }
         if (rasterStarted - diagWindow >= 1_000_000_000L) {
-            if (diagWindow != 0) DiagLog.log("roadLabelDiag v=1 placedFrames=" + diagPlaced + " bent=" + diagBent
-                    + " offPath=" + diagOffPath + " bendShort=" + bendShort + " bendLong=" + bendLong
-                    + " culledOffscreen=" + diagCulled + " numbersMax=" + diagNumbersMax + " numbersOnScreenMax=" + diagNumbersShownMax
+            if (diagWindow != 0) DiagLog.log("roadLabelDiag v=2 placedFrames=" + diagPlaced + " bentMax=" + diagBent
+                    + " offPathMax=" + diagOffPath + " bendShort=" + bendShort + " bendLong=" + bendLong
+                    + " culledOffscreenMax=" + diagCulled + " numbersMax=" + diagNumbersMax + " numbersOnScreenMax=" + diagNumbersShownMax
+                    + " stages=" + stager.diagStages
+                    + " stageMsMax=" + String.format(java.util.Locale.ROOT, "%.1f", stager.diagStageNanosMax / 1e6)
+                    + " staged=" + (staged == null ? 0 : staged.entries.size()) + " hidden=" + hiddenEntries.size()
                     + " footprintTiles=" + BuildingFootprints.diagTiles
                     + " footprintMsMax=" + String.format(java.util.Locale.ROOT, "%.1f", BuildingFootprints.diagNanosMax / 1e6)
                     + " footprintKB=" + BuildingFootprints.diagBytes / 1024
@@ -363,6 +270,7 @@ final class MapRoadLabels {
                     + " footprintDiskMsMax=" + String.format(java.util.Locale.ROOT, "%.1f", FootprintDiskCache.diagReadNanosMax / 1e6)
                     + " heapMB=" + (Runtime.getRuntime().totalMemory() - Runtime.getRuntime().freeMemory()) / (1 << 20));
             diagWindow = rasterStarted; diagPlaced = diagBent = diagOffPath = diagCulled = diagNumbersMax = diagNumbersShownMax = 0;
+            stager.diagStages = 0; stager.diagStageNanosMax = 0;
             BuildingFootprints.diagTiles = 0; BuildingFootprints.diagNanosMax = 0; BuildingFootprints.diagBytes = 0;
             FootprintDiskCache.diagHits = 0; FootprintDiskCache.diagMisses = 0; FootprintDiskCache.diagReadNanosMax = 0;
         }
@@ -373,46 +281,10 @@ final class MapRoadLabels {
         return deferred;
     }
 
-    // Purpose: select road typography before admission, measurement, raster lookup and fade keys.
-    // Invocation: both wanted and drawing passes of the same captured Scene.
-    // Contract: ON uses existing source profiles; OFF uses the immutable constructor profile.
-    // Verification: all road request/admission callsites share this selector; real UI pending.
-    private IosLabelAppearance.Profile roadLook(IosLabelAppearance appearance,
-            NativeMapGeometry.RoadLabel label, float zoom, boolean enabled) {
-        return enabled ? appearance.road(label, zoom) : legacyRoad;
-    }
-
-    // Purpose: select place typography consistently for queued words and drawn names.
-    // Invocation: both place passes. Contract: legacy cache namespace differs from every source font ID;
-    // existing atlas, worker budgets and captured outgoing glyph appearance remain unchanged.
-    // Verification: both place callsites checked; Android rendering remains untested.
-    private IosLabelAppearance.Profile placeLook(IosLabelAppearance appearance,
-            NativeMapGeometry.PlaceLabel place, float zoom, boolean enabled) {
-        return enabled ? appearance.place(place, zoom) : legacyPlace;
-    }
-
-    // Purpose: restore the previous all-uppercase place display when new appearance is OFF.
-    // Invocation: wanted-key construction and place admission use exactly the same text.
-    // Contract: ON preserves existing source casing policy; original geographic text is never mutated.
-    // Visual: city casing follows the chosen appearance. Verification: paired callsites checked, UI pending.
-    // Purpose: the place raster/fade key without rebuilding the string each frame.
-    // Contract: a Profile object is fixed per (style, zoom row) and source vs legacy profiles imply the
-    // enabled flag, so (label, profile) fully determines placeText + key. GL thread only.
-    private static String placeKey(IosLabelAppearance.Profile look, NativeMapGeometry.PlaceLabel place, boolean enabled) {
-        if (place.cachedLook != look) { place.cachedKey = look.key(placeText(place, enabled), true); place.cachedLook = look; }
-        return place.cachedKey;
-    }
-
-    // Purpose: road raster key without per-frame string building. A Profile object is fixed per (style, zoom row),
-    // so (label, profile) determines the key. GL thread only.
-    private static String roadKey(IosLabelAppearance.Profile look, NativeMapGeometry.RoadLabel label) {
-        if (label.cachedLook != look) { label.cachedKey = look.key(label.text, false); label.cachedLook = look; }
-        return label.cachedKey;
-    }
-
-    private static String placeText(NativeMapGeometry.PlaceLabel place, boolean enabled) {
-        return enabled ? IosLabelAppearance.placeText(place)
-                : place.text.toUpperCase(java.util.Locale.ROOT);
+    // Screen pixels per metre at this tile's latitude (antenna probe length), as computed before the split.
+    private static double pixelsPerMetre(NativeGpuRenderer.Scene snapshot, NativeGpuRenderer.Tile tile) {
+        double lat = Math.atan(Math.sinh(Math.PI * (1 - 2 * (tile.y + tile.span / 2) / 4096.0)));
+        return snapshot.unit * 4096.0 / (40075016.686 * Math.cos(lat));
     }
 
     // Purpose: reuse complete shaped words, including fallback-font glyphs, without rasterizing on each pan.
@@ -528,57 +400,6 @@ final class MapRoadLabels {
         }
     }
 
-    // Purpose: per-letter advances of the exact word raster, merged so zero-width code units (surrogate
-    // halves, combining marks) stay with their base letter. Invocation: GL thread after Appearance.apply on
-    // `fill` (same face/scaleX/size as the raster worker). Contract: cuts[0]=0, cuts[n]=measureText(text).
-    private float[] cuts(String key, String text) {
-        float[] cut = letterCuts.get(key);
-        if (cut != null) return cut;
-        int n = text.length();
-        if (widths.length < n) widths = new float[Math.max(n, widths.length * 2)];
-        fill.getTextWidths(text, widths);
-        int count = 1;
-        for (int i = 1; i < n; i++) if (widths[i] > 0) count++;
-        cut = new float[count + 1];
-        float sum = 0;
-        for (int i = 0, g = 0; i < n; i++) {
-            if (i > 0 && widths[i] > 0) cut[++g] = sum;
-            sum += widths[i];
-        }
-        cut[count] = sum;
-        float advance = fill.measureText(text);
-        if (sum > 0 && advance > 0) for (int i = 1; i <= count; i++) cut[i] *= advance / sum;
-        letterCuts.put(key, cut);
-        return cut;
-    }
-
-    // Purpose: project one label's road polyline and anchor, then run the iOS layout on it.
-    // Contract: vertices behind the camera (pitched view) cut the road; only the contiguous projected run
-    // around the anchor segment is walked, so the name can still fit there. Leaves `anchor` projected.
-    private int place(NativeGpuRenderer.Scene snapshot, double tileX, double tileY, double span,
-                      NativeMapGeometry.RoadLabel label, float[] cut, float scale, boolean reverse,
-                      float bendShort, float bendLong, double distance, double cb, double sb, double cp, double sp) {
-        int n = label.path.length / 2;
-        if (pathX.length < n) { pathX = new float[Math.max(n, pathX.length * 2)]; pathY = new float[pathX.length]; }
-        for (int i = 0; i < n; i++) {
-            boolean seen = projectWorld(snapshot, tileX + label.path[2 * i] * span,
-                    tileY + span - label.path[2 * i + 1] * span, distance, cb, sb, cp, sp, vertex);
-            pathX[i] = seen ? vertex[0] : Float.NaN; pathY[i] = vertex[1];
-        }
-        int seg = label.seg;
-        if (Float.isNaN(pathX[seg]) || Float.isNaN(pathX[seg + 1])) return RoadLabelPath.OFF_PATH;
-        int lo = seg, hi = seg + 1;
-        while (lo > 0 && !Float.isNaN(pathX[lo - 1])) lo--;
-        while (hi < n - 1 && !Float.isNaN(pathX[hi + 1])) hi++;
-        if (lo > 0) {
-            System.arraycopy(pathX, lo, pathX, 0, hi - lo + 1); System.arraycopy(pathY, lo, pathY, 0, hi - lo + 1);
-        }
-        if (!projectWorld(snapshot, tileX + label.x * span, tileY + span - label.y * span, distance, cb, sb, cp, sp, anchor))
-            return RoadLabelPath.OFF_PATH;
-        float along = layout.arcAt(pathX, pathY, seg - lo, anchor[0], anchor[1]);
-        return layout.layout(pathX, pathY, hi - lo + 1, along, cut, cut.length - 1, scale, reverse, bendShort, bendLong);
-    }
-
     // Shared quad submission for whole words and letter slices: append 6 vertices, extend the page run.
     private void emit(Glyph glyph, float opacity) {
         if (quad.remaining() < 30) {
@@ -672,16 +493,7 @@ final class MapRoadLabels {
     // Purpose: forget names only after EGL destruction, or after the render thread has joined.
     // Contract: no GL calls; Android destroys the old context's resources. Constructor Paint survives.
     // Verification: both existing NativeGpuRenderer.abandon entry points reviewed.
-    void abandon() { rasters.reset(); glyphs.clear(); pages.clear(); runs.clear(); wanted.clear(); occupied.reset(1, 1, 1); fades.clear(); placeFades.clear(); occlusion.abandon(); cacheBytes = 0; program = vao = vbo = 0; }
-
-    private static final float NUMBER_MARGIN_PX = 96f;   // a number's label box reaches this far from its anchor
-    private static final class PlaceCandidate {
-        final NativeGpuRenderer.Tile tile;
-        final NativeMapGeometry.PlaceLabel label;
-        PlaceCandidate(NativeGpuRenderer.Tile tile, NativeMapGeometry.PlaceLabel label) {
-            this.tile = tile; this.label = label;
-        }
-    }
+    void abandon() { rasters.reset(); glyphs.clear(); pages.clear(); runs.clear(); wanted.clear(); hiddenEntries.clear(); hidden = java.util.Collections.emptySet(); stager.clear(); fades.clear(); placeFades.clear(); occlusion.abandon(); cacheBytes = 0; program = vao = vbo = 0; }
 
     private static final class Page {
         final int texture;
@@ -699,28 +511,5 @@ final class MapRoadLabels {
         }
     }
 
-    private boolean project(NativeGpuRenderer.Scene scene, NativeGpuRenderer.Tile tile,
-                            float x, float y, double distance, double cb, double sb, double cp, double sp,
-                            float[] out) {
-        return projectWorld(scene, tile.x + x * tile.span, tile.y + tile.span - y * tile.span,
-                distance, cb, sb, cp, sp, out);
-    }
-
-    // Purpose: project incoming and retained outgoing anchors through the same current map camera.
-    // Invocation: accepted tile label or fade-out placement; no old screen coordinates or tile ownership.
-    // Contract: existing perspective/depth clipping and Y-down world coordinates; output is screen XY.
-    // Visual: departing names keep moving with the map instead of freezing during the exit.
-    // Verification: unchanged algebra/source review and host geometry checks; phone gestures unverified.
-    private boolean projectWorld(NativeGpuRenderer.Scene scene, double x, double y,
-                                 double distance, double cb, double sb, double cp, double sp, float[] out) {
-        double flatX = (x - scene.x) * scene.unit;
-        double flatY = -(y - scene.y) * scene.unit;
-        double rx = cb * flatX - sb * flatY, ry = sb * flatX + cb * flatY;
-        double depth = distance + ry * sp;
-        if (depth <= 1e-3) return false;
-        out[0] = (float) (width * 0.5 + rx * distance / depth);
-        out[1] = (float) (height * 0.5 - ry * cp * distance / depth);
-        return Float.isFinite(out[0]) && Float.isFinite(out[1]);
-    }
 
 }
