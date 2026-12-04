@@ -68,6 +68,9 @@ final class IosRoadStyles {
     private final IosPalette palette;
     // Appearance is loaded with the sheet on its existing worker, before volatile publication.
     final IosLabelAppearance labelAppearance;
+    // iOS dashes (2026-12-04): dashIndex[style] = entry or -1; dashLengths = entries x 24 zooms x 6 lengths.
+    private final int[] dashIndex;
+    private final float[] dashLengths;
     private final int[] labelVisible, labelText;
     private final float[] labelRank;
 
@@ -83,10 +86,11 @@ final class IosRoadStyles {
                 byte[] conditions = readAsset(assets, "ios_palette_conditions.bin.gz", 2 << 20);
                 byte[] labels = readAsset(assets, "ios_label_visibility.bin", 1 << 20);
                 byte[] appearance = readAsset(assets, "ios_label_appearance.json", 1 << 20);
+                byte[] dashes = readAsset(assets, "ios_road_dashes.bin.gz", 1 << 20);
                 try {
                     byte[] digest = MessageDigest.getInstance("SHA-256").digest(roads);
                     instance = new IosRoadStyles(ByteBuffer.wrap(roads).order(ByteOrder.LITTLE_ENDIAN),
-                            conditions, labels, digest, appearance);
+                            conditions, labels, digest, appearance, dashes);
                 } catch (NoSuchAlgorithmException missing) {
                     throw new IOException("SHA-256 unavailable", missing);
                 }
@@ -112,8 +116,8 @@ final class IosRoadStyles {
         }
     }
 
-    private IosRoadStyles(ByteBuffer in, byte[] conditions, byte[] labels, byte[] roadDigest, byte[] appearance)
-            throws IOException {
+    private IosRoadStyles(ByteBuffer in, byte[] conditions, byte[] labels, byte[] roadDigest, byte[] appearance,
+            byte[] dashes) throws IOException {
         // 'IRS2' little-endian (Claude 2026-11-30): IRS1 + per-zoom u8 PID104 draw order; colours now decoded as Apple's
         // gss::rgba8Decoder does (sheet bytes A,B,G,R -> ARGB), the IRS1 asset had red/blue swapped.
         if (in.getInt() != 0x32535249) throw new IOException("Not an IRS2 style asset");
@@ -156,6 +160,25 @@ final class IosRoadStyles {
         }
         if (in.hasRemaining()) throw new IOException("Trailing road style data");
         labelAppearance = new IosLabelAppearance(appearance, styles);
+        // IRD1 (renderer-core/generate_road_dashes.py): magic, uint32 n, n x (uint16 style, uint16 0, 24 x 6 float32).
+        ByteBuffer dashIn = ByteBuffer.wrap(dashes).order(ByteOrder.LITTLE_ENDIAN);
+        if (dashIn.getInt() != 0x31445249) throw new IOException("Not an IRD1 dash asset");
+        int dashCount = dashIn.getInt();
+        if (dashCount < 0 || dashCount > styles || dashIn.remaining() != dashCount * (4 + 24 * 6 * 4))
+            throw new IOException("Bad dash asset size");
+        dashIndex = new int[styles];
+        java.util.Arrays.fill(dashIndex, -1);
+        dashLengths = new float[dashCount * 24 * 6];
+        for (int e = 0; e < dashCount; e++) {
+            int style = dashIn.getShort() & 0xffff; dashIn.getShort();
+            if (style >= styles || dashIndex[style] >= 0) throw new IOException("Bad dash style " + style);
+            dashIndex[style] = e;
+            for (int k = 0; k < 24 * 6; k++) {
+                float v = dashIn.getFloat();
+                if (!(v >= 0f) || v > 1000f) throw new IOException("Bad dash length");
+                dashLengths[e * 24 * 6 + k] = v;
+            }
+        }
         palette = new IosPalette(conditions, styles, roadDigest);
         // Purpose: validate the label asset beside its palette before publishing the immutable sheet.
         // Invocation: one worker-side style load; malformed/mismatched assets reach the existing load error.
@@ -293,6 +316,15 @@ final class IosRoadStyles {
                 variant == null ? style * 24 : 0, zoom);
     }
     int styleCount() { return score.length; }
+    // Purpose: iOS dash pattern of one road style at this zoom, scaled to tile units (scale = units per length).
+    // Contract: false (and out untouched) = solid; zoom is floored like Apple's per-zoom style rows. No allocation.
+    boolean dash(int style, float zoom, float scale, float[] out) {
+        if (style < 0 || style >= dashIndex.length || dashIndex[style] < 0) return false;
+        int at = (dashIndex[style] * 24 + Math.max(0, Math.min(23, (int) zoom))) * 6;
+        if (!(dashLengths[at] > 0f)) return false;
+        for (int k = 0; k < 6; k++) out[k] = dashLengths[at + k] * scale;
+        return true;
+    }
     // Purpose: reuse the matched road style and conditional attributes for road-text visibility.
     // Invocation: NativeMapGeometry's tile-worker label construction, never the GL/UI threads.
     // Contract: immutable ILV1/IPC2 values tied to IRS2; missing styles produce an empty interval.

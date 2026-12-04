@@ -97,11 +97,13 @@ Java_com_iosmaps_renderer_demo_NativeGpuRenderer_groundTile(JNIEnv* env, jclass,
 extern "C" JNIEXPORT void JNICALL
 Java_com_iosmaps_renderer_demo_NativeGpuRenderer_draw(JNIEnv* env, jclass, jlong handle, jlong item,
         jfloat tx, jfloat ty, jfloat unit, jfloat left, jfloat bottom, jfloat right, jfloat top,
-        jfloat radius, jint color, jfloat a, jfloat b, jfloat c, jfloat stripes, jboolean direct) {
+        jfloat radius, jint color, jfloat a, jfloat b, jfloat c, jfloat stripes, jboolean direct,
+        jfloat d0, jfloat d1, jfloat d2, jfloat d3, jfloat d4, jfloat d5) {
     try {
         const float clip[] = {left, bottom, right, top}, stripe[] = {a, b, c, stripes};
+        const float dash[] = {d0, d1, d2, d3, d4, d5};   // iOS dash lengths in tile units, d0 == 0 = solid
         owner(handle).draw(static_cast<std::uint64_t>(item), tx, ty, unit, clip, radius,
-                           static_cast<std::uint32_t>(color), stripe, direct == JNI_TRUE);
+                           static_cast<std::uint32_t>(color), stripe, direct == JNI_TRUE, d0 > 0 ? dash : nullptr);
     } catch (const std::exception& error) { fail(env, error); }
 }
 // 3D buildings (Claude 2026-12-01): retain/upload one building mesh, draw it, close the building pass.
