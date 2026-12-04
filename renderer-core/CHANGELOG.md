@@ -1,5 +1,9 @@
 # Changelog
 
+## 2026-12-04 tiles and their outlines switch together even when part of the view is new
+- User: building outlines "don't load all at once ... one tile's outline and then the next, you can see it swipe across the screen". Phone log (a9555e3): holdNoCover 7-20 per second, holdTimeouts 0 - the whole-view hold (iOS PendingSceneLogic) was dropped for the entire screen whenever any single incoming tile reached past the old view (pan edge, zoom), so every tile then appeared on its own as its outlines finished.
+- NativeGpuRenderer.holdOrSwitch: with partial cover the hold continues. The old complete view keeps drawing on top; incoming tiles outside it (ready or not) are drawn under it through the existing per-tile no-flash path; when every incoming tile is ready the whole view switches at once. TESTAPP_SCENE_HOLD_MS (1500 ms) still bounds the hold; holdNoCover now counts partial-cover holds. Host: Android javac error count unchanged. Not phone-checked.
+
 ## 2026-12-04 fewer tile requests: prefetch waits for visible tiles and a still camera
 - Phone log 05:48 (aed7bbe, working network): 471 tile requests in 19 s, up to 70 per second, for 41 visible tiles. Each z14 tile costs 7 requests (base, roads, street surface, 4 building children); 73 prefetch/border tiles were downloaded and 69 started tiles were abandoned (SKIP) as the camera moved.
 - TileStore.pump: non-visible keys (z-2/z-4 zoom-out prefetch and the border ring) start only when every visible key is loaded and the wanted list has not changed for TESTAPP_PREFETCH_IDLE_MS (live FlyoverRules key, default 400 ms; 0 restores the old behaviour). A visible completion re-pumps; motion ending is a timed re-pump. Visible tiles are unchanged (same order, same 6 workers).

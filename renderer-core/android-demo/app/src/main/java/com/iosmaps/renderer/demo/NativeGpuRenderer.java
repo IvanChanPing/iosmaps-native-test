@@ -389,7 +389,11 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         boolean expired = !(holdMs > 0d) || now - holdSince > (long) (holdMs * 1_000_000d);
         if (expired) { if (holdMs > 0d && complete != null) perfHoldTimeouts++; complete = null; return incoming; }
         if (complete == null) return incoming;
-        if (!covers(complete, waiting)) { perfHoldNoCover++; return incoming; }
+        // Partial cover (user 2026-12-04: outlines "swipe across the screen", phone log a9555e3: holdNoCover 7-20/s,
+        // holdTimeouts 0): one new tile reaching past the old view used to drop the hold for the WHOLE screen, so every
+        // tile then appeared on its own. Now the part the old view covers keeps holding and switches together; only
+        // new tiles outside it (nothing else to show there) are drawn as they become ready, under the old view.
+        if (!covers(complete, waiting)) perfHoldNoCover++;
         for (Tile t : complete) if (!prepare(t, incoming)) return incoming;   // complete view must still be drawable
         perfHoldFrames++;
         deferredThisFrame++;   // keep frames coming until the new view is ready
@@ -397,7 +401,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         // frame never shows bare background where the new view already has a drawable tile.
         java.util.ArrayList<Tile> held = new java.util.ArrayList<>(complete.length + 4);
         java.util.List<Tile> completeList = java.util.Arrays.asList(complete);
-        for (Tile t : incoming.tiles) if (!waiting.contains(t) && !coveredBy(t, completeList)) held.add(t);
+        for (Tile t : incoming.tiles) if (!coveredBy(t, completeList)) held.add(t);   // ready or not: per-tile no-flash path
         java.util.Collections.addAll(held, complete);
         return new Scene(held.toArray(new Tile[0]), incoming.x, incoming.y, incoming.unit, incoming.density, incoming.pitch,
                 incoming.mode, incoming.bearing, incoming.appleColors);
