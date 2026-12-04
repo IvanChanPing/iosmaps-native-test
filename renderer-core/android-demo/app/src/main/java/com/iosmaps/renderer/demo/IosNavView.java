@@ -403,9 +403,11 @@ final class IosNavView extends FrameLayout {
         // Liquid Glass is a translucent white fill.
         tray = new LinearLayout(ctx);
         tray.setOrientation(LinearLayout.VERTICAL);
-        tray.setBackground(round(GLASS_STANDIN, 50, 50, 50, 50));
+        // Corner radius: REA Maps NavTrayViewController updateCardCornerRadiusForLayout (0x10011c274) = headerHeight * 0.5
+        // for the collapsed phone card -> 80 pt metrics row * 0.5 = 40.
+        tray.setBackground(round(GLASS_STANDIN, 40, 40, 40, 40));
         tray.setElevation(8 * dp);
-        tray.setPadding(px(MD_TRAY_PAD_H + 4), px(6), px(MD_TRAY_PAD_H + 4), px(18));
+        tray.setPadding(0, px(6), 0, px(6));   // metrics row carries its own 16 pt padding (was 20/18 by eye)
         LinearLayout header = new LinearLayout(ctx);
         header.setOrientation(LinearLayout.VERTICAL);
         View grabber = new View(ctx);   // trayGrabber — 36 x 5 grey capsule centred at the top
@@ -420,10 +422,12 @@ final class IosNavView extends FrameLayout {
         etaArrival = trayValue(ctx, metrics, "arrival");
         etaLeft = trayValue(ctx, metrics, "min");
         etaDistance = trayValue(ctx, metrics, "mi");
-        header.addView(metrics, new LinearLayout.LayoutParams(-1, -2));
+        metrics.setPadding(px(MD_TRAY_PAD_H), 0, px(MD_TRAY_PAD_H), 0);   // NavigationTray.Metrics horizontal padding 16
+        header.addView(metrics, new LinearLayout.LayoutParams(-1, px(80)));   // NavigationTray.Metrics frame height 80
         tray.addView(header, new LinearLayout.LayoutParams(-1, -2));
         endRow = new LinearLayout(ctx);
         endRow.setOrientation(LinearLayout.VERTICAL);
+        endRow.setPadding(px(16), 0, px(16), px(10));   // NavTrayMetrics defaultHorizontalPadding 16; tray footer 10
         // trayActionRows — expanded ETA card rows (NavTrayActionCell): 70 pt tall, 46x46 round icon background
         // (corner 23, tertiarySystemFill), title Body 17 pt (STAND-IN: text style constant not resolved).
         String[][] actions = {{"＋", "Add Stop"}, {"⇪", "Share ETA"}, {"⚠", "Report an Incident"}};
@@ -878,14 +882,17 @@ final class IosNavView extends FrameLayout {
         LinearLayout box = new LinearLayout(ctx);
         box.setOrientation(LinearLayout.VERTICAL);
         box.setGravity(Gravity.CENTER_HORIZONTAL);
-        TextView value = label(ctx, 24, Typeface.create("sans-serif-medium", Typeface.BOLD), LABEL);
+        // REA MapsDesign NavigationTray.Metrics section (0x216dec528 / 0x216ded9cc, iOS 26): value = Font.system(.title,
+        // weight .semibold) = 28 pt, primary; unit = Font.system(.body, weight .semibold) = 17 pt, secondary
+        // (CarPlay uses .subheadline / .caption2 medium). Row frame height 80, HStack spacing 8, horizontal padding 16.
+        TextView value = label(ctx, 28, (android.os.Build.VERSION.SDK_INT >= 28 ? Typeface.create(Typeface.DEFAULT, 600, false) : Typeface.create("sans-serif-medium", Typeface.NORMAL)), LABEL);
         value.setGravity(Gravity.CENTER_HORIZONTAL);
-        TextView t = label(ctx, 17, Typeface.DEFAULT, SECONDARY_LABEL);
+        TextView t = label(ctx, 17, (android.os.Build.VERSION.SDK_INT >= 28 ? Typeface.create(Typeface.DEFAULT, 600, false) : Typeface.create("sans-serif-medium", Typeface.NORMAL)), SECONDARY_LABEL);
         t.setGravity(Gravity.CENTER_HORIZONTAL);
         t.setText(title);
         box.addView(value, new LinearLayout.LayoutParams(-1, -2));
         LinearLayout.LayoutParams tl = new LinearLayout.LayoutParams(-1, -2);
-        tl.topMargin = px(4);
+        tl.topMargin = 0;   // SwiftUI VStack default; legacy NavTrayMetrics value->title padding was -3
         box.addView(t, tl);
         row.addView(box, new LinearLayout.LayoutParams(0, -2, 1f));
         return value;
