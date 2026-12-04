@@ -1,5 +1,9 @@
 # Changelog
 
+## 2026-12-04 tile flash = fade layer ignored map rotation
+- User screen recording (737 frames, build 69bcd55): frames 165, 168, 175 (3.4-3.7 s) show cream wedges/blocks over the map for single frames; the map was turned 19-36 deg (log rotate events) and fadeUnderMiss stayed 0, so the previous fade-under fix was not this.
+- Cause (code): the tile fade layer was cleared to opaque land and blended back over a screen rectangle computed WITHOUT bearing/pitch, so the cleared land around a rotated fading tile washed over neighbouring tiles. Now the layer starts transparent, each fading tile paints its own ground through its rotated outline, and the blend uses only painted pixels inside the tile's projected bounds. Phone not yet checked.
+
 ## 2026-12-04 whole-view switch (iOS pending scene)
 - User asked for iOS's way: "switches to the new view all at once". iOS (VectorKit md::PendingSceneLogic, decompiled) prepares the new view's tiles off-screen and keeps showing the old view until they are ready.
 - Each frame now first prepares every tile of the incoming view (GPU upload within the frame budget, buildings ready) without drawing it. While any is not ready, the last COMPLETE view keeps being drawn with the new camera; when all are ready the whole view switches at once and the tile fade runs from what was on screen. Held only while the complete view fully covers the area still loading (else its edge would be blank), and at most TESTAPP_SCENE_HOLD_MS (live key, default 1500 ms, 0 = off); then the per-tile hold takes over.

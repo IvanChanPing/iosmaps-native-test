@@ -82,9 +82,17 @@ Java_com_iosmaps_renderer_demo_NativeGpuRenderer_endLayer(JNIEnv* env, jclass, j
 }
 extern "C" JNIEXPORT void JNICALL
 Java_com_iosmaps_renderer_demo_NativeGpuRenderer_composite(JNIEnv* env, jclass, jlong handle, jfloat alpha,
-        jint x, jint y, jint w, jint h) {
-    try { owner(handle).composite(alpha, x, y, w, h); }
+        jfloat tx, jfloat ty, jfloat unit, jfloat left, jfloat bottom, jfloat right, jfloat top) {
+    try { const float clip[] = {left, bottom, right, top}; owner(handle).composite(alpha, tx, ty, unit, clip); }
     catch (const std::exception& error) { fail(env, error); }
+}
+extern "C" JNIEXPORT void JNICALL
+Java_com_iosmaps_renderer_demo_NativeGpuRenderer_groundTile(JNIEnv* env, jclass, jlong handle,
+        jfloat tx, jfloat ty, jfloat unit, jfloat left, jfloat bottom, jfloat right, jfloat top, jint color) {
+    try {
+        const float clip[] = {left, bottom, right, top};
+        owner(handle).groundTile(tx, ty, unit, clip, static_cast<std::uint32_t>(color));
+    } catch (const std::exception& error) { fail(env, error); }
 }
 extern "C" JNIEXPORT void JNICALL
 Java_com_iosmaps_renderer_demo_NativeGpuRenderer_draw(JNIEnv* env, jclass, jlong handle, jlong item,

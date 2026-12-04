@@ -345,14 +345,42 @@ void main() {
 
     // Tile cross-fade layer (restored 2026-12-01 from docs/parked/TILE_CROSSFADE_PARKED.md; used only when
     // NativeGpuRenderer.TILE_FADE is true — default off).
+    // Flash fix (2026-12-04, screen recording: cream wedges over the map for single frames while turned 19-36 deg):
+    // the layer used to be cleared to opaque land and blended back over an UNROTATED screen rectangle, so the cleared
+    // land around a rotated fading tile washed over its neighbours. Now the layer starts transparent, each fading
+    // tile first paints its own ground through its rotated outline (groundTile), and composite() blends back only
+    // pixels a tile painted (layer alpha), scissored to the tile's projected bounds.
     void beginLayer(int width, int height) {
         ensureLayer(width, height);
         glBindFramebuffer(GL_FRAMEBUFFER, layerFbo_);
         begin(width, height);
+        glClearColor(0.f, 0.f, 0.f, 0.f); glClear(GL_COLOR_BUFFER_BIT);
     }
     void endLayer() { glBindFramebuffer(GL_FRAMEBUFFER, 0); }
-    void composite(float alpha, int x, int y, int w, int h) {
-        if (layerTex_ == 0 || w <= 0 || h <= 0) return;
+    // Opaque ground for one tile, exactly its clip area through the map camera (the shared unit quad + uClip discard).
+    void groundTile(float tx, float ty, float unit, const float* clip, std::uint32_t argb) {
+        glUniform4f(transform_, 2 * unit / width_, 2 * unit / height_, 2 * tx / width_ - 1, 1 - 2 * ty / height_);
+        glUniform4fv(clip_, 1, clip); glUniform1f(radius_, 0);
+        glUniform4f(colour_, ((argb >> 16) & 255) / 255.f, ((argb >> 8) & 255) / 255.f,
+                    (argb & 255) / 255.f, (argb >> 24) / 255.f);
+        const float noStripe[] = {0, 0, 0, 0};
+        glUniform4fv(stripe_, 1, noStripe); setCover(1);
+        setStencil(false); setMask(true);
+        drawCover();
+    }
+    void composite(float alpha, float tx, float ty, float unit, const float* clip) {
+        if (layerTex_ == 0) return;
+        float x0 = tx + clip[0] * unit, x1 = tx + clip[2] * unit;
+        float y0 = height_ - ty + clip[1] * unit, y1 = height_ - ty + clip[3] * unit;
+        if ((pitch_ != 0.f || bearing_ != 0.f) && !projectedBounds(tx, ty, unit, clip, x0, y0, x1, y1)) {
+            x0 = 0; y0 = 0; x1 = static_cast<float>(width_); y1 = static_cast<float>(height_);
+        }
+        const int sx = std::max(0, static_cast<int>(std::floor(std::min(x0, x1))) - 1);
+        const int sy = std::max(0, static_cast<int>(std::floor(std::min(y0, y1))) - 1);
+        const int ex = std::min(width_, static_cast<int>(std::ceil(std::max(x0, x1))) + 1);
+        const int ey = std::min(height_, static_cast<int>(std::ceil(std::max(y0, y1))) + 1);
+        if (ex <= sx || ey <= sy) return;
+        const int x = sx, y = sy, w = ex - sx, h = ey - sy;
         glDisable(GL_STENCIL_TEST); glEnable(GL_SCISSOR_TEST); glScissor(x, y, w, h);
         glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
         glUseProgram(compositeProgram_);
@@ -554,7 +582,7 @@ in vec2 vUv;
 uniform sampler2D uLayer;
 uniform float uAlpha;
 out vec4 colour;
-void main() { colour = vec4(texture(uLayer, vUv).rgb, uAlpha); })";
+void main() { vec4 t = texture(uLayer, vUv); colour = vec4(t.rgb, t.a > 0.0 ? uAlpha : 0.0); })";
             GLuint vs = shader(GL_VERTEX_SHADER, vertex), fs = shader(GL_FRAGMENT_SHADER, fragment);
             compositeProgram_ = glCreateProgram();
             glAttachShader(compositeProgram_, vs); glAttachShader(compositeProgram_, fs); glLinkProgram(compositeProgram_);

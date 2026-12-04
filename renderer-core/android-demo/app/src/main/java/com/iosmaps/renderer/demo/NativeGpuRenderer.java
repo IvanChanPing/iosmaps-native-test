@@ -183,6 +183,11 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
                 beginLayer(owner, width, height);
                 for (Tile tile : fading) {
                     Fade f = fades.get(tile.geometry);
+                    float gUnit = (float) (value.unit * tile.span);
+                    float gx = (float) ((tile.x - value.x) * value.unit + width / 2.0);
+                    float gy = (float) ((tile.y + tile.span - value.y) * value.unit + height / 2.0);
+                    // the tile's own ground (same land colour as begin()'s clear), so the layer is opaque only here
+                    groundTile(owner, gx, gy, gUnit, tile.left, 1 - tile.bottom, tile.right, 1 - tile.top, 0xfff9f5ed);
                     if (render(tile, value, styles, z)) { if (f.start < 0) f.start = now; }
                     else f.start = -1;
                 }
@@ -238,11 +243,8 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
                 float unit = (float) (value.unit * tile.span);
                 float tx = (float) ((tile.x - value.x) * value.unit + width / 2.0);
                 float ty = (float) ((tile.y + tile.span - value.y) * value.unit + height / 2.0);
-                int x0 = (int) Math.floor(tx + tile.left * unit), x1 = (int) Math.ceil(tx + tile.right * unit);
-                int y0 = (int) Math.floor(height - ty + (1 - tile.bottom) * unit);
-                int y1 = (int) Math.ceil(height - ty + (1 - tile.top) * unit);
-                x0 = Math.max(0, x0); y0 = Math.max(0, y0); x1 = Math.min(width, x1); y1 = Math.min(height, y1);
-                composite(owner, FADE_EASE.getInterpolation(t), x0, y0, x1 - x0, y1 - y0);
+                // native side projects the tile through the camera (bearing/pitch) and blends only pixels it painted
+                composite(owner, FADE_EASE.getInterpolation(t), tx, ty, unit, tile.left, 1 - tile.bottom, tile.right, 1 - tile.top);
                 if (t >= 1f) fades.remove(tile.geometry); else animating = true;
             }
             // Flash fix (user 2026-12-04 "a tile flash sometimes"): a new tile used to fade in over the previous SCENE
@@ -739,7 +741,10 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
     private static native void copyCamera(long owner, float[] matrix);
     private static native void beginLayer(long owner, int width, int height);
     private static native void endLayer(long owner);
-    private static native void composite(long owner, float alpha, int x, int y, int w, int h);
+    private static native void composite(long owner, float alpha, float tx, float ty, float unit,
+                                         float left, float bottom, float right, float top);
+    private static native void groundTile(long owner, float tx, float ty, float unit,
+                                          float left, float bottom, float right, float top, int color);
     private static native void draw(long owner, long item, float tx, float ty, float unit,
             float left, float bottom, float right, float top, float radius, int color,
             float a, float b, float c, float stripe, boolean direct);
