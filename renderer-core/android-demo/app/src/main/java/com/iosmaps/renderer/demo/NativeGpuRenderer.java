@@ -81,6 +81,17 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
     // until ~2 MB is spent; the rest draw on the next frames (requestRender), so panning keeps moving.
     private long uploadedThisFrame;
     private int deferredThisFrame;
+    // GPU time per drawing step (Claude 2026-12-04, user: measure before optimising). See GpuPassTimer.
+    // Every frame: fadeLayer/tiles/pass3d/fadeComposite/labels. Every Nth frame (live key TESTAPP_GPU_SPLIT_EVERY,
+    // default 30) the tile steps are instead split by layer: ground (land+parks+water) / buildings / roads / other.
+    // Live keys: TESTAPP_GPU_TIMERS (1 = on), TESTAPP_OPAQUE_NO_BLEND (1 = solid shapes drawn without blending),
+    // TESTAPP_INVALIDATE_DS (1 = tell the GPU depth/stencil need not be saved after the frame). Logged as "gpuTime".
+    private final GpuPassTimer gpuTimer = new GpuPassTimer(new String[] {
+            "fadeLayer", "tiles", "pass3d", "fadeComposite", "labels", "ground", "buildings", "roads", "other"});
+    private static final int GT_FADE_LAYER = 0, GT_TILES = 1, GT_PASS3D = 2, GT_FADE_COMPOSITE = 3, GT_LABELS = 4,
+            GT_GROUND = 5, GT_BUILDINGS = 6, GT_ROADS = 7, GT_OTHER = 8;
+    private static final int[] DEPTH_STENCIL = { android.opengl.GLES30.GL_DEPTH, android.opengl.GLES30.GL_STENCIL };
+    private boolean opaqueNoBlendOn, invalidateOn; private int gpuSplitEvery;
     private volatile Runnable renderAgain;
     // Purpose/invocation: share on-demand wakeups with completed CPU word preparation.
     // Contract: requestRender only; GL remains on its owner thread. Existing caller reviewed.
@@ -125,7 +136,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
     // Failure is visible in the host's existing status label, with no silent fallback.
     // Verification: AOSP lifecycle source reviewed; Android lifecycle test pending.
     @Override public void onSurfaceCreated(GL10 gl, EGLConfig config) {
-        abandon(); failed = false;
+        abandon(); failed = false; gpuTimer.reset();
         try { System.loadLibrary("iosmaps_renderer"); owner = create(); }
         catch (RuntimeException | UnsatisfiedLinkError error) { fail(error); }
     }
@@ -161,6 +172,12 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             begin(owner, width, height);
             if (value == null) return;
             frame++;
+            boolean timers = com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_GPU_TIMERS", 1d) > 0d;
+            gpuSplitEvery = (int) com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_GPU_SPLIT_EVERY", 30d);
+            gpuTimer.frameStart(timers, gpuSplitEvery > 0 && frame % gpuSplitEvery == 0);
+            opaqueNoBlendOn = com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_OPAQUE_NO_BLEND", 1d) > 0d;
+            invalidateOn = com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_INVALIDATE_DS", 1d) > 0d;
+            setOpaqueNoBlend(owner, opaqueNoBlendOn);
             IosRoadStyles styles = IosRoadStyles.loaded();
             float z = (float) (Math.log(16.0 * value.unit / value.density) / Math.log(2));
             uploadedThisFrame = 0; deferredThisFrame = 0; freshNanosFrame = residentNanosFrame = freshTilesFrame = 0;
@@ -181,6 +198,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             if (!tileFade) fades.clear();
             java.util.ArrayList<Tile> fading = tileFade ? classifyFades(value, now) : NO_TILES;
             if (!fading.isEmpty()) {
+                boolean gf = !gpuTimer.split() && gpuTimer.begin(GT_FADE_LAYER);
                 beginLayer(owner, width, height);
                 for (Tile tile : fading) {
                     Fade f = fades.get(tile.geometry);
@@ -194,8 +212,10 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
                 }
                 endLayer(owner);
                 begin(owner, width, height);
+                if (gf) gpuTimer.end();
             }
             java.util.ArrayList<Tile> drawn = new java.util.ArrayList<>(value.tiles.length);
+            boolean gtl = !gpuTimer.split() && gpuTimer.begin(GT_TILES);
             for (Tile tile : value.tiles) {
                 Fade fade = fading.isEmpty() ? null : fades.get(tile.geometry);
                 if (fade != null) {
@@ -219,6 +239,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
                     if (render(held, value, styles, z)) drawn.add(held);
                 }
             }
+            if (gtl) gpuTimer.end();
             // Purpose: keep Map flat, draw iOS style-73 raised buildings only in 3D, and keep Flyover separate.
             // Invocation: every GL frame after the flat map tiles, using the button-selected scene mode.
             // Contract: leaving Flyover releases its GPU tiles; the 3D pass ends by restoring depth state.
@@ -226,15 +247,18 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             // Verification: mode source/log and Java parse; updated phone UI remains unbuilt and untested.
             LiveFlyover live = this.live;
             boolean liveAgain = false;
+            boolean g3 = gpuTimer.begin(GT_PASS3D);
             if (value.mode == NativeMapView.MODE_FLYOVER && live != null) {
                 liveAgain = live.glFrame(new LiveFlyover.Cam(value.x, value.y, value.unit, value.pitch, value.bearing, width, height), liveGl);
             } else {
                 if (live != null && live.hasGpuTiles()) live.glReleaseAll(liveGl);
                 if (value.mode == NativeMapView.MODE_3D) drawBuildingPass(value, drawn);
             }
+            if (g3) gpuTimer.end();
             boolean animating = false;
             // What the user actually sees this frame: drawn/held tiles plus every fade already composited.
             java.util.ArrayList<Tile> shown = new java.util.ArrayList<>(drawn);
+            boolean gc = !fading.isEmpty() && gpuTimer.begin(GT_FADE_COMPOSITE);
             for (Tile tile : fading) {
                 Fade f = fades.get(tile.geometry);
                 if (f == null) continue;
@@ -248,6 +272,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
                 composite(owner, FADE_EASE.getInterpolation(t), tx, ty, unit, tile.left, 1 - tile.bottom, tile.right, 1 - tile.top);
                 if (t >= 1f) fades.remove(tile.geometry); else animating = true;
             }
+            if (gc) gpuTimer.end();
             // Flash fix (user 2026-12-04 "a tile flash sometimes"): a new tile used to fade in over the previous SCENE
             // list, which can name tiles that were never drawn (still uploading / waiting for buildings). If those
             // could not draw either, that area showed only background for the fade -> a flash. Fades now start from
@@ -274,14 +299,22 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             // no extra frames or changes to label admission. Verification: source-only, phone untested.
             long labelsStarted = System.nanoTime();
             boolean labelsAgain;
+            boolean gl2 = gpuTimer.begin(GT_LABELS);
             android.os.Trace.beginSection("map.labels.draw");
             try { labelsAgain = roadLabels.draw(value, drawn, width, height, z, labelCamera, depthVersion); }
             finally {
                 android.os.Trace.endSection();
                 long labelsSpent = System.nanoTime() - labelsStarted;
                 perfLabelNanos += labelsSpent; perfLabelMax = Math.max(perfLabelMax, labelsSpent);
+                if (gl2) gpuTimer.end();
             }
             if (labelsAgain) perfLabelAgain++;
+            // Frame is complete: depth/stencil are cleared by the next begin(), so the GPU need not write them back
+            // to memory (tile GPUs; GLES 3.0 glInvalidateFramebuffer, default framebuffer accepts GL_DEPTH/GL_STENCIL).
+            if (invalidateOn) {
+                android.opengl.GLES30.glBindFramebuffer(android.opengl.GLES30.GL_FRAMEBUFFER, 0);
+                android.opengl.GLES30.glInvalidateFramebuffer(android.opengl.GLES30.GL_FRAMEBUFFER, 2, DEPTH_STENCIL, 0);
+            }
             perf(started, value.tiles.length);
             Runnable again = renderAgain;
             if ((deferredThisFrame > 0 || animating || liveAgain || labelsAgain) && again != null) again.run();
@@ -555,6 +588,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         // Contract: reuse stable PID104 index order; paths and tile geometry remain immutable.
         // Visual: parks, sand and other native polygon colors use conditional PID92.
         // Verification: real-tile/STYL host comparison; Android pixels pending.
+        boolean gt = gpuTimer.split() && gpuTimer.begin(GT_GROUND);
         if (s.appleColors && styles != null && g.polygons.length > 0) {
             for (int index : item.polygons) {
                 NativeMapGeometry.PolygonGroup polygon = g.polygons[index];
@@ -569,6 +603,8 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         // Verification: real-tile/STYL host values; on-device frame remains UNVERIFIED.
         int waterColor = s.appleColors && styles != null ? styles.waterFill(z) : 0xffa2daf2;
         path(item, g.water, tile, tx, ty, unit, 0, waterColor, 0, 0, 0, 0);
+        if (gt) gpuTimer.end();
+        gt = gpuTimer.split() && gpuTimer.begin(GT_BUILDINGS);
         // Purpose: draw worker-packed iOS footprints through the retained TilePath engine.
         // Invocation: regular Map mode, after water and before roads; existing 3D/Flyover passes stay intact.
         // Contract: immutable palette and geometry only; no decoding or allocation on the GL thread.
@@ -580,6 +616,8 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             path(item, footprints.outline, tile, tx, ty, unit,
                     buildings.width(z) * s.density / (2 * unit), buildings.outline(z), 0, 0, 0, 0);
         }
+        if (gt) gpuTimer.end();
+        gt = gpuTimer.split() && gpuTimer.begin(GT_ROADS);
         if (styles != null) {
             // Apple mode uses native conditional color/order for each full road attribute set.
             // Current mode retains feature-group order and the prior base IRS2 color sampler.
@@ -599,6 +637,8 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
                 if (w > 0 && (color >>> 24) != 0) path(item, road.path, tile, tx, ty, unit,
                         w * s.density / (2 * unit), color, 0, 0, 0, 0);
             }
+            if (gt) gpuTimer.end();
+            gt = gpuTimer.split() && gpuTimer.begin(GT_OTHER);
             for (int i = 0; i < g.surfaces.length; i++) {
                 NativeMapGeometry.SurfaceGroup surface = g.surfaces[s.appleColors ? item.surfaces[i] : i];
                 int color = s.appleColors ? styles.appleFill(surface.style, surface.variant, z)
@@ -621,6 +661,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
                     -(a * crosswalk.originX + b * crosswalk.originY), stripe ? 1 : 0);
         }
         path(item, g.pointPath, tile, tx, ty, unit, 3f / unit, 0xff276fc0, 0, 0, 0, 0);
+        if (gt) gpuTimer.end();
     }
     private boolean uploadSome(Cached item, NativeMapGeometry g) {
         boolean done = upload(item, g.water) && upload(item, g.pointPath);
@@ -809,6 +850,9 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
                     (double) perfDirect / perfFrames, (double) perfStencil / perfFrames, cache.size(), gpuBytes >> 20, javaHeapMB, perfDeferred,
                     perfFreshTiles, perfFreshMaxNanos / 1e6, perfResidentMaxNanos / 1e6, perfUploadMax / 1e6,
                     perfStencilMax / 1e6, perfDirectMax / 1e6, perfLate, perfEvicted, perfPiecesMax, perfUploadBytesMax >> 10, perfHeld, perfFadeUnderMiss, perfHoldFrames, perfHoldSwitches, perfHoldTimeouts, perfHoldNoCover));
+            String gpu = gpuTimer.report("noBlendOpaque=" + (opaqueNoBlendOn ? 1 : 0) + " invalidateDS=" + (invalidateOn ? 1 : 0)
+                    + " splitEvery=" + gpuSplitEvery);
+            if (gpu != null) DiagLog.log(gpu);
             perfHeld = 0; perfFadeUnderMiss = 0; perfHoldFrames = perfHoldSwitches = perfHoldTimeouts = perfHoldNoCover = 0;
             perfPiecesMax = perfUploadBytesMax = 0;
             perfUploadMax = perfStencilMax = perfDirectMax = perfLate = perfEvicted = 0;
@@ -896,6 +940,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
     private static native long[] bench(int bytes);
     private static native void setPitch(long owner, float radians);
     private static native void setBearing(long owner, float radians);
+    private static native void setOpaqueNoBlend(long owner, boolean on);
     private static native long addLiveFlyover(long owner, byte[][] meshes, int[] counts, byte[][] atlases, int[] wh,
             byte[] splats, int splatVerts, float[] groups, java.nio.ByteBuffer[] planesY,
             java.nio.ByteBuffer[] planesUv, float[] color);

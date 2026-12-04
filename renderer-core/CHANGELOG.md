@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-12-04 GPU time per drawing step + two cheap GPU savings
+- User trace (OP12, 32 s): 22% of frames over the 90 Hz budget; the GL thread waits on the GPU (fence waits >11 ms in 433 frames) but the trace had no per-step GPU timing. User agreed: measure first, then cheap safe changes.
+- New GpuPassTimer (GL_EXT_disjoint_timer_query TIME_ELAPSED, non-nested, polled without blocking, results dropped on GPU_DISJOINT). Logs "gpuTime" once per second as avg/max ms per frame/frames-measured for fadeLayer, tiles, pass3d, fadeComposite, labels; every 30th frame the tile draws are split instead into ground (land, parks, water), buildings (outline/fill), roads, other (surfaces, lanes, crosswalks, points). Logs "gpuTime supported=" once. Live keys TESTAPP_GPU_TIMERS (1), TESTAPP_GPU_SPLIT_EVERY (30).
+- Solid (alpha 255) direct draws now run with blending off (same pixels; shadowed GL state reset in begin(), turned back on for stencil draws, buildings, composite and Flyover). Live key TESTAPP_OPAQUE_NO_BLEND (1).
+- After the frame's last draw, glInvalidateFramebuffer(GL_DEPTH, GL_STENCIL) on the default framebuffer so a tile GPU need not write them back (next begin() clears them anyway). Live key TESTAPP_INVALIDATE_DS (1).
+- Not done: skipping the tile-edge discard on uncut tiles. The same discard also trims the part of Apple's tile geometry that reaches past the tile edge, so it is not free to remove; waiting for the timers.
+- Host: Android javac error count unchanged (only the known missing okhttp/protobuf stubs); native tile_gpu_jni.cpp clang -fsyntax-only clean (NDK 26). Not phone-checked.
+
 ## 2026-12-04 street names: lay out only the road under the word (name drawing time)
 - Phone log (a9555e3): the GL-thread label pass spent 35-343 ms per second re-laying staged names (glEntriesMs, ~5,000 placements/s) and up to 132 ms/s on fading names (glExitsMs). Every placement projected EVERY vertex of the name's whole road and measured every segment with Math.hypot.
 - LabelProjector.place: projects outward from the anchor segment only until the road covers half the word's width on each side (plus one vertex), stopping at a hidden vertex or the road end exactly as before. RoadLabelPath uses sqrt instead of Math.hypot (screen pixels cannot overflow). Applies to the GL pass, fading names and the background stager.

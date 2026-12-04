@@ -180,6 +180,11 @@ Java_com_iosmaps_renderer_demo_NativeGpuRenderer_setBearing(JNIEnv* env, jclass,
     catch (const std::exception& error) { fail(env, error); }
 }
 extern "C" JNIEXPORT void JNICALL
+Java_com_iosmaps_renderer_demo_NativeGpuRenderer_setOpaqueNoBlend(JNIEnv* env, jclass, jlong handle, jboolean on) {
+    try { owner(handle).setOpaqueNoBlend(on == JNI_TRUE); }
+    catch (const std::exception& error) { fail(env, error); }
+}
+extern "C" JNIEXPORT void JNICALL
 Java_com_iosmaps_renderer_demo_NativeGpuRenderer_setPitch(JNIEnv* env, jclass, jlong handle, jfloat radians) {
     try { owner(handle).setPitch(radians); }
     catch (const std::exception& error) { fail(env, error); }

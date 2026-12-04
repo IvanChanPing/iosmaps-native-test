@@ -160,11 +160,11 @@ void main() {
         glStencilMask(0xff); glClearStencil(0); glClearColor(249.f/255, 245.f/255, 237.f/255, 1);
         glDepthMask(GL_TRUE); glClearDepthf(1.f);   // depth is used only by the 3D buildings pass
         glClear(GL_COLOR_BUFFER_BIT | GL_STENCIL_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-        glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        glEnable(GL_BLEND); blendOn_ = true; glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
         glEnable(GL_STENCIL_TEST); glUseProgram(program_); glBindVertexArray(vao_);
         buildCamera(width, height);
         glUniformMatrix4fv(mvpLoc_, 1, GL_FALSE, mvpNdc_);
-        stencilOn_ = true; maskOn_ = true; coverShadow_ = -1;
+        stencilOn_ = true; maskOn_ = true; coverShadow_ = -1; blendOn_ = true;
         // Also surfaces any GL error left by the previous frame's draws (they no longer glGetError per draw).
         check("Begin tile frame");
     }
@@ -198,13 +198,13 @@ void main() {
         // are shadowed so unchanged state is not re-sent (vendor guidance: NVIDIA GLES tips, Samsung GL guide).
         if (direct && (argb >> 24) == 255) {
             glUniform4fv(stripe_, 1, stripe); setCover(1);
-            setStencil(false); setMask(true);
+            setStencil(false); setMask(true); setBlend(!opaqueNoBlend_);
             geometry(item);
             directDraws++;
             return;
         }
         stencilDraws++;
-        glUniform4fv(stripe_, 1, stripe); setCover(0); setStencil(true);
+        glUniform4fv(stripe_, 1, stripe); setCover(0); setStencil(true); setBlend(true);
         // Scissored clear (Claude 2026-12-01 perf): only this draw's clip rectangle on screen (+2 px for MSAA edge
         // samples) can hold stencil from it, so clear that, not the whole framebuffer, before each stencil draw.
         // Screen mapping is the vertex shader's: x = tx + tileX*unit, y-from-bottom = height - ty + tileY*unit.
@@ -264,7 +264,7 @@ void main() {
         if (item.count == 0) return;
         uploadedBytes += item.buffer.upload();
         if (!buildingsOn_) {
-            setStencil(false); setMask(true);
+            setStencil(false); setMask(true); setBlend(true);
             glEnable(GL_DEPTH_TEST); glDepthFunc(GL_LESS); glDepthMask(GL_TRUE);
             glUseProgram(buildingProgram_); buildingsOn_ = true;
             glUniformMatrix4fv(buildingMVP_, 1, GL_FALSE, mvpNdc_);
@@ -352,6 +352,9 @@ void main() {
     // "flat pixel" world space: origin screen centre, x right, y up, z towards the viewer, 1 unit = 1 flat screen px.
     // distance = (height/2)/tan(FOV/2) - the same camera NativeGpuRenderer.BUILDING_FOV_DEG uses for building lift.
     static constexpr float kFovDeg = 30.f;
+    // Solid shapes without blending (Claude 2026-12-04, GPU optimisation step 2b): an opaque colour gives the same
+    // pixel with or without blending, so direct draws skip it. Live key TESTAPP_OPAQUE_NO_BLEND, set every frame.
+    void setOpaqueNoBlend(bool on) { opaqueNoBlend_ = on; }
     void setPitch(float radians) { pitch_ = std::isfinite(radians) ? std::max(0.f, std::min(1.2f, radians)) : 0.f; }
     // Camera bearing (Claude 5zer 2026-12-02; user: "the ability to spin the camera with fingers"). Radians; the map
     // turns about the screen-centre ground point: view = translate(0,0,-D) * rotateX(-pitch) * rotateZ(bearing).
@@ -377,7 +380,7 @@ void main() {
         glEnable(GL_DEPTH_TEST); glDepthFunc(GL_LESS); glDepthMask(GL_TRUE);
         flyover_->draw(mvp_, tx, ty, ppm, ground);
         glDisable(GL_DEPTH_TEST);
-        glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        glEnable(GL_BLEND); blendOn_ = true; glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
         glUseProgram(program_); glBindVertexArray(vao_);
         check("Draw flyover");
     }
@@ -401,7 +404,7 @@ void main() {
         const float eye[3] = {sb * ey, cb * ey, distance_ * std::cos(pitch_)};
         const int pending = live_.draw(mvp_, eye, ids, params, n, sortRel, sortBudgetMs);
         glDisable(GL_DEPTH_TEST);
-        glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        glEnable(GL_BLEND); blendOn_ = true; glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
         glUseProgram(program_); glBindVertexArray(vao_);
         check("Draw live flyover");
         return pending;
@@ -446,7 +449,7 @@ void main() {
         if (ex <= sx || ey <= sy) return;
         const int x = sx, y = sy, w = ex - sx, h = ey - sy;
         glDisable(GL_STENCIL_TEST); glEnable(GL_SCISSOR_TEST); glScissor(x, y, w, h);
-        glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        glEnable(GL_BLEND); blendOn_ = true; glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
         glUseProgram(compositeProgram_);
         glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, layerTex_);
         glUniform1i(compositeLayer_, 0); glUniform1f(compositeAlpha_, alpha);
@@ -735,6 +738,8 @@ void main() { vec4 t = texture(uLayer, vUv); colour = vec4(t.rgb, t.a > 0.0 ? uA
     GLint compositeLayer_ = -1, compositeAlpha_ = -1;
     int layerWidth_ = 0, layerHeight_ = 0;
     bool stencilOn_ = true, maskOn_ = true; int coverShadow_ = -1;
+    bool blendOn_ = true, opaqueNoBlend_ = false;
+    void setBlend(bool on) { if (on != blendOn_) { if (on) glEnable(GL_BLEND); else glDisable(GL_BLEND); blendOn_ = on; } }
     void setStencil(bool on) { if (on != stencilOn_) { if (on) glEnable(GL_STENCIL_TEST); else glDisable(GL_STENCIL_TEST); stencilOn_ = on; } }
     void setMask(bool on) { if (on != maskOn_) { const GLboolean v = on ? GL_TRUE : GL_FALSE; glColorMask(v, v, v, v); maskOn_ = on; } }
     void setCover(int mode) { if (mode != coverShadow_) { glUniform1i(coverMode_, mode); coverShadow_ = mode; } }
