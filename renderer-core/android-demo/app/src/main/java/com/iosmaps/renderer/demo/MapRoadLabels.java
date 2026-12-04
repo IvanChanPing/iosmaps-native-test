@@ -272,6 +272,7 @@ final class MapRoadLabels {
                     + " glUploadMs=" + String.format(java.util.Locale.ROOT, "%.1f", diagUploadNs / 1e6) + " glUploads=" + diagUploads
                     + " glEntriesMs=" + String.format(java.util.Locale.ROOT, "%.1f", diagEntriesNs / 1e6)
                     + " glExitsMs=" + String.format(java.util.Locale.ROOT, "%.1f", diagExitsNs / 1e6)
+                    + " fillRings=" + TilePath.FILL_RINGS.get() + " fillFallbackPaths=" + TilePath.FILL_FALLBACK_PATHS.get()
                     + " footprintTiles=" + BuildingFootprints.diagTiles
                     + " footprintMsMax=" + String.format(java.util.Locale.ROOT, "%.1f", BuildingFootprints.diagNanosMax / 1e6)
                     + " footprintKB=" + BuildingFootprints.diagBytes / 1024

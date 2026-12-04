@@ -33,6 +33,9 @@ final class TilePath {
     private byte[] packedVertices, packedIndices;
     private int vertexCount;
     static boolean keepLegacyForTest;   // host test only: keep the old float form to compare against
+    // Fill triangulation counters (worker threads), logged by MapRoadLabels' roadLabelDiag line.
+    static final AtomicLong FILL_RINGS = new AtomicLong(), FILL_FALLBACK_PATHS = new AtomicLong();
+    private static final int[] ONE_TRIANGLE = {0, 1, 2};
 
     void moveTo(float x, float y) { seal(); lineTo(x, y); }
     void lineTo(float x, float y) {
@@ -62,19 +65,40 @@ final class TilePath {
             return;
         }
         seal(); stroke = asStroke;
+        // Fills (2026-12-04, iOS geo::Triangulator::earclipPolygon): every ring is ear-clipped here on the worker so
+        // the GL thread can draw plain triangles instead of the stencil-winding pass. Apple rings are simple and
+        // hole-free (see EarClip header), so the union of the rings' triangles equals the old nonzero stencil fill.
+        // If any ring's triangles do not cover exactly its area, the whole path keeps the old fan + stencil fill.
+        int[][] ears = null;
+        if (!asStroke) {
+            ears = new int[contours.size()][];
+            for (int k = 0; ears != null && k < ears.length; k++) {
+                float[] c = contours.get(k);
+                int n = fillPoints(c);
+                // A 3-point ring is already its triangle: emitted unchanged (same bytes as before for surface,
+                // crosswalk and roof meshes, incl. zero-area ones); only larger rings are ear-clipped.
+                int[] t = n == 3 ? ONE_TRIANGLE : EarClip.triangulate(c, n);
+                if (t == null) ears = null; else ears[k] = t;
+            }
+            FILL_RINGS.addAndGet(contours.size());
+            if (ears == null) FILL_FALLBACK_PATHS.incrementAndGet();
+        }
+        triangles = ears != null;
         long count = 0;
-        triangles = !asStroke;
-        for (float[] c : contours) {
+        for (int k = 0; k < contours.size(); k++) {
+            float[] c = contours.get(k);
             int n = c.length / 2;
-            if (n > 4) triangles = false;   // a closed triangle is 3 points + the closing point
             if (!asStroke) n = fillPoints(c);
-            count += asStroke ? 6L * n + 6L * Math.max(0, n - 1) : 3L * Math.max(0, n - 2);
+            count += asStroke ? 6L * n + 6L * Math.max(0, n - 1) : ears != null ? ears[k].length : 3L * Math.max(0, n - 2);
         }
         vertices = new float[Math.toIntExact(Math.multiplyExact(count, 5L))];
         int at = 0;
-        for (float[] c : contours) {
+        for (int k = 0; k < contours.size(); k++) {
+            float[] c = contours.get(k);
             int n = c.length / 2;
-            if (!asStroke) {
+            if (ears != null) {
+                for (int index : ears[k]) at = put(at, c[2 * index], c[2 * index + 1], 0, 0, 0);
+            } else if (!asStroke) {
                 n = fillPoints(c);
                 for (int i = 1; i + 1 < n; i++) {
                     at = put(at, c[0], c[1], 0, 0, 0);
@@ -205,8 +229,9 @@ final class TilePath {
         releasedBytes = byteSize(); packedVertices = null; packedIndices = null;
     }
     boolean isStroke() { return stroke; }
-    /** True when this fill is only separate triangles (surface/crosswalk meshes), so it can be drawn
-     *  directly without the stencil winding pass (Claude 2026-12-01 perf). Polygon fans (water) are false. */
+    /** True when this fill is only separate triangles, so an opaque colour draws directly without the stencil
+     *  winding pass. Since 2026-12-04 every fill whose rings ear-clip exactly (EarClip) is true; only a path with a
+     *  ring that failed the exact-area check stays a stencil fan. */
     boolean isTriangles() { return triangles; }
     /** GPU/heap bytes of the packed vertices (5 floats each); 0 before prepare. */
     long byteSize() {
