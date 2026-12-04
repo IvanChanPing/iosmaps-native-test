@@ -199,6 +199,9 @@ final class IosNavView extends FrameLayout {
     private boolean listExpanded;
     private final LinearLayout tray, endRow;
     private final TextView roadPill;
+    // Nav entry (REA Maps 24B156 OverlayContainerViewController.applyTransitionWithProgress: 0x1005d0b64): signTop = the
+    // top content (slides down from above the screen), overlayViews = speed sign + floating buttons + road pill (fade).
+    private final View signTop, speedSignView, buttonColumn;
     private LinearLayout categoryList;      // searchAlongRouteList card (Add Stop)          // white pill with the current road (blue), above the bottom card
     private Runnable onEnd;
     private int step; private float metersLeft; private long tripSeconds = 23 * 60; private float tripMeters = 12_400;
@@ -218,6 +221,7 @@ final class IosNavView extends FrameLayout {
         // padding 24 / 24 / 24, arrow-to-text spacing 16, lane guidance inside with padding 20 / 20 / 16.
         LinearLayout signStack = new LinearLayout(ctx);
         signStack.setOrientation(LinearLayout.VERTICAL);
+        signTop = signStack;
         banner = new LinearLayout(ctx);
         banner.setOrientation(LinearLayout.VERTICAL);
         banner.setBackground(round(SIGN_GLASS, MD_SIGN_RADIUS, MD_SIGN_RADIUS, MD_SIGN_RADIUS, MD_SIGN_RADIUS));
@@ -351,7 +355,7 @@ final class IosNavView extends FrameLayout {
         // Long-press the audio button to open the settings panel (iOS opens settings from the audio card; STAND-IN).
         // STAND-IN glyphs: SF Symbols are not on Android.
         FrameLayout.LayoutParams spLp = new FrameLayout.LayoutParams(px(54), px(64), Gravity.TOP | Gravity.START);
-        spLp.setMargins(px(19), px(8 + 24 + 58 + 14 + 5 + 10 + 12), 0, 0);
+        spLp.setMargins(px(16), px(8 + 24 + 58 + 14 + 5 + 10 + 12), 0, 0);
         addView(new SpeedSign(ctx, 35), spLp);
         LinearLayout column = new LinearLayout(ctx);
         column.setOrientation(LinearLayout.VERTICAL);
@@ -381,6 +385,7 @@ final class IosNavView extends FrameLayout {
         // Follow the sign's real bottom edge: the sign grows when lanes or the "Then" row show, so the speed sign and the
         // buttons are placed 12 / 10 pt below wherever it ends (fixed offsets overlapped it on the phone, user 2026-12-04).
         View speedView = getChildAt(getChildCount() - 2);
+        speedSignView = speedView; buttonColumn = column;
         signStack.addOnLayoutChangeListener((v, l, t, r, bt, ol, ot, or, ob) -> {
             if (bt == ob) return;
             FrameLayout.LayoutParams a = (FrameLayout.LayoutParams) speedView.getLayoutParams();
@@ -745,10 +750,7 @@ final class IosNavView extends FrameLayout {
         endRow.setVisibility(GONE);
         running = true;
         spokenStep = -1; shownStep = -1; incidentShown = false;
-        // map -> nav: REA Maps 24B156 ModeTransitionController.transitionDuration = 0.45 s, animateTransition sets alpha
-        // 0 then UIView-animates to 1.0 (default options = ease-in-out). (Was 0.25 s; user reported the fade-in wrong.)
-        animate().cancel(); setAlpha(0f); setVisibility(VISIBLE);
-        animate().alpha(1f).setDuration(IOS_NAV_ENTER_MS).setInterpolator(IOS_EASE_IN_OUT).start();
+        enterTransition();
         previewStep = -1;
         voice.prefetch(spokenVoice(), routeLines());
         startPill.setText("Getting directions to " + DEST + (prefs.getBoolean(KEY_AVOID_TOLLS, false) ? " avoiding tolls…" : "…"));
@@ -784,6 +786,34 @@ final class IosNavView extends FrameLayout {
             ui.postDelayed(this, 100);
         }
     };
+
+    /**
+     * navEntryTransition — map -> nav, as iOS Maps does it (REA Maps 24B156, NOT a fade of the whole screen; user
+     * 2026-12-04 "not fade"): ModeTransitionController.animateTransition (0x100765228) calls
+     * applyTransitionWithProgress:0, then UIView animateWithDuration 0.45 s (default curve = ease-in-out) to progress 1.
+     * OverlayContainerViewController.applyTransitionWithProgress:p (0x1005d0b64) sets
+     *   overlayView.alpha = p                                  -> speed sign, floating buttons, road pill fade in
+     *   topContentView.transform = translate(0, -(1-p) * maxY)  -> the sign slides down from above the screen top
+     *   each visible card.transform = translate(0, (1-p) * containerHeight) -> the bottom tray rises from below.
+     * Which Android view stands for overlayView / topContentView is INFERRED from the screen layout (not read from Maps).
+     */
+    private void enterTransition() {
+        animate().cancel(); setAlpha(1f); setVisibility(VISIBLE);
+        android.animation.ValueAnimator va = android.animation.ValueAnimator.ofFloat(0f, 1f);
+        va.setDuration(IOS_NAV_ENTER_MS);
+        va.setInterpolator(IOS_EASE_IN_OUT);
+        va.addUpdateListener(a -> applyEnterProgress((float) a.getAnimatedValue()));
+        applyEnterProgress(0f);
+        // Run after layout so maxY / container height are real (the view may have just become visible).
+        post(() -> { applyEnterProgress(0f); va.start(); DiagLog.log("iosnav enter transition start signMaxY=" + signTop.getBottom() + " h=" + getHeight()); });
+    }
+
+    private void applyEnterProgress(float p) {
+        float q = 1f - p;
+        signTop.setTranslationY(-q * signTop.getBottom());
+        tray.setTranslationY(q * getHeight());
+        speedSignView.setAlpha(p); buttonColumn.setAlpha(p); roadPill.setAlpha(p);
+    }
 
     private void show() {
         DemoStep s = DEMO[step];
