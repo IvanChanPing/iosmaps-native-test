@@ -58,10 +58,16 @@ final class NavRoute {
         final List<LaneSet> lanes = new ArrayList<>(); // lane arrows (LANE_MANEUVER / LANE_MID_STEP)
     }
 
-    /** One per-turn voice line. texts = variants, longest first; distanceMeters = value for "{distance}" (-1 none). */
+    /**
+     * One per-turn voice line. texts = variants, longest first, road names written out ("Hyde Street"), plain text;
+     * phonetic = the same variants exactly as iOS gets them, for a voice that reads Apple's TTS markup: ESC\tn=...\
+     * tags kept and road names in Nuance L&H+ phonetics (ESC\toi=lhp\'ha&Id_'stR+it ESC\toi=orth\); empty when the
+     * relay's second (phonetic) request returned a different route. distanceMeters = value for "{distance}" (-1 none).
+     */
     static final class Line {
         String type = ""; int start, end; int distanceMeters = -1;
         final List<String> texts = new ArrayList<>();
+        final List<String> phonetic = new ArrayList<>();
     }
 
     /** Lane arrows valid between start and end metres before the maneuver; lanes left to right. */
@@ -184,6 +190,8 @@ final class NavRoute {
                     l.type = x.optString("type"); l.start = x.optInt("start"); l.end = x.optInt("end");
                     JSONArray tx = x.optJSONArray("texts");
                     for (int t = 0; tx != null && t < tx.length(); t++) l.texts.add(tx.optString(t));
+                    JSONArray ph = x.optJSONArray("phonetic");
+                    for (int t = 0; ph != null && t < ph.length(); t++) l.phonetic.add(ph.optString(t));
                     JSONArray ar = x.optJSONArray("args");
                     for (int t = 0; ar != null && t < ar.length(); t++) {
                         JSONObject g = ar.optJSONObject(t);
