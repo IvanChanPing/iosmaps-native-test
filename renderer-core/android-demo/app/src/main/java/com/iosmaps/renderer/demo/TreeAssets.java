@@ -122,8 +122,10 @@ final class TreeAssets {
             byte[][] textures = new byte[materials.length][];
             for (int i = 0; i < materials.length; i++) {
                 byte[] material = fetch("material", materials[i], version60, 60);
-                argb[i] = baseColour(material, variant, zoom);
                 textures[i] = firstTexture(material);
+                // Textured: shader = texture x this colour (tree textures are pure grey, all 43 surveyed); a textured
+                // material without a colour (landmarks: no sheet key 8) gets white, not the grey fallback.
+                argb[i] = baseColour(material, variant, zoom, textures[i] != null ? 0xffffffff : 0xff808080);
             }
             float[] rects = new float[materials.length * 4];
             byte[] atlas = atlas(textures, rects);
@@ -208,7 +210,7 @@ final class TreeAssets {
 
     /** DvMt base colour: material[variant] key 8 (kind 0 RGBA / kind 7 RGB) if variant >= 0 and present, else the
      *  sheet's key 8, else grey. A ranged colour uses the range containing {@code zoom}, else its first range. */
-    static int baseColour(byte[] data, int variant, int zoom) throws IOException {
+    static int baseColour(byte[] data, int variant, int zoom, int fallback) throws IOException {
         ByteBuffer in = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN);
         try {
             if (data.length < 20 || data[0] != 'D' || data[1] != 'v' || data[2] != 'M' || data[3] != 't') throw new IOException("Not a DvMt material");
@@ -226,7 +228,7 @@ final class TreeAssets {
                 if (m == variant) chosen = colour;
             }
             if (chosen != 0) return chosen;
-            return sheet != 0 ? sheet : 0xff808080;
+            return sheet != 0 ? sheet : fallback;
         } catch (java.nio.BufferUnderflowException | IllegalArgumentException bad) { throw new IOException("Truncated DvMt material", bad); }
     }
 

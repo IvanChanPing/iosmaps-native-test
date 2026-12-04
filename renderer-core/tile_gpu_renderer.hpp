@@ -629,7 +629,7 @@ uniform mat4 uMVP;
 uniform float uDist;
 out vec3 vColour;
 out vec2 vUV;
-out float vTex, vLight;
+out float vTex;
 void main() {
     float c = cos(iYawScale.x), s = sin(iYawScale.x);
     vec2 q = aPos.xy * iYawScale.yz;
@@ -639,20 +639,21 @@ void main() {
     vec3 n = normalize(vec3(c * aNormal.x - s * aNormal.y, s * aNormal.x + c * aNormal.y, aNormal.z));
     float light = 0.62 + 0.38 * max(dot(n, normalize(vec3(-0.35, 0.45, 0.82))), 0.0);   // ours
     vColour = aColour.rgb * light;
-    vUV = aUV; vTex = aNormal.w; vLight = light;
+    vUV = aUV; vTex = aNormal.w;
     gl_Position = uMVP * vec4(ndc, k * uDist, 1.0);
 })";
         const char* fragment = R"(#version 300 es
 precision mediump float;
 in vec3 vColour;
 in vec2 vUV;
-in float vTex, vLight;
+in float vTex;
 uniform sampler2D uTex;
 uniform float uUseTex;
 out vec4 colour;
 void main() {
-    // Textured parts: DvMt texture 0 (opaque, all 104 surveyed) x our light; base colour is not mixed in (OURS).
-    colour = (vTex * uUseTex > 0.5) ? vec4(texture(uTex, vUV).rgb * vLight, 1.0) : vec4(vColour, 1.0);
+    // Textured parts: DvMt texture 0 x material colour x our light (vColour = colour x light). Tree textures are pure
+    // grey (saturation 0, 43/43), so the material colour is what makes them green; landmarks get white (TreeAssets).
+    colour = (vTex * uUseTex > 0.5) ? vec4(texture(uTex, vUV).rgb * vColour, 1.0) : vec4(vColour, 1.0);
 })";
         GLuint vs = shader(GL_VERTEX_SHADER, vertex), fs = 0;
         try { fs = shader(GL_FRAGMENT_SHADER, fragment); } catch (...) { glDeleteShader(vs); throw; }
