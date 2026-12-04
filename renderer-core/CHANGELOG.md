@@ -1,5 +1,12 @@
 # Changelog
 
+## 2026-12-04 street names repeat like iOS, once per street not once per block (branch claude/road-label-stitch)
+- Phone screenshots of 4625a65: the same name showed 2-4 times close together (97th St Transverse x3, Ed Koch Queensboro Bridge x4): we offered one candidate per tile name record.
+- iOS LineLabelPlacer::doUpdatePositions places per joined line: n = length / (repeat distance + label extent), k = highest power of two <= n; k < 3 -> one name at the middle, else at i/k (middle first, then quarters, then eighths). roadMetricsForZ repeat distance = 300 pt default capped by 0.375 * (view width + height).
+- New RoadLabelRepeats (pure Java) + MapRoadLabels places each joined street line once per frame at those fractions. Live hooks TESTAPP_LABEL_REPEAT_PT (300) and TESTAPP_LABEL_REPEAT_VIEW_FRAC (0.375). roadLabelDiag adds lines=.
+- Not ported / UNVERIFIED: per-style repeat overrides, the start/end-justified extra candidates, dedupePlacements, exact label-extent term (we use text width).
+- RoadLabelRepeatsHostTest 8/8. Phone look not yet checked.
+
 ## 2026-12-03 street names continue across tile edges (branch claude/road-label-stitch)
 - Phone log for 499f67a: placed share 6.6% -> 10.9% after same-name stitching, but chains still stopped at every tile edge.
 - iOS joins a street's per-tile lines between tiles inside LabelLineZSet::connectEntries (tile mode, called from LabelLineStore::consumeWorkUnits), matching line ends across the tile edge within 0.001 tile.

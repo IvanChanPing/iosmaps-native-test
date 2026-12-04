@@ -52,7 +52,11 @@ final class MapRoadLabels {
     // Cross-tile street chains (iOS LabelLineStore/connectEntries tile mode), rebuilt when drawn tiles change.
     private final java.util.IdentityHashMap<NativeMapGeometry.RoadLabel, CrossTile> crossTile = new java.util.IdentityHashMap<>();
     private long crossKey;
-    private int diagPlaced, diagBent, diagOffPath;
+    private int diagPlaced, diagBent, diagOffPath, diagLines;
+    // iOS LineLabelPlacer scratch: lines already placed this frame, candidate fractions, point on line.
+    private final java.util.IdentityHashMap<float[], Boolean> linesSeen = new java.util.IdentityHashMap<>();
+    private final float[] repeatAt = new float[64], repeatPoint = new float[3];
+    private final float pointPx;
     private long diagWindow;
     private FloatBuffer quad = ByteBuffer.allocateDirect(1024 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer();
     private final float[] vertices = new float[16];
@@ -73,6 +77,7 @@ final class MapRoadLabels {
 
     MapRoadLabels(Context context) {
         float density = context.getResources().getDisplayMetrics().density;
+        pointPx = density;
         fill.setColor(0xff505963);
         fill.setTextSize(TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, RASTER_TEXT_SP,
                 context.getResources().getDisplayMetrics()));
@@ -205,12 +210,20 @@ final class MapRoadLabels {
             drawGlyph(glyph, 0f, opacity, labelScale);
         }
         stitchAcrossTiles(tiles);
+        // iOS LineLabelPlacer::doUpdatePositions: names are placed per joined street LINE, at evenly spaced
+        // fractions of its length (RoadLabelRepeats), not once per tile record. Repeat distance is
+        // roadMetricsForZ's default 300 pt capped by 0.375 * (view width + height); both are live hooks.
+        double repeatPt = com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_LABEL_REPEAT_PT", 300d);
+        double viewFrac = com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_LABEL_REPEAT_VIEW_FRAC", 0.375d);
+        float repeatPx = (float) (Math.min(Math.max(repeatPt, 10d), Math.max(viewFrac * (width + height) / pointPx, 10d)) * pointPx);
+        linesSeen.clear();
         for (NativeGpuRenderer.Tile tile : tiles) {
             for (NativeMapGeometry.RoadLabel label : tile.geometry.labels) {
                 if (!(label.minZoom <= labelZoom && labelZoom < label.maxZoom)) continue;
-                float down = 1f - label.y; // coverage clips are Y-down; decoded road coordinates are Y-up
-                if (label.x < tile.left || label.x > tile.right || down < tile.top || down > tile.bottom)
-                    continue;
+                CrossTile joined = crossTile.get(label);
+                float[] line = joined != null ? joined.path : label.path;
+                if (linesSeen.put(line, Boolean.TRUE) != null) continue; // this street line was already placed
+                double frameX = joined != null ? joined.tileX : tile.x, frameY = joined != null ? joined.tileY : tile.y;
                 // iOS curved layout: letters walk this label's own road on screen (RoadLabelPath). A name that
                 // runs off its road or crosses a bend sharper than the VectorKit limits is not shown.
                 IosLabelAppearance.Profile look = appearance.road(label, zoom);
@@ -219,12 +232,22 @@ final class MapRoadLabels {
                 String key = look.key(label.text, false);
                 float labelScale = textScale * look.height / 10f;
                 float[] cut = cuts(key, label.text);
-                CrossTile joined = crossTile.get(label);
-                int placed = joined != null
-                        ? place(snapshot, joined.tileX, joined.tileY, tile.span, joined.path, joined.seg, joined.ax, joined.ay,
-                                cut, labelScale, false, bendShort, bendLong, distance, cb, sb, cp, sp)
-                        : place(snapshot, tile.x, tile.y, tile.span, label.path, label.seg, label.x, label.y,
-                                cut, labelScale, false, bendShort, bendLong, distance, cb, sb, cp, sp);
+                double lineTile = 0;
+                for (int i = 2; i < line.length; i += 2) lineTile += Math.hypot(line[i] - line[i - 2], line[i + 1] - line[i - 1]);
+                // Line length in screen pixels at this zoom (world scale, like iOS metres-per-point, pitch ignored).
+                float linePx = (float) (lineTile * tile.span * snapshot.unit);
+                int candidates = RoadLabelRepeats.fractions(linePx, repeatPx + cut[cut.length - 1] * labelScale, repeatAt);
+                diagLines++;
+                for (int c = 0; c < candidates; c++) {
+                if (!RoadLabelRepeats.pointAt(line, repeatAt[c], repeatPoint)) break;
+                float ax = repeatPoint[0], ay = repeatPoint[1];
+                int seg = (int) repeatPoint[2];
+                // Coverage clip in the record's own tile when the candidate lies inside it (Y-down clips).
+                float lx = (float) (ax - (tile.x - frameX) / tile.span), ly = (float) (ay - (frameY - tile.y) / tile.span);
+                if (lx >= 0 && lx <= 1 && ly >= 0 && ly <= 1
+                        && (lx < tile.left || lx > tile.right || 1f - ly < tile.top || 1f - ly > tile.bottom)) continue;
+                int placed = place(snapshot, frameX, frameY, tile.span, line, seg, ax, ay,
+                        cut, labelScale, false, bendShort, bendLong, distance, cb, sb, cp, sp);
                 if (placed != RoadLabelPath.OK) {
                     if (placed == RoadLabelPath.BENT) diagBent++; else diagOffPath++;
                     continue;
@@ -245,7 +268,7 @@ final class MapRoadLabels {
                 if (occupied.intersects(box.left, box.top, box.right, box.bottom)) continue;
                 Glyph glyph = glyph(key, label.text, false, look);
                 if (glyph == null) continue; // completion or deferred upload requests its own frame
-                double wx = tile.x + label.x * tile.span, wy = tile.y + tile.span - label.y * tile.span;
+                double wx = frameX + ax * tile.span, wy = frameY + tile.span - ay * tile.span;
                 double lat = Math.atan(Math.sinh(Math.PI * (1 - 2 * (tile.y + tile.span / 2) / 4096.0)));
                 double ppm = snapshot.unit * 4096.0 / (40075016.686 * Math.cos(lat));
                 // Native antenna admission tests shared mesh depth, with color/depth writes disabled.
@@ -253,20 +276,21 @@ final class MapRoadLabels {
                 boolean visible = occlusion.visible(key, wx, wy, ppm);
                 if (!visible) continue;
                 occupied.insert(box.left, box.top, box.right, box.bottom);
-                float opacity = fades.opacity(key, tile.x + label.x * tile.span,
-                        tile.y + tile.span - label.y * tile.span, label.dx * tile.span, -label.dy * tile.span);
+                float sdx = line[2 * seg + 2] - line[2 * seg], sdy = line[2 * seg + 3] - line[2 * seg + 1];
+                float slen = (float) Math.hypot(sdx, sdy);
+                if (slen > 0) { sdx /= slen; sdy /= slen; }
+                float opacity = fades.opacity(key, wx, wy, sdx * tile.span, -sdy * tile.span);
                 if (opacity < 1f) deferred = true;
-                fades.shape(key, wx, wy, label, tile.x, tile.y, tile.span);
+                fades.shape(key, wx, wy, new NativeMapGeometry.RoadLabel(label.text, ax, ay, sdx, sdy, label.minZoom,
+                        label.maxZoom, label.group, line, seg), frameX, frameY, tile.span);
                 // Reading direction: iOS findLineLayoutDirection vector, kept through the +/-0.01 deadband.
                 float forward = (float) Math.toDegrees(Math.atan2(layout.dirY, layout.dirX));
-                if (fades.angle(key, wx, wy, forward, layout.dirX, deadband) != forward) {
-                    if (joined != null) place(snapshot, joined.tileX, joined.tileY, tile.span, joined.path, joined.seg,
-                            joined.ax, joined.ay, cut, labelScale, true, 0f, 0f, distance, cb, sb, cp, sp);
-                    else place(snapshot, tile.x, tile.y, tile.span, label.path, label.seg, label.x, label.y,
+                if (fades.angle(key, wx, wy, forward, layout.dirX, deadband) != forward)
+                    place(snapshot, frameX, frameY, tile.span, line, seg, ax, ay,
                             cut, labelScale, true, 0f, 0f, distance, cb, sb, cp, sp);
-                }
                 drawLetters(glyph, cut, opacity, labelScale);
                 diagPlaced++;
+                }
             }
         }
         for (RoadLabelFade.Placement place : placeFades.endFrame()) {
@@ -305,8 +329,8 @@ final class MapRoadLabels {
         deferred |= occlusion.endFrame();
         if (rasterStarted - diagWindow >= 1_000_000_000L) {
             if (diagWindow != 0) DiagLog.log("roadLabelDiag v=1 placedFrames=" + diagPlaced + " bent=" + diagBent
-                    + " offPath=" + diagOffPath + " bendShort=" + bendShort + " bendLong=" + bendLong);
-            diagWindow = rasterStarted; diagPlaced = diagBent = diagOffPath = 0;
+                    + " offPath=" + diagOffPath + " bendShort=" + bendShort + " bendLong=" + bendLong + " lines=" + diagLines);
+            diagWindow = rasterStarted; diagPlaced = diagBent = diagOffPath = diagLines = 0;
         }
         flush();
         trim();
