@@ -3,6 +3,7 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <!-- DEBUG perf trace upload picks a validated internet network (DiagLog, Claude 2026-12-01). -->
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
     <!-- Purpose: require the retained renderer's GLES3 contract at installation.
          Invocation: package compatibility check; no new permission or package ID.
          Verification: XML parsed; Android packaging/device acceptance pending. -->

@@ -142,12 +142,21 @@ final class IosNavView extends FrameLayout {
     // (anything else -> Normal) and passes it to SiriTTSSpeechRequest setPlaybackVolume.
     // Android TTS KEY_PARAM_VOLUME is 0..1, so Loud (2.0) is capped at 1.0 here: Loud and Normal sound the same.
     static final String KEY_VOICE_VOLUME = "SpokenGuidanceVolumeUserChoice";
-    static final String[] VOICE_VOLUME_NAMES = {"Soft", "Normal", "Loud"};
+    // Row labels from iOS 24B156 MapsSettings.bundle Localizable.loctable (en): "Voice Volume" with
+    // "Softer Volume" / "Normal Volume" / "Louder Volume".
+    static final String[] VOICE_VOLUME_NAMES = {"Softer Volume", "Normal Volume", "Louder Volume"};
     static final float[] VOICE_VOLUMES = {0.3f, 1.0f, 2.0f};
     // SpokenGuidancePauseSpokenAudio default TRUE on iOS (other spoken audio pauses during a prompt).
     static final String KEY_PAUSE_SPOKEN_AUDIO = "SpokenGuidancePauseSpokenAudio";
     // Our own setting (not an iOS key): which voice speaks — a Gemini voice name or "Google" (NavVoice.CHOICES).
     static final String KEY_SPOKEN_VOICE = "NavSpokenVoice";
+    // iOS Settings > Maps > Spoken Directions rows (MapsSettings.bundle Localizable.loctable, en):
+    //  "Directions Wake Device" — "When driving or cycling, spoken directions wake the display if the device is locked."
+    //    Default UNVERIFIED (not found in Navigation.framework or the shared-cache strings); On used here.
+    //  "Directions on Radio" — "On cars that support it, hear spoken directions when you're listening to the radio."
+    //    = NavigationConfig SpokenGuidanceUseHFP, default false (Navigation 24B156 config initializer).
+    static final String KEY_WAKE_DEVICE = "SpokenDirectionsWakeDevice";
+    static final String KEY_DIRECTIONS_ON_RADIO = "SpokenGuidanceUseHFP";
 
     // ---- UIKit light-mode system colours (UIColor documentation values) ----
     private static final int LABEL = 0xFF000000;                 // labelColor
@@ -515,7 +524,11 @@ final class IosNavView extends FrameLayout {
                 });
         addSettingRow(ctx, "Voice Volume", () -> VOICE_VOLUME_NAMES[voiceVolumeChoice()],
                 () -> prefs.edit().putInt(KEY_VOICE_VOLUME, (voiceVolumeChoice() + 1) % 3).apply());
-        addSettingRow(ctx, "Pause Spoken Audio", () -> prefs.getBoolean(KEY_PAUSE_SPOKEN_AUDIO, true) ? "On" : "Off",
+        addSettingRow(ctx, "Directions Wake Device", () -> prefs.getBoolean(KEY_WAKE_DEVICE, true) ? "On" : "Off",
+                () -> prefs.edit().putBoolean(KEY_WAKE_DEVICE, !prefs.getBoolean(KEY_WAKE_DEVICE, true)).apply());
+        addSettingRow(ctx, "Directions on Radio", () -> prefs.getBoolean(KEY_DIRECTIONS_ON_RADIO, false) ? "On" : "Off",
+                () -> prefs.edit().putBoolean(KEY_DIRECTIONS_ON_RADIO, !prefs.getBoolean(KEY_DIRECTIONS_ON_RADIO, false)).apply());
+        addSettingRow(ctx, "Directions Pause Spoken Audio", () -> prefs.getBoolean(KEY_PAUSE_SPOKEN_AUDIO, true) ? "On" : "Off",
                 () -> prefs.edit().putBoolean(KEY_PAUSE_SPOKEN_AUDIO, !prefs.getBoolean(KEY_PAUSE_SPOKEN_AUDIO, true)).apply());
         FrameLayout.LayoutParams setLp = new FrameLayout.LayoutParams(-1, -2, Gravity.CENTER);
         setLp.setMargins(px(24), 0, px(24), 0);
@@ -610,9 +623,25 @@ final class IosNavView extends FrameLayout {
                 .setAudioAttributes(NAV_SPEECH).build();
         int granted = am.requestAudioFocus(focus);
         float vol = Math.min(1f, VOICE_VOLUMES[voiceVolumeChoice()]);
+        wakeForPrompt();
         voice.speak(spokenVoice(), text, vol, () -> post(this::releaseFocus));
         DiagLog.log("iosnav speak vol=" + VOICE_VOLUME_NAMES[voiceVolumeChoice()] + "(" + vol + ") focus=" + granted
                 + " pauseSpoken=" + prefs.getBoolean(KEY_PAUSE_SPOKEN_AUDIO, true) + " \"" + text + "\"");
+    }
+
+    /**
+     * "Directions Wake Device": when the screen is off, light it for the prompt (10 s) so the sign is visible.
+     * Uses a screen wake lock with ACQUIRE_CAUSES_WAKEUP (deprecated API but still honoured; needs WAKE_LOCK).
+     */
+    @SuppressWarnings("deprecation")
+    private void wakeForPrompt() {
+        if (!prefs.getBoolean(KEY_WAKE_DEVICE, true)) return;
+        android.os.PowerManager pm = (android.os.PowerManager) getContext().getSystemService(Context.POWER_SERVICE);
+        if (pm == null || pm.isInteractive()) return;
+        android.os.PowerManager.WakeLock wl = pm.newWakeLock(android.os.PowerManager.SCREEN_BRIGHT_WAKE_LOCK
+                | android.os.PowerManager.ACQUIRE_CAUSES_WAKEUP, "iosmaps:navprompt");
+        wl.acquire(10_000);
+        DiagLog.log("iosnav wake device for prompt");
     }
 
     /** First prompt of a step (spoken as the step starts): "<distance>, <instruction>". */

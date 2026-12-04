@@ -42,8 +42,11 @@ import java.util.concurrent.Executors;
  */
 final class NavVoice {
     static final String RELAY_URL = "https://204-168-163-118.sslip.io/navtts/v1/speak";
-    /** Gemini prebuilt voices offered in the setting (samples: trackers/static/gemini-voices/*.mp3), then "Google". */
-    static final String[] CHOICES = {"Kore", "Erinome", "Iapetus", "Schedar", "Aoede", "Achernar", "Google"};
+    /** Voices offered in the "Spoken Voice" setting (samples: trackers/static/gemini-voices/<Voice>.mp3). */
+    static final String[] CHOICES = {"Kore", "Zephyr", "Puck", "Charon", "Fenrir", "Leda", "Orus", "Aoede", "Callirrhoe",
+            "Autonoe", "Enceladus", "Iapetus", "Umbriel", "Algieba", "Despina", "Erinome", "Algenib", "Rasalgethi", "Laomedeia",
+            "Achernar", "Alnilam", "Schedar", "Gacrux", "Pulcherrima", "Achird", "Zubenelgenubi", "Vindemiatrix", "Sadachbia",
+            "Sadaltager", "Sulafat", "Google"};   // all 30 Gemini prebuilt voices (Gemini TTS docs), then the phone's Google voice
 
     interface Done { void run(); }
 
