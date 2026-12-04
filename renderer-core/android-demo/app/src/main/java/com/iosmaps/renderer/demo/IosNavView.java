@@ -82,10 +82,33 @@ final class IosNavView extends FrameLayout {
     // We play that exact curve as a fixed timing curve (sampled path, tween-style — no physics animation).
     // UNVERIFIED: Maps' initialVelocity for the tray (assumed 0) and the curve on a real iPhone screen.
     static final long IOS_CARD_MS = 506;
-    static final PathInterpolator IOS_CARD_CURVE = cardCurve();
+    static final PathInterpolator IOS_CARD_CURVE = critCurve(Math.sqrt(1000.0 / 3.0), 0.5058237870785645);
 
-    private static PathInterpolator cardCurve() {
-        double w = Math.sqrt(1000.0 / 3.0), d = 0.5058237870785645;
+    // ---- iOS 26 MapsDesign (SwiftUI) sign/list motion ----
+    // MapsDesign ManeuverList / Maneuver transitions use Animation.spring(response: 0.5, dampingFraction: 1)
+    // (decompiled MapsDesign 24B156, md-modifiers list). dampingFraction 1 = critically damped, w = 2*pi/0.5;
+    // played as a fixed timing curve until 99.9 % (w t = 9.23 -> 0.735 s). No physics animation.
+    static final long MD_SIGN_MS = 735;
+    static final PathInterpolator MD_SIGN_CURVE = critCurve(2 * Math.PI / 0.5, 0.735);
+    // NavigationTray.Metrics value changes: Animation.easeInOut(duration: 0.33) (UIKit/SwiftUI ease-in-out curve).
+    static final long MD_METRIC_MS = 330;
+
+    // MapsDesign geometry (VERIFIED from decompiled SwiftUI bodies, see NAV_LOOK_DATA_SLICE "MapsDesign nav values").
+    static final float MD_SIGN_RADIUS = 38f;          // Maneuver / SecondaryManeuver / JunctionView rounded rect radius
+    static final float MD_SIGN_PAD_H = 24f, MD_SIGN_PAD_TOP = 24f, MD_SIGN_PAD_BOTTOM = 24f, MD_SIGN_SPACING = 16f;
+    static final float MD_COMPLETED_ALPHA = 0.33f;    // Maneuver opacity when isCompleted
+    static final float MD_LANE_PAD_H = 20f, MD_LANE_PAD_TOP = 20f, MD_LANE_PAD_BOTTOM = 16f;
+    static final float MD_THEN_ARROW = 56f, MD_THEN_SPACING = 18f, MD_THEN_FONT = 22f, MD_THEN_ALPHA = 0.64f;
+    static final float MD_THEN_PAD_H = 26f, MD_THEN_PAD_TOP = 2f, MD_THEN_PAD_BOTTOM = 6f;
+    static final float MD_LIST_SPACING = 8f;          // ManeuverList VStack spacing
+    static final float MD_TRAY_HEIGHT = 80f, MD_TRAY_SPACING = 8f, MD_TRAY_PAD_H = 16f;   // NavigationTray.Metrics
+    // STAND-IN: Liquid Glass (SwiftUI glassEffect) has no Android equivalent; a translucent white fill stands in.
+    private static final int GLASS_STANDIN = 0xE6FFFFFF;
+    // SwiftUI HierarchicalShapeStyle.quinary on light background: STAND-IN approximation (label at ~5 %).
+    private static final int QUINARY_STANDIN = 0x0D000000;
+
+    /** Timing curve of a critically damped motion x(t) = 1 - (1 + w t) e^(-w t), normalised to end at 1 at d s. */
+    private static PathInterpolator critCurve(double w, double d) {
         double end = 1 - (1 + w * d) * Math.exp(-w * d);
         Path p = new Path();
         p.moveTo(0f, 0f);
@@ -111,9 +134,7 @@ final class IosNavView extends FrameLayout {
     private static final int SYSTEM_RED = 0xFFFF3B30;            // systemRedColor
     // SignStyle -foregroundColor = colorWithWhite:0.2 alpha:1 (Maps 0x100628594)
     private static final int SIGN_FG = Color.rgb(51, 51, 51);
-    // STAND-IN: banner card background/corner and NavigationMaterialColor (asset catalog) were not extracted.
-    private static final int BANNER_BG_STANDIN = 0xF7FFFFFF;
-    private static final float BANNER_RADIUS_STANDIN = 16f;
+    // STAND-IN: NavigationMaterialColor (asset catalog) was not extracted.
     private static final int MATERIAL_STANDIN = 0xEBF2F2F7;
 
     private final IosNavArrows arrows;
@@ -132,6 +153,11 @@ final class IosNavView extends FrameLayout {
     private LinearLayout incidentCard;      // trafficIncidentCard
     private boolean incidentShown;
     private final LaneStrip lanes;
+    private final LinearLayout banner;          // MapsDesign Maneuver sign (glass, radius 38)
+    private final LinearLayout thenRow;         // MapsDesign SecondaryManeuver ("Then" sign) under the main sign
+    private final ArrowView thenArrow; private final TextView thenText;
+    private final LinearLayout stepList;        // MapsDesign ManeuverList expanded: every route step
+    private boolean listExpanded;
     private final LinearLayout tray, endRow;
     private Runnable onEnd;
     private int step; private float metersLeft; private long tripSeconds = 23 * 60; private float tripMeters = 12_400;
@@ -144,41 +170,40 @@ final class IosNavView extends FrameLayout {
         setClickable(false);   // map underneath keeps receiving pans/zooms
         prefs = ctx.getSharedPreferences("ios-nav-settings", Context.MODE_PRIVATE);
 
-        // ---------------- maneuverBanner: rounded card, top of screen ----------------
-        LinearLayout banner = new LinearLayout(ctx);
-        banner.setOrientation(LinearLayout.HORIZONTAL);
-        banner.setBackground(round(BANNER_BG_STANDIN, BANNER_RADIUS_STANDIN, BANNER_RADIUS_STANDIN, BANNER_RADIUS_STANDIN, BANNER_RADIUS_STANDIN));
+        // ---------------- maneuverSign: iOS 26 MapsDesign Maneuver sign at the top of the ManeuverList ----------------
+        // Glass card, rounded-rect radius 38 (bottom radius 0 when the "Then" sign is attached below), content
+        // padding 24 / 24 / 24, arrow-to-text spacing 16, lane guidance inside with padding 20 / 20 / 16.
+        LinearLayout signStack = new LinearLayout(ctx);
+        signStack.setOrientation(LinearLayout.VERTICAL);
+        banner = new LinearLayout(ctx);
+        banner.setOrientation(LinearLayout.VERTICAL);
+        banner.setBackground(round(GLASS_STANDIN, MD_SIGN_RADIUS, MD_SIGN_RADIUS, MD_SIGN_RADIUS, MD_SIGN_RADIUS));
         banner.setElevation(6 * dp);
-        // NavSignLayoutBase -contentSideMarginForSign: = 17.5 pt
-        banner.setPadding(px(17.5f), 0, px(17.5f), 0);
-        // NavManeverSignLayoutBase -maneuverViewSizeForSign: = 48 x 58; -maneuverViewTopMarginForSign: = 22.5
+        banner.setPadding(px(MD_SIGN_PAD_H), px(MD_SIGN_PAD_TOP), px(MD_SIGN_PAD_H), px(MD_SIGN_PAD_BOTTOM));
         bannerContent = new LinearLayout(ctx);
         bannerContent.setOrientation(LinearLayout.HORIZONTAL);
         banner.addView(bannerContent, new LinearLayout.LayoutParams(-1, -2));
+        // Arrow box 48 x 58 at reference 58 (NavManeverSignLayoutBase; MapsDesign arrow image size not read yet).
         bannerArrow = new ArrowView(ctx, 58f);
-        LinearLayout.LayoutParams arrowLp = new LinearLayout.LayoutParams(px(48), px(58));
-        arrowLp.topMargin = px(22.5f);
-        arrowLp.bottomMargin = px(22.5f);
-        bannerContent.addView(bannerArrow, arrowLp);
+        bannerContent.addView(bannerArrow, new LinearLayout.LayoutParams(px(48), px(58)));
         LinearLayout text = new LinearLayout(ctx);
         text.setOrientation(LinearLayout.VERTICAL);
-        text.setPadding(px(12), 0, 0, 0);   // STAND-IN: arrow-to-text gap not extracted
-        // distanceLine — big bold "0.2 mi" line. NavManeverSignLayoutBase preferredFont = system 27 Heavy.
+        // distanceLine / roadNameLine: Maps builds these attributed strings (fonts 27 Heavy / 24 Medium from the
+        // NavManeverSignLayoutBase path; the MapsDesign attributed fonts are not read yet).
         distance = label(ctx, 27, Typeface.create("sans-serif", Typeface.BOLD), SIGN_FG);
-        // roadNameLine — road / instruction line. NavManeverSignLayoutBase alternate font = system 24 Medium.
         road = label(ctx, 24, Typeface.create("sans-serif-medium", Typeface.NORMAL), SIGN_FG);
         road.setMaxLines(2);
         text.addView(distance);
         text.addView(road);
         LinearLayout.LayoutParams textLp = new LinearLayout.LayoutParams(0, -2, 1f);
         textLp.gravity = Gravity.CENTER_VERTICAL;
+        textLp.leftMargin = px(MD_SIGN_SPACING);
         bannerContent.addView(text, textLp);
         // reroutingBanner — replaces arrow + text while a new route is fetched (NavManeuverReroutingView):
         // 30x30 activity spinner, 16 pt gap, "Rerouting…" system 30 pt (weight STAND-IN medium), shrinks to 70% to fit.
         rerouteRow = new LinearLayout(ctx);
         rerouteRow.setOrientation(LinearLayout.HORIZONTAL);
         rerouteRow.setGravity(Gravity.CENTER_VERTICAL);
-        rerouteRow.setPadding(0, px(36), 0, px(36));
         android.widget.ProgressBar spin = new android.widget.ProgressBar(ctx);
         rerouteRow.addView(spin, new LinearLayout.LayoutParams(px(30), px(30)));
         TextView rr = label(ctx, 30, Typeface.create("sans-serif-medium", Typeface.NORMAL), SIGN_FG);
@@ -189,16 +214,48 @@ final class IosNavView extends FrameLayout {
         rrLp.leftMargin = px(16);
         rerouteRow.addView(rr, rrLp);
         rerouteRow.setVisibility(GONE);
-        banner.addView(rerouteRow, new LinearLayout.LayoutParams(-1, -2));
-        FrameLayout.LayoutParams bannerLp = new FrameLayout.LayoutParams(-1, -2, Gravity.TOP);
-        bannerLp.setMargins(px(8), px(8), px(8), 0);   // STAND-IN: sign container insets not extracted
-        addView(banner, bannerLp);
-
-        // ---------------- laneStrip: row of lane arrows under the banner ----------------
+        banner.addView(rerouteRow, new LinearLayout.LayoutParams(-1, px(58)));
+        // laneGuidance — inside the sign (MapsDesign Maneuver.LaneGuidance), padding h 20, top 20, bottom 16
+        // (the sign's own bottom padding is replaced by it).
         lanes = new LaneStrip(ctx);
-        FrameLayout.LayoutParams laneLp = new FrameLayout.LayoutParams(-2, px(25 + 16), Gravity.TOP | Gravity.CENTER_HORIZONTAL);
-        laneLp.topMargin = px(8 + 103 + 6);   // under the banner card (58 + 2*22.5 = 103 pt tall)
-        addView(lanes, laneLp);
+        LinearLayout.LayoutParams laneLp = new LinearLayout.LayoutParams(-2, px(25 + 16));
+        laneLp.gravity = Gravity.CENTER_HORIZONTAL;
+        laneLp.topMargin = px(MD_LANE_PAD_TOP);
+        banner.addView(lanes, laneLp);
+        banner.setOnClickListener(v -> toggleStepList());
+        signStack.addView(banner, new LinearLayout.LayoutParams(-1, -2));
+        // thenSign — MapsDesign SecondaryManeuver: HStack spacing 18, arrow 56 x 56, text system 22 pt in
+        // primary at 64 % opacity, padding h 26 / top 2 / bottom 6, quinary background, bottom radius 38.
+        // Appears/disappears with scale + blur(10) (blur STAND-IN: scale + fade only on Android).
+        thenRow = new LinearLayout(ctx);
+        thenRow.setOrientation(LinearLayout.HORIZONTAL);
+        thenRow.setGravity(Gravity.CENTER_VERTICAL);
+        thenRow.setPadding(px(MD_THEN_PAD_H), px(MD_THEN_PAD_TOP), px(MD_THEN_PAD_H), px(MD_THEN_PAD_BOTTOM));
+        android.graphics.drawable.LayerDrawable thenBg = new android.graphics.drawable.LayerDrawable(new android.graphics.drawable.Drawable[]{
+                round(GLASS_STANDIN, 0, 0, MD_SIGN_RADIUS, MD_SIGN_RADIUS), round(QUINARY_STANDIN, 0, 0, MD_SIGN_RADIUS, MD_SIGN_RADIUS)});
+        thenRow.setBackground(thenBg);
+        thenRow.setElevation(6 * dp);
+        thenArrow = new ArrowView(ctx, MD_THEN_ARROW);
+        thenArrow.setAlpha(MD_THEN_ALPHA);
+        thenRow.addView(thenArrow, new LinearLayout.LayoutParams(px(MD_THEN_ARROW), px(MD_THEN_ARROW)));
+        thenText = label(ctx, MD_THEN_FONT, Typeface.create("sans-serif-medium", Typeface.NORMAL), applyAlpha(LABEL, MD_THEN_ALPHA));   // weight STAND-IN
+        thenText.setText("Then");
+        LinearLayout.LayoutParams thenLp = new LinearLayout.LayoutParams(0, -2, 1f);
+        thenLp.leftMargin = px(MD_THEN_SPACING);
+        thenRow.addView(thenText, thenLp);
+        thenRow.setVisibility(GONE);
+        signStack.addView(thenRow, new LinearLayout.LayoutParams(-1, -2));
+        // stepList — MapsDesign ManeuverList expanded (tap the sign): ScrollView, VStack spacing 8, one rounded
+        // sign per step; completed steps at 0.33 opacity. Expand/collapse with the 0.5 s critically damped curve.
+        android.widget.ScrollView listScroll = new android.widget.ScrollView(ctx);
+        stepList = new LinearLayout(ctx);
+        stepList.setOrientation(LinearLayout.VERTICAL);
+        listScroll.addView(stepList);
+        listScroll.setVisibility(GONE);
+        signStack.addView(listScroll, new LinearLayout.LayoutParams(-1, px(360)));   // STAND-IN list height
+        FrameLayout.LayoutParams stackLp = new FrameLayout.LayoutParams(-1, -2, Gravity.TOP);
+        stackLp.setMargins(px(8), px(8), px(8), 0);   // STAND-IN: sign container insets not extracted
+        addView(signStack, stackLp);
 
         // ---------------- right column: speedLimitSign + floatingButtons ----------------
         LinearLayout column = new LinearLayout(ctx);
@@ -228,25 +285,26 @@ final class IosNavView extends FrameLayout {
         }
         audioButton = audio;
         FrameLayout.LayoutParams colLp = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.END);
-        colLp.setMargins(0, px(8 + 103 + 6 + 41 + 8), px(16), 0);   // IOSRecenterButtonPadding = 16
+        colLp.setMargins(0, px(8 + 24 + 58 + 20 + 41 + 24 + 8), px(16), 0);   // under the sign; IOSRecenterButtonPadding = 16
         addView(column, colLp);
 
         // ---------------- etaTray: bottom card ----------------
         tray = new LinearLayout(ctx);
         tray.setOrientation(LinearLayout.VERTICAL);
-        // NavTrayMetrics: cornerRadius 14, defaultHorizontalPadding 16, defaultVerticalPadding 16
-        tray.setBackground(round(0xFFFFFFFF, 14, 14, 0, 0));
+        // iOS 26: MapsDesign NavigationTray.Metrics — HStack of three MetricSection(value, unit), spacing 8,
+        // height 80, horizontal padding 16; values Font.system(textStyle, weight: .semibold) in primary, value
+        // changes animate easeInOut 0.33 with a numericText count-down transition.
+        // STAND-IN: tray card corner radius (Maps card, not MapsDesign) and Liquid Glass background.
+        tray.setBackground(round(GLASS_STANDIN, MD_SIGN_RADIUS, MD_SIGN_RADIUS, 0, 0));
         tray.setElevation(8 * dp);
-        tray.setPadding(px(16), px(16), px(16), px(16));
+        tray.setPadding(px(MD_TRAY_PAD_H), 0, px(MD_TRAY_PAD_H), px(16));
         LinearLayout header = new LinearLayout(ctx);
         header.setOrientation(LinearLayout.HORIZONTAL);
-        header.setGravity(Gravity.CENTER_HORIZONTAL);
-        // NavTrayMetrics: minimizedHeaderHorizontalPadding 20, minimizedHeaderVerticalPadding 24
-        header.setPadding(px(20), px(24) - px(16), px(20), px(24) - px(16));
+        header.setGravity(Gravity.CENTER);
         etaArrival = trayValue(ctx, header, "arrival", false);
         etaLeft = trayValue(ctx, header, "min", true);
         etaDistance = trayValue(ctx, header, "mi", true);
-        tray.addView(header);
+        tray.addView(header, new LinearLayout.LayoutParams(-1, px(MD_TRAY_HEIGHT)));
         // endButton — red capsule "End": NavTrayMetrics endButtonHeight 60, Title2 Bold, systemWhite on systemRed,
         // endButtonTopPadding 20, endButtonBottomPadding 0. Hidden until the tray is tapped (expanded).
         endRow = new LinearLayout(ctx);
@@ -254,7 +312,7 @@ final class IosNavView extends FrameLayout {
         TextView end = label(ctx, 22, Typeface.create("sans-serif", Typeface.BOLD), 0xFFFFFFFF);
         end.setText("End");
         end.setGravity(Gravity.CENTER);
-        end.setBackground(round(SYSTEM_RED, 30, 30, 30, 30));   // STAND-IN: End button corner radius not extracted
+        end.setBackground(round(SYSTEM_RED, 30, 30, 30, 30));   // MapsDesign GridButton: Capsule glass tinted (height 60 -> radius 30); glass STAND-IN
         end.setOnClickListener(v -> { DiagLog.log("iosnav end tapped"); if (onEnd != null) onEnd.run(); });
         LinearLayout.LayoutParams endLp = new LinearLayout.LayoutParams(-1, px(60));
         endLp.topMargin = px(20);
@@ -536,6 +594,8 @@ final class IosNavView extends FrameLayout {
                 rerouteRow.setVisibility(rerouting ? VISIBLE : GONE);
                 if (!rerouting) { bannerArrow.setKind(s.arrow); road.setText(s.road); }
                 lanes.setLanes(s.lanes, s.laneHighlight);
+                updateThenSign(step);
+                if (listExpanded) rebuildStepList();
             };
             if (first) swap.run();
             else bannerContent.animate().alpha(0f).setDuration(IOS_ANIM_MS / 2).setInterpolator(IOS_EASE_IN_OUT).withEndAction(() -> {
@@ -549,9 +609,9 @@ final class IosNavView extends FrameLayout {
         else if (spokenStep != step) { spokenStep = step; spokeNear = false; speak(formatDistance(metersLeft).replace("ft", "feet").replace("mi", "miles") + ", " + instruction(s.arrow, s.road)); }
         else if (!spokeNear && metersLeft < 60) { spokeNear = true; speak(instruction(s.arrow, s.road)); }
         long eta = System.currentTimeMillis() + tripSeconds * 1000L;
-        etaArrival.setText(android.text.format.DateFormat.format("H:mm", eta));
-        etaLeft.setText(String.valueOf(Math.max(1, tripSeconds / 60)));
-        etaDistance.setText(String.format(java.util.Locale.US, "%.1f", tripMeters / 1609.344f));
+        setMetric(etaArrival, android.text.format.DateFormat.format("H:mm", eta).toString());
+        setMetric(etaLeft, String.valueOf(Math.max(1, tripSeconds / 60)));
+        setMetric(etaDistance, String.format(java.util.Locale.US, "%.1f", tripMeters / 1609.344f));
     }
 
     private String formatDistance(float meters) {
@@ -571,7 +631,7 @@ final class IosNavView extends FrameLayout {
         LinearLayout box = new LinearLayout(ctx);
         box.setOrientation(LinearLayout.VERTICAL);
         box.setGravity(Gravity.CENTER_HORIZONTAL);
-        TextView value = label(ctx, 22, Typeface.create("sans-serif", Typeface.BOLD), LABEL);   // STAND-IN size: only min 18 extracted
+        TextView value = label(ctx, 22, Typeface.create("sans-serif-medium", Typeface.BOLD), LABEL);   // .semibold; size STAND-IN (text style not resolved)
         TextView t = label(ctx, 20, Typeface.DEFAULT, SECONDARY_LABEL);   // Title3 = 20 pt at default text size
         t.setText(title);
         box.addView(value);
@@ -579,7 +639,8 @@ final class IosNavView extends FrameLayout {
         tl.topMargin = px(-3);
         box.addView(t, tl);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2);
-        if (gapBefore) lp.leftMargin = px(30);
+        lp.weight = 1f; lp.width = 0;              // three equal MetricSections
+        if (gapBefore) lp.leftMargin = px(MD_TRAY_SPACING);
         row.addView(box, lp);
         return value;
     }
@@ -601,6 +662,78 @@ final class IosNavView extends FrameLayout {
     }
 
     private int px(float pt) { return Math.round(pt * dp); }
+
+    private static int applyAlpha(int color, float a) { return (Math.round(Color.alpha(color) * a) << 24) | (color & 0xFFFFFF); }
+
+    /** Tap on the sign: expand/collapse the MapsDesign ManeuverList (every step as its own rounded sign). */
+    private void toggleStepList() {
+        listExpanded = !listExpanded;
+        View scroll = (View) stepList.getParent();
+        if (listExpanded) rebuildStepList();
+        ChangeBounds cb = new ChangeBounds();
+        cb.setDuration(MD_SIGN_MS);
+        cb.setInterpolator(MD_SIGN_CURVE);
+        TransitionManager.beginDelayedTransition(IosNavView.this, cb);
+        scroll.setVisibility(listExpanded ? VISIBLE : GONE);
+        DiagLog.log(listExpanded ? "iosnav [ManeuverList] Expand route steps" : "iosnav [ManeuverList] Collapse route steps");
+    }
+
+    private void rebuildStepList() {
+        stepList.removeAllViews();
+        Context ctx = getContext();
+        for (int i = 0; i < DEMO.length; i++) {
+            DemoStep d = DEMO[i];
+            LinearLayout row = new LinearLayout(ctx);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setBackground(round(GLASS_STANDIN, MD_SIGN_RADIUS, MD_SIGN_RADIUS, MD_SIGN_RADIUS, MD_SIGN_RADIUS));
+            row.setPadding(px(MD_SIGN_PAD_H), px(16), px(MD_SIGN_PAD_H), px(16));   // vertical STAND-IN (list rows)
+            ArrowView a = new ArrowView(ctx, 58f);
+            a.setKind(d.arrow);
+            row.addView(a, new LinearLayout.LayoutParams(px(48), px(58)));
+            TextView t = label(ctx, 24, Typeface.create("sans-serif-medium", Typeface.NORMAL), SIGN_FG);
+            t.setText(formatDistance(d.meters) + "\n" + d.road);
+            LinearLayout.LayoutParams tl = new LinearLayout.LayoutParams(0, -2, 1f);
+            tl.leftMargin = px(MD_SIGN_SPACING);
+            row.addView(t, tl);
+            row.setAlpha(i < step ? MD_COMPLETED_ALPHA : 1f);   // isCompleted -> opacity 0.33
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+            lp.topMargin = px(MD_LIST_SPACING);
+            stepList.addView(row, lp);
+        }
+    }
+
+    /**
+     * "Then" sign: shown when the step after this one comes soon (STAND-IN rule — iOS shows it when the
+     * guidance sign info carries a secondary sign; that rule lives in navd, not extracted). The main sign's
+     * bottom corners go square while it is attached.
+     */
+    private void updateThenSign(int stepIdx) {
+        DemoStep next = stepIdx + 1 < DEMO.length ? DEMO[stepIdx + 1] : null;
+        boolean show = next != null && !next.arrow.equals("reroute") && next.meters <= 300;
+        if (show) { thenArrow.setKind(next.arrow); thenText.setText("Then"); }
+        boolean was = thenRow.getVisibility() == VISIBLE;
+        if (show == was) return;
+        banner.setBackground(show ? round(GLASS_STANDIN, MD_SIGN_RADIUS, MD_SIGN_RADIUS, 0, 0)
+                : round(GLASS_STANDIN, MD_SIGN_RADIUS, MD_SIGN_RADIUS, MD_SIGN_RADIUS, MD_SIGN_RADIUS));
+        thenRow.animate().cancel();
+        if (show) {
+            thenRow.setVisibility(VISIBLE); thenRow.setAlpha(0f); thenRow.setScaleX(0.5f); thenRow.setScaleY(0.5f);
+            thenRow.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(MD_SIGN_MS).setInterpolator(MD_SIGN_CURVE).start();
+        } else {
+            thenRow.animate().alpha(0f).scaleX(0.5f).scaleY(0.5f).setDuration(MD_SIGN_MS).setInterpolator(MD_SIGN_CURVE)
+                    .withEndAction(() -> thenRow.setVisibility(GONE)).start();
+        }
+        DiagLog.log("iosnav then-sign " + (show ? "show " + next.arrow : "hide"));
+    }
+
+    /** Metric value change: easeInOut 0.33 s (numericText transition stand-in: quick fade of the new digits). */
+    private static void setMetric(TextView v, String value) {
+        if (value.contentEquals(v.getText())) return;
+        v.setText(value);
+        v.setAlpha(0.4f);
+        v.animate().alpha(1f).setDuration(MD_METRIC_MS).setInterpolator(IOS_EASE_IN_OUT).start();
+    }
 
     /** maneuverArrow — the big dark turn arrow in the banner (MapKit outline, SignStyle foreground colour). */
     private final class ArrowView extends View {
@@ -632,7 +765,6 @@ final class IosNavView extends FrameLayout {
             on.setColor(SIGN_FG);
             off.setColor(Color.rgb(Math.round(0.231f * 255), Math.round(0.255f * 255), Math.round(0.279f * 255)));
             off.setAlpha(90);
-            setBackground(round(BANNER_BG_STANDIN, 10, 10, 10, 10));
         }
         void setLanes(String[] l, int h) {
             laneKinds = l; highlight = h;
