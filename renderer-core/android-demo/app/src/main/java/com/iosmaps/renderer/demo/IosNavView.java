@@ -136,6 +136,7 @@ final class IosNavView extends FrameLayout {
     // ---- Navigation settings: iOS NSUserDefaults key names (DrivePreferences / MapsSettings / AudioPreferences) ----
     static final String KEY_AVOID_TOLLS = "MapsDefaultAvoidTollsKey";
     static final String KEY_AVOID_HIGHWAYS = "MapsDefaultAvoidHighwaysKey";
+    static final String KEY_IGNORE_LIVE_TRAFFIC = "NavigationDirectionsIgnoreLiveTraffic";   // DrivePreferences (REA)
     static final String KEY_DISTANCE_UNITS = "DistanceUnits";                       // FromLocale | Metric | Imperial
     static final String KEY_VOICE_LEVEL = "NavigationVoiceGuidanceLevelDriving";   // 0 all, 1 alerts only, 2 muted
     // NavAudioControlFactory titles: unmuted / alerts only / muted
@@ -185,6 +186,7 @@ final class IosNavView extends FrameLayout {
     private LinearLayout incidentCard;      // trafficIncidentCard
     private boolean incidentShown;
     private final TextView shield;            // blue route-number badge, sign top-right
+    private final LaneStrip lanes;            // lane arrows inside the sign
     private final TextView startPill;         // dark "Getting directions…" pill shown at start
     private int previewStep = -1;             // step shown while the user swipes the sign; -1 = live step
     private final LinearLayout banner;          // MapsDesign Maneuver sign (dark navy, radius 38)
@@ -193,7 +195,8 @@ final class IosNavView extends FrameLayout {
     private final LinearLayout stepList;        // MapsDesign ManeuverList expanded: every route step
     private boolean listExpanded;
     private final LinearLayout tray, endRow;
-    private final TextView roadPill;          // white pill with the current road (blue), above the bottom card
+    private final TextView roadPill;
+    private LinearLayout categoryList;      // searchAlongRouteList card (Add Stop)          // white pill with the current road (blue), above the bottom card
     private Runnable onEnd;
     private int step; private float metersLeft; private long tripSeconds = 23 * 60; private float tripMeters = 12_400;
     private boolean running;
@@ -266,6 +269,14 @@ final class IosNavView extends FrameLayout {
         banner.addView(rerouteRow, new LinearLayout.LayoutParams(-1, px(58)));
         // signGrabber — small grey capsule (36 x 5) centred at the bottom of the sign, as in the iOS screenshot; pulling the
         // sign down (or tapping it) opens the step list. Swiping left/right still previews other steps for 5 s.
+        // laneGuidance — row of lane arrows inside the sign (REA: NavSignLaneGuidanceView lane width 60 pt, 51 when
+        // scale <= 2, height <= 25, edge fade alpha 0->1 over the outer halves of the first/last lane); lanes you need
+        // are white, the others dimmed. Hidden when the step has no lane data.
+        lanes = new LaneStrip(ctx);
+        LinearLayout.LayoutParams laneLp = new LinearLayout.LayoutParams(-2, px(25 + 16));
+        laneLp.gravity = Gravity.CENTER_HORIZONTAL;
+        laneLp.topMargin = px(16);
+        banner.addView(lanes, laneLp);
         View signGrabber = new View(ctx);
         signGrabber.setBackground(round(0xFF828386, 2.5f, 2.5f, 2.5f, 2.5f));
         LinearLayout.LayoutParams sgLp = new LinearLayout.LayoutParams(px(36), px(5));
@@ -332,7 +343,8 @@ final class IosNavView extends FrameLayout {
         // ---------------- speedLimitSign (left) + floatingButtons (right), as in the iOS screenshot ----------------
         // speedLimitSign — white rounded US sign "SPEED LIMIT 35", left edge under the turn card (screenshot: ~54 x 61 pt,
         // 19 pt from the left). floatingButtons — three white round buttons with black glyphs on the right: route overview,
-        // audio (speaker + alert), report (speech bubble "!"); screenshot ~64 pt circles, ~6 pt apart, 12 pt from the edge.
+        // audio (speaker + alert), report (speech bubble "!"). Sizes from REA (NavIndicatorsViewController): 60 x 60,
+        // stack spacing 10, corner radius 30, glyph 28 pt, tint labelColor, shadow radius 1; recenter padding 16.
         // Long-press the audio button to open the settings panel (iOS opens settings from the audio card; STAND-IN).
         // STAND-IN glyphs: SF Symbols are not on Android.
         FrameLayout.LayoutParams spLp = new FrameLayout.LayoutParams(px(54), px(64), Gravity.TOP | Gravity.START);
@@ -344,12 +356,12 @@ final class IosNavView extends FrameLayout {
         String[][] buttons = {{"⤳", "Overview"}, {"🔊", "Audio"}, {"❗", "Report"}};
         TextView audio = null;
         for (String[] b : buttons) {
-            TextView btn = label(ctx, 24, Typeface.DEFAULT_BOLD, LABEL);
+            TextView btn = label(ctx, 28, Typeface.DEFAULT_BOLD, LABEL);
             btn.setText(b[0]);
             btn.setGravity(Gravity.CENTER);
             btn.setContentDescription(b[1]);
-            btn.setBackground(round(0xFFFFFFFF, 32, 32, 32, 32));
-            btn.setElevation(4 * dp);
+            btn.setBackground(round(0xFFFFFFFF, 30, 30, 30, 30));
+            btn.setElevation(2 * dp);
             btn.setOnClickListener(v -> {
                 DiagLog.log("iosnav button " + b[1]);
                 if (b[1].equals("Audio")) cycleVoiceLevel();
@@ -357,13 +369,13 @@ final class IosNavView extends FrameLayout {
             });
             if (b[1].equals("Audio")) btn.setOnLongClickListener(v -> { toggleSettings(); return true; });
             if (b[1].equals("Audio")) audio = btn;
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(px(64), px(64));
-            lp.topMargin = px(6);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(px(60), px(60));
+            lp.topMargin = px(10);
             column.addView(btn, lp);
         }
         audioButton = audio;
         FrameLayout.LayoutParams colLp = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.END);
-        colLp.setMargins(0, px(8 + 24 + 58 + 14 + 5 + 10 + 6), px(12), 0);
+        colLp.setMargins(0, px(8 + 24 + 58 + 14 + 5 + 10), px(16), 0);
         addView(column, colLp);
 
         // ---------------- etaTray: bottom glass pill (iOS screenshot, user 2026-12-04) ----------------
@@ -396,46 +408,39 @@ final class IosNavView extends FrameLayout {
         tray.addView(header, new LinearLayout.LayoutParams(-1, -2));
         endRow = new LinearLayout(ctx);
         endRow.setOrientation(LinearLayout.VERTICAL);
-        // destinationRow — rounded light-grey row: orange round fork-and-knife icon, place name, round phone button.
-        LinearLayout destRow = trayRow(ctx);
-        TextView destIcon = label(ctx, 18, Typeface.DEFAULT, 0xFFFFFFFF);
-        destIcon.setText("🍴");
-        destIcon.setGravity(Gravity.CENTER);
-        destIcon.setBackground(round(0xFFFF8A1F, 18, 18, 18, 18));
-        destRow.addView(destIcon, new LinearLayout.LayoutParams(px(36), px(36)));
-        TextView destName = label(ctx, 17, Typeface.DEFAULT, LABEL);
-        destName.setText(DEST);
-        LinearLayout.LayoutParams dnLp = new LinearLayout.LayoutParams(0, -2, 1f);
-        dnLp.leftMargin = px(12);
-        destRow.addView(destName, dnLp);
-        TextView call = label(ctx, 16, Typeface.DEFAULT, 0xFF007AFF);
-        call.setText("✆");
-        call.setGravity(Gravity.CENTER);
-        call.setBackground(round(TERTIARY_FILL, 16, 16, 16, 16));
-        call.setOnClickListener(v -> DiagLog.log("iosnav tray call"));
-        destRow.addView(call, new LinearLayout.LayoutParams(px(32), px(32)));
-        endRow.addView(destRow, trayRowLp(14));
-        // detailsRow — rounded light-grey row: list icon + "Details"; opens the route step list.
-        LinearLayout details = trayRow(ctx);
-        TextView listIcon = label(ctx, 22, Typeface.DEFAULT, LABEL);
-        listIcon.setText("☰");
-        listIcon.setGravity(Gravity.CENTER);
-        details.addView(listIcon, new LinearLayout.LayoutParams(px(36), px(36)));
-        TextView detailsText = label(ctx, 17, Typeface.DEFAULT, LABEL);
-        detailsText.setText("Details");
-        LinearLayout.LayoutParams dtLp = new LinearLayout.LayoutParams(0, -2, 1f);
-        dtLp.leftMargin = px(12);
-        details.addView(detailsText, dtLp);
-        details.setOnClickListener(v -> { DiagLog.log("iosnav tray Details"); if (!listExpanded) toggleStepList(); });
-        endRow.addView(details, trayRowLp(8));
-        // endRouteButton — full-width red capsule "End Route" (white bold 17), systemRed.
-        TextView end = label(ctx, 17, Typeface.create("sans-serif", Typeface.BOLD), 0xFFFFFFFF);
+        // trayActionRows — expanded ETA card rows (NavTrayActionCell): 70 pt tall, 46x46 round icon background
+        // (corner 23, tertiarySystemFill), title Body 17 pt (STAND-IN: text style constant not resolved).
+        String[][] actions = {{"＋", "Add Stop"}, {"⇪", "Share ETA"}, {"⚠", "Report an Incident"}};
+        for (String[] a : actions) {
+            LinearLayout row = new LinearLayout(ctx);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            TextView icon = label(ctx, 20, Typeface.DEFAULT, 0xFF007AFF);
+            icon.setText(a[0]);
+            icon.setGravity(Gravity.CENTER);
+            icon.setBackground(round(TERTIARY_FILL, 23, 23, 23, 23));
+            row.addView(icon, new LinearLayout.LayoutParams(px(46), px(46)));
+            TextView t = label(ctx, 17, Typeface.DEFAULT, LABEL);
+            t.setText(a[1]);
+            LinearLayout.LayoutParams tLp = new LinearLayout.LayoutParams(0, -2, 1f);
+            tLp.leftMargin = px(16);
+            row.addView(t, tLp);
+            row.setOnClickListener(v -> {
+                DiagLog.log("iosnav tray action " + a[1]);
+                if (a[1].equals("Add Stop")) fade(categoryList, categoryList.getVisibility() != VISIBLE);
+                else if (a[1].equals("Report an Incident")) showIncident();
+            });
+            endRow.addView(row, new LinearLayout.LayoutParams(-1, px(70)));
+        }
+        // endRouteButton — full-width red capsule "End Route" (white bold), systemRed; REA NavTrayMetrics endButtonHeight 60,
+        // Title2 Bold, top padding 20.
+        TextView end = label(ctx, 22, Typeface.create("sans-serif", Typeface.BOLD), 0xFFFFFFFF);
         end.setText("End Route");
         end.setGravity(Gravity.CENTER);
-        end.setBackground(round(SYSTEM_RED, 25, 25, 25, 25));
+        end.setBackground(round(SYSTEM_RED, 30, 30, 30, 30));
         end.setOnClickListener(v -> { DiagLog.log("iosnav end tapped"); if (onEnd != null) onEnd.run(); });
-        LinearLayout.LayoutParams endLp = new LinearLayout.LayoutParams(-1, px(50));
-        endLp.topMargin = px(14);
+        LinearLayout.LayoutParams endLp = new LinearLayout.LayoutParams(-1, px(60));
+        endLp.topMargin = px(20);
         endRow.addView(end, endLp);
         endRow.setVisibility(GONE);
         tray.addView(endRow);
@@ -455,6 +460,40 @@ final class IosNavView extends FrameLayout {
         FrameLayout.LayoutParams trayLp = new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM);
         trayLp.setMargins(px(17), 0, px(17), px(20));
         addView(tray, trayLp);
+        // ---------------- searchAlongRouteList: stop categories card (NavCategoryListViewController) ----------------
+        // Background NavigationMaterialColor (STAND-IN value), header padding 16; rows (NavCategoryCell) >= 78 pt,
+        // 54x54 round icons (corner 27), icon leading 12, icon-to-text 10, content corner 10.
+        categoryList = new LinearLayout(ctx);
+        categoryList.setOrientation(LinearLayout.VERTICAL);
+        categoryList.setBackground(round(MATERIAL_STANDIN, 14, 14, 14, 14));
+        categoryList.setElevation(10 * dp);
+        categoryList.setPadding(px(16), px(16), px(16), px(16));
+        categoryList.setVisibility(GONE);
+        String[] catIcons = {"⛽", "🍴", "☕", "P"};
+        String[] catNames = {"Gas Stations", "Restaurants", "Coffee", "Parking"};
+        int[] catColors = {0xFF0A84FF, 0xFFFF9F0A, 0xFFAC8E68, 0xFF0A84FF};   // STAND-IN category colours
+        for (int ci = 0; ci < catNames.length; ci++) {
+            final String name = catNames[ci];
+            LinearLayout row = new LinearLayout(ctx);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setPadding(px(12), 0, 0, 0);
+            TextView icon = label(ctx, 24, Typeface.DEFAULT_BOLD, 0xFFFFFFFF);
+            icon.setText(catIcons[ci]);
+            icon.setGravity(Gravity.CENTER);
+            icon.setBackground(round(catColors[ci], 27, 27, 27, 27));
+            row.addView(icon, new LinearLayout.LayoutParams(px(54), px(54)));
+            TextView t = label(ctx, 17, Typeface.DEFAULT, LABEL);
+            t.setText(name);
+            LinearLayout.LayoutParams tLp = new LinearLayout.LayoutParams(0, -2, 1f);
+            tLp.leftMargin = px(10);
+            row.addView(t, tLp);
+            row.setOnClickListener(v -> { DiagLog.log("iosnav category " + name); fade(categoryList, false); });
+            categoryList.addView(row, new LinearLayout.LayoutParams(-1, px(78)));
+        }
+        FrameLayout.LayoutParams catLp = new FrameLayout.LayoutParams(-1, -2, Gravity.CENTER);
+        catLp.setMargins(px(16), 0, px(16), 0);
+        addView(categoryList, catLp);
         // roadPill — white rounded pill with the road you are on in bold blue (screenshot "Fisher Rd"), centred above
         // the bottom card. STAND-IN size/offset measured by eye from the screenshot.
         roadPill = label(ctx, 20, Typeface.create("sans-serif-medium", Typeface.BOLD), SYSTEM_BLUE);
@@ -520,6 +559,8 @@ final class IosNavView extends FrameLayout {
                 () -> prefs.edit().putBoolean(KEY_AVOID_TOLLS, !prefs.getBoolean(KEY_AVOID_TOLLS, false)).apply());
         addSettingRow(ctx, "Avoid Highways", () -> prefs.getBoolean(KEY_AVOID_HIGHWAYS, false) ? "On" : "Off",
                 () -> prefs.edit().putBoolean(KEY_AVOID_HIGHWAYS, !prefs.getBoolean(KEY_AVOID_HIGHWAYS, false)).apply());
+        addSettingRow(ctx, "Ignore Live Traffic", () -> prefs.getBoolean(KEY_IGNORE_LIVE_TRAFFIC, false) ? "On" : "Off",
+                () -> prefs.edit().putBoolean(KEY_IGNORE_LIVE_TRAFFIC, !prefs.getBoolean(KEY_IGNORE_LIVE_TRAFFIC, false)).apply());
         addSettingRow(ctx, "Distances", () -> unitsLabel(prefs.getString(KEY_DISTANCE_UNITS, "FromLocale")),
                 () -> {
                     String u = prefs.getString(KEY_DISTANCE_UNITS, "FromLocale");
@@ -768,6 +809,7 @@ final class IosNavView extends FrameLayout {
         bannerContent.setVisibility(rerouting ? GONE : VISIBLE);
         rerouteRow.setVisibility(rerouting ? VISIBLE : GONE);
         if (!rerouting) { bannerArrow.setKind(s.arrow); road.setText(s.road); }
+        lanes.setLanes(s.lanes, s.laneHighlight);
         java.util.regex.Matcher m = java.util.regex.Pattern.compile("\\b(?:US|I|CA|SR)-(\\d+)").matcher(s.road);
         if (m.find()) { shield.setText(m.group(1)); shield.setVisibility(VISIBLE); } else shield.setVisibility(GONE);
     }
@@ -801,22 +843,6 @@ final class IosNavView extends FrameLayout {
         box.addView(t, tl);
         row.addView(box, new LinearLayout.LayoutParams(0, -2, 1f));
         return value;
-    }
-
-    /** Rounded light-grey row used in the expanded tray (destination / Details). */
-    private LinearLayout trayRow(Context ctx) {
-        LinearLayout r = new LinearLayout(ctx);
-        r.setOrientation(LinearLayout.HORIZONTAL);
-        r.setGravity(Gravity.CENTER_VERTICAL);
-        r.setBackground(round(TERTIARY_FILL, 20, 20, 20, 20));
-        r.setPadding(px(12), px(10), px(14), px(10));
-        return r;
-    }
-
-    private LinearLayout.LayoutParams trayRowLp(float top) {
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, px(60));
-        lp.topMargin = px(top);
-        return lp;
     }
 
     private String formatDistance(float meters) {
@@ -932,6 +958,54 @@ final class IosNavView extends FrameLayout {
                 cached = arrows.fitCentered(kind, refPt * dp, cw, ch);
             }
             if (cached != null) c.drawPath(cached, paint);
+        }
+    }
+
+    /**
+     * laneStrip — one arrow per lane; the lanes you need are dark, the others dimmed
+     * (SignStyle dimmedForegroundColor = RGB 0.231,0.255,0.279). Lane width 60 pt (51 when scale <= 2),
+     * height <= 25 pt (NavSignLaneGuidanceView -layoutSubviews).
+     * STAND-IN: iOS lane glyphs come from VectorKit lane artwork (not extracted); the maneuver outlines are
+     * reused here.
+     */
+    private final class LaneStrip extends View {
+        private final Paint on = new Paint(Paint.ANTI_ALIAS_FLAG), off = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private String[] laneKinds; private int highlight = -1;
+        LaneStrip(Context c) {
+            super(c);
+            on.setColor(SIGN_TEXT);
+            off.setColor(SIGN_TEXT);
+            off.setAlpha(90);   // dimmed lanes (SignStyle dimmed colour on light signs; on the dark glass sign: faded white)
+        }
+        void setLanes(String[] l, int h) {
+            laneKinds = l; highlight = h;
+            setVisibility(l == null ? GONE : VISIBLE);
+            requestLayout(); invalidate();
+        }
+        @Override protected void onMeasure(int w, int h) {
+            float laneW = (dp <= 2f ? 51 : 60) * dp;
+            int n = laneKinds == null ? 0 : laneKinds.length;
+            setMeasuredDimension(Math.round(n * laneW), px(25 + 16));
+        }
+        @Override protected void onDraw(Canvas c) {
+            if (laneKinds == null) return;
+            float laneW = getWidth() / (float) laneKinds.length;
+            int layer = c.saveLayer(0, 0, getWidth(), getHeight(), null);
+            for (int i = 0; i < laneKinds.length; i++) {
+                Path p = arrows.fitCentered(laneKinds[i], 25 * dp, laneW, getHeight());
+                if (p == null) continue;
+                c.save(); c.translate(i * laneW, 0);
+                c.drawPath(p, i == highlight ? on : off);
+                c.restore();
+            }
+            // edge fade: alpha 0 -> 1 across the outer half of the first and last lane (REA start/end 0.5)
+            android.graphics.Paint fade = new android.graphics.Paint();
+            fade.setXfermode(new android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.DST_IN));
+            float f = laneW * 0.5f / getWidth();
+            fade.setShader(new android.graphics.LinearGradient(0, 0, getWidth(), 0, new int[]{0, 0xFF000000, 0xFF000000, 0},
+                    new float[]{0f, Math.min(0.5f, f), Math.max(0.5f, 1f - f), 1f}, android.graphics.Shader.TileMode.CLAMP));
+            c.drawRect(0, 0, getWidth(), getHeight(), fade);
+            c.restoreToCount(layer);
         }
     }
 
