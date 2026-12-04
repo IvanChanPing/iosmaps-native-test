@@ -30,8 +30,9 @@ import android.view.animation.PathInterpolator;
  * see Codex scaffold NAV_LOOK_DATA_SLICE.md):
  *  - maneuverBanner      — rounded card at the top: big turn arrow on the left (MapKit arrow outlines,
  *                          IosNavArrows), distance line + road-name line on the right.
- *  - pageDots            — small white dots under the sign text, one per route step; swipe the sign left/right
- *                          to look at other steps (iOS 26 video frames, user 2026-12-04).
+ *  - signGrabber         — small grey capsule at the sign's bottom; tap / pull down opens the step list, swipe
+ *                          left/right previews other steps (iOS screenshot, user 2026-12-04).
+ *  - roadPill            — white pill with the current road in blue, above the bottom card.
  *  - routeShield          — small blue route-number badge at the sign's top-right (US-101 step in the demo).
  *  - startPill           — dark pill "Getting directions to … avoiding tolls…" shown over the sign at start.
  *  - speedLimitSign      — white rounded sign, right column top.
@@ -110,10 +111,13 @@ final class IosNavView extends FrameLayout {
     private static final int GLASS_STANDIN = 0xE6FFFFFF;
     // SwiftUI HierarchicalShapeStyle.quinary on light background: STAND-IN approximation (label at ~5 %).
     private static final int QUINARY_STANDIN = 0x0D000000;
-    // iOS 26 nav sign colour MEASURED from the user's iOS screen-recording frames (median of card pixels ~RGB 16,26,43,
-    // 2026-12-04). STAND-IN: video-frame measurement, not a value read from MapsDesign; text on it is white.
-    private static final int SIGN_NAVY = 0xFF101A2B;
+    // iOS 26 nav sign: see-through dark grey glass (user's iOS screenshot "2.1 mi McKinley Ave", 2026-12-04, chosen over
+    // the earlier video's navy card). Card pixels over a light map measure ~RGB 89,90,86 -> ~85 % dark grey fill.
+    // STAND-IN: screenshot measurement, Liquid Glass blur not reproduced. Distance white, road name light grey (194,194,196).
+    private static final int SIGN_GLASS = 0xD93C3C3C;
     private static final int SIGN_TEXT = 0xFFFFFFFF;
+    private static final int SIGN_ROAD_TEXT = 0xFFC2C2C4;
+    private static final int SYSTEM_BLUE = 0xFF1766DF;   // road-name pill text measured from the screenshot (23,102,223)
     // Demo destination name for the tray title "To <destination>" (STAND-IN: the demo route has no real place).
     private static final String DEST = "Pier 39";
 
@@ -170,7 +174,7 @@ final class IosNavView extends FrameLayout {
     private final float dp;
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final ArrowView bannerArrow;
-    private final TextView distance, road, trayTitle, traySub;
+    private final TextView distance, road, etaArrival, etaLeft, etaDistance;
     private final LinearLayout bannerContent;   // arrow + text, cross-faded when the next maneuver comes up
     private final TextView audioButton;
     private final LinearLayout settingsPanel;
@@ -180,7 +184,6 @@ final class IosNavView extends FrameLayout {
     private LinearLayout rerouteRow;        // reroutingBanner content: spinner + "Rerouting…"
     private LinearLayout incidentCard;      // trafficIncidentCard
     private boolean incidentShown;
-    private final LinearLayout pageDots;      // row of small dots under the sign text (one per step)
     private final TextView shield;            // blue route-number badge, sign top-right
     private final TextView startPill;         // dark "Getting directions…" pill shown at start
     private int previewStep = -1;             // step shown while the user swipes the sign; -1 = live step
@@ -190,6 +193,7 @@ final class IosNavView extends FrameLayout {
     private final LinearLayout stepList;        // MapsDesign ManeuverList expanded: every route step
     private boolean listExpanded;
     private final LinearLayout tray, endRow;
+    private final TextView roadPill;          // white pill with the current road (blue), above the bottom card
     private Runnable onEnd;
     private int step; private float metersLeft; private long tripSeconds = 23 * 60; private float tripMeters = 12_400;
     private boolean running;
@@ -210,7 +214,7 @@ final class IosNavView extends FrameLayout {
         signStack.setOrientation(LinearLayout.VERTICAL);
         banner = new LinearLayout(ctx);
         banner.setOrientation(LinearLayout.VERTICAL);
-        banner.setBackground(round(SIGN_NAVY, MD_SIGN_RADIUS, MD_SIGN_RADIUS, MD_SIGN_RADIUS, MD_SIGN_RADIUS));
+        banner.setBackground(round(SIGN_GLASS, MD_SIGN_RADIUS, MD_SIGN_RADIUS, MD_SIGN_RADIUS, MD_SIGN_RADIUS));
         banner.setElevation(6 * dp);
         banner.setPadding(px(MD_SIGN_PAD_H), px(MD_SIGN_PAD_TOP), px(MD_SIGN_PAD_H), px(MD_SIGN_PAD_BOTTOM));
         bannerContent = new LinearLayout(ctx);
@@ -223,8 +227,8 @@ final class IosNavView extends FrameLayout {
         text.setOrientation(LinearLayout.VERTICAL);
         // distanceLine / roadNameLine: Maps builds these attributed strings (fonts 27 Heavy / 24 Medium from the
         // NavManeverSignLayoutBase path; the MapsDesign attributed fonts are not read yet).
-        distance = label(ctx, 27, Typeface.create("sans-serif", Typeface.BOLD), SIGN_TEXT);
-        road = label(ctx, 24, Typeface.create("sans-serif-medium", Typeface.NORMAL), SIGN_TEXT);
+        distance = label(ctx, 28, Typeface.create("sans-serif", Typeface.BOLD), SIGN_TEXT);   // screenshot: ~20 pt cap height
+        road = label(ctx, 28, Typeface.create("sans-serif-medium", Typeface.NORMAL), SIGN_ROAD_TEXT);   // screenshot: ~24 pt glyph height
         road.setMaxLines(2);
         text.addView(distance);
         text.addView(road);
@@ -260,27 +264,20 @@ final class IosNavView extends FrameLayout {
         rerouteRow.addView(rr, rrLp);
         rerouteRow.setVisibility(GONE);
         banner.addView(rerouteRow, new LinearLayout.LayoutParams(-1, px(58)));
-        // pageDots — row of small white dots under the text, one per route step; the shown step is solid white,
-        // the rest white at 35 %. Swiping the sign left/right shows the other steps (returns to live after 5 s);
-        // a plain tap still opens the step list. (iOS 26 video frames, user 2026-12-04; dot size/spacing STAND-IN.)
-        pageDots = new LinearLayout(ctx);
-        pageDots.setOrientation(LinearLayout.HORIZONTAL);
-        pageDots.setGravity(Gravity.CENTER);
-        for (int i = 0; i < DEMO.length; i++) {
-            View d = new View(ctx);
-            d.setBackground(round(SIGN_TEXT, 3, 3, 3, 3));
-            LinearLayout.LayoutParams dl = new LinearLayout.LayoutParams(px(6), px(6));
-            dl.leftMargin = dl.rightMargin = px(3);
-            pageDots.addView(d, dl);
-        }
-        LinearLayout.LayoutParams dotsLp = new LinearLayout.LayoutParams(-1, -2);
-        dotsLp.topMargin = px(14);
-        banner.addView(pageDots, dotsLp);
+        // signGrabber — small grey capsule (36 x 5) centred at the bottom of the sign, as in the iOS screenshot; pulling the
+        // sign down (or tapping it) opens the step list. Swiping left/right still previews other steps for 5 s.
+        View signGrabber = new View(ctx);
+        signGrabber.setBackground(round(0xFF828386, 2.5f, 2.5f, 2.5f, 2.5f));
+        LinearLayout.LayoutParams sgLp = new LinearLayout.LayoutParams(px(36), px(5));
+        sgLp.gravity = Gravity.CENTER_HORIZONTAL;
+        sgLp.topMargin = px(14);
+        banner.addView(signGrabber, sgLp);
+        banner.setPadding(px(MD_SIGN_PAD_H), px(MD_SIGN_PAD_TOP), px(MD_SIGN_PAD_H), px(10));
         GestureDetector swipe = new GestureDetector(ctx, new GestureDetector.SimpleOnGestureListener() {
             @Override public boolean onDown(MotionEvent e) { return true; }
             @Override public boolean onSingleTapUp(MotionEvent e) { toggleStepList(); return true; }
             @Override public boolean onFling(MotionEvent a, MotionEvent b, float vx, float vy) {
-                if (Math.abs(vx) < Math.abs(vy)) return false;
+                if (Math.abs(vx) < Math.abs(vy)) { if (vy > 0 && !listExpanded) toggleStepList(); return true; }
                 int from = previewStep >= 0 ? previewStep : step;
                 previewSign(Math.max(0, Math.min(DEMO.length - 1, from + (vx < 0 ? 1 : -1))));
                 return true;
@@ -296,7 +293,7 @@ final class IosNavView extends FrameLayout {
         thenRow.setGravity(Gravity.CENTER_VERTICAL);
         thenRow.setPadding(px(MD_THEN_PAD_H), px(MD_THEN_PAD_TOP), px(MD_THEN_PAD_H), px(MD_THEN_PAD_BOTTOM));
         android.graphics.drawable.LayerDrawable thenBg = new android.graphics.drawable.LayerDrawable(new android.graphics.drawable.Drawable[]{
-                round(SIGN_NAVY, 0, 0, MD_SIGN_RADIUS, MD_SIGN_RADIUS), round(0x14FFFFFF, 0, 0, MD_SIGN_RADIUS, MD_SIGN_RADIUS)});   // quinary on dark
+                round(SIGN_GLASS, 0, 0, MD_SIGN_RADIUS, MD_SIGN_RADIUS), round(0x14FFFFFF, 0, 0, MD_SIGN_RADIUS, MD_SIGN_RADIUS)});   // quinary on dark
         thenRow.setBackground(thenBg);
         thenRow.setElevation(6 * dp);
         thenArrow = new ArrowView(ctx, MD_THEN_ARROW, SIGN_TEXT);
@@ -332,46 +329,53 @@ final class IosNavView extends FrameLayout {
         pillLp.topMargin = px(2);
         addView(startPill, pillLp);
 
-        // ---------------- right column: speedLimitSign + floatingButtons ----------------
+        // ---------------- speedLimitSign (left) + floatingButtons (right), as in the iOS screenshot ----------------
+        // speedLimitSign — white rounded US sign "SPEED LIMIT 35", left edge under the turn card (screenshot: ~54 x 61 pt,
+        // 19 pt from the left). floatingButtons — three white round buttons with black glyphs on the right: route overview,
+        // audio (speaker + alert), report (speech bubble "!"); screenshot ~64 pt circles, ~6 pt apart, 12 pt from the edge.
+        // Long-press the audio button to open the settings panel (iOS opens settings from the audio card; STAND-IN).
+        // STAND-IN glyphs: SF Symbols are not on Android.
+        FrameLayout.LayoutParams spLp = new FrameLayout.LayoutParams(px(54), px(64), Gravity.TOP | Gravity.START);
+        spLp.setMargins(px(19), px(8 + 24 + 58 + 14 + 5 + 10 + 12), 0, 0);
+        addView(new SpeedSign(ctx, 35), spLp);
         LinearLayout column = new LinearLayout(ctx);
         column.setOrientation(LinearLayout.VERTICAL);
         column.setGravity(Gravity.CENTER_HORIZONTAL);
-        column.addView(new SpeedSign(ctx, 35), new LinearLayout.LayoutParams(px(52), px(64)));
-        // NavIndicatorsViewController: buttons 60x60 (constraintEqualToConstant 60), stack spacing 10,
-        // corner radius 30, tint labelColor, shadow radius 1, background NavigationMaterialColor.
-        String[][] buttons = {{"⤢", "Overview"}, {"🔊", "Audio"}, {"⚙", "Settings"}, {"⚠", "Report"}};
+        String[][] buttons = {{"⤳", "Overview"}, {"🔊", "Audio"}, {"❗", "Report"}};
         TextView audio = null;
         for (String[] b : buttons) {
-            TextView btn = label(ctx, 22, Typeface.DEFAULT, LABEL);   // STAND-IN glyphs: SF Symbols are not on Android
+            TextView btn = label(ctx, 24, Typeface.DEFAULT_BOLD, LABEL);
             btn.setText(b[0]);
             btn.setGravity(Gravity.CENTER);
             btn.setContentDescription(b[1]);
-            btn.setBackground(round(MATERIAL_STANDIN, 30, 30, 30, 30));
-            btn.setElevation(1 * dp);
+            btn.setBackground(round(0xFFFFFFFF, 32, 32, 32, 32));
+            btn.setElevation(4 * dp);
             btn.setOnClickListener(v -> {
                 DiagLog.log("iosnav button " + b[1]);
                 if (b[1].equals("Audio")) cycleVoiceLevel();
-                else if (b[1].equals("Settings")) toggleSettings();
+                else if (b[1].equals("Report")) showIncident();
             });
+            if (b[1].equals("Audio")) btn.setOnLongClickListener(v -> { toggleSettings(); return true; });
             if (b[1].equals("Audio")) audio = btn;
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(px(60), px(60));
-            lp.topMargin = px(10);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(px(64), px(64));
+            lp.topMargin = px(6);
             column.addView(btn, lp);
         }
         audioButton = audio;
         FrameLayout.LayoutParams colLp = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.END);
-        colLp.setMargins(0, px(8 + 24 + 58 + 14 + 6 + 24 + 16), px(16), 0);   // under the sign; IOSRecenterButtonPadding = 16
+        colLp.setMargins(0, px(8 + 24 + 58 + 14 + 5 + 10 + 6), px(12), 0);
         addView(column, colLp);
 
-        // ---------------- etaTray: bottom glass card (iOS 26 video frames, user 2026-12-04) ----------------
-        // Collapsed: small grey grabber bar on top, "To <destination>" (bold) over the time left (secondary).
+        // ---------------- etaTray: bottom glass pill (iOS screenshot, user 2026-12-04) ----------------
+        // Collapsed: small grey grabber bar on top, then three equal columns: arrival time / minutes left / miles left
+        // (value ~24 pt semibold black over a ~17 pt grey title), inset ~17 pt from the sides and ~20 pt from the bottom.
         // Tap: expands with the CardAnimation default curve to show a destination row (orange round icon, name,
         // round phone button), a "Details" row (list icon; opens the route steps) and the red "End Route" capsule.
         // STAND-IN: card radius/inset, row sizes and colours measured by eye from the video (not read from Maps);
         // Liquid Glass is a translucent white fill.
         tray = new LinearLayout(ctx);
         tray.setOrientation(LinearLayout.VERTICAL);
-        tray.setBackground(round(GLASS_STANDIN, MD_SIGN_RADIUS, MD_SIGN_RADIUS, MD_SIGN_RADIUS, MD_SIGN_RADIUS));
+        tray.setBackground(round(GLASS_STANDIN, 50, 50, 50, 50));
         tray.setElevation(8 * dp);
         tray.setPadding(px(MD_TRAY_PAD_H + 4), px(6), px(MD_TRAY_PAD_H + 4), px(18));
         LinearLayout header = new LinearLayout(ctx);
@@ -382,15 +386,13 @@ final class IosNavView extends FrameLayout {
         gLp.gravity = Gravity.CENTER_HORIZONTAL;
         gLp.bottomMargin = px(10);
         header.addView(grabber, gLp);
-        trayTitle = label(ctx, 20, Typeface.create("sans-serif", Typeface.BOLD), LABEL);
-        trayTitle.setText("To " + DEST);
-        trayTitle.setMaxLines(1);
-        trayTitle.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        header.addView(trayTitle);
-        traySub = label(ctx, 17, Typeface.DEFAULT, SECONDARY_LABEL);
-        LinearLayout.LayoutParams subLp = new LinearLayout.LayoutParams(-2, -2);
-        subLp.topMargin = px(4);
-        header.addView(traySub, subLp);
+        LinearLayout metrics = new LinearLayout(ctx);
+        metrics.setOrientation(LinearLayout.HORIZONTAL);
+        metrics.setGravity(Gravity.CENTER_VERTICAL);
+        etaArrival = trayValue(ctx, metrics, "arrival");
+        etaLeft = trayValue(ctx, metrics, "min");
+        etaDistance = trayValue(ctx, metrics, "mi");
+        header.addView(metrics, new LinearLayout.LayoutParams(-1, -2));
         tray.addView(header, new LinearLayout.LayoutParams(-1, -2));
         endRow = new LinearLayout(ctx);
         endRow.setOrientation(LinearLayout.VERTICAL);
@@ -451,8 +453,17 @@ final class IosNavView extends FrameLayout {
             DiagLog.log("iosnav tray " + (open ? "expanded" : "collapsed"));
         });
         FrameLayout.LayoutParams trayLp = new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM);
-        trayLp.setMargins(px(8), 0, px(8), px(8));
+        trayLp.setMargins(px(17), 0, px(17), px(20));
         addView(tray, trayLp);
+        // roadPill — white rounded pill with the road you are on in bold blue (screenshot "Fisher Rd"), centred above
+        // the bottom card. STAND-IN size/offset measured by eye from the screenshot.
+        roadPill = label(ctx, 20, Typeface.create("sans-serif-medium", Typeface.BOLD), SYSTEM_BLUE);
+        roadPill.setBackground(round(0xFFFFFFFF, 14, 14, 14, 14));
+        roadPill.setPadding(px(14), px(7), px(14), px(7));
+        roadPill.setElevation(4 * dp);
+        FrameLayout.LayoutParams rpLp = new FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+        rpLp.bottomMargin = px(20 + 100 + 30);
+        addView(roadPill, rpLp);
 
         // ---------------- trafficIncidentCard: white card for a report ahead (NavTrafficIncident*) ----------------
         // Card corner 30; header: 50x50 artwork, title system 25 pt labelColor, subtitle system 17 pt secondaryLabel,
@@ -742,7 +753,12 @@ final class IosNavView extends FrameLayout {
         if (s.arrow.equals("reroute")) { if (spokenStep != step) { spokenStep = step; speak("Rerouting"); } }
         else if (spokenStep != step) { spokenStep = step; spokeNear = false; speak(farLine(s, metersLeft)); }
         else if (!spokeNear && metersLeft < 60) { spokeNear = true; speak(instruction(s.arrow, s.road)); }
-        setMetric(traySub, Math.max(1, tripSeconds / 60) + " min");
+        long eta = System.currentTimeMillis() + tripSeconds * 1000L;
+        setMetric(etaArrival, android.text.format.DateFormat.format("h:mm", eta).toString());
+        setMetric(etaLeft, String.valueOf(Math.max(1, tripSeconds / 60)));
+        setMetric(etaDistance, String.format(java.util.Locale.US, "%.1f", tripMeters / 1609.344f));
+        String cur = DEMO[(step + DEMO.length - 1) % DEMO.length].road;
+        if (!cur.contentEquals(roadPill.getText())) roadPill.setText(cur);
     }
 
     /** Puts step idx's arrow, road, route shield and reroute state on the sign and lights its page dot. */
@@ -754,7 +770,6 @@ final class IosNavView extends FrameLayout {
         if (!rerouting) { bannerArrow.setKind(s.arrow); road.setText(s.road); }
         java.util.regex.Matcher m = java.util.regex.Pattern.compile("\\b(?:US|I|CA|SR)-(\\d+)").matcher(s.road);
         if (m.find()) { shield.setText(m.group(1)); shield.setVisibility(VISIBLE); } else shield.setVisibility(GONE);
-        for (int i = 0; i < pageDots.getChildCount(); i++) pageDots.getChildAt(i).setAlpha(i == idx ? 1f : 0.35f);
     }
 
     private final Runnable endPreview = () -> { previewStep = -1; applySign(step); show(); };
@@ -770,6 +785,22 @@ final class IosNavView extends FrameLayout {
         }).start();
         if (previewStep >= 0) ui.postDelayed(endPreview, 5000);
         DiagLog.log("iosnav sign swipe to step=" + idx);
+    }
+
+    /** One bottom-card column: value (~24 pt semibold, black) over a grey title (~17 pt); three share the width. */
+    private TextView trayValue(Context ctx, LinearLayout row, String title) {
+        LinearLayout box = new LinearLayout(ctx);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setGravity(Gravity.CENTER_HORIZONTAL);
+        TextView value = label(ctx, 24, Typeface.create("sans-serif-medium", Typeface.BOLD), LABEL);
+        TextView t = label(ctx, 17, Typeface.DEFAULT, SECONDARY_LABEL);
+        t.setText(title);
+        box.addView(value);
+        LinearLayout.LayoutParams tl = new LinearLayout.LayoutParams(-2, -2);
+        tl.topMargin = px(4);
+        box.addView(t, tl);
+        row.addView(box, new LinearLayout.LayoutParams(0, -2, 1f));
+        return value;
     }
 
     /** Rounded light-grey row used in the expanded tray (destination / Details). */
@@ -840,7 +871,7 @@ final class IosNavView extends FrameLayout {
             LinearLayout row = new LinearLayout(ctx);
             row.setOrientation(LinearLayout.HORIZONTAL);
             row.setGravity(Gravity.CENTER_VERTICAL);
-            row.setBackground(round(SIGN_NAVY, MD_SIGN_RADIUS, MD_SIGN_RADIUS, MD_SIGN_RADIUS, MD_SIGN_RADIUS));
+            row.setBackground(round(SIGN_GLASS, MD_SIGN_RADIUS, MD_SIGN_RADIUS, MD_SIGN_RADIUS, MD_SIGN_RADIUS));
             row.setPadding(px(MD_SIGN_PAD_H), px(16), px(MD_SIGN_PAD_H), px(16));   // vertical STAND-IN (list rows)
             ArrowView a = new ArrowView(ctx, 58f, SIGN_TEXT);
             a.setKind(d.arrow);
@@ -868,8 +899,8 @@ final class IosNavView extends FrameLayout {
         if (show) { thenArrow.setKind(next.arrow); thenText.setText("Then"); }
         boolean was = thenRow.getVisibility() == VISIBLE;
         if (show == was) return;
-        banner.setBackground(show ? round(SIGN_NAVY, MD_SIGN_RADIUS, MD_SIGN_RADIUS, 0, 0)
-                : round(SIGN_NAVY, MD_SIGN_RADIUS, MD_SIGN_RADIUS, MD_SIGN_RADIUS, MD_SIGN_RADIUS));
+        banner.setBackground(show ? round(SIGN_GLASS, MD_SIGN_RADIUS, MD_SIGN_RADIUS, 0, 0)
+                : round(SIGN_GLASS, MD_SIGN_RADIUS, MD_SIGN_RADIUS, MD_SIGN_RADIUS, MD_SIGN_RADIUS));
         thenRow.animate().cancel();
         if (show) {
             thenRow.setVisibility(VISIBLE); thenRow.setAlpha(0f); thenRow.setScaleX(0.5f); thenRow.setScaleY(0.5f);
