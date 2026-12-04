@@ -300,6 +300,23 @@ public final class NativeMapGeometry {
                 surfaceTile.surfaces, surfaceTile.lanes, buildings);
     }
 
+    /** This tile with the street surface of its four z15 style-58 children, already placed by read(..., scale, off).
+     *  Missing children are null and add nothing. Surface groups are re-sorted by draw order (stable) across children. */
+    NativeMapGeometry withSurfaces(NativeMapGeometry[] parts) {
+        java.util.ArrayList<Crosswalk> cw = new java.util.ArrayList<>();
+        java.util.ArrayList<SurfaceGroup> sf = new java.util.ArrayList<>();
+        java.util.ArrayList<LaneGroup> ln = new java.util.ArrayList<>();
+        for (NativeMapGeometry part : parts) {
+            if (part == null) continue;
+            cw.addAll(java.util.Arrays.asList(part.crosswalks));
+            sf.addAll(java.util.Arrays.asList(part.surfaces));
+            ln.addAll(java.util.Arrays.asList(part.lanes));
+        }
+        sf.sort((a, b) -> Integer.compare(a.order, b.order));
+        return new NativeMapGeometry(lines, outlines, points, water, polygons, roads, labels, places, unmatchedRoads,
+                cw.toArray(new Crosswalk[0]), sf.toArray(new SurfaceGroup[0]), ln.toArray(new LaneGroup[0]), buildings);
+    }
+
     /** This tile with Apple 3D building triangles (decoded from the style-73 tiles covering it). */
     NativeMapGeometry withBuildings(byte[] mesh) {
         return new NativeMapGeometry(lines, outlines, points, water, polygons, roads, labels, places, unmatchedRoads, crosswalks, surfaces, lanes,
@@ -345,6 +362,17 @@ public final class NativeMapGeometry {
     }
 
     public static NativeMapGeometry read(InputStream stream, IosRoadStyles styles) throws IOException {
+        return read(stream, styles, 1f, 0f, 0f);
+    }
+
+    // Purpose: place a finer style-58 street-surface tile inside the map tile that shows it (2026-12-04).
+    // Why: Apple's z14 street-surface tiles carry no crosswalks or lane markings; z15 does (box survey: 900 NYC z14
+    // tiles = 0 crosswalks, their 3600 z15 children = 172141 crosswalks, 19173 lane meshes; 60 cities same pattern).
+    // Contract: only NXYP/4 surface triangles, lane strips and crosswalk stripe frames are mapped x' = x*scale+offX,
+    // y' = y*scale+offY (XY-up tile units, same placement as the z15 building children). The stripe coordinate
+    // dot(p-origin, dir)/|dir|^2 is unchanged by this map, so stripe spacing stays in world size.
+    static NativeMapGeometry read(InputStream stream, IosRoadStyles styles, float scale, float offX, float offY)
+            throws IOException {
         DataInputStream input = new DataInputStream(stream);
         int version;
         if (input.readInt() != 0x4e585950 || ((version = input.readInt()) < 1 || version > 8)
@@ -482,9 +510,11 @@ public final class NativeMapGeometry {
                 Crosswalk c = new Crosswalk();
                 c.mapped = input.readInt() == 1;
                 c.originX = input.readFloat(); c.originY = input.readFloat(); c.dirX = input.readFloat(); c.dirY = input.readFloat();
+                c.originX = c.originX * scale + offX; c.originY = c.originY * scale + offY; c.dirX *= scale; c.dirY *= scale;
                 int floats = input.readInt();
                 if (floats < 0 || floats % 6 != 0 || floats > (1 << 22)) throw new IOException("Invalid surface triangle count");
                 float[] t = readFloats(input, floats);
+                place(t, scale, offX, offY);
                 int strips = version >= 5 ? input.readInt() : 0;
                 if (strips < 0 || strips > (1 << 20)) throw new IOException("Invalid lane strip count");
                 if (strips > 0) {
@@ -503,6 +533,7 @@ public final class NativeMapGeometry {
                         int n = input.readInt();
                         if (n < 0 || n % 2 != 0 || n > (1 << 22)) throw new IOException("Invalid lane strip size");
                         float[] xy = readFloats(input, n);
+                        place(xy, scale, offX, offY);
                         if (lane == null || n < 4) continue;   // no Apple style / colour: not drawn
                         lane.path.moveTo(xy[0], xy[1]);
                         for (int i = 2; i < n; i += 2) lane.path.lineTo(xy[i], xy[i + 1]);
@@ -676,6 +707,11 @@ public final class NativeMapGeometry {
     // Bulk big-endian float read (Claude 2026-12-01 perf): one readFully + one buffer copy instead of four
     // single-byte stream calls per float. Same byte order and values as DataInputStream.readFloat.
     // Phone trace: decode of 12/1205/1539 took 1323 ms; the s58 part alone is 7.9 MB of floats.
+    private static void place(float[] xy, float scale, float offX, float offY) {
+        if (scale == 1f && offX == 0f && offY == 0f) return;
+        for (int i = 0; i + 1 < xy.length; i += 2) { xy[i] = xy[i] * scale + offX; xy[i + 1] = xy[i + 1] * scale + offY; }
+    }
+
     private static float[] readFloats(DataInputStream input, int count) throws IOException {
         byte[] raw = new byte[Math.multiplyExact(count, 4)];
         input.readFully(raw);
@@ -690,7 +726,8 @@ public final class NativeMapGeometry {
     // Appearance group style/attrs are serialized explicitly: composed base-label groups may not be drawn roads.
     // Readback interns groups within a tile; no per-label 24-row appearance array is allocated.
     // Verification: source/reader order and real NXYP/7 labels checked; Android presentation remains separate.
-    static final int CACHE_FORMAT = 13;  // 13: stroke vertex bytes 10-11 = along-path distance (iOS dashes, 2026-12-04)
+    static final int CACHE_FORMAT = 14;  // 14: z14 tiles carry z15 crosswalks/lanes (2026-12-04)
+    // was  // 13: stroke vertex bytes 10-11 = along-path distance (iOS dashes, 2026-12-04)
      // 12: fills ear-clipped into plain triangles (drawn without stencil, 2026-12-04)
     // 11: drops tiles saved without buildings after a failed building child (2026-12-04)
     // was 10:  // 10: merge of road-label polyline/anchor (main 9) + source building-number points (numbers 9)

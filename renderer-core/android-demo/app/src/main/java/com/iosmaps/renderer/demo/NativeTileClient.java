@@ -145,6 +145,8 @@ public final class NativeTileClient {
      *  merged (z14 building tiles are Apple's simplified LOD: 4020 vs 5532 buildings, 20925 vs 37814 vertices on
      *  midtown 4824/6158). Shallower map tiles get none (our choice: Apple's close-zoom feature, keeps z12 light). */
     static final int BUILDING_MAP_LEVEL = 14;
+    // Map level whose street surface comes from its z15 style-58 children (lanes/crosswalks start at z15).
+    private static final int SURFACE_CHILD_PARENT_LEVEL = 14;
 
     NativeTileClient(AssetManager assets) {
         this.assets = assets;
@@ -358,7 +360,40 @@ public final class NativeTileClient {
         }
         // Crosswalks: style-58 street-surface tile of the same key (box-side: z17/38592/49264 HTTP200, 14 crosswalk meshes).
         Tileset surfaceSet = manifest.surface;
-        if (surfaceSet != null && surfaceSet.zooms.contains(key.z)) {
+        boolean surfaceIncomplete = false;
+        if (surfaceSet != null && key.z == SURFACE_CHILD_PARENT_LEVEL && surfaceSet.zooms.contains(key.z + 1)) {
+            // Lanes/crosswalks (2026-12-04, user: "where are lanes and crosswalks"): Apple's z14 style-58 tile has none
+            // (box survey 900 NYC z14 tiles: 0; their z15 children: 172141 crosswalks), and the map never asks past z14.
+            // So a z14 map tile takes the street surface of its four z15 children, placed like the z15 building children.
+            NativeMapGeometry[] parts = new NativeMapGeometry[4];
+            for (int i = 0; i < 4; i++) {
+                int col = i & 1, row = i >> 1;
+                TileKey child = new TileKey(key.z + 1, key.x * 2 + col, key.y * 2 + row);
+                byte[] part;
+                try {
+                    seen = generation;
+                    try { part = request(58, child, trace); }
+                    catch (AuthenticationExpired expired) { if (!refreshIfStale(seen)) throw expired; part = request(58, child, trace); }
+                } catch (TileSkipped skipped) {
+                    throw skipped;
+                } catch (IOException missing) {
+                    trace.append(" s58child").append(i).append("=fail:").append(missing.getMessage());
+                    surfaceIncomplete = true;
+                    continue;
+                }
+                if (!stillWanted.getAsBoolean()) throw new TileSkipped();
+                t = System.nanoTime();
+                try { parts[i] = read(part, styles, split, key.z + 1, 0.5f, col * 0.5f, (1 - row) * 0.5f); }
+                catch (IOException bad) {
+                    trace.append(" s58child").append(i).append("=decodefail:").append(bad.getMessage());
+                    surfaceIncomplete = true;
+                }
+                decodeNanos += System.nanoTime() - t;
+            }
+            tile = tile.withSurfaces(parts);
+            trace.append(" s58z15 crosswalks=").append(tile.crosswalks.length).append(" lanes=").append(tile.lanes.length)
+                    .append(" surfaces=").append(tile.surfaces.length);
+        } else if (surfaceSet != null && surfaceSet.zooms.contains(key.z)) {
             byte[] surfaceResponse;
             seen = generation;
             try { surfaceResponse = request(58, key, trace); }
@@ -414,7 +449,7 @@ public final class NativeTileClient {
         }
         if (!java.util.Objects.equals(sourceIdentity, versionKey())) throw new TileSkipped();
         tile.sourceVersion = sourceIdentity;
-        tile.diskCacheable = !buildingsIncomplete;   // retry missing buildings next time instead of saving the gap
+        tile.diskCacheable = !buildingsIncomplete && !surfaceIncomplete;   // retry missing buildings next time instead of saving the gap
         DiagLog.log(trace.append(String.format(java.util.Locale.US, " decodeMs=%.1f nativeMs=%.1f javaMs=%.1f",
                 decodeNanos / 1e6, split[0] / 1e6, split[1] / 1e6)).toString());
         return tile;
@@ -518,11 +553,16 @@ public final class NativeTileClient {
     }
 
     private static NativeMapGeometry read(byte[] response, IosRoadStyles styles, long[] split, int zoom) throws IOException {
+        return read(response, styles, split, zoom, 1f, 0f, 0f);
+    }
+
+    private static NativeMapGeometry read(byte[] response, IosRoadStyles styles, long[] split, int zoom,
+                                          float scale, float offX, float offY) throws IOException {
         long t = System.nanoTime();
         byte[] geometry = decode(response, zoom);   // zoom selects Apple's curve LOD tolerance
         long t2 = System.nanoTime();
         if (geometry == null) throw new IOException("Native decoder returned no geometry");
-        NativeMapGeometry g = NativeMapGeometry.read(new ByteArrayInputStream(geometry), styles);
+        NativeMapGeometry g = NativeMapGeometry.read(new ByteArrayInputStream(geometry), styles, scale, offX, offY);
         split[0] += t2 - t; split[1] += System.nanoTime() - t2;
         return g;
     }
