@@ -141,6 +141,12 @@ public final class NativeTileClient {
     private final java.util.concurrent.ConcurrentHashMap<String, TileRetryPolicy> placeFailures = new java.util.concurrent.ConcurrentHashMap<>();
     private static native byte[] decode(byte[] tile, int zoom) throws IOException;
     private static native byte[] decodeBuildings(byte[][] tiles, double[] placement) throws IOException;
+    /** iOS 3D trees of one finer style-58 tile: NXYP/9 tree trailer only (tile_wire.hpp tile_trees). */
+    private static native byte[] decodeTrees(byte[] tile) throws IOException;
+    /** Finer-tile tree fetches run in parallel so 4-16 child requests do not serialise a map tile's load. */
+    private static final java.util.concurrent.ExecutorService TREE_CHILDREN = java.util.concurrent.Executors.newFixedThreadPool(4, r -> {
+        Thread thread = new Thread(r, "tree-children"); thread.setDaemon(true); return thread;
+    });
     /** Map-tile level that carries 3D buildings: the deepest style-1 level (14). Its four z15 building children are
      *  merged (z14 building tiles are Apple's simplified LOD: 4020 vs 5532 buildings, 20925 vs 37814 vertices on
      *  midtown 4824/6158). Shallower map tiles get none (our choice: Apple's close-zoom feature, keeps z12 light). */
@@ -360,6 +366,7 @@ public final class NativeTileClient {
         }
         // Crosswalks: style-58 street-surface tile of the same key (box-side: z17/38592/49264 HTTP200, 14 crosswalk meshes).
         Tileset surfaceSet = manifest.surface;
+        boolean treesIncomplete = false;   // a finer tree child failed: keep this tile out of the decoded disk cache
         if (surfaceSet != null && surfaceSet.zooms.contains(key.z)) {
             byte[] surfaceResponse;
             seen = generation;
@@ -369,6 +376,53 @@ public final class NativeTileClient {
             t = System.nanoTime();
             tile = tile.withSurface(read(surfaceResponse, styles, split, key.z));
             decodeNanos += System.nanoTime() - t;
+            // iOS 3D trees from finer style-58 tiles (Claude 2026-12-04; phone: "not a lot of trees"). The same Central Park
+            // area carries 540 trees at z15, 1250 in its 4 z16 children, 1394 in its 16 z17 children (host count,
+            // claude-review/rea-trees/TREES_JOURNAL.md). Trees are taken TESTAPP_TREE_ZOOM_DELTA levels finer (default 2,
+            // 0 = this tile's own), capped at the finest style-58 level, and placed into this tile's units. A failed child
+            // loses only its own trees and keeps the tile out of the decoded disk cache (retried next time).
+            int treeDelta = (int) Math.round(com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_TREE_ZOOM_DELTA", 2d));
+            int treeZ = Math.min(surfaceSet.zooms.last(), key.z + Math.max(0, Math.min(3, treeDelta)));
+            if (treeZ > key.z && surfaceSet.zooms.contains(treeZ)) {
+                final int scale = 1 << (treeZ - key.z);
+                java.util.List<java.util.concurrent.Future<NativeMapGeometry.TreeInstances>> jobs = new java.util.ArrayList<>();
+                for (int row = 0; row < scale; row++) for (int col = 0; col < scale; col++) {
+                    final int c = col, r = row;
+                    final TileKey child = new TileKey(treeZ, key.x * scale + col, key.y * scale + row);
+                    jobs.add(TREE_CHILDREN.submit(() -> {
+                        interest.set(stillWanted);
+                        try {
+                            StringBuilder childTrace = new StringBuilder();
+                            byte[] childResponse;
+                            int childSeen = generation;
+                            try { childResponse = request(58, child, childTrace); }
+                            catch (AuthenticationExpired expired) { if (!refreshIfStale(childSeen)) throw expired; childResponse = request(58, child, childTrace); }
+                            return NativeMapGeometry.TreeInstances.readWire(new java.io.DataInputStream(
+                                    new java.io.ByteArrayInputStream(decodeTrees(childResponse)))).placedIn(c, r, scale);
+                        } finally { interest.remove(); }
+                    }));
+                }
+                java.util.List<NativeMapGeometry.TreeInstances> parts = new java.util.ArrayList<>();
+                int childFails = 0;
+                String firstFail = null;
+                for (java.util.concurrent.Future<NativeMapGeometry.TreeInstances> job : jobs) {
+                    try { parts.add(job.get()); }
+                    catch (InterruptedException interrupted) {
+                        for (java.util.concurrent.Future<?> other : jobs) other.cancel(true);
+                        Thread.currentThread().interrupt();
+                        throw new TileSkipped();
+                    } catch (java.util.concurrent.ExecutionException failed) {
+                        childFails++;
+                        if (firstFail == null) firstFail = String.valueOf(failed.getCause());
+                    }
+                }
+                if (!stillWanted.getAsBoolean()) throw new TileSkipped();
+                tile = tile.withTrees(NativeMapGeometry.TreeInstances.merge(parts));
+                treesIncomplete = childFails > 0;
+                trace.append(" trees=z").append(treeZ).append(':').append(tile.trees.count())
+                        .append(" treeChildFail=").append(childFails);
+                if (firstFail != null) trace.append(" treeChildErr=").append(firstFail.length() > 120 ? firstFail.substring(0, 120) : firstFail);
+            }
         }
         boolean buildingsIncomplete = false;   // local: tile workers fetch in parallel
         Tileset buildingSet = manifest.buildings;
@@ -416,7 +470,7 @@ public final class NativeTileClient {
         }
         if (!java.util.Objects.equals(sourceIdentity, versionKey())) throw new TileSkipped();
         tile.sourceVersion = sourceIdentity;
-        tile.diskCacheable = !buildingsIncomplete;   // retry missing buildings next time instead of saving the gap
+        tile.diskCacheable = !buildingsIncomplete && !treesIncomplete;   // retry missing buildings next time instead of saving the gap
         DiagLog.log(trace.append(String.format(java.util.Locale.US, " decodeMs=%.1f nativeMs=%.1f javaMs=%.1f",
                 decodeNanos / 1e6, split[0] / 1e6, split[1] / 1e6)).toString());
         return tile;

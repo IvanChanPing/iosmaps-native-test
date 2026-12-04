@@ -244,6 +244,12 @@ public final class NativeMapGeometry {
         float maxZoom() { return type == 190 ? 24f : type == 2 ? 12f : type == 187 || rank <= 6 ? 14f : 15f; }
     }
 
+    /** This tile with trees from its finer style-58 children (NativeTileClient), before publication. */
+    NativeMapGeometry withTrees(TreeInstances value) {
+        NativeMapGeometry copy = new NativeMapGeometry(this, places);
+        copy.trees = value;
+        return copy;
+    }
     private static NativeMapGeometry keepTrees(NativeMapGeometry next, TreeInstances value) { next.trees = value; return next; }
 
     /** Purpose: iOS 3D tree instances of one tile (Claude 2026-12-04).
@@ -279,6 +285,28 @@ public final class NativeMapGeometry {
             }
         }
         int count() { return asset.length; }
+        /** These instances (a finer child tile at column col / row row, row 0 = north, of a scale x scale grid) moved into
+         *  the parent tile's units: x, y and the three scales divide by scale; yaw is unchanged. */
+        TreeInstances placedIn(int col, int row, int scale) {
+            float[] moved = data.clone();
+            for (int i = 0; i < asset.length; i++) {
+                moved[i * 6] = (col + moved[i * 6]) / scale;
+                moved[i * 6 + 1] = (scale - 1 - row + moved[i * 6 + 1]) / scale;
+                for (int k = 3; k < 6; k++) moved[i * 6 + k] /= scale;
+            }
+            return new TreeInstances(asset, map, moved, error, points, renderables);
+        }
+        /** All parts in order; error = first non-empty part error; points/renderables summed. */
+        static TreeInstances merge(java.util.List<TreeInstances> parts) {
+            int n = 0, points = 0, renderables = 0; String error = "";
+            for (TreeInstances p : parts) { n += p.asset.length; points += p.points; renderables += p.renderables; if (error.isEmpty()) error = p.error; }
+            long[] asset = new long[n], map = new long[n]; float[] data = new float[n * 6]; int at = 0;
+            for (TreeInstances p : parts) {
+                System.arraycopy(p.asset, 0, asset, at, p.asset.length); System.arraycopy(p.map, 0, map, at, p.map.length);
+                System.arraycopy(p.data, 0, data, at * 6, p.data.length); at += p.asset.length;
+            }
+            return n == 0 && error.isEmpty() && points == 0 ? EMPTY : new TreeInstances(asset, map, data, error, points, renderables);
+        }
         long byteSize() { return 64L + asset.length * (16L + 24L + 24L) + error.length() * 2L; }
         /** NXYP/9 trailer: u32 error bytes + UTF-8, u32 points, u32 renderables, u32 count, per instance
          *  asset hi/lo, map hi/lo (u32), 6 raw floats (all big-endian). */

@@ -34,6 +34,26 @@ Java_com_iosmaps_renderer_demo_NativeTileClient_decode(JNIEnv* env, jclass, jbyt
     }
 }
 
+// iOS 3D trees from a finer style-58 child tile (Claude 2026-12-04): NXYP/9 tree trailer only (tile_wire.hpp tile_trees).
+extern "C" JNIEXPORT jbyteArray JNICALL
+Java_com_iosmaps_renderer_demo_NativeTileClient_decodeTrees(JNIEnv* env, jclass, jbyteArray input) {
+    try {
+        if (input == nullptr) return nullptr;
+        std::vector<std::uint8_t> bytes(env->GetArrayLength(input));
+        env->GetByteArrayRegion(input, 0, static_cast<jsize>(bytes.size()), reinterpret_cast<jbyte*>(bytes.data()));
+        if (env->ExceptionCheck()) return nullptr;
+        auto decoded = iosmaps::tile_trees(bytes);
+        auto output = env->NewByteArray(static_cast<jsize>(decoded.size()));
+        if (output == nullptr) return nullptr;
+        env->SetByteArrayRegion(output, 0, static_cast<jsize>(decoded.size()), reinterpret_cast<const jbyte*>(decoded.data()));
+        return output;
+    } catch (const std::exception& error) {
+        auto type = env->FindClass("java/io/IOException");
+        if (type != nullptr) env->ThrowNew(type, error.what());
+        return nullptr;
+    }
+}
+
 // Apple 3D buildings (Claude 2026-12-01): style-73 VMP4 tiles -> one 12-byte-vertex triangle list (bldg142.hpp).
 // tiles[i] is placed by placement[3i..3i+2] = scale, offsetX, offsetY into the map tile's units. Worker thread only.
 extern "C" JNIEXPORT jbyteArray JNICALL

@@ -219,6 +219,77 @@ RoadFeatures road_shape_attributes(const std::vector<std::uint8_t>& bytes, std::
 }
 }
 
+namespace {
+// One chapter's payload after its compression byte (0 = stored, 1 = u32 size + zlib). Moved unchanged out of
+// tile_geometry (Claude 2026-12-04) so tile_trees can share it.
+void chapter_payload(const std::vector<std::uint8_t>& tile, std::size_t offset, std::size_t length,
+                     std::vector<std::uint8_t>& out) {
+    if (tile[offset] == 0) {
+        out.assign(tile.begin() + offset + 1, tile.begin() + offset + length);
+    } else if (tile[offset] == 1 && length >= 5) {
+        const auto decoded = le(tile, offset + 1, 4);
+        // Host policy: one decoded chapter may use at most 32 MiB, enough
+        // for the recovered <2^20 vertex/range limits without 4-GiB allocations.
+        if (decoded > 32U * 1024U * 1024U) throw DecodeError("chapter exceeds memory budget");
+        out.resize(decoded);
+        // API26 has inflate but not uncompress2 (introduced in API28).
+        // Preserve stream completion and exact consumption, including an
+        // empty output, and release zlib state before any error is thrown.
+        std::uint8_t empty_output = 0;
+        z_stream stream{};
+        stream.next_in = const_cast<Bytef*>(tile.data() + offset + 5);
+        stream.avail_in = length - 5;
+        stream.next_out = decoded == 0 ? &empty_output : out.data();
+        stream.avail_out = decoded == 0 ? 1 : decoded;
+        if (inflateInit(&stream) != Z_OK) throw DecodeError("cannot initialize decompressor");
+        const int result = inflate(&stream, Z_FINISH);
+        const auto output = stream.total_out;
+        const auto input = stream.total_in;
+        const int released = inflateEnd(&stream);
+        if (result != Z_STREAM_END || released != Z_OK || output != decoded || input != length - 5) {
+            throw DecodeError("invalid compressed chapter");
+        }
+    } else {
+        throw DecodeError("unsupported chapter compression");
+    }
+}
+// NXYP/9 tree trailer (dv3d.hpp TreeInstance): u32 error byte count + UTF-8 error (empty = ok), u32 point-cloud points,
+// u32 renderables, u32 instance count, then per instance asset key hi/lo, material-map key hi/lo (u32 each), x, y,
+// yaw, sx, sy, sz (raw float bits). Shared by tile_geometry and tile_trees.
+void append_trees(std::vector<std::uint8_t>& out, const TreeResult& trees) {
+    be(out, static_cast<std::uint32_t>(trees.error.size()));
+    out.insert(out.end(), trees.error.begin(), trees.error.end());
+    be(out, trees.points); be(out, trees.renderables);
+    be(out, static_cast<std::uint32_t>(trees.instances.size()));
+    for (const auto& t : trees.instances) {
+        be(out, static_cast<std::uint32_t>(t.assetKey >> 32)); be(out, static_cast<std::uint32_t>(t.assetKey));
+        be(out, static_cast<std::uint32_t>(t.materialMapKey >> 32)); be(out, static_cast<std::uint32_t>(t.materialMapKey));
+        for (float f : {t.x, t.y, t.yaw, t.sx, t.sy, t.sz}) { std::uint32_t raw; std::memcpy(&raw, &f, 4); be(out, raw); }
+    }
+}
+}
+
+std::vector<std::uint8_t> tile_trees(const std::vector<std::uint8_t>& tile) {
+    if (tile.size() < 8 || std::memcmp(tile.data(), "VMP4", 4) != 0) throw DecodeError("native tile is not VMP4");
+    const auto count = le(tile, 6, 2);
+    if (8 + std::size_t{count} * 10 > tile.size()) throw DecodeError("invalid chapter table");
+    TreeResult trees;
+    for (std::uint32_t i = 0; i < count; ++i) {
+        const std::size_t entry = 8 + i * 10;
+        const auto offset = le(tile, entry + 2, 4);
+        const auto length = le(tile, entry + 6, 4);
+        if (offset > tile.size() || length == 0 || length > tile.size() - offset) throw DecodeError("invalid chapter extent");
+        if (le(tile, entry, 2) != 100) continue;
+        std::vector<std::uint8_t> bytes;
+        chapter_payload(tile, offset, length, bytes);
+        read_surface_meshes(bytes.data(), bytes.size(), &trees);
+        break;
+    }
+    std::vector<std::uint8_t> out;
+    append_trees(out, trees);
+    return out;
+}
+
 std::vector<std::uint8_t> tile_geometry(const std::vector<std::uint8_t>& tile, unsigned zoom) {
     if (tile.size() < 8 || std::memcmp(tile.data(), "VMP4", 4) != 0) {
         throw DecodeError("native tile is not VMP4");
@@ -238,34 +309,7 @@ std::vector<std::uint8_t> tile_geometry(const std::vector<std::uint8_t>& tile, u
         Chapter chapter{tag, {}};
         // Decode only geometry and referring feature chapters; preserve ordinal slots.
         if (tag == 10 || tag == 20 || tag == 30 || tag == 31 || tag == 32 || tag == 100) {
-            if (tile[offset] == 0) {
-                chapter.bytes.assign(tile.begin() + offset + 1, tile.begin() + offset + length);
-            } else if (tile[offset] == 1 && length >= 5) {
-                const auto decoded = le(tile, offset + 1, 4);
-                // Host policy: one decoded chapter may use at most 32 MiB, enough
-                // for the recovered <2^20 vertex/range limits without 4-GiB allocations.
-                if (decoded > 32U * 1024U * 1024U) throw DecodeError("chapter exceeds memory budget");
-                chapter.bytes.resize(decoded);
-                // API26 has inflate but not uncompress2 (introduced in API28).
-                // Preserve stream completion and exact consumption, including an
-                // empty output, and release zlib state before any error is thrown.
-                std::uint8_t empty_output = 0;
-                z_stream stream{};
-                stream.next_in = const_cast<Bytef*>(tile.data() + offset + 5);
-                stream.avail_in = length - 5;
-                stream.next_out = decoded == 0 ? &empty_output : chapter.bytes.data();
-                stream.avail_out = decoded == 0 ? 1 : decoded;
-                if (inflateInit(&stream) != Z_OK) throw DecodeError("cannot initialize decompressor");
-                const int result = inflate(&stream, Z_FINISH);
-                const auto output = stream.total_out;
-                const auto input = stream.total_in;
-                const int released = inflateEnd(&stream);
-                if (result != Z_STREAM_END || released != Z_OK || output != decoded || input != length - 5) {
-                    throw DecodeError("invalid compressed chapter");
-                }
-            } else {
-                throw DecodeError("unsupported chapter compression");
-            }
+            chapter_payload(tile, offset, length, chapter.bytes);
         }
         chapters.push_back(std::move(chapter));
     }
@@ -402,15 +446,7 @@ std::vector<std::uint8_t> tile_geometry(const std::vector<std::uint8_t>& tile, u
     // NXYP/9 (Claude 2026-12-04, iOS 3D trees): decode diagnostics, then instances (dv3d.hpp TreeInstance).
     // u32 error byte count + UTF-8 error (empty = ok), u32 point-cloud points, u32 renderables, u32 instance count, then
     // per instance: asset key hi/lo, material-map key hi/lo (u32 each), x, y, yaw, sx, sy, sz (raw float bits).
-    be(out, static_cast<std::uint32_t>(trees.error.size()));
-    out.insert(out.end(), trees.error.begin(), trees.error.end());
-    be(out, trees.points); be(out, trees.renderables);
-    be(out, static_cast<std::uint32_t>(trees.instances.size()));
-    for (const auto& t : trees.instances) {
-        be(out, static_cast<std::uint32_t>(t.assetKey >> 32)); be(out, static_cast<std::uint32_t>(t.assetKey));
-        be(out, static_cast<std::uint32_t>(t.materialMapKey >> 32)); be(out, static_cast<std::uint32_t>(t.materialMapKey));
-        for (float f : {t.x, t.y, t.yaw, t.sx, t.sy, t.sz}) { std::uint32_t raw; std::memcpy(&raw, &f, 4); be(out, raw); }
-    }
+    append_trees(out, trees);
     return out;
 }
 }

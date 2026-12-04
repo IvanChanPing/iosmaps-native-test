@@ -403,7 +403,39 @@ public final class NativeMapView extends GLSurfaceView {
             if (t < 1f) postOnAnimation(this); else zooming = false;
         }
     };
+    // Map <-> 3D tilt (Claude 2026-12-04; iOS VectorKit 24B156 via REA, claude-review/rea-trees/TREES_JOURNAL.md):
+    // -[VKMapCameraController enter3DMode] tilts about the ground point at the screen centre to its ideal pitch with
+    // rotateToPitch:withPoint:preserveAltitude:NO animated:YES exaggerate:YES -> VKAnimation 0.5 s (0.3 s without exaggerate),
+    // VKAnimationCurveEaseOut = CAMediaTimingFunction functionWithName: (named easeOut = cubic-bezier(0, 0, 0.58, 1) per
+    // Apple's docs; the constant itself was not resolved). exit3DMode runs the same animation to pitch 0.
+    // Ours: our camera already pivots on the screen centre. iOS's per-zoom pitch table is runtime data, so the target is
+    // the live key TESTAPP_3D_PITCH_DEG (45). Live keys: TESTAPP_3D_TILT_MS (500), TESTAPP_3D_TILT_EASE_X1/Y1/X2/Y2.
+    // Tween only (no physics); a touch (stopMotion) ends it where it is, like an iOS gesture interrupting the animation.
+    private long tiltStart; private float tiltFrom, tiltTo, tiltMs; private boolean tilting;
+    private android.view.animation.PathInterpolator tiltEase;
+    private final Runnable tiltStep = new Runnable() {
+        @Override public void run() {
+            if (!tilting) return;
+            float t = tiltMs <= 0 ? 1f : Math.min(1f, (android.os.SystemClock.uptimeMillis() - tiltStart) / tiltMs);
+            setPitchInternal(tiltFrom + (tiltTo - tiltFrom) * tiltEase.getInterpolation(t));
+            refreshVisible();
+            if (t < 1f) postOnAnimation(this); else tilting = false;
+        }
+    };
+    private void animatePitchTo(float target) {
+        com.iosmaps.rea.flyover.FlyoverRules rules = com.iosmaps.rea.flyover.FlyoverRules.INSTANCE;
+        tiltMs = (float) rules.dbl("TESTAPP_3D_TILT_MS", 500d);
+        tiltEase = new android.view.animation.PathInterpolator((float) rules.dbl("TESTAPP_3D_TILT_EASE_X1", 0d),
+                (float) rules.dbl("TESTAPP_3D_TILT_EASE_Y1", 0d), (float) rules.dbl("TESTAPP_3D_TILT_EASE_X2", 0.58d),
+                (float) rules.dbl("TESTAPP_3D_TILT_EASE_Y2", 1d));
+        tiltFrom = pitch; tiltTo = target; tiltStart = android.os.SystemClock.uptimeMillis();
+        tilting = true;
+        removeCallbacks(tiltStep);
+        postOnAnimation(tiltStep);
+    }
     private void stopMotion() {
+        tilting = false;
+        removeCallbacks(tiltStep);
         gliding = false;
         removeCallbacks(flingStep);
         zooming = false;
@@ -600,10 +632,15 @@ public final class NativeMapView extends GLSurfaceView {
             gpu.setLive(live);
         }
         if (mode == MODE_FLYOVER && value != MODE_FLYOVER && live != null) live.clearDiskCache();   // Flyover off -> free its disk cache
+        int previous = mode;
         mode = value;
         stopMotion();
-        setPitchInternal(value == MODE_MAP ? 0f : (float) Math.toRadians(45));
-        DiagLog.log("mode " + MODE_NAMES[value] + " pitchDeg=" + Math.round(Math.toDegrees(pitch)) + " zoom=" + zoom);
+        float target = value == MODE_MAP ? 0f : (float) Math.toRadians(value == MODE_3D
+                ? com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_3D_PITCH_DEG", 45d) : 45d);
+        boolean animated = (value == MODE_3D && previous == MODE_MAP) || (value == MODE_MAP && previous == MODE_3D);
+        if (animated) animatePitchTo(target); else setPitchInternal(target);
+        DiagLog.log("mode " + MODE_NAMES[value] + " pitchDeg=" + Math.round(Math.toDegrees(target)) + " zoom=" + zoom
+                + " tiltMs=" + (animated ? tiltMs : 0));
         refreshVisible();
     }
     private void reportFailure(String message) {
