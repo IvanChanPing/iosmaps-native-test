@@ -89,12 +89,27 @@ public final class NativeTileClient {
      *  midtown 4824/6158). Shallower map tiles get none (our choice: Apple's close-zoom feature, keeps z12 light). */
     static final int BUILDING_MAP_LEVEL = 14;
 
-    NativeTileClient(AssetManager assets) { this.assets = assets; }
+    NativeTileClient(AssetManager assets) {
+        this.assets = assets;
+        // Start the map style load now, not when the first tile worker needs it (phone log 2026-12-04: the first six
+        // visible tiles from the disk cache all finished together at 1.1-1.25 s, while later ones took ~0.1 s; the
+        // tile workers wait on this same synchronized load). Logs how long it takes.
+        Thread preload = new Thread(() -> {
+            long started = System.nanoTime();
+            try { IosRoadStyles.load(assets); IosBuildingAppearance.load(assets);
+                DiagLog.log(String.format(java.util.Locale.US, "styles loaded ms=%.0f", (System.nanoTime() - started) / 1e6));
+            } catch (IOException | RuntimeException failed) { DiagLog.log("styles preload failed " + failed); }
+        }, "style-preload");
+        preload.setDaemon(true);
+        preload.start();
+    }
     void setDiskCache(java.io.File dir) {
         if (dir == null || !(dir.isDirectory() || dir.mkdirs())) return;
         disk = dir;
         java.io.File decoded = new java.io.File(dir, "decoded");
         if (decoded.isDirectory() || decoded.mkdirs()) decodedDir = decoded;
+        java.io.File footprints = new java.io.File(dir, "footprints");
+        if (footprints.isDirectory() || footprints.mkdirs()) FootprintDiskCache.dir = footprints;
         // Last manifest zoom levels, so a reopened app asks for the right level before the manifest arrives.
         try {
             String text = new String(java.nio.file.Files.readAllBytes(new java.io.File(dir, "levels.txt").toPath()),

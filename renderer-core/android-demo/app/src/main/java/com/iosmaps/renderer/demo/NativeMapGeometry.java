@@ -102,7 +102,7 @@ public final class NativeMapGeometry {
         FOOTPRINTS.execute(() -> {
             try {
                 if (System.nanoTime() - footprintsWantedAt > 2_000_000_000L) return;   // tile left the screen
-                footprintsReady = BuildingFootprints.fromMesh(buildings);
+                footprintsReady = FootprintDiskCache.load(buildings);   // saved copy, else build + save
                 if (wake != null) wake.run();
             } catch (RuntimeException bad) {
                 footprintsFailed = true;

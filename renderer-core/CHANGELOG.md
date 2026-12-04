@@ -1,5 +1,10 @@
 # Changelog
 
+## 2026-12-04 buildings come back from disk, styles start loading at launch
+- Phone log (a4a23b1): all tiles came from the decoded disk cache (~0.1 s each), but each still rebuilt its building fill/outline (up to 228 ms per tile on 2 threads) while the tile waited for it (held up to 45/s). Built footprints are now saved per tile (file keyed by the building data: length + CRC32 + Adler32) and read back on the next load; 256 MB budget, oldest trimmed. Host check FootprintDiskCacheHostTest: byte-identical reread, damaged file rebuilt.
+- Startup: the first six visible tiles from disk all finished together at 1.1-1.25 s (later ones ~0.1 s); the tile workers wait on the shared map-style load. That load now starts when the tile client is created and logs its time ("styles loaded ms="), so the next log shows whether it is the cause.
+- roadLabelDiag adds footprintDiskHits/Misses/MsMax. Phone not yet checked.
+
 ## 2026-12-04 house numbers from zoom 18
 - User: numbers should only appear from the zoom in their screenshot (E 61st-62nd St; street spacing 80 m on ~206 pt = zoom ~18.2). Numbers now start at zoom 18 instead of iOS's 16 (live key TESTAPP_NUMBER_MIN_ZOOM). Log of a4a23b1 also showed frames 6.5-7.5 ms, 44 rasters/s, 1 tile reload; phone look not yet checked.
 

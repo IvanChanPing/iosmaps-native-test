@@ -23,6 +23,8 @@ final class BuildingFootprints {
     static volatile int diagTiles; static volatile long diagNanosMax, diagBytes;
 
     private BuildingFootprints() {}
+    /** Empty pair for FootprintDiskCache to read saved packed arrays into. */
+    static BuildingFootprints empty() { return new BuildingFootprints(); }
 
     static BuildingFootprints fromMesh(byte[] mesh) {
         if (mesh.length % 36 != 0) throw new IllegalArgumentException("Building mesh is not triangles");

@@ -359,9 +359,12 @@ final class MapRoadLabels {
                     + " footprintTiles=" + BuildingFootprints.diagTiles
                     + " footprintMsMax=" + String.format(java.util.Locale.ROOT, "%.1f", BuildingFootprints.diagNanosMax / 1e6)
                     + " footprintKB=" + BuildingFootprints.diagBytes / 1024
+                    + " footprintDiskHits=" + FootprintDiskCache.diagHits + " footprintDiskMisses=" + FootprintDiskCache.diagMisses
+                    + " footprintDiskMsMax=" + String.format(java.util.Locale.ROOT, "%.1f", FootprintDiskCache.diagReadNanosMax / 1e6)
                     + " heapMB=" + (Runtime.getRuntime().totalMemory() - Runtime.getRuntime().freeMemory()) / (1 << 20));
             diagWindow = rasterStarted; diagPlaced = diagBent = diagOffPath = diagCulled = diagNumbersMax = diagNumbersShownMax = 0;
             BuildingFootprints.diagTiles = 0; BuildingFootprints.diagNanosMax = 0; BuildingFootprints.diagBytes = 0;
+            FootprintDiskCache.diagHits = 0; FootprintDiskCache.diagMisses = 0; FootprintDiskCache.diagReadNanosMax = 0;
         }
         flush();
         trim();
