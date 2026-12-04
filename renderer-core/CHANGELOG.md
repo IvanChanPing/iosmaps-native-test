@@ -1,5 +1,10 @@
 # Changelog
 
+## 2026-12-04 smoother zoom-in: numbers stop thrashing, tile cache stops reloading
+- Phone log (build 50b577d, 03:54 UTC): at z16+ up to 3093 house numbers were on screen; only placed words reserved space, so every overlapping number also requested a word image. The 32-slot raster queue then recycled finished images before they were drawn (~5000 rasters/s, 2-16 used), label pass ~0.9 s of every second, frames 30-36 ms. A word still being prepared now keeps its space (roads too), and number sizes are measured once per look instead of every frame.
+- Tile cache was 64 MB (256 MB heap / 4) for 33-47 wanted z14 tiles of 1-4.4 MB: it evicted wanted and visible tiles and reloaded 1154 tiles in 38 s. largeHeap (512 MB class on this phone) doubles it to 128 MB, and prefetch now only loads tiles that fit after all higher-priority wanted tiles; visible tiles always load.
+- Heat: the per-second view line now logs thermal status, 10 s headroom and battery temperature (none was logged before). Phone not yet checked.
+
 ## 2026-12-03 house numbers and zoomed-in street names use the small street-name look
 - User: zoomed-in street names were "too grey" vs the small ones, and house numbers should look exactly like the small street names.
 - iOS style data gives some streets light #bdceea text with a near-black halo at sizes 19-30 when zoomed in; any such light-on-dark street style now uses the small street look (font medium-g4 width 100 -> Android sans-serif-medium, #333333 text, #f8f8f6cc halo, 10.5). House numbers use exactly that look. The SF number fonts and number style tables are removed.

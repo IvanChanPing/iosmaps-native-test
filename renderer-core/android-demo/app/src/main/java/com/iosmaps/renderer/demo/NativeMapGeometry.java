@@ -230,6 +230,8 @@ public final class NativeMapGeometry {
         // GL-thread-only cache of the appearance-qualified raster/fade key (MapRoadLabels.placeKey): building
         // it by string concatenation for every number every frame was a large per-frame garbage source.
         IosLabelAppearance.Profile cachedLook; String cachedKey;
+        // GL-thread-only collision size for measuredLook (MapRoadLabels place pass).
+        IosLabelAppearance.Profile measuredLook; float measuredWidth, measuredSize;
         PlaceLabel(String text, float x, float y, int type, int rank, int minZoom) {
             this.text = text; this.x = x; this.y = y;
             this.type = type; this.rank = rank; this.minZoom = minZoom;

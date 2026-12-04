@@ -74,6 +74,8 @@ public final class TileStore {
     // Verification: source-only analysis; actual phone eviction chronology remains to capture.
     private final java.util.LinkedHashMap<TileKey, Long> diagnosticEvicted = new java.util.LinkedHashMap<>();
     private long diagnosticWindow, diagnosticReloads, diagnosticSamples;
+    /** UI thread: running average decoded tile size for not-yet-loaded keys in the pump budget. */
+    private long typicalTileBytes = 3L << 20;
     private final java.util.Set<TileKey> inFlight = new java.util.HashSet<>();
     /** Read by workers: keys the camera still wants (replaced, never mutated, on each update). */
     private volatile java.util.Set<TileKey> wantedSnapshot = java.util.Collections.emptySet();
@@ -188,9 +190,15 @@ public final class TileStore {
         main.removeCallbacks(retry);
         long now = TileRetryPolicy.now();
         long wait = Long.MAX_VALUE;
+        // Byte budget in priority order (phone log 2026-12-04: 33-47 wanted z14 tiles of 1-4.4 MB in a 64 MB cache
+        // evicted wanted and even visible tiles; 1154 reloads in 38 s). Visible tiles always load; a prefetch tile
+        // loads only if it and every higher-priority wanted tile fit, so prefetch never evicts what is wanted.
+        long budgetUsed = 0;
         for (TileKey key : wanted) {
             if (inFlight.size() >= WORKERS) break;
             NativeMapGeometry resident = get(key);
+            budgetUsed += resident != null ? resident.byteSize() : typicalTileBytes;
+            if (budgetUsed > cache.maxSize() && !visibleSnapshot.contains(key)) continue;
             String expected = source.versionKey();
             if ((resident != null && (expected == null || expected.equals(resident.sourceVersion)))
                     || inFlight.contains(key)) continue;
@@ -250,6 +258,7 @@ public final class TileStore {
                             placeFailures.clear();
                         }
                         cache.put(key, result);
+                        typicalTileBytes = (typicalTileBytes * 7 + result.byteSize()) / 8;
                         pinned.remove(key);
                         dataGeneration++;
                         failures.remove(key);

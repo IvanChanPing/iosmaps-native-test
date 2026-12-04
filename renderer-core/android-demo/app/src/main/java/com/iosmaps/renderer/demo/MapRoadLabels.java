@@ -217,17 +217,25 @@ final class MapRoadLabels {
                     || !project(snapshot, tile, place.x, place.y, distance, cb, sb, cp, sp, anchor)) continue;
             IosLabelAppearance.Profile look = placeLook(appearance, place, zoom, iosAppearance);
             if (look.height <= 0f) continue;
-            IosLabelAppearance.apply(placeFill, null, look);
             String text = placeText(place, iosAppearance), key = placeKey(look, place, iosAppearance);
+            // Measured once per appearance (phone log 2026-12-04: up to 3093 numbers on screen re-measured every frame).
+            if (place.measuredLook != look) {
+                IosLabelAppearance.apply(placeFill, null, look);
+                place.measuredWidth = placeFill.measureText(text); place.measuredSize = placeFill.getTextSize();
+                place.measuredLook = look;
+            }
             float labelScale = placeScale * look.height / 10f;
-            float boxWidth = placeFill.measureText(text) * Math.max(1f, labelScale);
-            float boxHeight = placeFill.getTextSize() * Math.max(1f, labelScale);
+            float boxWidth = place.measuredWidth * Math.max(1f, labelScale);
+            float boxHeight = place.measuredSize * Math.max(1f, labelScale);
             RectF box = new RectF(anchor[0] - boxWidth / 2 - 3, anchor[1] - boxHeight / 2 - 3,
                     anchor[0] + boxWidth / 2 + 3, anchor[1] + boxHeight / 2 + 3);
             if (box.right < 0 || box.left > width || box.bottom < 0 || box.top > height) continue;
             if (occupied.intersects(box.left, box.top, box.right, box.bottom)) continue;
             Glyph glyph = glyph(key, text, true, look);
-            if (glyph == null) continue; // completion or deferred upload requests its own frame
+            // Pending word: keep its space (iOS collides on layout, not on texture readiness). Without this, every
+            // overlapping number also asked for an image; 32 outstanding slots then recycled finished images before
+            // they were drawn (phone log 2026-12-04: ~5000 rasters/s, 2-16 used) and numbers barely appeared.
+            if (glyph == null) { occupied.insert(box.left, box.top, box.right, box.bottom); continue; }
             double wx = tile.x + place.x * tile.span, wy = tile.y + tile.span - place.y * tile.span;
             double lat = Math.atan(Math.sinh(Math.PI * (1 - 2 * (tile.y + tile.span / 2) / 4096.0)));
             double ppm = snapshot.unit * 4096.0 / (40075016.686 * Math.cos(lat));
@@ -284,7 +292,8 @@ final class MapRoadLabels {
                 if (box.right < 0 || box.left > width || box.bottom < 0 || box.top > height) continue;
                 if (occupied.intersects(box.left, box.top, box.right, box.bottom)) continue;
                 Glyph glyph = glyph(key, label.text, false, look);
-                if (glyph == null) continue; // completion or deferred upload requests its own frame
+                // Pending word keeps its space, as for places above (startup log: 329 road rasters, 291 recycled).
+                if (glyph == null) { occupied.insert(box.left, box.top, box.right, box.bottom); continue; }
                 double wx = tile.x + label.x * tile.span, wy = tile.y + tile.span - label.y * tile.span;
                 double lat = Math.atan(Math.sinh(Math.PI * (1 - 2 * (tile.y + tile.span / 2) / 4096.0)));
                 double ppm = snapshot.unit * 4096.0 / (40075016.686 * Math.cos(lat));

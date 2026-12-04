@@ -302,6 +302,20 @@ public final class NativeMapView extends GLSurfaceView {
         }
     }
 
+    // Heat (Claude 2026-12-04): thermal status (API 29+), 10 s headroom forecast (API 30+, 1.0 = throttling) and
+    // battery temperature, appended to the once-per-second view line. Headroom is NaN if the device lacks it.
+    private String thermalDiag() {
+        Context context = getContext();
+        android.os.PowerManager power = (android.os.PowerManager) context.getSystemService(Context.POWER_SERVICE);
+        android.content.Intent battery = context.registerReceiver(null,
+                new android.content.IntentFilter(android.content.Intent.ACTION_BATTERY_CHANGED));
+        int tenths = battery == null ? Integer.MIN_VALUE : battery.getIntExtra(android.os.BatteryManager.EXTRA_TEMPERATURE, Integer.MIN_VALUE);
+        int status = power != null && android.os.Build.VERSION.SDK_INT >= 29 ? power.getCurrentThermalStatus() : -1;
+        float headroom = power != null && android.os.Build.VERSION.SDK_INT >= 30 ? power.getThermalHeadroom(10) : Float.NaN;
+        return String.format(java.util.Locale.US, " thermal=%d headroom10s=%.2f batteryC=%s", status, headroom,
+                tenths == Integer.MIN_VALUE ? "?" : String.format(java.util.Locale.US, "%.1f", tenths / 10f));
+    }
+
     // DEBUG perf trace (Claude 2026-12-01): per second, how many view refreshes had visible tiles with
     // nothing at all to draw (no exact tile, no ancestor, no child) — the "blank spaces" the user saw.
     private long traceWindow; private int traceFrames, traceBlankFrames, traceMaxBlank;
@@ -319,7 +333,7 @@ public final class NativeMapView extends GLSurfaceView {
             DiagLog.log("view z=" + z + " zoom=" + zoom + " refreshes=" + traceFrames + " blankRefreshes=" + traceBlankFrames
                     + " maxBlankTiles=" + traceMaxBlank + "/" + visibleCount
                     + String.format(java.util.Locale.US, " uiAvgMs=%.2f uiMaxMs=%.2f",
-                    uiNanosSum / 1e6 / Math.max(1, traceFrames), uiNanosMax / 1e6));
+                    uiNanosSum / 1e6 / Math.max(1, traceFrames), uiNanosMax / 1e6) + thermalDiag());
             traceWindow = now; traceFrames = traceBlankFrames = traceMaxBlank = 0; uiNanosSum = uiNanosMax = 0;
         }
     }
