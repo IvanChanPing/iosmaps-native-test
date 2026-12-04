@@ -1,6 +1,10 @@
 #include "tile_wire.hpp"
 #include "coverage_plan.hpp"
 #include "bldg142.hpp"
+#include "dvas.hpp"
+#include <cmath>
+#include <cstring>
+#include <map>
 #include <jni.h>
 #include <exception>
 #include <limits>
@@ -103,4 +107,83 @@ Java_com_iosmaps_renderer_demo_NativeCoverage_select(JNIEnv* env, jclass,
         if (type != nullptr) env->ThrowNew(type, error.what());
         return nullptr;
     }
+}
+
+// iOS 3D trees (Claude 2026-12-04): DVas library model -> drawable mesh for one tile material map.
+// modelMaterials: the DvMt material ids the parts bound to mapKey use (all LODs), so Java can fetch their colours.
+// buildMesh: non-indexed triangle list of LOD `lod` (clamped; 0 = most detailed), only the parts whose group the map binds
+// (dvas.hpp), 20 B/vertex = f32 x,y,z, snorm8 normal x,y,z,0, unorm8 r,g,b,255; colour = argb[i] of materialIds[i] for
+// the part's material (0xff808080 grey if Java has no colour). Returns null if the map binds nothing. Worker thread only.
+namespace {
+std::vector<std::uint8_t> javaBytes(JNIEnv* env, jbyteArray a) {
+    std::vector<std::uint8_t> v(static_cast<std::size_t>(env->GetArrayLength(a)));
+    if (!v.empty()) env->GetByteArrayRegion(a, 0, static_cast<jsize>(v.size()), reinterpret_cast<jbyte*>(v.data()));
+    return v;
+}
+int mapIndexOf(const iosmaps::DvasModel& m, std::uint64_t key) {
+    for (std::size_t i = 0; i < m.mapIds.size(); ++i) if (m.mapIds[i] == key) return static_cast<int>(i);
+    return -1;
+}
+void throwIo(JNIEnv* env, const std::exception& error) {
+    auto type = env->FindClass("java/io/IOException");
+    if (type != nullptr) env->ThrowNew(type, error.what());
+}
+}  // namespace
+extern "C" JNIEXPORT jlongArray JNICALL
+Java_com_iosmaps_renderer_demo_TreeAssets_modelMaterials(JNIEnv* env, jclass, jbyteArray dvas, jlong mapKey) {
+    try {
+        if (dvas == nullptr) throw std::invalid_argument("Missing model");
+        const auto bytes = javaBytes(env, dvas);
+        if (env->ExceptionCheck()) return nullptr;
+        const auto m = iosmaps::decode_dvas(bytes.data(), bytes.size());
+        const int mi = mapIndexOf(m, static_cast<std::uint64_t>(mapKey));
+        std::vector<jlong> ids;
+        if (mi >= 0)
+            for (const auto& lod : m.lods) for (const auto& p : lod.parts) for (const auto& b : p.materials)
+                if (b.first == mi) {
+                    const auto id = static_cast<jlong>(m.materialIds[b.second]);
+                    bool seen = false; for (auto x : ids) seen |= x == id;
+                    if (!seen) ids.push_back(id);
+                }
+        auto out = env->NewLongArray(static_cast<jsize>(ids.size()));
+        if (out != nullptr && !ids.empty()) env->SetLongArrayRegion(out, 0, static_cast<jsize>(ids.size()), ids.data());
+        return out;
+    } catch (const std::exception& error) { throwIo(env, error); return nullptr; }
+}
+extern "C" JNIEXPORT jbyteArray JNICALL
+Java_com_iosmaps_renderer_demo_TreeAssets_buildMesh(JNIEnv* env, jclass, jbyteArray dvas, jlong mapKey, jint lod,
+        jlongArray materialIds, jintArray argb) {
+    try {
+        if (dvas == nullptr || materialIds == nullptr || argb == nullptr) throw std::invalid_argument("Missing tree mesh input");
+        const auto bytes = javaBytes(env, dvas);
+        const jsize nm = env->GetArrayLength(materialIds);
+        if (env->GetArrayLength(argb) != nm) throw std::invalid_argument("Tree colour count");
+        std::vector<jlong> ids(static_cast<std::size_t>(nm)); std::vector<jint> cols(static_cast<std::size_t>(nm));
+        if (nm > 0) { env->GetLongArrayRegion(materialIds, 0, nm, ids.data()); env->GetIntArrayRegion(argb, 0, nm, cols.data()); }
+        if (env->ExceptionCheck()) return nullptr;
+        const auto m = iosmaps::decode_dvas(bytes.data(), bytes.size());
+        const int mi = mapIndexOf(m, static_cast<std::uint64_t>(mapKey));
+        if (mi < 0) return nullptr;
+        const auto& L = m.lods[static_cast<std::size_t>(std::max(0, std::min<int>(lod, static_cast<int>(m.lods.size()) - 1)))];
+        std::vector<std::uint8_t> out;
+        for (const auto& p : L.parts) {
+            int mat = -1;
+            for (const auto& b : p.materials) if (b.first == mi) mat = b.second;
+            if (mat < 0) continue;
+            std::uint32_t colour = 0xff808080u;
+            for (jsize i = 0; i < nm; ++i) if (static_cast<std::uint64_t>(ids[i]) == m.materialIds[static_cast<std::size_t>(mat)]) colour = static_cast<std::uint32_t>(cols[i]);
+            for (auto vi : p.indices) {
+                const std::size_t v = vi;
+                for (int k = 0; k < 3; ++k) { float f = p.positions[v * 3 + k]; std::uint8_t raw[4]; std::memcpy(raw, &f, 4); out.insert(out.end(), raw, raw + 4); }
+                for (int k = 0; k < 3; ++k) out.push_back(static_cast<std::uint8_t>(static_cast<std::int8_t>(std::lround(std::max(-1.f, std::min(1.f, p.normals[v * 3 + k])) * 127.f))));
+                out.push_back(0);
+                out.push_back(static_cast<std::uint8_t>(colour >> 16)); out.push_back(static_cast<std::uint8_t>(colour >> 8));
+                out.push_back(static_cast<std::uint8_t>(colour)); out.push_back(255);
+            }
+        }
+        if (out.empty()) return nullptr;
+        auto result = env->NewByteArray(static_cast<jsize>(out.size()));
+        if (result != nullptr) env->SetByteArrayRegion(result, 0, static_cast<jsize>(out.size()), reinterpret_cast<const jbyte*>(out.data()));
+        return result;
+    } catch (const std::exception& error) { throwIo(env, error); return nullptr; }
 }

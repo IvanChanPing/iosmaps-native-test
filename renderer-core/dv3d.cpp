@@ -18,6 +18,8 @@
 #include "dv3d.hpp"
 #include "native_tile.hpp"
 #include "tmesh.hpp"
+#include "bldg142.hpp"
+#include <cmath>
 #include <cstring>
 #include <map>
 
@@ -45,7 +47,7 @@ struct Bits {
 };
 }  // namespace
 
-std::vector<SurfaceMesh> read_surface_meshes(const std::uint8_t* data, std::size_t size) {
+std::vector<SurfaceMesh> read_surface_meshes(const std::uint8_t* data, std::size_t size, TreeResult* trees) {
     Bytes r{data, size};
     r.need(4);
     if (std::memcmp(data, "DVdv", 4) != 0) throw DecodeError("dv3d magic");
@@ -217,6 +219,73 @@ std::vector<SurfaceMesh> read_surface_meshes(const std::uint8_t* data, std::size
             }
             for (const auto& [id, mapping] : directional) if (id == m.vstart) { s.mapping = mapping; s.has_mapping = true; }
             out.push_back(std::move(s));
+        }
+    }
+    if (trees != nullptr) {
+        // Trees (Claude 2026-12-04): readRenderableTransforms then _decodeDaVinciRenderables follow the attributed table.
+        try {
+            std::vector<std::vector<TreeInstance>> byRenderable;
+            const auto n = r.get<std::uint32_t>();
+            if (n != 0) {
+                const float smin = r.get<float>(), smax = r.get<float>();
+                const auto rotBits = r.get<std::uint16_t>(), scaleBits = r.get<std::uint16_t>();
+                const auto len = static_cast<std::size_t>(r.varint());
+                r.need(len);
+                const PointCloud pc = decode_point_cloud(data + r.p, len);
+                r.skip(len);
+                trees->points = static_cast<std::uint32_t>(pc.points.size());
+                if (pc.points.size() != n || pc.attrs.size() < 3 || pc.attrs[0].dims != 3 || pc.attrs[1].dims != 3 || pc.attrs[2].dims != 1
+                    || rotBits == 0 || rotBits > 31 || scaleBits == 0 || scaleBits > 31)
+                    throw DecodeError("dv3d tree point cloud shape");
+                for (int k = 0; k < 3; ++k)
+                    if (pc.attrs[k].values.size() != pc.points.size() * pc.attrs[k].dims) throw DecodeError("dv3d tree attribute size");
+                const double rotStep = 2.0 * 3.14159265358979323846 / double((1u << rotBits) - 1u);
+                const double scaleStep = double(smax - smin) / double((1u << scaleBits) - 1u);
+                for (std::size_t i = 0; i < pc.points.size(); ++i) {
+                    const std::uint32_t idx = pc.attrs[2].values[i];
+                    if (idx >= 65536) throw DecodeError("dv3d tree renderable index");
+                    if (idx >= byRenderable.size()) byRenderable.resize(idx + 1);
+                    TreeInstance ti;
+                    ti.x = static_cast<float>(pc.points[i][0] * double(xyScale));
+                    ti.y = static_cast<float>(pc.points[i][1] * double(xyScale));
+                    ti.yaw = static_cast<float>(pc.attrs[0].values[i * 3] * rotStep - 3.14159265358979323846);
+                    ti.sx = static_cast<float>(smin + pc.attrs[1].values[i * 3] * scaleStep);
+                    ti.sy = static_cast<float>(smin + pc.attrs[1].values[i * 3 + 1] * scaleStep);
+                    ti.sz = static_cast<float>(smin + pc.attrs[1].values[i * 3 + 2] * scaleStep);
+                    byRenderable[idx].push_back(ti);
+                }
+            }
+            const auto nr = r.get<std::uint16_t>();
+            trees->renderables = nr;
+            for (unsigned k = 0; k < nr; ++k) {
+                const auto f = r.get<std::uint8_t>();
+                std::uint64_t asset = 0, key2 = 0;
+                if (f & 1) {
+                    asset = version >= 0x11 ? r.get<std::uint64_t>() : r.get<std::uint32_t>();
+                    if (version > 0x14) key2 = r.get<std::uint64_t>(); else r.get<std::uint16_t>();
+                } else r.get<std::uint16_t>();                 // local mesh index
+                if (f & 2) r.get<std::uint64_t>();            // feature id
+                if (f & 0x10) r.get<std::uint8_t>();
+                const unsigned count = (f & 4) ? r.get<std::uint16_t>() : 1;
+                std::vector<TreeInstance> inst;
+                if (f & 8) {
+                    for (unsigned j = 0; j < count; ++j) {
+                        float v[10];
+                        for (auto& x : v) x = r.get<float>();
+                        if (version >= 0x14) r.get<std::uint16_t>();
+                        TreeInstance ti; ti.x = v[0]; ti.y = v[1]; ti.sx = v[3]; ti.sy = v[4]; ti.sz = v[5];
+                        ti.yaw = 2.f * std::atan2(v[8], v[9]);   // quaternion (x,y,z,w): rotation about z
+                        inst.push_back(ti);
+                    }
+                } else if (f & 4) {
+                    if (k >= byRenderable.size() || byRenderable[k].size() != count) throw DecodeError("dv3d tree transform count");
+                    inst = byRenderable[k];
+                }
+                if (((asset >> 48) & 0xff) != 8) continue;   // only external DVas models (kind 8)
+                for (auto& ti : inst) { ti.assetKey = asset; ti.materialMapKey = key2; trees->instances.push_back(ti); }
+            }
+        } catch (const DecodeError& e) {
+            trees->instances.clear(); trees->error = e.what();
         }
     }
     return out;

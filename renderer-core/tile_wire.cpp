@@ -295,7 +295,7 @@ std::vector<std::uint8_t> tile_geometry(const std::vector<std::uint8_t>& tile, u
         }
     }
     std::vector<std::uint8_t> out;
-    be(out, 0x4e585950); be(out, 8); be(out, 3);
+    be(out, 0x4e585950); be(out, 9); be(out, 3);
     for (const auto& pool : pools) {
         be(out, static_cast<std::uint32_t>(pool.shapes.size()));
         be(out, static_cast<std::uint32_t>(pool.vertices.size()));
@@ -347,9 +347,10 @@ std::vector<std::uint8_t> tile_geometry(const std::vector<std::uint8_t>& tile, u
     // uncompressed mesh list A only, see dv3d.cpp). Mesh count, then per mesh: attribute pair count + (key, value) pairs,
     // has-mapping flag + 4 raw floats (originX, originY, dirX, dirY), triangle float count + x,y floats (tile units, y up).
     std::vector<SurfaceMesh> surface;
+    TreeResult trees;   // NXYP/9 (Claude 2026-12-04): iOS 3D trees placed by the same tag-100 chapter
     for (const auto& chapter : chapters) {
         if (chapter.tag != 100) continue;
-        surface = read_surface_meshes(chapter.bytes.data(), chapter.bytes.size());
+        surface = read_surface_meshes(chapter.bytes.data(), chapter.bytes.size(), &trees);
         break;
     }
     be(out, static_cast<std::uint32_t>(surface.size()));
@@ -397,6 +398,18 @@ std::vector<std::uint8_t> tile_geometry(const std::vector<std::uint8_t>& tile, u
         be(out, place.minZoom); be(out, place.language);
         be(out, static_cast<std::uint32_t>(place.text.size()));
         out.insert(out.end(), place.text.begin(), place.text.end());
+    }
+    // NXYP/9 (Claude 2026-12-04, iOS 3D trees): decode diagnostics, then instances (dv3d.hpp TreeInstance).
+    // u32 error byte count + UTF-8 error (empty = ok), u32 point-cloud points, u32 renderables, u32 instance count, then
+    // per instance: asset key hi/lo, material-map key hi/lo (u32 each), x, y, yaw, sx, sy, sz (raw float bits).
+    be(out, static_cast<std::uint32_t>(trees.error.size()));
+    out.insert(out.end(), trees.error.begin(), trees.error.end());
+    be(out, trees.points); be(out, trees.renderables);
+    be(out, static_cast<std::uint32_t>(trees.instances.size()));
+    for (const auto& t : trees.instances) {
+        be(out, static_cast<std::uint32_t>(t.assetKey >> 32)); be(out, static_cast<std::uint32_t>(t.assetKey));
+        be(out, static_cast<std::uint32_t>(t.materialMapKey >> 32)); be(out, static_cast<std::uint32_t>(t.materialMapKey));
+        for (float f : {t.x, t.y, t.yaw, t.sx, t.sy, t.sz}) { std::uint32_t raw; std::memcpy(&raw, &f, 4); be(out, raw); }
     }
     return out;
 }

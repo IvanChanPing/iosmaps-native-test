@@ -56,6 +56,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         long bytes;         // vertex+index bytes this tile holds on the GPU (cache budget)
         boolean uploaded;   // every path of this tile has been sent to the GPU once
         long buildingsId;   // retained 3D building mesh (0 = none / not uploaded yet)
+        long[] treeInstanceIds;   // iOS trees: one retained instance buffer per (model, material map) group, null = not uploaded
         BuildingFootprints footprints;   // flat-map fill/outline taken from the geometry once built (Java arrays freed after upload)
         boolean footprintsUploaded;
         boolean drawFootprints;   // set by prepare(): this frame's draw includes the building fill/outline
@@ -83,7 +84,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
     private volatile Runnable renderAgain;
     // Purpose/invocation: share on-demand wakeups with completed CPU word preparation.
     // Contract: requestRender only; GL remains on its owner thread. Existing caller reviewed.
-    void setRenderAgain(Runnable value) { renderAgain = value; roadLabels.setRenderAgain(value); }
+    void setRenderAgain(Runnable value) { renderAgain = value; roadLabels.setRenderAgain(value); TreeAssets.INSTANCE.setRenderAgain(value); }
     private volatile Scene scene;
     // GL-thread depth revision includes upload-only redraws with the same immutable Scene.
     private final float[] labelCamera = new float[16];
@@ -289,6 +290,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
                 if (item.frame == frame) continue;
                 item.paths.forEachValue(id -> remove(owner, id));
                 if (item.buildingsId != 0) remove(owner, item.buildingsId);
+                if (item.treeInstanceIds != null) for (long id : item.treeInstanceIds) remove(owner, id);
                 gpuBytes -= item.bytes;
                 entries.remove(); perfEvicted++;
             }
@@ -608,11 +610,21 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
     private void drawBuildingPass(Scene s, java.util.List<Tile> drawn) {
         java.util.IdentityHashMap<NativeMapGeometry, Boolean> done = new java.util.IdentityHashMap<>();
         double distance = (height / 2.0) / Math.tan(Math.toRadians(BUILDING_FOV_DEG) / 2);
+        boolean trees = com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_TREES", 1d) > 0d;
         for (Tile tile : drawn) {
             NativeMapGeometry g = tile.geometry;
-            if (g.buildings.length == 0 || done.put(g, Boolean.TRUE) != null) continue;
+            boolean hasTrees = trees && g.trees.groupAsset.length > 0;
+            if (g.trees.count() > 0 || !g.trees.error.isEmpty()) noteTreeTile(g);
+            if ((g.buildings.length == 0 && !hasTrees) || done.put(g, Boolean.TRUE) != null) continue;
             Cached item = cache.get(g.gpuId);
-            if (item == null || item.buildingsId == 0) continue;
+            if (item == null) continue;
+            if (hasTrees) {   // instances are tiny (24 B each): upload once per resident tile, outside the vertex budget
+                float unit = (float) (s.unit * tile.span);
+                float tx = (float) ((tile.x - s.x) * s.unit + width / 2.0);
+                float ty = (float) ((tile.y + tile.span - s.y) * s.unit + height / 2.0);
+                drawTileTrees(item, g.trees, tx, ty, unit, distance);
+            }
+            if (item.buildingsId == 0) continue;
             float unit = (float) (s.unit * tile.span);
             float tx = (float) ((tile.x - s.x) * s.unit + width / 2.0);
             float ty = (float) ((tile.y + tile.span - s.y) * s.unit + height / 2.0);
@@ -622,6 +634,63 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             drawBuildings(owner, item.buildingsId, tx, ty, unit, (float) (unit / metres / distance));
         }
         endBuildings(owner);
+        treeDiag();
+    }
+
+    // iOS 3D trees (Claude 2026-12-04; spec TREES_JOURNAL.md). One instanced draw per (model, material map) group of a
+    // tile, inside the building pass (shared depth buffer). Instance x/y/scale are tile units, so lift = unit / distance
+    // (TileGpuRenderer::drawTrees). LOD: iOS keeps 3 LODs per model (DVas thresholds 250/100/50, metric NOT read);
+    // OURS = projected mean tree height in px vs live keys TESTAPP_TREE_LOD0_PX (default 60) / TESTAPP_TREE_LOD1_PX (20).
+    // Meshes come from TreeAssets (background download + native build); missing meshes are skipped and counted.
+    private final java.util.HashMap<String, Long> treeMeshes = new java.util.HashMap<>();
+    private long treeDiagAt, treeTilesSeen, treeInstancesDrawn, treeGroupsDrawn, treeGroupsPending, treeTileErrors;
+    private final long[] treeLodDraws = new long[TreeAssets.LODS];
+    private String treeFirstError = "";
+    private final java.util.Set<NativeMapGeometry> treeTilesNoted = java.util.Collections.newSetFromMap(new java.util.WeakHashMap<>());
+    private void noteTreeTile(NativeMapGeometry g) {
+        if (!treeTilesNoted.add(g)) return;
+        treeTilesSeen++;
+        if (!g.trees.error.isEmpty()) { treeTileErrors++; if (treeFirstError.isEmpty()) treeFirstError = g.trees.error; }
+    }
+    private void drawTileTrees(Cached item, NativeMapGeometry.TreeInstances t, float tx, float ty, float unit, double distance) {
+        if (item.treeInstanceIds == null) {
+            long[] ids = new long[t.groupBytes.length];
+            for (int i = 0; i < ids.length; i++) {
+                ids[i] = addTreeInstances(owner, t.groupBytes[i]);
+                item.bytes += t.groupBytes[i].length; gpuBytes += t.groupBytes[i].length;
+            }
+            item.treeInstanceIds = ids;
+        }
+        int variant = TreeAssets.variant(), zoom = TreeAssets.colourZoom();
+        double lod0 = com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_TREE_LOD0_PX", 60d);
+        double lod1 = com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_TREE_LOD1_PX", 20d);
+        for (int i = 0; i < t.groupBytes.length; i++) {
+            double px = t.groupMeanHeight[i] * unit;
+            int lod = px >= lod0 ? 0 : px >= lod1 ? 1 : 2;
+            String key = TreeAssets.key(t.groupAsset[i], t.groupMap[i], variant, zoom);
+            String meshKey = key + "/" + lod;
+            Long mesh = treeMeshes.get(meshKey);
+            if (mesh == null) {
+                byte[] bytes = TreeAssets.INSTANCE.mesh(key, t.groupAsset[i], t.groupMap[i], variant, zoom, lod);
+                if (bytes == null) { treeGroupsPending++; continue; }
+                mesh = addTreeMesh(owner, bytes);
+                treeMeshes.put(meshKey, mesh);
+            }
+            drawTrees(owner, mesh, item.treeInstanceIds[i], tx, ty, unit, (float) (unit / distance));
+            treeGroupsDrawn++; treeLodDraws[lod]++; treeInstancesDrawn += t.groupBytes[i].length / 24;
+        }
+    }
+    /** Auto-uploaded (DiagLog) once per second while the 3D pass runs: tiles with trees, draws per LOD, pending meshes. */
+    private void treeDiag() {
+        long now = System.nanoTime();
+        if (now - treeDiagAt < 1_000_000_000L) return;
+        treeDiagAt = now;
+        DiagLog.log("treeDiag v=1 tilesSeen=" + treeTilesSeen + " tileErrors=" + treeTileErrors
+                + " groupsDrawn=" + treeGroupsDrawn + " instancesDrawn=" + treeInstancesDrawn + " pending=" + treeGroupsPending
+                + " lod=" + treeLodDraws[0] + "/" + treeLodDraws[1] + "/" + treeLodDraws[2] + " meshes=" + treeMeshes.size()
+                + " " + TreeAssets.INSTANCE.diag() + (treeFirstError.isEmpty() ? "" : " firstTileErr=" + treeFirstError));
+        treeGroupsDrawn = 0; treeInstancesDrawn = 0; treeGroupsPending = 0;
+        java.util.Arrays.fill(treeLodDraws, 0);
     }
     /** Uploads one path if the frame budget allows (always at least one per frame, so a single path larger
      *  than the budget still progresses). False = not resident yet; stops further uploads this frame. */
@@ -723,6 +792,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         LiveFlyover live = this.live;
         if (live != null) live.glContextLost();   // its GL names died with the context; tiles reload from disk
         cache.clear(); gpuBytes = 0;
+        treeMeshes.clear();   // GL names died with the context; rebuilt from TreeAssets' retained bytes
     }
 
     // Purpose: select supported multisampling for the old anti-aliased map appearance.
@@ -780,6 +850,9 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
     private static native long addBuildings(long owner, byte[] vertices);
     private static native void drawBuildings(long owner, long item, float tx, float ty, float unit, float lift);
     private static native void endBuildings(long owner);
+    private static native long addTreeMesh(long owner, byte[] vertices);
+    private static native long addTreeInstances(long owner, byte[] instances);
+    private static native void drawTrees(long owner, long mesh, long instances, float tx, float ty, float unit, float lift);
     private static native long[] bench(int bytes);
     private static native void setPitch(long owner, float radians);
     private static native void setBearing(long owner, float radians);

@@ -1,0 +1,273 @@
+package com.iosmaps.renderer.demo;
+
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.IOException;
+import java.io.InputStream;
+import java.net.URL;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.charset.StandardCharsets;
+import java.security.GeneralSecurityException;
+import java.security.MessageDigest;
+import java.security.SecureRandom;
+import java.util.Base64;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import javax.crypto.Cipher;
+import javax.crypto.spec.IvParameterSpec;
+import javax.crypto.spec.SecretKeySpec;
+
+/**
+ * Purpose: iOS 3D tree models + colours for the native test app's 3D mode (Claude 2026-12-04).
+ * Source (VERIFIED on the box 2026-12-04, see claude-review/rea-trees/TREES_JOURNAL.md):
+ * - tile instances name a DVas model (asset kind 8, style-59 asset tileset) and a material map; the model binds each
+ *   part (canopy, trunk) of that map to a DvMt material (style-60 asset tileset);
+ * - assets: GET https://gspe19-ssl.ls.apple.com/asset/v3/{model|material}/{u64}/{tileset version}?style={59|60}&amp;preflight=2,
+ *   signed like the Flyover requests (sid = 40 random digits inside the signed text), gzip body;
+ * - DvMt grammar from VectorKit MaterialSheet::decodeMaterial / decodeProperty (Codex parse of both tree materials
+ *   consumes every byte). Sheet property key 8 kind 0 is the base RGBA (foliage #d0dea6, trunk #dfc6be).
+ * NOT verified: which DvMt material variant iOS picks by day (selected by style attributes). Default = sheet base
+ * colour; live key TESTAPP_TREE_MATERIAL_VARIANT (index, -1 = sheet) picks a variant, TESTAPP_TREE_COLOUR_ZOOM picks
+ * the zoom range of a ranged colour. Lighting in the shader is ours.
+ * Invocation: NativeTileClient publishes the manifest token + style 59/60 versions; NativeGpuRenderer asks mesh() on
+ * the GL thread (never blocks); one background worker downloads, caches on disk and builds meshes natively (dvas.cpp).
+ * Contract: mesh() returns 20-byte-vertex bytes or null while loading/failed; failures retry after 30 s.
+ */
+final class TreeAssets {
+    static final TreeAssets INSTANCE = new TreeAssets();
+    static final int LODS = 3;
+    private static final String SALT = "4cjLaD4jGRwlQ9U";
+    private static final String HOST = "https://gspe19-ssl.ls.apple.com/asset/v3/";
+    private static final long RETRY_NS = 30_000_000_000L;
+    private static final okhttp3.OkHttpClient HTTP = new okhttp3.OkHttpClient.Builder()
+            .connectTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
+            .readTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
+            .callTimeout(45, java.util.concurrent.TimeUnit.SECONDS).build();
+
+    private final SecureRandom random = new SecureRandom();
+    private final String sid;
+    private final ExecutorService worker = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "tree-assets"); t.setDaemon(true); return t;
+    });
+    private final ConcurrentHashMap<String, Entry> entries = new ConcurrentHashMap<>();
+    private volatile String token, version59, version60;
+    private volatile File dir;
+    private volatile Runnable renderAgain;
+    private final AtomicInteger netFetches = new AtomicInteger(), diskHits = new AtomicInteger(),
+            built = new AtomicInteger(), failures = new AtomicInteger();
+    private final AtomicLong buildMsMax = new AtomicLong();
+    private volatile String lastError = "";
+
+    private static final class Entry {
+        volatile byte[][] lods;          // built meshes per LOD (null = not ready)
+        volatile boolean queued;
+        volatile long failedAt;          // System.nanoTime() of the last failure, 0 = none
+    }
+
+    private TreeAssets() {
+        StringBuilder digits = new StringBuilder(40);
+        for (int i = 0; i < 40; i++) digits.append((char) ('0' + random.nextInt(10)));
+        sid = digits.toString();
+    }
+
+    void setDir(File value) { dir = value; }
+    void setRenderAgain(Runnable value) { renderAgain = value; }
+    /** Called by NativeTileClient after each manifest refresh; null versions mean the tileset is absent. */
+    void setSource(String manifestToken, String style59, String style60) {
+        token = manifestToken; version59 = style59; version60 = style60;
+    }
+    boolean available() { return token != null && version59 != null && version60 != null; }
+
+    static int variant() { return (int) com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_TREE_MATERIAL_VARIANT", -1d); }
+    static int colourZoom() { return (int) com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_TREE_COLOUR_ZOOM", 16d); }
+    static String key(long asset, long map, int variant, int zoom) {
+        return Long.toHexString(asset) + ":" + Long.toHexString(map) + ":" + variant + ":" + zoom;
+    }
+
+    /** GL thread: the built mesh for this key/LOD, or null (queues the build once; never blocks). */
+    byte[] mesh(String key, long asset, long map, int variant, int zoom, int lod) {
+        Entry e = entries.computeIfAbsent(key, k -> new Entry());
+        byte[][] ready = e.lods;
+        if (ready != null) return ready[Math.max(0, Math.min(lod, ready.length - 1))];
+        if (e.queued || !available()) return null;
+        if (e.failedAt != 0 && System.nanoTime() - e.failedAt < RETRY_NS) return null;
+        e.queued = true;
+        worker.execute(() -> build(e, asset, map, variant, zoom));
+        return null;
+    }
+
+    private void build(Entry e, long asset, long map, int variant, int zoom) {
+        long started = System.nanoTime();
+        try {
+            try { System.loadLibrary("iosmaps_renderer"); } catch (UnsatisfiedLinkError error) { throw new IOException("Native decoder unavailable", error); }
+            byte[] model = fetch("model", asset, version59, 59);
+            long[] materials = modelMaterials(model, map);
+            if (materials == null || materials.length == 0) throw new IOException("Model " + Long.toHexString(asset) + " binds nothing for map " + Long.toHexString(map));
+            int[] argb = new int[materials.length];
+            for (int i = 0; i < materials.length; i++) argb[i] = baseColour(fetch("material", materials[i], version60, 60), variant, zoom);
+            byte[][] lods = new byte[LODS][];
+            for (int lod = 0; lod < LODS; lod++) {
+                lods[lod] = buildMesh(model, map, lod, materials, argb);
+                if (lods[lod] == null) throw new IOException("Empty tree mesh lod " + lod);
+            }
+            e.lods = lods; e.failedAt = 0;
+            built.incrementAndGet();
+            buildMsMax.accumulateAndGet((System.nanoTime() - started) / 1_000_000, Math::max);
+            Runnable again = renderAgain;
+            if (again != null) again.run();
+        } catch (IOException | RuntimeException failed) {
+            e.failedAt = System.nanoTime();
+            failures.incrementAndGet();
+            String message = failed.getClass().getSimpleName() + ":" + failed.getMessage();
+            lastError = message.length() > 160 ? message.substring(0, 160) : message;
+            DiagLog.log("treeAssets fail asset=" + Long.toHexString(asset) + " map=" + Long.toHexString(map) + " " + lastError);
+        } finally { e.queued = false; }
+    }
+
+    /** One asset: disk cache, else signed GET (gzip unwrapped), written back to disk. */
+    private byte[] fetch(String kind, long id, String version, int style) throws IOException {
+        File folder = dir;
+        File file = folder == null ? null : new File(folder, kind + "_" + Long.toHexString(id) + "_" + version + ".bin");
+        if (file != null && file.isFile()) {
+            try { byte[] bytes = java.nio.file.Files.readAllBytes(file.toPath()); diskHits.incrementAndGet(); return bytes; }
+            catch (IOException unreadable) { file.delete(); }
+        }
+        String url = HOST + kind + "/" + Long.toUnsignedString(id) + "/" + version + "?style=" + style + "&preflight=2";
+        okhttp3.Request request = new okhttp3.Request.Builder().url(sign(url)).build();
+        byte[] body;
+        try (okhttp3.Response response = HTTP.newCall(request).execute()) {
+            if (response.code() != 200 || response.body() == null)
+                throw new IOException(kind + " " + Long.toHexString(id) + " HTTP " + response.code());
+            body = response.body().bytes();
+        }
+        if (body.length > 2 && (body[0] & 0xff) == 0x1f && (body[1] & 0xff) == 0x8b) {
+            try (InputStream in = new java.util.zip.GZIPInputStream(new java.io.ByteArrayInputStream(body));
+                 ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+                byte[] buffer = new byte[8192];
+                for (int n; (n = in.read(buffer)) != -1;) {
+                    if (out.size() + n > (16 << 20)) throw new IOException("Asset too large");
+                    out.write(buffer, 0, n);
+                }
+                body = out.toByteArray();
+            }
+        }
+        netFetches.incrementAndGet();
+        if (file != null) {
+            File temp = new File(file.getPath() + ".tmp");
+            try { java.nio.file.Files.write(temp.toPath(), body); if (!temp.renameTo(file)) temp.delete(); }
+            catch (IOException ignored) { temp.delete(); }
+        }
+        return body;
+    }
+
+    /** Apple asset URL signer (same scheme as AppleFlyoverSource.sign, plus the sid parameter inside the signed text). */
+    private String sign(String url) throws IOException {
+        String alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+        StringBuilder nonce = new StringBuilder(16);
+        for (int i = 0; i < 16; i++) nonce.append(alphabet.charAt(random.nextInt(alphabet.length())));
+        long expiry = System.currentTimeMillis() / 1000 + 4200;
+        URL parsed = new URL(url);
+        String signed = parsed.getPath() + "?" + parsed.getQuery() + "&sid=" + sid;
+        String access;
+        try {
+            byte[] key = MessageDigest.getInstance("SHA-256").digest((SALT + token + nonce).getBytes(StandardCharsets.US_ASCII));
+            Cipher cipher = Cipher.getInstance("AES/CBC/PKCS5Padding");
+            cipher.init(Cipher.ENCRYPT_MODE, new SecretKeySpec(key, "AES"), new IvParameterSpec(new byte[16]));
+            byte[] enc = cipher.doFinal((signed + expiry + nonce).getBytes(StandardCharsets.US_ASCII));
+            access = expiry + "_" + nonce + "_" + Base64.getEncoder().encodeToString(enc);
+        } catch (GeneralSecurityException error) { throw new IOException("Asset signing unavailable", error); }
+        StringBuilder encoded = new StringBuilder();
+        for (char ch : access.toCharArray()) {
+            if ((ch < 128 && Character.isLetterOrDigit(ch)) || "_.-~".indexOf(ch) >= 0) encoded.append(ch);
+            else encoded.append('%').append(String.format(java.util.Locale.US, "%02X", (int) ch));
+        }
+        return url + "&sid=" + sid + "&accessKey=" + encoded;
+    }
+
+    /** DvMt base colour: material[variant] key 8 (kind 0 RGBA / kind 7 RGB) if variant >= 0 and present, else the
+     *  sheet's key 8, else grey. A ranged colour uses the range containing {@code zoom}, else its first range. */
+    static int baseColour(byte[] data, int variant, int zoom) throws IOException {
+        ByteBuffer in = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN);
+        try {
+            if (data.length < 20 || data[0] != 'D' || data[1] != 'v' || data[2] != 'M' || data[3] != 't') throw new IOException("Not a DvMt material");
+            in.position(4);
+            int version = in.getInt();
+            in.getLong(); in.getShort();
+            int sheet = properties(in, version, zoom);
+            int count = in.getShort() & 0xffff, chosen = 0;
+            for (int m = 0; m < count; m++) {
+                if (version >= 19) in.getShort();
+                int pairs = in.getShort() & 0xffff;
+                in.position(in.position() + pairs * 6);
+                int colour = properties(in, version, zoom);
+                if (version >= 20) varint(in);
+                if (m == variant) chosen = colour;
+            }
+            if (chosen != 0) return chosen;
+            return sheet != 0 ? sheet : 0xff808080;
+        } catch (java.nio.BufferUnderflowException | IllegalArgumentException bad) { throw new IOException("Truncated DvMt material", bad); }
+    }
+
+    private static int properties(ByteBuffer in, int version, int zoom) throws IOException {
+        int count = in.getShort() & 0xffff, colour = 0;
+        for (int p = 0; p < count; p++) {
+            int kind = in.get() & 0xff;
+            long size = version >= 21 ? varint(in) : 0;
+            if (kind >= 10) { in.position(in.position() + (int) size); continue; }
+            int key = in.get() & 0xff, flag = in.get() & 0xff;
+            int ranges = flag == 0 ? 1 : in.get() & 0xff;
+            int first = 0, inRange = 0;
+            for (int r = 0; r < ranges; r++) {
+                int start = 0, end = 24;
+                if (flag != 0) { start = in.get() & 0xff; end = in.get() & 0xff; }
+                int value = value(in, kind);
+                if (key == 8 && (kind == 0 || kind == 7)) {
+                    if (r == 0) first = value;
+                    if (inRange == 0 && zoom >= start && zoom <= end) inRange = value;
+                }
+            }
+            if (key == 8 && (kind == 0 || kind == 7)) colour = inRange != 0 ? inRange : first;
+        }
+        return colour;
+    }
+
+    /** Reads one property value; returns ARGB for colour kinds 0/7, else 0 (skipped by exact size per kind). */
+    private static int value(ByteBuffer in, int kind) throws IOException {
+        switch (kind) {
+            case 0: { int r = in.get() & 0xff, g = in.get() & 0xff, b = in.get() & 0xff, a = in.get() & 0xff;
+                      return (a << 24) | (r << 16) | (g << 8) | b; }
+            case 7: { int r = in.get() & 0xff, g = in.get() & 0xff, b = in.get() & 0xff;
+                      return 0xff000000 | (r << 16) | (g << 8) | b; }
+            case 1: case 4: in.get(); return 0;
+            case 2: case 3: in.getInt(); return 0;
+            case 5: in.position(in.position() + 8); return 0;
+            case 9: in.position(in.position() + 12); return 0;
+            case 6: { int n = in.get() & 0xff; in.position(in.position() + n * 8); return 0; }
+            case 8: { int n = in.get() & 0xff; in.position(in.position() + n * 7); return 0; }
+            default: throw new IOException("Unknown DvMt property kind " + kind);
+        }
+    }
+
+    private static long varint(ByteBuffer in) throws IOException {
+        long value = 0;
+        for (int shift = 0; shift < 70; shift += 7) {
+            int b = in.get() & 0xff;
+            value |= (long) (b & 127) << shift;
+            if (b < 128) return value;
+        }
+        throw new IOException("Unterminated varint");
+    }
+
+    String diag() {
+        return "src=" + (available() ? "ok" : "none") + " net=" + netFetches.get() + " disk=" + diskHits.get()
+                + " built=" + built.get() + " fail=" + failures.get() + " buildMsMax=" + buildMsMax.get()
+                + (lastError.isEmpty() ? "" : " lastErr=" + lastError);
+    }
+
+    static native long[] modelMaterials(byte[] dvas, long mapKey) throws IOException;
+    static native byte[] buildMesh(byte[] dvas, long mapKey, int lod, long[] materialIds, int[] argb) throws IOException;
+}

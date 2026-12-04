@@ -3,6 +3,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -14,6 +15,19 @@ struct SurfaceMesh {
     bool has_mapping = false;
     std::vector<std::vector<float>> lines;                            // mgcl polyline strips: x,y pairs in tile units, y up
 };
+// iOS 3D trees / instanced library models (Claude 2026-12-04). One instance of a DVas model placed by the ch100 tail:
+// GeoServices _readDaVinci3DData -> readRenderableTransforms 0x192f95a14 (u32 n, f32 scaleMin, f32 scaleMax, u16 rotBits,
+// u16 scaleBits, varuint len, gcl::gpcc point cloud) -> dequantizePointCloud 0x192f94ed8 (attr0 = 3 Euler angles
+// q/(2^rotBits-1)*2pi-pi, attr1 = scale smin+q*(smax-smin)/(2^scaleBits-1), attr2 = renderable index) -> used by
+// _decodeDaVinciRenderables 0x190615ebc for renderables without inline transforms. Evidence: claude-review/rea-trees.
+// x, y: tile units 0..1, y up. yaw: rotation about the vertical axis in radians (attr0[0]; attr0[1..2] are ~0 for every
+// tree seen, so only yaw is applied - not Apple's full quaternion). sx, sy, sz: model scale in tile units (a DVas model is
+// ~1 unit tall, so height in metres = sz * tile size in metres). assetKey / materialMapKey: u64 DVas model id and the
+// u64 material-map id the model's materials are chosen by.
+struct TreeInstance { std::uint64_t assetKey = 0, materialMapKey = 0; float x = 0, y = 0, yaw = 0, sx = 0, sy = 0, sz = 0; };
+struct TreeResult { std::vector<TreeInstance> instances; std::string error; std::uint32_t points = 0, renderables = 0; };
 // Decoded tag-100 chapter bytes (compression byte already removed). Throws DecodeError on malformed input.
-std::vector<SurfaceMesh> read_surface_meshes(const std::uint8_t* data, std::size_t size);
+// trees (optional): filled with the ch100 instanced library models; a decode failure sets trees->error and keeps the
+// surface meshes.
+std::vector<SurfaceMesh> read_surface_meshes(const std::uint8_t* data, std::size_t size, TreeResult* trees = nullptr);
 }  // namespace iosmaps

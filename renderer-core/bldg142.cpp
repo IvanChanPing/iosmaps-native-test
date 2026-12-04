@@ -343,6 +343,39 @@ std::vector<std::uint8_t> inflate_chapter(const std::uint8_t* b, std::size_t n) 
 
 }  // namespace
 
+PointCloud decode_point_cloud(const std::uint8_t* data, std::size_t size) {
+    PointCloud pc; Sps sps; bool haveSps = false, dup = true; std::size_t at = 0;
+    std::vector<Point> points;
+    while (at + 5 <= size) {
+        const std::uint8_t type = data[at];
+        const std::uint32_t len = (std::uint32_t{data[at + 1]} << 24) | (data[at + 2] << 16) | (data[at + 3] << 8) | data[at + 4];
+        at += 5;
+        if (len > size - at) throw DecodeError("gpcc tlv length");
+        const std::uint8_t* pl = data + at; at += len;
+        if (type == 0) { sps = parse_sps(pl, len); haveSps = true; pc.attrs.clear(); for (const auto& d : sps.attrs) pc.attrs.push_back({d.dims, d.bits, d.label, {}}); }
+        else if (type == 1) { Bits r(pl, len); r.ue(); r.ue(); r.u(1); r.u(1); dup = r.u(1) == 0; }
+        else if (type == 2) {
+            Bits r(pl, len);
+            for (int i = 0; i < 7; ++i) r.ue();
+            const std::uint32_t depth = r.ue(), count = r.ue();
+            const std::size_t hdr = r.alignedBytes();
+            if (count > (1u << 22)) throw DecodeError("gpcc point count");
+            points = decode_slice(pl + hdr, len - hdr, depth, count, dup);
+        } else if (type == 4) {
+            if (!haveSps) throw DecodeError("gpcc attribute before SPS");
+            Bits r(pl, len); r.ue(); const std::uint32_t idx = r.ue(); r.ue();
+            if (idx >= pc.attrs.size()) throw DecodeError("gpcc attribute index");
+            auto& a = pc.attrs[idx];
+            Bits v(pl + r.alignedBytes(), len - r.alignedBytes());
+            a.values.clear(); a.values.reserve(points.size() * a.dims);
+            for (std::size_t i = 0; i < points.size() * a.dims; ++i) a.values.push_back(v.u(a.bits));
+        }
+    }
+    pc.points.reserve(points.size());
+    for (const auto& p : points) pc.points.push_back({p.x, p.y, p.z});
+    return pc;
+}
+
 BuildingTopology building_topology(const std::uint8_t* raw, std::size_t size) {
     BuildingTopology t;
     if (size < 29) throw DecodeError("bldg chapter header");

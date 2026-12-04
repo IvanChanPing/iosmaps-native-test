@@ -269,7 +269,7 @@ void main() {
             glUseProgram(buildingProgram_); buildingsOn_ = true;
             glUniformMatrix4fv(buildingMVP_, 1, GL_FALSE, mvpNdc_);
             glUniform1f(buildingDist_, distance_);
-        }
+        } else resumeBuildingProgram();
         glUniform4f(buildingTransform_, 2 * unit / width_, 2 * unit / height_, 2 * tx / width_ - 1, 1 - 2 * ty / height_);
         glUniform1f(buildingLift_, lift / 10.f);   // vertices carry decimetres
         geometry(item);
@@ -277,9 +277,73 @@ void main() {
     }
     void endBuildings() {
         if (!buildingsOn_) return;
-        glDisable(GL_DEPTH_TEST); glUseProgram(program_); buildingsOn_ = false;
+        if (treeVao_) glBindVertexArray(0);
+        glDisable(GL_DEPTH_TEST); glUseProgram(program_); buildingsOn_ = false; treesOn_ = false;
         check("Draw buildings");
     }
+    // iOS 3D trees (Claude 2026-12-04). Library models (dvas.cpp) drawn instanced in the building pass with the same
+    // camera/height convention as drawBuildings, so trees and buildings share one depth buffer. Mesh vertex = 20 bytes:
+    // f32 x, y, z (model units, z up, ~0..1), snorm8 normal x, y, z + pad, unorm8 r, g, b + pad. Instance = 24 bytes:
+    // f32 x, y (tile units, y up), yaw (radians), sx, sy, sz (tile units). Height on screen = z * sz * unit px, i.e. the
+    // same Mercator tile scale as x/y, so a tree keeps its proportions at every zoom (pass lift = unit / camera distance).
+    // Lighting is OURS (fixed light, ambient + Lambert), not read from VectorKit.
+    std::uint64_t addTreeMesh(std::vector<std::uint8_t> vertices) {
+        if (vertices.empty() || vertices.size() % kTreeStride != 0) throw std::invalid_argument("Invalid tree vertex stride");
+        ensureTreeProgram();
+        auto item = std::make_unique<Item>(false);
+        item->tree = true; item->count = static_cast<GLsizei>(vertices.size() / kTreeStride);
+        item->buffer.replace(std::move(vertices));
+        const auto id = ++next_; items_.emplace(id, std::move(item)); return id;
+    }
+    std::uint64_t addTreeInstances(std::vector<std::uint8_t> instances) {
+        if (instances.empty() || instances.size() % kTreeInstanceStride != 0) throw std::invalid_argument("Invalid tree instance stride");
+        auto item = std::make_unique<Item>(false);
+        item->treeInstances = true; item->count = static_cast<GLsizei>(instances.size() / kTreeInstanceStride);
+        item->buffer.replace(std::move(instances));
+        const auto id = ++next_; items_.emplace(id, std::move(item)); return id;
+    }
+    void drawTrees(std::uint64_t mesh, std::uint64_t instances, float tx, float ty, float unit, float lift) {
+        auto m = items_.find(mesh), in = items_.find(instances);
+        if (m == items_.end() || !m->second->tree || in == items_.end() || !in->second->treeInstances)
+            throw std::invalid_argument("Missing tree resource");
+        Item& mi = *m->second; Item& ii = *in->second;
+        uploadedBytes += mi.buffer.upload(); uploadedBytes += ii.buffer.upload();
+        if (!buildingsOn_) {
+            setStencil(false); setMask(true);
+            glEnable(GL_DEPTH_TEST); glDepthFunc(GL_LESS); glDepthMask(GL_TRUE); buildingsOn_ = true;
+        }
+        if (!treesOn_) {
+            glUseProgram(treeProgram_); treesOn_ = true;
+            glUniformMatrix4fv(treeMVP_, 1, GL_FALSE, mvpNdc_);
+            glUniform1f(treeDist_, distance_);
+        }
+        glUniform4f(treeTransform_, 2 * unit / width_, 2 * unit / height_, 2 * tx / width_ - 1, 1 - 2 * ty / height_);
+        glUniform1f(treeLift_, lift);
+        if (treeVao_ == 0) glGenVertexArrays(1, &treeVao_);
+        glBindVertexArray(treeVao_);
+        glBindBuffer(GL_ARRAY_BUFFER, mi.buffer.name());
+        glEnableVertexAttribArray(0); glEnableVertexAttribArray(1); glEnableVertexAttribArray(2);
+        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, kTreeStride, nullptr);
+        glVertexAttribPointer(1, 4, GL_BYTE, GL_TRUE, kTreeStride, reinterpret_cast<void*>(12));
+        glVertexAttribPointer(2, 4, GL_UNSIGNED_BYTE, GL_TRUE, kTreeStride, reinterpret_cast<void*>(16));
+        glVertexAttribDivisor(0, 0); glVertexAttribDivisor(1, 0); glVertexAttribDivisor(2, 0);
+        glBindBuffer(GL_ARRAY_BUFFER, ii.buffer.name());
+        glEnableVertexAttribArray(3); glEnableVertexAttribArray(4);
+        glVertexAttribPointer(3, 2, GL_FLOAT, GL_FALSE, kTreeInstanceStride, nullptr);
+        glVertexAttribPointer(4, 4, GL_FLOAT, GL_FALSE, kTreeInstanceStride, reinterpret_cast<void*>(8));
+        glVertexAttribDivisor(3, 1); glVertexAttribDivisor(4, 1);
+        glDrawArraysInstanced(GL_TRIANGLES, 0, mi.count, ii.count);
+        treeDraws++;
+        glBindVertexArray(0);
+    }
+    // Purpose: restore the building program after a tree draw so following drawBuildings calls keep working.
+    // Invocation: drawBuildings when the last draw in the pass was a tree.
+    void resumeBuildingProgram() {
+        if (!treesOn_) return;
+        glUseProgram(buildingProgram_); treesOn_ = false;
+        glUniformMatrix4fv(buildingMVP_, 1, GL_FALSE, mvpNdc_); glUniform1f(buildingDist_, distance_);
+    }
+    std::size_t treeDraws = 0;
     std::size_t buildingDraws = 0;
 
     // Map camera pitch (Claude 2026-12-01; user: "allow it to be tilted but do not always have tilt"). Radians, 0 = flat
@@ -411,6 +475,9 @@ void main() {
         live_.release(current);
         if (current && buildingProgram_) glDeleteProgram(buildingProgram_);
         buildingProgram_ = 0; buildingsOn_ = false;
+        if (current && treeProgram_) glDeleteProgram(treeProgram_);
+        if (current && treeVao_) glDeleteVertexArrays(1, &treeVao_);
+        treeProgram_ = 0; treeVao_ = 0; treesOn_ = false;
         if (current) { cover_.release(); glDeleteVertexArrays(1, &vao_); glDeleteProgram(program_); }
         else cover_.contextLost();
         vao_ = program_ = 0;
@@ -466,6 +533,7 @@ private:
         explicit Item(bool value) : buffer(GL_ARRAY_BUFFER), indices(GL_ELEMENT_ARRAY_BUFFER), stroke(value) {}
         RetainedGpuBuffer buffer; RetainedGpuBuffer indices; bool stroke; bool indexed = false;
         bool building = false;   // 12-byte building vertices (bldg142.hpp), drawn only by drawBuildings
+        bool tree = false, treeInstances = false;   // iOS tree mesh (20 B/vertex) / instances (24 B), drawTrees only
         GLenum indexType = 0; GLsizei count = 0;
         GLuint vao = 0, vaoBuffer = 0, vaoIndices = 0;   // per-mesh vertex array (perf, 2026-12-01)
     };
@@ -499,6 +567,55 @@ private:
     static constexpr std::size_t kBuildingStride = 12;
     GLuint buildingProgram_ = 0; GLint buildingTransform_ = -1, buildingLift_ = -1, buildingMVP_ = -1, buildingDist_ = -1;
     bool buildingsOn_ = false;
+    static constexpr std::size_t kTreeStride = 20, kTreeInstanceStride = 24;
+    GLuint treeProgram_ = 0, treeVao_ = 0; GLint treeTransform_ = -1, treeLift_ = -1, treeMVP_ = -1, treeDist_ = -1;
+    bool treesOn_ = false;
+    void ensureTreeProgram() {
+        if (treeProgram_) return;
+        const char* vertex = R"(#version 300 es
+layout(location=0) in vec3 aPos;      // model units, z up
+layout(location=1) in vec4 aNormal;   // snorm8
+layout(location=2) in vec4 aColour;   // unorm8 rgb
+layout(location=3) in vec2 iXY;       // tile units, y up
+layout(location=4) in vec4 iYawScale; // yaw radians, sx, sy, sz (tile units)
+uniform vec4 uTransform;
+uniform float uLift;   // tile-unit height -> k (= unit px / camera distance)
+uniform mat4 uMVP;
+uniform float uDist;
+out vec3 vColour;
+void main() {
+    float c = cos(iYawScale.x), s = sin(iYawScale.x);
+    vec2 q = aPos.xy * iYawScale.yz;
+    vec2 tile = iXY + vec2(c * q.x - s * q.y, s * q.x + c * q.y);
+    vec2 ndc = tile * uTransform.xy + uTransform.zw;
+    float k = min(aPos.z * iYawScale.w * uLift, 0.9);
+    vec3 n = normalize(vec3(c * aNormal.x - s * aNormal.y, s * aNormal.x + c * aNormal.y, aNormal.z));
+    float light = 0.62 + 0.38 * max(dot(n, normalize(vec3(-0.35, 0.45, 0.82))), 0.0);   // ours
+    vColour = aColour.rgb * light;
+    gl_Position = uMVP * vec4(ndc, k * uDist, 1.0);
+})";
+        const char* fragment = R"(#version 300 es
+precision mediump float;
+in vec3 vColour;
+out vec4 colour;
+void main() { colour = vec4(vColour, 1.0); })";
+        GLuint vs = shader(GL_VERTEX_SHADER, vertex), fs = 0;
+        try { fs = shader(GL_FRAGMENT_SHADER, fragment); } catch (...) { glDeleteShader(vs); throw; }
+        treeProgram_ = glCreateProgram();
+        glAttachShader(treeProgram_, vs); glAttachShader(treeProgram_, fs); glLinkProgram(treeProgram_);
+        glDeleteShader(vs); glDeleteShader(fs);
+        GLint linked = 0; glGetProgramiv(treeProgram_, GL_LINK_STATUS, &linked);
+        if (!linked) {
+            std::array<char, 4096> log{}; glGetProgramInfoLog(treeProgram_, log.size(), nullptr, log.data());
+            glDeleteProgram(treeProgram_); treeProgram_ = 0;
+            throw std::runtime_error(std::string("Tree program link: ") + log.data());
+        }
+        treeTransform_ = glGetUniformLocation(treeProgram_, "uTransform");
+        treeLift_ = glGetUniformLocation(treeProgram_, "uLift");
+        treeMVP_ = glGetUniformLocation(treeProgram_, "uMVP");
+        treeDist_ = glGetUniformLocation(treeProgram_, "uDist");
+        if (treeTransform_ < 0 || treeLift_ < 0 || treeMVP_ < 0 || treeDist_ < 0) throw std::runtime_error("Missing tree uniform");
+    }
     void ensureBuildingProgram() {
         if (buildingProgram_) return;
         const char* vertex = R"(#version 300 es

@@ -61,6 +61,9 @@ public final class NativeMapGeometry {
     /** Apple 3D buildings (Claude 2026-12-01): style-73 BUILDINGS_V2 triangles in bldg142.hpp's 12-byte vertex format,
      *  uploaded to the GPU as is and drawn by NativeGpuRenderer's building pass. Empty when the tile has none. */
     final byte[] buildings;
+    /** iOS 3D trees (Claude 2026-12-04, NXYP/9): instances placed by the style-58 tag-100 point cloud. Set only by the
+     *  worker before publication (like sourceVersion); EMPTY when the tile has none or came from an older stream. */
+    TreeInstances trees = TreeInstances.EMPTY;
     /** Worker-packed flat roofs/outlines; original 3D mesh and metadata-only sharing remain intact. */
     // Purpose: flat-map building fill/outline, built LAZILY off the tile-load path.
     // Why: phone log 2026-12-03 22:43 (build e724a84) — building them in the constructor made every saved-tile reload
@@ -241,6 +244,85 @@ public final class NativeMapGeometry {
         float maxZoom() { return type == 190 ? 24f : type == 2 ? 12f : type == 187 || rank <= 6 ? 14f : 15f; }
     }
 
+    private static NativeMapGeometry keepTrees(NativeMapGeometry next, TreeInstances value) { next.trees = value; return next; }
+
+    /** Purpose: iOS 3D tree instances of one tile (Claude 2026-12-04).
+     * Source: GeoServices 24B156 via REA - _readDaVinci3DData -> readRenderableTransforms (G-PCC point cloud) ->
+     * _decodeDaVinciRenderables; decoded natively by dv3d.cpp (TreeResult) and sent as the NXYP/9 trailer (tile_wire.cpp).
+     * Contract: per instance asset key (DVas model, kind 8), material-map key, x/y tile units (y up), yaw radians, scale
+     * x/y/z (tile units). Instances are grouped by (asset, map) and packed once into the renderer's 24-byte instance
+     * layout (f32 x, y, yaw, sx, sy, sz, native order). error = decoder message (empty = ok), kept for diagnostics.
+     * Verification: Central Park z15 9651/12311 host decode = 540 instances identical to the Python decode. */
+    static final class TreeInstances {
+        static final TreeInstances EMPTY = new TreeInstances(new long[0], new long[0], new float[0], "", 0, 0);
+        final long[] asset, map;
+        final float[] data;   // 6 floats per instance: x, y, yaw, sx, sy, sz
+        final String error;
+        final int points, renderables;
+        final long[] groupAsset, groupMap;
+        final byte[][] groupBytes;
+        final float[] groupMeanHeight;   // mean sz (tile units) of each group, for LOD choice
+        TreeInstances(long[] asset, long[] map, float[] data, String error, int points, int renderables) {
+            this.asset = asset; this.map = map; this.data = data; this.error = error;
+            this.points = points; this.renderables = renderables;
+            LinkedHashMap<String, java.util.ArrayList<Integer>> groups = new LinkedHashMap<>();
+            for (int i = 0; i < asset.length; i++)
+                groups.computeIfAbsent(asset[i] + ":" + map[i], k -> new java.util.ArrayList<>()).add(i);
+            int n = groups.size(), g = 0;
+            groupAsset = new long[n]; groupMap = new long[n]; groupBytes = new byte[n][]; groupMeanHeight = new float[n];
+            for (java.util.ArrayList<Integer> list : groups.values()) {
+                ByteBuffer packed = ByteBuffer.allocate(list.size() * 24).order(java.nio.ByteOrder.nativeOrder());
+                double height = 0;
+                for (int i : list) { for (int k = 0; k < 6; k++) packed.putFloat(data[i * 6 + k]); height += data[i * 6 + 5]; }
+                groupAsset[g] = asset[list.get(0)]; groupMap[g] = map[list.get(0)];
+                groupBytes[g] = packed.array(); groupMeanHeight[g] = (float) (height / list.size()); g++;
+            }
+        }
+        int count() { return asset.length; }
+        long byteSize() { return 64L + asset.length * (16L + 24L + 24L) + error.length() * 2L; }
+        /** NXYP/9 trailer: u32 error bytes + UTF-8, u32 points, u32 renderables, u32 count, per instance
+         *  asset hi/lo, map hi/lo (u32), 6 raw floats (all big-endian). */
+        static TreeInstances readWire(DataInputStream in) throws IOException {
+            int errorBytes = in.readInt();
+            if (errorBytes < 0 || errorBytes > 4096) throw new IOException("Invalid tree error length");
+            byte[] raw = new byte[errorBytes]; in.readFully(raw);
+            String error = new String(raw, StandardCharsets.UTF_8);
+            int points = in.readInt(), renderables = in.readInt();
+            return readInstances(in, error, points, renderables, false);
+        }
+        void writeCache(java.io.DataOutputStream out) throws IOException {
+            out.writeUTF(error.length() > 1000 ? error.substring(0, 1000) : error);
+            out.writeInt(points); out.writeInt(renderables); out.writeInt(asset.length);
+            for (int i = 0; i < asset.length; i++) {
+                out.writeLong(asset[i]); out.writeLong(map[i]);
+                for (int k = 0; k < 6; k++) out.writeFloat(data[i * 6 + k]);
+            }
+        }
+        static TreeInstances readCache(DataInputStream in) throws IOException {
+            String error = in.readUTF();
+            int points = in.readInt(), renderables = in.readInt();
+            return readInstances(in, error, points, renderables, true);
+        }
+        private static TreeInstances readInstances(DataInputStream in, String error, int points, int renderables,
+                                                   boolean longs) throws IOException {
+            int n = in.readInt();
+            if (n < 0 || n > (1 << 18)) throw new IOException("Invalid tree count");
+            if (n == 0 && error.isEmpty() && points == 0 && renderables == 0) return EMPTY;
+            long[] asset = new long[n], map = new long[n];
+            float[] data = new float[n * 6];
+            for (int i = 0; i < n; i++) {
+                asset[i] = longs ? in.readLong() : ((long) in.readInt() << 32) | (in.readInt() & 0xffffffffL);
+                map[i] = longs ? in.readLong() : ((long) in.readInt() << 32) | (in.readInt() & 0xffffffffL);
+                for (int k = 0; k < 6; k++) {
+                    float v = in.readFloat();
+                    if (!Float.isFinite(v)) throw new IOException("Non-finite tree value");
+                    data[i * 6 + k] = v;
+                }
+            }
+            return new TreeInstances(asset, map, data, error, points, renderables);
+        }
+    }
+
     private NativeMapGeometry(TilePath lines, TilePath outlines, float[] points, TilePath water,
                               PolygonGroup[] polygons, RoadGroup[] roads, RoadLabel[] labels, PlaceLabel[] places,
                               int unmatchedRoads, Crosswalk[] crosswalks, SurfaceGroup[] surfaces,
@@ -274,6 +356,7 @@ public final class NativeMapGeometry {
         labels = source.labels; places = names; unmatchedRoads = source.unmatchedRoads;
         crosswalks = source.crosswalks; surfaces = source.surfaces; lanes = source.lanes;
         buildings = source.buildings;
+        trees = source.trees;
         sourceVersion = source.sourceVersion;
         placeSourcesComplete = source.placeSourcesComplete;
         pointPath = source.pointPath;
@@ -290,20 +373,21 @@ public final class NativeMapGeometry {
     NativeMapGeometry withRoads(NativeMapGeometry roadTile) {
         RoadLabel[] joined = java.util.Arrays.copyOf(labels, labels.length + roadTile.labels.length);
         System.arraycopy(roadTile.labels, 0, joined, labels.length, roadTile.labels.length);
-        return new NativeMapGeometry(lines, outlines, points, water, polygons, roadTile.roads, joined, places, roadTile.unmatchedRoads, crosswalks, surfaces,
-                lanes, buildings);
+        return keepTrees(new NativeMapGeometry(lines, outlines, points, water, polygons, roadTile.roads, joined, places, roadTile.unmatchedRoads, crosswalks, surfaces,
+                lanes, buildings), trees);
     }
 
     /** This tile with the crosswalks of another tile (the style-58 street-surface tile of the same key). */
     NativeMapGeometry withSurface(NativeMapGeometry surfaceTile) {
-        return new NativeMapGeometry(lines, outlines, points, water, polygons, roads, labels, places, unmatchedRoads, surfaceTile.crosswalks,
-                surfaceTile.surfaces, surfaceTile.lanes, buildings);
+        // iOS trees are placed by the same style-58 tag-100 chapter as the street surface (NXYP/9), so they come along.
+        return keepTrees(new NativeMapGeometry(lines, outlines, points, water, polygons, roads, labels, places, unmatchedRoads, surfaceTile.crosswalks,
+                surfaceTile.surfaces, surfaceTile.lanes, buildings), surfaceTile.trees);
     }
 
     /** This tile with Apple 3D building triangles (decoded from the style-73 tiles covering it). */
     NativeMapGeometry withBuildings(byte[] mesh) {
-        return new NativeMapGeometry(lines, outlines, points, water, polygons, roads, labels, places, unmatchedRoads, crosswalks, surfaces, lanes,
-                mesh == null ? NO_BUILDINGS : mesh);
+        return keepTrees(new NativeMapGeometry(lines, outlines, points, water, polygons, roads, labels, places, unmatchedRoads, crosswalks, surfaces, lanes,
+                mesh == null ? NO_BUILDINGS : mesh), trees);
     }
 
     // Purpose: append same-tile labels that need no cross-tile merge (OSM house numbers, OsmHouseNumbers).
@@ -347,7 +431,7 @@ public final class NativeMapGeometry {
     public static NativeMapGeometry read(InputStream stream, IosRoadStyles styles) throws IOException {
         DataInputStream input = new DataInputStream(stream);
         int version;
-        if (input.readInt() != 0x4e585950 || ((version = input.readInt()) < 1 || version > 8)
+        if (input.readInt() != 0x4e585950 || ((version = input.readInt()) < 1 || version > 9)
                 || input.readInt() != 3) {
             throw new IOException("Unsupported map geometry");
         }
@@ -612,13 +696,16 @@ public final class NativeMapGeometry {
                     placeList.add(new PlaceLabel(text, x, y, type, rank, type == 190 ? Math.max(16, minZoom) : minZoom));
             }
         }
+        TreeInstances trees = version >= 9 ? TreeInstances.readWire(input) : TreeInstances.EMPTY;
         if (input.read() != -1) throw new IOException("Trailing map geometry data");
-        return new NativeMapGeometry(paths[1], paths[2], points, water,
+        NativeMapGeometry result = new NativeMapGeometry(paths[1], paths[2], points, water,
                 polygonGroups.values().toArray(new PolygonGroup[0]),
                 groups.values().toArray(new RoadGroup[0]), labelList.toArray(new RoadLabel[0]),
                 placeList.toArray(new PlaceLabel[0]),
                 unmatched, crosswalks.toArray(new Crosswalk[0]),
                 sortedSurfaces(surfaceGroups), laneGroups.values().toArray(new LaneGroup[0]), NO_BUILDINGS);
+        result.trees = trees;
+        return result;
     }
 
     private static RoadLabel roadAnchor(String text, int first, int shapes, int[] starts, int[] counts, float[] xy,
@@ -690,7 +777,7 @@ public final class NativeMapGeometry {
     // Appearance group style/attrs are serialized explicitly: composed base-label groups may not be drawn roads.
     // Readback interns groups within a tile; no per-label 24-row appearance array is allocated.
     // Verification: source/reader order and real NXYP/7 labels checked; Android presentation remains separate.
-    static final int CACHE_FORMAT = 12;  // 12: fills ear-clipped into plain triangles (drawn without stencil, 2026-12-04)
+    static final int CACHE_FORMAT = 13;  // 13: iOS tree instances appended (2026-12-04); 12: fills ear-clipped into plain triangles (drawn without stencil, 2026-12-04)
     // 11: drops tiles saved without buildings after a failed building child (2026-12-04)
     // was 10:  // 10: merge of road-label polyline/anchor (main 9) + source building-number points (numbers 9)
     void writeCache(java.io.DataOutputStream out) throws IOException {
@@ -728,6 +815,7 @@ public final class NativeMapGeometry {
             out.writeUTF(place.text); out.writeFloat(place.x); out.writeFloat(place.y);
             out.writeInt(place.type); out.writeInt(place.rank); out.writeInt(place.minZoom);
         }
+        trees.writeCache(out);
     }
     static NativeMapGeometry readCache(java.io.DataInputStream in, IosRoadStyles styles) throws IOException {
         if (in.readInt() != 0x4e4d4731 || in.readInt() != CACHE_FORMAT) throw new IOException("Old decoded-tile cache");
@@ -800,11 +888,13 @@ public final class NativeMapGeometry {
                     || minZoom < 0 || minZoom > 30) throw new IOException("Bad cached place label");
             places[i] = new PlaceLabel(text, x, y, type, rank, minZoom);
         }
+        TreeInstances trees = TreeInstances.readCache(in);
         if (in.read() != -1) throw new IOException("Trailing decoded-tile data");
         NativeMapGeometry g = new NativeMapGeometry(new TilePath(), new TilePath(), new float[0], water,
                 polygons, roads, labels, places, unmatched,
                 crosswalks, surfaces, lanes, buildings);
         g.pointPath.copyPackedFrom(points);
+        g.trees = trees;
         g.gpuPrepared = true;
         return g;
     }
@@ -841,7 +931,7 @@ public final class NativeMapGeometry {
 
     // Bytes held by the prepared vertex arrays (TileStore sizes its LRU by this; Claude 2026-12-01).
     long byteSize() {
-        long total = water.byteSize() + pointPath.byteSize() + buildings.length;   // footprints are transient (see requestFootprints)
+        long total = water.byteSize() + pointPath.byteSize() + buildings.length + trees.byteSize();   // footprints are transient (see requestFootprints)
         for (PolygonGroup group : polygons) total += group.path.byteSize();
         java.util.IdentityHashMap<RoadLabelGroup, Boolean> appearanceGroups = new java.util.IdentityHashMap<>();
         for (RoadGroup group : roads) {

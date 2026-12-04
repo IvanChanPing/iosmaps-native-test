@@ -167,6 +167,8 @@ public final class NativeTileClient {
         if (decoded.isDirectory() || decoded.mkdirs()) decodedDir = decoded;
         java.io.File footprints = new java.io.File(dir, "footprints");
         if (footprints.isDirectory() || footprints.mkdirs()) FootprintDiskCache.dir = footprints;
+        java.io.File trees = new java.io.File(dir, "trees");   // iOS tree DVas/DvMt assets (TreeAssets, 2026-12-04)
+        if (trees.isDirectory() || trees.mkdirs()) TreeAssets.INSTANCE.setDir(trees);
         // Last manifest zoom levels, so a reopened app asks for the right level before the manifest arrives.
         try {
             String text = new String(java.nio.file.Files.readAllBytes(new java.io.File(dir, "levels.txt").toPath()),
@@ -760,6 +762,7 @@ public final class NativeTileClient {
         if (token == null) throw new IOException("Native manifest lacks authorization");
         boolean baseFound = false;
         Tileset baseSet = null, roadSet = null, surfaceSet = null, buildingSet = null;
+        String treeModels = null, treeMaterials = null;   // style 59 / 60 asset tileset versions (iOS trees, 2026-12-04)
         for (byte[] candidate : candidates) {
             CodedInputStream tile = CodedInputStream.newInstance(candidate);
             String url = null;
@@ -775,6 +778,17 @@ public final class NativeTileClient {
                     case 128: requestStyle = tile.readUInt32(); break;
                     default: if (!tile.skipField(tag)) throw new IOException("Invalid tileset field");
                 }
+            }
+            // iOS 3D trees (Claude 2026-12-04): DVas models = style 59, DvMt materials = style 60 asset tilesets
+            // (box probe styles.py: first scale-0 entry, version = field 8 of the first version record).
+            if ((style == 59 && treeModels == null || style == 60 && treeMaterials == null) && scale == 0 && !versions.isEmpty()) {
+                CodedInputStream v = CodedInputStream.newInstance(versions.get(0));
+                for (int tag; (tag = v.readTag()) != 0;) {
+                    if (tag == 8) { String id = Long.toString(Integer.toUnsignedLong(v.readUInt32()));
+                        if (style == 59) treeModels = id; else treeMaterials = id; }
+                    else if (!v.skipField(tag)) throw new IOException("Invalid version field");
+                }
+                continue;
             }
             boolean isBase = !baseFound && style == 1 && requestStyle == 1;
             boolean isRoads = roadSet == null && style == 20;
@@ -834,6 +848,9 @@ public final class NativeTileClient {
                         .map(String::valueOf).collect(java.util.stream.Collectors.joining(",")).getBytes(StandardCharsets.UTF_8));
             } catch (IOException ignored) { }
         }
+        TreeAssets.INSTANCE.setSource(token, treeModels, treeMaterials);
+        DiagLog.log("manifest trees s59 " + (treeModels == null ? "absent" : "v" + treeModels)
+                + " s60 " + (treeMaterials == null ? "absent" : "v" + treeMaterials));
         DiagLog.log("manifest buildings s73 " + (buildingSet == null ? "absent" : "v" + buildingSet.version + " zooms " + buildingSet.zooms));
     }
 

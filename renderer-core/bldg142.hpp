@@ -2,6 +2,7 @@
 // bldg142.hpp — Apple 3D buildings from a style-73 (BUILDINGS_V2) VMP4 tile, chapter 142 (Claude 2026-12-01).
 // Port of the Python decoder in claude-review/bldg/port/ (checked equal to Apple's own GeoServices 24B156 code run
 // under Unicorn on 4 z15 tiles: Manhattan, SF, London, Tokyo). See bldg142.cpp for the stage-by-stage contract.
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -33,5 +34,13 @@ struct MeshPlacement { double scale = 1, offsetX = 0, offsetY = 0; };
 // above the part's lowest ring vertex), u8 face (0 roof, 1 wall), u8 0, u8 r, g, b (Apple spr14 colour times a
 // fixed face shade - the shade is ours, not Apple's lighting), u8 0. A tile without chapter 142 appends nothing.
 void building_mesh(const std::vector<std::uint8_t>& tile, const MeshPlacement& placement, std::vector<std::uint8_t>& out);
+
+// Generic gcl::gpcc point cloud (Claude 2026-12-04, iOS trees). Same TLV stream as chapter 142 without the building
+// prefix: GeoServices geo::codec::decodePointCloud 0x192f95ba8 hands the raw bytes to gcl::gpcc::Decoder::decode.
+// Used by the style-58 ch100 renderable transforms (dv3d.cpp read_tree_instances). Points are decoded integers in
+// octree order; attrs[i].values holds count*dims raw values (RawAttributeDecoder, MSB-first) in the same point order.
+struct PointCloudAttr { std::uint32_t dims = 0, bits = 0, label = 0; std::vector<std::uint32_t> values; };
+struct PointCloud { std::vector<std::array<std::int32_t, 3>> points; std::vector<PointCloudAttr> attrs; };
+PointCloud decode_point_cloud(const std::uint8_t* data, std::size_t size);
 
 }  // namespace iosmaps
