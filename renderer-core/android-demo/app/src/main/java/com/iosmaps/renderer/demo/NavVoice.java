@@ -33,7 +33,8 @@ import java.util.concurrent.Executors;
  * {"text","voice"} plus the X-Nav-Token that CI injects from the GitHub secret NAV_TTS_TOKEN
  * (BuildConfig.NAV_TTS_TOKEN). A build without the secret has an empty token and uses the Google voice only.
  *
- * Gemini needs ~4 s per line, so {@link #prefetch} fetches every line of the route when navigation starts; finished
+ * Gemini needs ~4 s per line and the free-tier key allows 3 lines a minute, so {@link #prefetch} asks for every line of
+ * the route, in order, when navigation starts (an 18-line route takes ~6 min to be fully ready); finished
  * WAVs (16-bit mono 24 kHz) are cached in cacheDir/navtts by sha256(voice|text) and played with MediaPlayer using the
  * navigation-guidance audio attributes the caller passes in.
  *
@@ -52,7 +53,9 @@ final class NavVoice {
 
     private final Context ctx;
     private final AudioAttributes attrs;
-    private final ExecutorService pool = Executors.newFixedThreadPool(3);
+    // One request at a time, in route order: the Gemini key is on the free tier (3 lines/minute per model, verified
+    // 2026-12-04), so the box relay queues calls; asking in order makes the first turns ready first.
+    private final ExecutorService pool = Executors.newSingleThreadExecutor();
     private final Set<String> inFlight = ConcurrentHashMap.newKeySet();
     private final File dir;
     private TextToSpeech tts; private boolean ttsReady;
@@ -181,7 +184,7 @@ final class NavVoice {
             long t0 = System.currentTimeMillis();
             try {
                 c = (HttpURLConnection) new URL(RELAY_URL).openConnection();
-                c.setConnectTimeout(10_000); c.setReadTimeout(40_000);
+                c.setConnectTimeout(10_000); c.setReadTimeout(240_000);   // relay may queue for minutes
                 c.setRequestMethod("POST"); c.setDoOutput(true);
                 c.setRequestProperty("Content-Type", "application/json");
                 c.setRequestProperty("X-Nav-Token", BuildConfig.NAV_TTS_TOKEN);
