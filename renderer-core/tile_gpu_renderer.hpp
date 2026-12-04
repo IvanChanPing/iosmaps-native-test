@@ -145,7 +145,7 @@ void main() {
         auto it = items_.find(id);
         if (it == items_.end()) throw std::invalid_argument("Unknown tile resource");
         if (it->second->vao) glDeleteVertexArrays(1, &it->second->vao);
-        if (it->second->tex) glDeleteTextures(1, &it->second->tex);
+        dropTreeTexture(*it->second);
         it->second->buffer.release(); it->second->indices.release(); items_.erase(it);
     }
 
@@ -474,8 +474,7 @@ void main() {
         for (auto& pair : items_) {
             if (current && pair.second->vao) glDeleteVertexArrays(1, &pair.second->vao);
             pair.second->vao = 0;
-            if (current && pair.second->tex) glDeleteTextures(1, &pair.second->tex);
-            pair.second->tex = 0;
+            pair.second->tex = 0;   // tree atlases are owned by sharedTreeTextures_ (deleted below)
             if (current) { pair.second->buffer.release(); pair.second->indices.release(); }
             else { pair.second->buffer.contextLost(); pair.second->indices.contextLost(); }
         }
@@ -489,6 +488,8 @@ void main() {
         if (current && treeProgram_) glDeleteProgram(treeProgram_);
         if (current && treeVao_) glDeleteVertexArrays(1, &treeVao_);
         treeProgram_ = 0; treeVao_ = 0; treesOn_ = false; astcSupport_ = 0;
+        if (current) for (auto& entry : sharedTreeTextures_) glDeleteTextures(1, &entry.second.first);
+        sharedTreeTextures_.clear();
         if (current) { cover_.release(); glDeleteVertexArrays(1, &vao_); glDeleteProgram(program_); }
         else cover_.contextLost();
         vao_ = program_ = 0;
@@ -546,6 +547,7 @@ private:
         bool building = false;   // 12-byte building vertices (bldg142.hpp), drawn only by drawBuildings
         bool tree = false, treeInstances = false;   // iOS tree mesh (28 B/vertex) / instances (24 B), drawTrees only
         std::vector<std::uint8_t> astc; GLuint tex = 0;   // tree mesh atlas (.astc file) and its lazily made texture
+        std::uint64_t texKey = 0;                          // FNV-1a of the atlas bytes: key into sharedTreeTextures_
         GLenum indexType = 0; GLsizei count = 0;
         GLuint vao = 0, vaoBuffer = 0, vaoIndices = 0;   // per-mesh vertex array (perf, 2026-12-01)
     };
@@ -585,9 +587,25 @@ private:
     // Purpose: upload a tree mesh's ASTC 8x8 atlas once (lazily, GL thread). Contract: file = 16-byte .astc header
     // (magic 13 AB A1 5C, block 8x8x1, 24-bit LE w/h/d) + blocks; false (draw untextured colour) if the GPU lacks ASTC
     // LDR, the header is invalid, or the upload fails - the bytes are then dropped so it is not retried every frame.
+    // One GL texture per distinct atlas (2026-12-04): the 3 LOD meshes of a model share the same atlas bytes, so they
+    // share one upload (was up to 3 copies). Reference-counted; released with the last mesh or on context release.
+    std::unordered_map<std::uint64_t, std::pair<GLuint, int>> sharedTreeTextures_;
+    void dropTreeTexture(Item& item) {
+        if (!item.tex) return;
+        auto it = sharedTreeTextures_.find(item.texKey);
+        if (it != sharedTreeTextures_.end() && --it->second.second <= 0) { glDeleteTextures(1, &it->second.first); sharedTreeTextures_.erase(it); }
+        item.tex = 0; item.texKey = 0;
+    }
     bool treeTexture(Item& item) {
         if (item.tex) return true;
         if (item.astc.size() < 16) return false;
+        std::uint64_t key = 1469598103934665603ull;
+        for (auto b : item.astc) key = (key ^ b) * 1099511628211ull;
+        if (auto found = sharedTreeTextures_.find(key); found != sharedTreeTextures_.end()) {
+            item.tex = found->second.first; item.texKey = key; ++found->second.second;
+            item.astc.clear(); item.astc.shrink_to_fit();
+            return true;
+        }
         if (astcSupport_ == 0) {
             const char* ext = reinterpret_cast<const char*>(glGetString(GL_EXTENSIONS));
             const char* ver = reinterpret_cast<const char*>(glGetString(GL_VERSION));
@@ -611,6 +629,8 @@ private:
                                static_cast<GLsizei>(item.astc.size() - 16), item.astc.data() + 16);
         if (glGetError() != GL_NO_ERROR) { glDeleteTextures(1, &item.tex); item.tex = 0; item.astc.clear(); item.astc.shrink_to_fit(); return false; }
         uploadedBytes += item.astc.size() - 16;
+        item.texKey = key; sharedTreeTextures_[key] = {item.tex, 1};
+        item.astc.clear(); item.astc.shrink_to_fit();   // uploaded; the CPU copy is no longer needed
         return true;
     }
     int astcSupport_ = 0;   // 0 unknown, 1 yes, -1 no

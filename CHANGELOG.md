@@ -1,5 +1,6 @@
 # Changelog
 
+- 2026-12-04: Tree/landmark ASTC atlases are uploaded once per distinct atlas and shared by the 3 LOD meshes (was up to 3 GPU copies); CPU copy freed after upload.
 - 2026-12-04: Raised bridge and ramp roads in 3D: style-66 road tiles carry per-point heights (tag-20 tail, decoded per GeoServices decodeVerticesAfterPreamble); roads with attribute 14 == 2 (Apple isBridge) are drawn as raised strips in the building pass. Heights above the street they start from (ours, flat ground). Live keys TESTAPP_BRIDGES, TESTAPP_BRIDGE_WIDTH_M, TESTAPP_BRIDGE_DECK_M, TESTAPP_BRIDGE_RGB. Decoded-tile cache 15.
 - 2026-12-04: gl diag line gains treeMaxMs (max ms per frame drawing trees+landmarks incl. first texture uploads) to catch the random tile wipe.
 - 2026-12-04: Textures are now tinted by the material colour (tree textures are pure grey; landmarks without a colour use white).
