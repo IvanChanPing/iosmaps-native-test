@@ -643,6 +643,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
     // OURS = projected mean tree height in px vs live keys TESTAPP_TREE_LOD0_PX (default 60) / TESTAPP_TREE_LOD1_PX (20).
     // Meshes come from TreeAssets (background download + native build); missing meshes are skipped and counted.
     private final java.util.HashMap<String, Long> treeMeshes = new java.util.HashMap<>();
+    private final java.util.Set<Long> landmarkLogged = new java.util.HashSet<>();   // DBG/landmark (debug only)
     private long treeDiagAt, treeTilesSeen, treeInstancesDrawn, treeGroupsDrawn, treeGroupsPending, treeTileErrors;
     private final long[] treeLodDraws = new long[TreeAssets.LODS];
     private String treeFirstError = "";
@@ -677,6 +678,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
                 treeMeshes.put(meshKey, mesh);
             }
             drawTrees(owner, mesh, item.treeInstanceIds[i], tx, ty, unit, (float) (unit / distance));
+            if (((t.groupAsset[i] >>> 12) & 0xfffffffffL) != 0 && landmarkLogged.add(t.groupAsset[i])) DiagLog.log("DBG/landmark drawn asset=" + Long.toHexString(t.groupAsset[i]) + " n=" + t.groupBytes[i].length / 24 + " meanH=" + t.groupMeanHeight[i] + " lod=" + lod + " unit=" + unit + " tx=" + tx + " ty=" + ty);
             treeGroupsDrawn++; treeLodDraws[lod]++; treeInstancesDrawn += t.groupBytes[i].length / 24;
         }
     }

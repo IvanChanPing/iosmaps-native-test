@@ -115,6 +115,7 @@ final class TreeAssets {
                 if (lods[lod] == null) throw new IOException("Empty tree mesh lod " + lod);
             }
             e.lods = lods; e.failedAt = 0;
+            DiagLog.log("DBG/landmark built asset=" + Long.toHexString(asset) + " map=" + Long.toHexString(map) + " bytes=" + lods[0].length + " ms=" + (System.nanoTime() - started) / 1_000_000);
             built.incrementAndGet();
             buildMsMax.accumulateAndGet((System.nanoTime() - started) / 1_000_000, Math::max);
             Runnable again = renderAgain;
