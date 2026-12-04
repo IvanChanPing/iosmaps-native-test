@@ -68,6 +68,16 @@ final class NavRoute {
         String type = ""; int start, end; int distanceMeters = -1;
         final List<String> texts = new ArrayList<>();
         final List<String> phonetic = new ArrayList<>();
+
+        /**
+         * The line to speak: the phonetic form when the voice reads Apple's TTS markup (road names in Nuance L&H+
+         * phonetics; names Apple has no phonetics for are already written inside it), the written form otherwise
+         * (Gemini, Google). Falls back to written when no phonetic form came back. variant 0 = longest.
+         */
+        String forVoice(int variant, boolean voiceReadsApplePhonetics) {
+            if (voiceReadsApplePhonetics && variant < phonetic.size()) return phonetic.get(variant);
+            return variant < texts.size() ? texts.get(variant) : "";
+        }
     }
 
     /** Lane arrows valid between start and end metres before the maneuver; lanes left to right. */
