@@ -164,7 +164,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             IosRoadStyles styles = IosRoadStyles.loaded();
             float z = (float) (Math.log(16.0 * value.unit / value.density) / Math.log(2));
             uploadedThisFrame = 0; deferredThisFrame = 0; freshNanosFrame = residentNanosFrame = freshTilesFrame = 0;
-            uploadNanosFrame = stencilNanosFrame = directNanosFrame = 0; uploadPiecesFrame = 0;
+            uploadNanosFrame = stencilNanosFrame = directNanosFrame = 0; uploadPiecesFrame = 0; treeNanosFrame = 0;
             value = holdOrSwitch(value);
             // No-flash hand-over (Claude 2026-12-01, user: "noticeable flash when it switches from one tile to the next";
             // build-11 log: 125 tile-frames where a chosen tile was still uploading and drew NOTHING -> bare land).
@@ -622,7 +622,9 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
                 float unit = (float) (s.unit * tile.span);
                 float tx = (float) ((tile.x - s.x) * s.unit + width / 2.0);
                 float ty = (float) ((tile.y + tile.span - s.y) * s.unit + height / 2.0);
+                long treeStart = System.nanoTime();   // treeMaxMs in the gl line: trees+landmarks incl. first texture uploads
                 drawTileTrees(item, g.trees, tx, ty, unit, distance);
+                treeNanosFrame += System.nanoTime() - treeStart;
             }
             if (item.buildingsId == 0) continue;
             float unit = (float) (s.unit * tile.span);
@@ -709,7 +711,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
     }
     private long freshNanosFrame, residentNanosFrame, freshTilesFrame;
     private long perfFreshMaxNanos, perfFreshTiles, perfResidentMaxNanos;
-    private long uploadNanosFrame, stencilNanosFrame, directNanosFrame;
+    private long uploadNanosFrame, stencilNanosFrame, directNanosFrame, treeNanosFrame, perfTreeMax;
     private static final long UPLOAD_TIME_BUDGET_NS = 4_000_000L;   // of an 11.1 ms (90 Hz) frame
     private int uploadPiecesFrame; private long perfPiecesMax, perfUploadBytesMax;
     private long perfUploadMax, perfStencilMax, perfDirectMax, perfLate, perfEvicted;
@@ -750,7 +752,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         perfDirect += s >>> 32; perfStencil += s & 0xffffffffL; perfTiles += tiles; perfDeferred += deferredThisFrame;
         perfFreshMaxNanos = Math.max(perfFreshMaxNanos, freshNanosFrame); perfFreshTiles += freshTilesFrame;
         perfResidentMaxNanos = Math.max(perfResidentMaxNanos, residentNanosFrame);
-        perfUploadMax = Math.max(perfUploadMax, uploadNanosFrame);
+        perfUploadMax = Math.max(perfUploadMax, uploadNanosFrame); perfTreeMax = Math.max(perfTreeMax, treeNanosFrame);
         perfPiecesMax = Math.max(perfPiecesMax, uploadPiecesFrame); perfUploadBytesMax = Math.max(perfUploadBytesMax, uploadedThisFrame);
         perfStencilMax = Math.max(perfStencilMax, stencilNanosFrame); perfDirectMax = Math.max(perfDirectMax, directNanosFrame);
         long now = System.nanoTime();
@@ -765,14 +767,14 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             DiagLog.log(String.format(java.util.Locale.US,
                     "gl frames=%d avgMs=%.2f maxMs=%.2f tiles/f=%.1f direct/f=%.0f stencil/f=%.0f gpuCache=%d gpuMB=%d javaHeapMB=%d deferred=%d"
                     + " freshTiles=%d freshMaxMs=%.2f residentMaxMs=%.2f uploadMaxMs=%.2f stencilMaxMs=%.2f directMaxMs=%.2f"
-                    + " late=%d evicted=%d piecesMax=%d uploadKBMax=%d held=%d fadeUnderMiss=%d holdFrames=%d holdSwitches=%d holdTimeouts=%d holdNoCover=%d",
+                    + " late=%d evicted=%d piecesMax=%d uploadKBMax=%d held=%d fadeUnderMiss=%d holdFrames=%d holdSwitches=%d holdTimeouts=%d holdNoCover=%d treeMaxMs=%.2f",
                     perfFrames, perfNanos / 1e6 / perfFrames, perfMax / 1e6, (double) perfTiles / perfFrames,
                     (double) perfDirect / perfFrames, (double) perfStencil / perfFrames, cache.size(), gpuBytes >> 20, javaHeapMB, perfDeferred,
                     perfFreshTiles, perfFreshMaxNanos / 1e6, perfResidentMaxNanos / 1e6, perfUploadMax / 1e6,
-                    perfStencilMax / 1e6, perfDirectMax / 1e6, perfLate, perfEvicted, perfPiecesMax, perfUploadBytesMax >> 10, perfHeld, perfFadeUnderMiss, perfHoldFrames, perfHoldSwitches, perfHoldTimeouts, perfHoldNoCover));
+                    perfStencilMax / 1e6, perfDirectMax / 1e6, perfLate, perfEvicted, perfPiecesMax, perfUploadBytesMax >> 10, perfHeld, perfFadeUnderMiss, perfHoldFrames, perfHoldSwitches, perfHoldTimeouts, perfHoldNoCover, perfTreeMax / 1e6));
             perfHeld = 0; perfFadeUnderMiss = 0; perfHoldFrames = perfHoldSwitches = perfHoldTimeouts = perfHoldNoCover = 0;
             perfPiecesMax = perfUploadBytesMax = 0;
-            perfUploadMax = perfStencilMax = perfDirectMax = perfLate = perfEvicted = 0;
+            perfUploadMax = perfStencilMax = perfDirectMax = perfLate = perfEvicted = perfTreeMax = 0;
             perfDeferred = 0; perfFreshMaxNanos = perfFreshTiles = perfResidentMaxNanos = 0;
             perfWindow = now; perfFrames = perfNanos = perfMax = perfDirect = perfStencil = perfTiles = 0;
         }
