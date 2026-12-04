@@ -13,7 +13,11 @@
 #include "native_tile.hpp"
 #include "tmesh.hpp"
 #include <cmath>
+#include <array>
+#include <cstdint>
 #include <cstring>
+#include <unordered_map>
+#include <vector>
 #include <functional>
 
 namespace iosmaps {
@@ -157,6 +161,20 @@ DvasModel decode_dvas(const std::uint8_t* data, std::size_t size) {
                         const float u[3] = {B[0] - A[0], B[1] - A[1], B[2] - A[2]}, w[3] = {C[0] - A[0], C[1] - A[1], C[2] - A[2]};
                         const float nrm[3] = {u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]};
                         for (auto vi : {a, b, c}) for (int k = 0; k < 3; ++k) part.normals[vi * 3 + k] += nrm[k];
+                    }
+                    // DVas faces do not share vertices (11e lod0: 1168 verts, 287 positions), so per-index
+                    // normals were flat per face (faceted trees). Weld: sum normals of all vertices at the
+                    // same position (1 mm grid) so the canopy shades smooth.
+                    {
+                        std::unordered_map<std::uint64_t, std::array<float, 3>> acc; acc.reserve(nv);
+                        std::vector<std::uint64_t> keys(nv);
+                        for (std::size_t v = 0; v < nv; ++v) {
+                            std::uint64_t key = 1469598103934665603ull;
+                            for (int k = 0; k < 3; ++k) key = (key ^ static_cast<std::uint64_t>(static_cast<std::int64_t>(std::lround(part.positions[v * 3 + k] * 1000.f)))) * 1099511628211ull;
+                            keys[v] = key; auto& s = acc[key];
+                            for (int k = 0; k < 3; ++k) s[k] += part.normals[v * 3 + k];
+                        }
+                        for (std::size_t v = 0; v < nv; ++v) { const auto& s = acc[keys[v]]; for (int k = 0; k < 3; ++k) part.normals[v * 3 + k] = s[k]; }
                     }
                     for (std::size_t v = 0; v < nv; ++v) {
                         float* nn = &part.normals[v * 3];
