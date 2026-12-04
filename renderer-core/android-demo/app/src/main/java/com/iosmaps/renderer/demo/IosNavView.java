@@ -72,6 +72,30 @@ final class IosNavView extends FrameLayout {
     static final long IOS_ANIM_MS = 250;
     static final PathInterpolator IOS_EASE_IN_OUT = new PathInterpolator(0.42f, 0f, 0.58f, 1f);
 
+    // ---- ETA card (CardAnimation type 2 "default") timing — REA/disassembly of iOS 24B156 ----
+    // Maps CardAnimation -applyWithAnimations: type 2 calls +[UIView _animateUsingDefaultDampedSpringWithDelay:
+    // initialSpringVelocity:options:animations:completion:] (selref read via REA). UIKitCore reads its defaults
+    // _UIViewDefaultSpringMass/Stiffness/Damping = 3 / 1000 / 500 (only overridden by a user-defaults debug key) and
+    // gets the duration from _durationOfSpringAnimation: for damping ratio >= 1 it uses the critically-damped settle
+    // time to 0.1% (ln 1000) = 0.5058 s at velocity 0. The spring state never sets _allowsOverdamping (stays NO), so the
+    // motion is the critically damped curve x(t) = 1 - (1 + w t) e^(-w t), w = sqrt(1000/3) = 18.257 /s.
+    // We play that exact curve as a fixed timing curve (sampled path, tween-style — no physics animation).
+    // UNVERIFIED: Maps' initialVelocity for the tray (assumed 0) and the curve on a real iPhone screen.
+    static final long IOS_CARD_MS = 506;
+    static final PathInterpolator IOS_CARD_CURVE = cardCurve();
+
+    private static PathInterpolator cardCurve() {
+        double w = Math.sqrt(1000.0 / 3.0), d = 0.5058237870785645;
+        double end = 1 - (1 + w * d) * Math.exp(-w * d);
+        Path p = new Path();
+        p.moveTo(0f, 0f);
+        for (int i = 1; i <= 64; i++) {
+            double t = d * i / 64.0;
+            p.lineTo(i / 64f, (float) ((1 - (1 + w * t) * Math.exp(-w * t)) / end));
+        }
+        return new PathInterpolator(p);
+    }
+
     // ---- Navigation settings: iOS NSUserDefaults key names (DrivePreferences / MapsSettings / AudioPreferences) ----
     static final String KEY_AVOID_TOLLS = "MapsDefaultAvoidTollsKey";
     static final String KEY_AVOID_HIGHWAYS = "MapsDefaultAvoidHighwaysKey";
@@ -263,15 +287,15 @@ final class IosNavView extends FrameLayout {
         tray.addView(endRow);
         header.setOnClickListener(v -> {
             boolean open = endRow.getVisibility() != VISIBLE;
-            // etaTray open/close: card height change animated with the GroupAnimation default (0.25 s ease-in-out);
+            // etaTray open/close: card height change uses the CardAnimation default curve (IOS_CARD_MS / IOS_CARD_CURVE);
             // NavTrayHeaderView -_updateLayout fades header parts between alpha 0.3 and 1 as it expands.
             ChangeBounds grow = new ChangeBounds();
-            grow.setDuration(IOS_ANIM_MS);
-            grow.setInterpolator(IOS_EASE_IN_OUT);
+            grow.setDuration(IOS_CARD_MS);
+            grow.setInterpolator(IOS_CARD_CURVE);
             TransitionManager.beginDelayedTransition(IosNavView.this, grow);
             endRow.setVisibility(open ? VISIBLE : GONE);
             endRow.setAlpha(open ? 0.3f : 1f);
-            if (open) endRow.animate().alpha(1f).setDuration(IOS_ANIM_MS).setInterpolator(IOS_EASE_IN_OUT).start();
+            if (open) endRow.animate().alpha(1f).setDuration(IOS_CARD_MS).setInterpolator(IOS_CARD_CURVE).start();
             DiagLog.log("iosnav tray " + (open ? "expanded" : "collapsed"));
         });
         addView(tray, new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM));
