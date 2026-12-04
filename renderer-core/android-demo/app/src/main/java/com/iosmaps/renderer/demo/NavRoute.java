@@ -33,7 +33,8 @@ import java.util.concurrent.Executors;
  * exit number, distance, time and endIndex (index into polyline where the maneuver ends).
  * Per step also: spoken (iOS's per-turn voice lines, each valid between start and end metres before the maneuver, longest
  * variant first, road names written out in full; "{distance}" tokens carry their metres in args) and lanes (lane arrows,
- * which lanes can do the maneuver). Not included yet: routing-path-leg line (route line above comes from basic points).
+ * which lanes can do the maneuver). The route line is iOS's own path line (pathLeg, decoded on the box by pathcodec.py):
+ * ~1 point per 30 m, with elevation per point (elevationCm, same length as polyline; empty if the server sent none).
  *
  * Logging: DiagLog lines "iosnav route ..." (request, HTTP code, route count, failures).
  * Status: compile-only; box relay verified with curl (SF -> Oakland: 3 routes, 11 steps). App path UNVERIFIED.
@@ -79,6 +80,7 @@ final class NavRoute {
     double distanceMeters;
     int expectedTimeSec, staticTravelTimeSec, historicTravelTimeSec;
     final List<double[]> polyline = new ArrayList<>();   // {lat, lng}
+    final List<Integer> elevationCm = new ArrayList<>(); // height above sea level per polyline point, cm
     final List<Step> steps = new ArrayList<>();
     final List<Spoken> spoken = new ArrayList<>();
     final List<Integer> trafficColors = new ArrayList<>(), trafficColorOffsets = new ArrayList<>();
@@ -150,6 +152,7 @@ final class NavRoute {
                 JSONArray p = pl.optJSONArray(k);
                 if (p != null && p.length() == 2) n.polyline.add(new double[]{p.optDouble(0), p.optDouble(1)});
             }
+            ints(r.optJSONArray("elevationCm"), n.elevationCm);
             ints(r.optJSONArray("trafficColors"), n.trafficColors);
             ints(r.optJSONArray("trafficColorOffsets"), n.trafficColorOffsets);
             JSONArray sp = r.optJSONArray("spoken");
