@@ -31,7 +31,9 @@ import java.util.concurrent.Executors;
  * spoken lines (only start / arrival / return-to-route come from the server), and steps. Each step has the maneuver
  * type (STEP_MANEUVER_TYPE_*), iOS's own sign text ("Take exit 8B for I-580 East") and list text, road names, shield,
  * exit number, distance, time and endIndex (index into polyline where the maneuver ends).
- * Not included yet: lane arrows (server sent none for the routes tested), per-turn spoken text, routing-path-leg line.
+ * Per step also: spoken (iOS's per-turn voice lines, each valid between start and end metres before the maneuver, longest
+ * variant first, road names written out in full; "{distance}" tokens carry their metres in args) and lanes (lane arrows,
+ * which lanes can do the maneuver). Not included yet: routing-path-leg line (route line above comes from basic points).
  *
  * Logging: DiagLog lines "iosnav route ..." (request, HTTP code, route count, failures).
  * Status: compile-only; box relay verified with curl (SF -> Oakland: 3 routes, 11 steps). App path UNVERIFIED.
@@ -51,7 +53,24 @@ final class NavRoute {
         double distanceMeters;
         int expectedTimeSec;
         int endIndex = -1;         // polyline index where this maneuver ends (-1 unknown)
+        final List<Line> spoken = new ArrayList<>();   // per-turn voice lines (INITIAL / PREPARE / EXECUTE ...)
+        final List<LaneSet> lanes = new ArrayList<>(); // lane arrows (LANE_MANEUVER / LANE_MID_STEP)
     }
+
+    /** One per-turn voice line. texts = variants, longest first; distanceMeters = value for "{distance}" (-1 none). */
+    static final class Line {
+        String type = ""; int start, end; int distanceMeters = -1;
+        final List<String> texts = new ArrayList<>();
+    }
+
+    /** Lane arrows valid between start and end metres before the maneuver; lanes left to right. */
+    static final class LaneSet {
+        String type = ""; int start, end;
+        final List<Lane> lanes = new ArrayList<>();
+    }
+
+    /** One lane: ok = lane can do the maneuver; arrows e.g. LEFT, STRAIGHT, SLIGHT_RIGHT. */
+    static final class Lane { boolean ok, preferred; final List<String> arrows = new ArrayList<>(); }
 
     /** A spoken line the server provides, valid between start and end metres-to-go. */
     static final class Spoken { int start, end; String text = ""; }
@@ -154,6 +173,38 @@ final class NavRoute {
                 s.distanceMeters = o.optDouble("distanceMeters", 0);
                 s.expectedTimeSec = o.optInt("expectedTime", 0);
                 s.endIndex = o.isNull("endIndex") ? -1 : o.optInt("endIndex", -1);
+                JSONArray ls = o.optJSONArray("spoken");
+                for (int q = 0; ls != null && q < ls.length(); q++) {
+                    JSONObject x = ls.optJSONObject(q);
+                    if (x == null) continue;
+                    Line l = new Line();
+                    l.type = x.optString("type"); l.start = x.optInt("start"); l.end = x.optInt("end");
+                    JSONArray tx = x.optJSONArray("texts");
+                    for (int t = 0; tx != null && t < tx.length(); t++) l.texts.add(tx.optString(t));
+                    JSONArray ar = x.optJSONArray("args");
+                    for (int t = 0; ar != null && t < ar.length(); t++) {
+                        JSONObject g = ar.optJSONObject(t);
+                        if (g != null && "{distance}".equals(g.optString("token")) && !g.isNull("meters")) l.distanceMeters = g.optInt("meters", -1);
+                    }
+                    s.spoken.add(l);
+                }
+                JSONArray la = o.optJSONArray("lanes");
+                for (int q = 0; la != null && q < la.length(); q++) {
+                    JSONObject x = la.optJSONObject(q);
+                    if (x == null) continue;
+                    LaneSet ln = new LaneSet();
+                    ln.type = x.optString("type"); ln.start = x.optInt("start"); ln.end = x.optInt("end");
+                    JSONArray lz = x.optJSONArray("lanes");
+                    for (int t = 0; lz != null && t < lz.length(); t++) {
+                        JSONObject y = lz.optJSONObject(t);
+                        if (y == null) continue;
+                        Lane lane = new Lane(); lane.ok = y.optBoolean("ok"); lane.preferred = y.optBoolean("preferred");
+                        JSONArray aw = y.optJSONArray("arrows");
+                        for (int u = 0; aw != null && u < aw.length(); u++) lane.arrows.add(aw.optString(u));
+                        ln.lanes.add(lane);
+                    }
+                    s.lanes.add(ln);
+                }
                 n.steps.add(s);
             }
             out.add(n);
