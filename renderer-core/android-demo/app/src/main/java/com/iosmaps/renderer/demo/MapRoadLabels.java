@@ -137,11 +137,14 @@ final class MapRoadLabels {
         // in every drawn tile every frame. visibleNumbers feeds the admission loop below. Other classes unchanged.
         visibleNumbers.clear();
         boolean numbersOn = iosAppearance && snapshot.mode == NativeMapView.MODE_MAP;
+        // User 2026-12-04 (screenshot at ~z18.2, E 61st-62nd St): numbers only from this zoom, later than iOS's z16.
+        // Live key TESTAPP_NUMBER_MIN_ZOOM (default 18); a number's own minZoom still applies if higher.
+        float numberMinZoom = (float) com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_NUMBER_MIN_ZOOM", 18d);
         int numbersSeen = 0;
         for (NativeGpuRenderer.Tile tile : tiles)
             for (NativeMapGeometry.PlaceLabel place : tile.geometry.places) {
                 if (place.type == 190) {
-                    if (!numbersOn || place.minZoom > zoom) continue;
+                    if (!numbersOn || Math.max(place.minZoom, numberMinZoom) > zoom) continue;
                     numbersSeen++;
                     float down = 1f - place.y;
                     if (place.x < tile.left || place.x > tile.right || down < tile.top || down > tile.bottom

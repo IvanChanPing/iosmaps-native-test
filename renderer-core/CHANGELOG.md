@@ -1,5 +1,8 @@
 # Changelog
 
+## 2026-12-04 house numbers from zoom 18
+- User: numbers should only appear from the zoom in their screenshot (E 61st-62nd St; street spacing 80 m on ~206 pt = zoom ~18.2). Numbers now start at zoom 18 instead of iOS's 16 (live key TESTAPP_NUMBER_MIN_ZOOM). Log of a4a23b1 also showed frames 6.5-7.5 ms, 44 rasters/s, 1 tile reload; phone look not yet checked.
+
 ## 2026-12-04 smoother zoom-in: numbers stop thrashing, tile cache stops reloading
 - Phone log (build 50b577d, 03:54 UTC): at z16+ up to 3093 house numbers were on screen; only placed words reserved space, so every overlapping number also requested a word image. The 32-slot raster queue then recycled finished images before they were drawn (~5000 rasters/s, 2-16 used), label pass ~0.9 s of every second, frames 30-36 ms. A word still being prepared now keeps its space (roads too), and number sizes are measured once per look instead of every frame.
 - Tile cache was 64 MB (256 MB heap / 4) for 33-47 wanted z14 tiles of 1-4.4 MB: it evicted wanted and visible tiles and reloaded 1154 tiles in 38 s. largeHeap (512 MB class on this phone) doubles it to 128 MB, and prefetch now only loads tiles that fit after all higher-priority wanted tiles; visible tiles always load.
