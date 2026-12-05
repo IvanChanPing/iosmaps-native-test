@@ -240,7 +240,15 @@ final class IosNavView extends FrameLayout {
     private NativeMapView glassMap;            // map whose renderer blurs the area under the round buttons
     private float[] glassSent = new float[0];
     private final int[] glassLoc = new int[2], glassMapLoc = new int[2];
-    private CompassView compass;               // round compass (iOS 'CompassView'), shown while the map is not following
+    private CompassView compass;
+    // Steps mode (iOS 'Steps' trip, rc1 simrc-0033..0055): browse the route maneuver by maneuver, no live guidance —
+    // black sign with page dots, swipe = next / previous step and the map moves there, tray 'To <dest>' + route time,
+    // expanded tray = destination / Details / End Route. Details opens the route Details sheet (sim1 dark-08).
+    private boolean stepsMode; private int stepsIdx; private int stepsFramedVersion = -1;
+    private LinearLayout stepsDots, stepsHeader, actGroupRef, detailsGroup, detailsSheet, detailsRows;
+    private TextView stepsTitle, stepsTime;
+    private View detailsScrim;
+    private static final int STEPS_SIGN = 0xFF141414;   // Steps-mode sign: opaque near-black (rc1 simrc-0037 pixels ~#141414)               // round compass (iOS 'CompassView'), shown while the map is not following
     private View recenterPill;                  // round 'Recenter' button (iOS RecenterButton), shown after the map was moved
     private LinearLayout failCard;              // white card "Directions Not Available" + reason + "Try Again"
     private TextView failTitle, failText;
@@ -357,6 +365,14 @@ final class IosNavView extends FrameLayout {
         laneLp.gravity = Gravity.CENTER_HORIZONTAL;
         laneLp.topMargin = px(16);
         banner.addView(lanes, laneLp);
+        // stepsDots — page dots under the Steps-mode sign (rc1 simrc-0037: one per step, 8 pt, current white, others grey).
+        stepsDots = new LinearLayout(ctx);
+        stepsDots.setOrientation(LinearLayout.HORIZONTAL);
+        stepsDots.setGravity(Gravity.CENTER);
+        stepsDots.setVisibility(GONE);
+        LinearLayout.LayoutParams dotsLp = new LinearLayout.LayoutParams(-1, px(16));
+        dotsLp.topMargin = px(14);
+        banner.addView(stepsDots, dotsLp);
         View signGrabber = new View(ctx);
         signGrabber.setBackground(round(0xFF828386, 2.5f, 2.5f, 2.5f, 2.5f));
         LinearLayout.LayoutParams sgLp = new LinearLayout.LayoutParams(px(36), px(5));
@@ -370,6 +386,7 @@ final class IosNavView extends FrameLayout {
             @Override public boolean onSingleTapUp(MotionEvent e) { toggleStepList(); return true; }
             @Override public boolean onFling(MotionEvent a, MotionEvent b, float vx, float vy) {
                 if (Math.abs(vx) < Math.abs(vy)) { if ((vy > 0) != listExpanded) toggleStepList(); return true; }   // down opens, up folds
+                if (stepsMode) { stepsGo(stepsIdx + (vx < 0 ? 1 : -1)); return true; }   // Steps: swipe = next / previous step
                 int from = previewStep >= 0 ? previewStep : step;
                 previewSign(Math.max(0, Math.min(steps.size() - 1, from + (vx < 0 ? 1 : -1))));
                 return true;
@@ -523,6 +540,16 @@ final class IosNavView extends FrameLayout {
         metrics.setPadding(px(MD_TRAY_PAD_H), 0, px(MD_TRAY_PAD_H), 0);   // NavigationTray.Metrics horizontal padding 16
         header.addView(metrics, new LinearLayout.LayoutParams(-1, px(80)));   // NavigationTray.Metrics frame height 80
         trayMetrics = metrics;
+        // stepsHeader — Steps-mode tray title (rc1 simrc-0033 'TopLabel' / 'BottomLabel'): 'To <destination>' bold, route
+        // time grey under it, left-aligned (x 29.5 pt), replacing the arrival / min / mi row.
+        stepsHeader = new LinearLayout(ctx);
+        stepsHeader.setOrientation(LinearLayout.VERTICAL);
+        stepsHeader.setPadding(px(12.5f), 0, px(16), px(12));
+        stepsTitle = label(ctx, 26, Typeface.DEFAULT_BOLD, LABEL);
+        stepsTime = label(ctx, 22, Typeface.DEFAULT, SECONDARY_LABEL);
+        stepsHeader.addView(stepsTitle); stepsHeader.addView(stepsTime);
+        stepsHeader.setVisibility(GONE);
+        header.addView(stepsHeader, new LinearLayout.LayoutParams(-1, -2));
         // arrivalBox — tray at arrival (simrc-0096): bold title + grey '<distance> to <destination>' centred, End Route right
         // under it (no expanding), and the sign / buttons / speed sign / road pill gone. iOS titled it 'Parking' because the
         // drive ended at a parking lot; we have no parking data, so the title is 'Arrived' (STAND-IN title rule).
@@ -550,7 +577,17 @@ final class IosNavView extends FrameLayout {
         destIcon.setBackground(round(0xFF6E6FD8, 19, 19, 19, 19));
         trayDestName = trayRow(ctx, destGroup, destIcon, DEST, () -> DiagLog.log("iosnav tray destination row"));
         endRow.addView(destGroup, new LinearLayout.LayoutParams(-1, -2));
+        // detailsRow — Steps mode only (rc1 simrc-0037 'NavigationCell' Details, list symbol): opens the Details sheet.
+        detailsGroup = trayGroup(ctx);
+        NavIcon listIcon = new NavIcon(ctx, "list");
+        listIcon.setInk(0xFF8E8E93);
+        trayRow(ctx, detailsGroup, listIcon, "Details", this::openDetails);
+        LinearLayout.LayoutParams dgLp = new LinearLayout.LayoutParams(-1, -2);
+        dgLp.topMargin = px(10.6f);
+        detailsGroup.setVisibility(GONE);
+        endRow.addView(detailsGroup, dgLp);
         LinearLayout actGroup = trayGroup(ctx);
+        actGroupRef = actGroup;
         TextView plus = label(ctx, 34, Typeface.create("sans-serif-light", Typeface.NORMAL), 0xFF007AFF);
         plus.setText("+"); plus.setGravity(Gravity.CENTER);
         trayRow(ctx, actGroup, plus, "Add Stop", () -> showCategories(categoryList.getVisibility() != VISIBLE, "row"));
@@ -794,7 +831,7 @@ final class IosNavView extends FrameLayout {
         rc.setBackground(glassButton());
         rc.setElevation(glassShadow());
         rc.setVisibility(GONE);
-        rc.setOnClickListener(v -> { if (overlay != null) overlay.recenter(); });
+        rc.setOnClickListener(v -> { if (overlay == null) return; if (stepsMode) stepsGo(stepsIdx); else overlay.recenter(); });
         recenterPill = rc;
         FrameLayout.LayoutParams rcLp = new FrameLayout.LayoutParams(px(60), px(60), Gravity.BOTTOM | Gravity.START);
         rcLp.setMargins(px(16), 0, 0, px(143.3f));
@@ -1236,6 +1273,7 @@ final class IosNavView extends FrameLayout {
 
     /** Back button: closes the sheet and returns true; returns false when it was not open (normal back then runs). */
     boolean closeSettingsForBack() {
+        if (detailsSheet != null && detailsSheet.getVisibility() == VISIBLE) { closeDetails("back"); return true; }
         if (voiceOpen) { closeVoiceSheet("back"); return true; }
         if (categoryList.getVisibility() == VISIBLE) { showCategories(false, "back"); return true; }
         if (!settingsOpen) return false;
@@ -1578,6 +1616,7 @@ final class IosNavView extends FrameLayout {
 
     /** Starts the demo guidance from the first step. */
     void start() {
+        setStepsMode(false);   // the demo is always live-style guidance
         detachSession();
         speedSignView.setVisibility(VISIBLE);
         resetArrival(); setOverviewMode(false);
@@ -1638,6 +1677,7 @@ final class IosNavView extends FrameLayout {
         step = 0; metersLeft = 0; shownStep = -1; spokenStep = -1; previewStep = -1;
         speedSignView.setVisibility(GONE);   // no real speed limit source (directions reply has none) -> no sign
         resetArrival(); setOverviewMode(false);
+        stepsMode = !s.stepsOnly; setStepsMode(s.stepsOnly); stepsIdx = 0; stepsFramedVersion = -1;
         trayDestName.setText(s.destName);
         endRow.setVisibility(GONE);
         // clear what an earlier trip / the demo left on the sign and tray (review B21)
@@ -1651,7 +1691,7 @@ final class IosNavView extends FrameLayout {
             if (ov.isFollowing()) setOverviewMode(false);
             boolean want = live && !ov.isFollowing() && !overviewMode;
             if (want != (recenterPill.getVisibility() == VISIBLE)) fade(recenterPill, want);
-            boolean wantCompass = live && !ov.isFollowing();   // simrc-0025: compass also in overview mode
+            boolean wantCompass = live && !ov.isFollowing() && !stepsMode;   // simrc-0025: compass also in overview mode
             if (wantCompass != (compass.getVisibility() == VISIBLE)) fade(compass, wantCompass);
         });
         ov.setOnCamera(compass::invalidate);   // the ring turns with every camera move
@@ -1694,6 +1734,20 @@ final class IosNavView extends FrameLayout {
             steps = m; realSteps = s.route.steps; spokenLines.clear(); shownStep = -1; spokenStep = -1; laneKey = null;
             previewStep = -1; ui.removeCallbacks(endPreview);   // a preview index from the old route must not outlive it (B11)
             if (listExpanded) rebuildStepList();
+        }
+        if (stepsMode) {   // Steps: the shown step is the one the user swiped to, not the car's; no arrival tray
+            stepsIdx = Math.max(0, Math.min(steps.size() - 1, stepsIdx));
+            step = stepsIdx; metersLeft = steps.get(step).meters;
+            tripSeconds = s.route.expectedTimeSec; tripMeters = (float) s.route.distanceMeters;
+            bannerContent.setVisibility(VISIBLE); rerouteRow.setVisibility(GONE); rerouteNext.setVisibility(GONE);
+            String title = "To " + s.destName, time = minutesText(s.route.expectedTimeSec);
+            if (!title.contentEquals(stepsTitle.getText())) stepsTitle.setText(title);
+            if (!time.contentEquals(stepsTime.getText())) stepsTime.setText(time);
+            show();
+            updateStepsDots();
+            if (stepsFramedVersion != s.routeVersion) { stepsFramedVersion = s.routeVersion; frameStepsMap(); }
+            overlay.update();
+            return;
         }
         NavEngine.Status st = s.status;
         step = Math.max(0, Math.min(steps.size() - 1, st.step));
@@ -1840,7 +1894,8 @@ final class IosNavView extends FrameLayout {
         // 'Start on <road>' (GO capture ~1.0 s): one line with the start glyph, no distance
         boolean startSign = steps.get(previewStep >= 0 ? previewStep : step).arrow.equals("start");
         if (distance.getVisibility() != (startSign ? GONE : VISIBLE)) distance.setVisibility(startSign ? GONE : VISIBLE);
-        distance.setText(formatDistance(previewStep >= 0 ? steps.get(previewStep).meters : metersLeft));
+        float shownMeters = previewStep >= 0 ? steps.get(previewStep).meters : metersLeft;
+        distance.setText(stepsMode ? listDistance(shownMeters) : formatDistance(shownMeters));   // Steps shows '30 ft' exactly
         if (realSteps != null && !live) speakRealLines();   // iOS's own per-turn lines (live trips: NavPrompter speaks them)
         else if (step == 3 && !incidentShown) { incidentShown = true; showIncident(); }   // demo: one incident alert per run
         if (realSteps != null) { /* spoken above */ }
@@ -1855,7 +1910,7 @@ final class IosNavView extends FrameLayout {
         setMetric(etaDistance, String.format(java.util.Locale.US, "%.1f", tripMeters / (km ? 1000f : 1609.344f)));
         TextView unit = (TextView) ((LinearLayout) etaDistance.getParent()).getChildAt(1);
         if (!unit.getText().toString().equals(km ? "km" : "mi")) unit.setText(km ? "km" : "mi");
-        if (live) liveLanes();
+        if (live && !stepsMode) liveLanes();
         String cur = step == 0 ? (live ? steps.get(0).road : START_ROAD) : steps.get(step - 1).road;
         if (!cur.contentEquals(roadPill.getText())) roadPill.setText(cur);
     }
@@ -1886,6 +1941,8 @@ final class IosNavView extends FrameLayout {
         rerouteRow.setVisibility(rerouting ? VISIBLE : GONE);
         updateRerouteNext(rerouting);
         if (!rerouting) { bannerArrow.setKind(s.arrow); road.setText(s.arrow.equals("start") ? "Start on " + s.road : s.road); }
+        // Steps: iOS shows the maneuver sentence ('Turn left onto The Embarcadero', rc1 simrc-0033 MinorLabel)
+        if (stepsMode && realSteps != null && idx < realSteps.size() && !realSteps.get(idx).sign.isEmpty()) road.setText(realSteps.get(idx).sign);
         if (live) laneKey = null;   // live lanes follow the distance window (liveLanes), not the step's first set
         else lanes.setLanes(s.lanes, s.laneHighlight);
         java.util.regex.Matcher m = java.util.regex.Pattern.compile("\\b(?:US|I|CA|SR)-(\\d+)").matcher(s.road);
@@ -2026,6 +2083,219 @@ final class IosNavView extends FrameLayout {
 
     private static int applyAlpha(int color, float a) { return (Math.round(Color.alpha(color) * a) << 24) | (color & 0xFFFFFF); }
 
+    // ---------------------------------------------------------------------------------------------------------------
+    // Steps mode + Details sheet
+    // ---------------------------------------------------------------------------------------------------------------
+
+    /** Switch the sign, tray and buttons between live guidance and Steps mode. */
+    private void setStepsMode(boolean on) {
+        if (stepsMode == on) return;
+        stepsMode = on;
+        banner.setBackground(round(on ? STEPS_SIGN : SIGN_GLASS, MD_SIGN_RADIUS, MD_SIGN_RADIUS, MD_SIGN_RADIUS, MD_SIGN_RADIUS));
+        stepsDots.setVisibility(on ? VISIBLE : GONE);
+        signGrabberView.setVisibility(on ? GONE : VISIBLE);
+        trayMetrics.setVisibility(on ? GONE : VISIBLE);
+        stepsHeader.setVisibility(on ? VISIBLE : GONE);
+        detailsGroup.setVisibility(on ? VISIBLE : GONE);
+        actGroupRef.setVisibility(on ? GONE : VISIBLE);
+        for (View v : new View[]{buttonColumn, roadPill}) v.setVisibility(on ? GONE : VISIBLE);   // rc1 simrc-0033: no side buttons
+        if (on) { thenRow.setVisibility(GONE); lanes.setLanes(null, (boolean[]) null); }
+        DiagLog.log("iosnav steps mode " + on);
+    }
+
+    /** Steps: go to step idx (clamped), redraw the sign and move the map to that maneuver. */
+    private void stepsGo(int idx) {
+        if (!stepsMode || session == null || session.route == null) return;
+        stepsIdx = Math.max(0, Math.min(steps.size() - 1, idx));
+        DiagLog.log("iosnav steps go " + stepsIdx + "/" + steps.size());
+        onSession(session);
+        frameStepsMap();
+    }
+
+    private void frameStepsMap() {
+        if (overlay == null || session == null || session.route == null) return;
+        java.util.List<NavRoute.Step> rs = session.route.steps;
+        if (stepsIdx >= rs.size()) return;
+        int at = rs.get(stepsIdx).endIndex;
+        java.util.List<double[]> pl = session.route.polyline;
+        if (at < 0 || at >= pl.size()) at = Math.min(pl.size() - 1, Math.max(0, at));
+        if (pl.isEmpty()) return;
+        overlay.frameStep(pl.get(at)[0], pl.get(at)[1]);
+    }
+
+    /** One 8 pt dot per step, 9 pt apart; current white, others grey (rc1 simrc-0037). */
+    private void updateStepsDots() {
+        int n = steps.size();
+        if (stepsDots.getChildCount() != n) {
+            stepsDots.removeAllViews();
+            for (int i = 0; i < n; i++) {
+                View dot = new View(getContext());
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(px(8), px(8));
+                lp.leftMargin = lp.rightMargin = px(4.5f);
+                stepsDots.addView(dot, lp);
+            }
+        }
+        for (int i = 0; i < n; i++)
+            stepsDots.getChildAt(i).setBackground(round(i == stepsIdx ? 0xFFFFFFFF : 0x66FFFFFF, 4, 4, 4, 4));
+    }
+
+    /** '14 min' / '1 hr 5 min' (route time under 'To <destination>'). */
+    private static String minutesText(long sec) {
+        long m = Math.max(1, Math.round(sec / 60.0));
+        if (m < 60) return m + " min";
+        return (m / 60) + " hr" + (m % 60 == 0 ? "" : " " + (m % 60) + " min");
+    }
+
+    /** Exact list distances as iOS writes them in Steps / Details: '0 ft', '30 ft', '110 ft', '350 ft', '1.4 mi'. */
+    private String listDistance(float meters) {
+        String u = prefs.getString(KEY_DISTANCE_UNITS, "FromLocale");
+        boolean metric = u.equals("Metric") || (u.equals("FromLocale")
+                && !java.util.Locale.getDefault().getCountry().matches("US|LR|MM|GB"));
+        if (metric) return meters < 1000 ? Math.round(meters / 10f) * 10 + " m"
+                : String.format(java.util.Locale.US, "%.1f km", meters / 1000f);
+        float feet = meters * 3.28084f;
+        if (feet < 1000) return Math.round(feet / 10f) * 10 + " ft";
+        return String.format(java.util.Locale.US, "%.1f mi", meters / 1609.344f);
+    }
+
+    /**
+     * detailsSheet — route Details (sim1 dark-08-tray-expanded): big 'Details' title + round X; one rounded group with the
+     * start ('My Location' — iOS shows the start address, which we do not have), every step (arrow, distance bold,
+     * sentence grey), the destination (pink pin), and a footer with blue 'Report an Issue' and 'Share'. Dark or light
+     * with the phone. Closes with X, Back or a tap above it. STAND-IN: row metrics measured by eye from the screenshot.
+     */
+    private void openDetails() {
+        if (session == null || session.route == null) return;
+        Context ctx = getContext();
+        boolean night = isNight();
+        int sheetBg = night ? 0xFF1C1C1E : 0xFFF2F2F7, groupBg = night ? 0xFF2C2C2E : 0xFFFFFFFF;
+        int ink = night ? 0xFFFFFFFF : LABEL, sub = night ? NIGHT_SECONDARY : SECONDARY_LABEL;
+        if (detailsSheet == null) {
+            detailsScrim = new View(ctx);
+            detailsScrim.setBackgroundColor(0x33000000);
+            detailsScrim.setVisibility(GONE);
+            detailsScrim.setOnClickListener(v -> closeDetails("outside"));
+            detailsScrim.setElevation(19 * dp);
+            addView(detailsScrim, new FrameLayout.LayoutParams(-1, -1));
+            detailsSheet = new LinearLayout(ctx);
+            detailsSheet.setOrientation(LinearLayout.VERTICAL);
+            detailsSheet.setElevation(20 * dp);
+            detailsSheet.setClickable(true);
+            detailsSheet.setVisibility(GONE);
+            FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(-1, -1);
+            lp.topMargin = px(70);
+            addView(detailsSheet, lp);
+        }
+        detailsSheet.removeAllViews();
+        detailsSheet.setBackground(round(sheetBg, 38, 38, 0, 0));
+        detailsSheet.setPadding(px(16), px(20), px(16), 0);
+        LinearLayout head = new LinearLayout(ctx);
+        head.setOrientation(LinearLayout.HORIZONTAL);
+        head.setGravity(Gravity.CENTER_VERTICAL);
+        head.setPadding(px(4), 0, 0, px(18));
+        TextView title = label(ctx, 34, Typeface.DEFAULT_BOLD, ink);
+        title.setText("Details");
+        head.addView(title, new LinearLayout.LayoutParams(0, -2, 1f));
+        TextView x = label(ctx, 20, Typeface.DEFAULT, ink);   // round X button (44 pt)
+        x.setText("✕"); x.setGravity(Gravity.CENTER);
+        x.setBackground(round(night ? 0xFF2C2C2E : 0x14000000, 22, 22, 22, 22));
+        x.setContentDescription("Close");
+        x.setOnClickListener(v -> closeDetails("x"));
+        head.addView(x, new LinearLayout.LayoutParams(px(44), px(44)));
+        detailsSheet.addView(head, new LinearLayout.LayoutParams(-1, -2));
+        android.widget.ScrollView scroll = new android.widget.ScrollView(ctx);
+        detailsRows = new LinearLayout(ctx);
+        detailsRows.setOrientation(LinearLayout.VERTICAL);
+        detailsRows.setBackground(round(groupBg, 26, 26, 26, 26));
+        scroll.addView(detailsRows);
+        LinearLayout.LayoutParams sLp = new LinearLayout.LayoutParams(-1, 0, 1f);
+        sLp.bottomMargin = px(24);
+        detailsSheet.addView(scroll, sLp);
+        NavIcon here = new NavIcon(ctx, "recenter");
+        here.setInk(0xFFFFFFFF);
+        here.setBackground(round(0xFF007AFF, 15, 15, 15, 15));
+        detailsRow(here, "My Location", null, ink, sub, true);
+        java.util.List<NavRoute.Step> rs = session.route.steps;
+        for (int i = 0; i < rs.size() && i < steps.size(); i++) {
+            NavRoute.Step r = rs.get(i);
+            ArrowView a = new ArrowView(ctx, 30f, ink);
+            a.setKind(steps.get(i).arrow);
+            String text = !r.list.isEmpty() ? r.list : !r.sign.isEmpty() ? r.sign : instruction(steps.get(i).arrow, steps.get(i).road);
+            detailsRow(a, listDistance((float) r.distanceMeters), text, ink, sub, true);
+        }
+        NavIcon pin = new NavIcon(ctx, "pin");
+        detailsRow(pin, session.destName, null, ink, sub, true);
+        LinearLayout foot = new LinearLayout(ctx);
+        foot.setOrientation(LinearLayout.HORIZONTAL);
+        foot.setPadding(px(16), px(14), px(16), px(16));
+        TextView report = label(ctx, 20, Typeface.DEFAULT, 0xFF0A84FF);
+        report.setText("Report an Issue");
+        report.setOnClickListener(v -> {
+            DiagLog.log("iosnav details report tapped");
+            android.widget.Toast.makeText(getContext(), "Reports aren't sent from this test app", android.widget.Toast.LENGTH_SHORT).show();
+        });
+        foot.addView(report, new LinearLayout.LayoutParams(0, -2, 1f));
+        TextView share = label(ctx, 20, Typeface.DEFAULT, 0xFF0A84FF);
+        share.setText("Share");
+        share.setOnClickListener(v -> shareRoute());
+        foot.addView(share);
+        detailsRows.addView(foot, new LinearLayout.LayoutParams(-1, -2));
+        fade(detailsScrim, true);
+        detailsSheet.setTranslationY(getHeight() * 0.3f);
+        detailsSheet.setAlpha(0f);
+        detailsSheet.setVisibility(VISIBLE);
+        detailsSheet.animate().translationY(0).alpha(1f).setDuration(IOS_CARD_MS).setInterpolator(IOS_CARD_CURVE).start();
+        DiagLog.log("iosnav details open rows=" + rs.size());
+    }
+
+    /** One Details row: 48 pt icon column, bold title, optional grey second line, inset hairline under it. */
+    private void detailsRow(View icon, String title, String second, int ink, int sub, boolean hairline) {
+        Context ctx = getContext();
+        LinearLayout row = new LinearLayout(ctx);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(px(14), px(14), px(16), px(14));
+        row.addView(icon, new LinearLayout.LayoutParams(px(30), px(30)));
+        LinearLayout text = new LinearLayout(ctx);
+        text.setOrientation(LinearLayout.VERTICAL);
+        TextView t = label(ctx, 20, Typeface.DEFAULT_BOLD, ink);
+        t.setText(title);
+        text.addView(t);
+        if (second != null) { TextView s2 = label(ctx, 20, Typeface.DEFAULT, sub); s2.setText(second); text.addView(s2); }
+        LinearLayout.LayoutParams tl = new LinearLayout.LayoutParams(0, -2, 1f);
+        tl.leftMargin = px(28);
+        row.addView(text, tl);
+        detailsRows.addView(row, new LinearLayout.LayoutParams(-1, -2));
+        if (hairline) {
+            View h = new View(ctx);
+            h.setBackgroundColor(isNight() ? 0x33FFFFFF : 0x26000000);
+            LinearLayout.LayoutParams hl = new LinearLayout.LayoutParams(-1, Math.max(1, Math.round(0.5f * dp)));
+            hl.leftMargin = px(72);
+            detailsRows.addView(h, hl);
+        }
+    }
+
+    private void closeDetails(String reason) {
+        if (detailsSheet == null || detailsSheet.getVisibility() != VISIBLE) return;
+        fade(detailsScrim, false);
+        detailsSheet.animate().translationY(getHeight() * 0.3f).alpha(0f).setDuration(IOS_CARD_MS).setInterpolator(IOS_CARD_CURVE)
+                .withEndAction(() -> detailsSheet.setVisibility(GONE)).start();
+        DiagLog.log("iosnav details close (" + reason + ")");
+    }
+
+    /** Share: the route as plain text (destination + each step) through the Android share sheet. */
+    private void shareRoute() {
+        if (session == null || session.route == null) return;
+        StringBuilder b = new StringBuilder("Directions to ").append(session.destName).append('\n');
+        for (NavRoute.Step r : session.route.steps)
+            b.append(listDistance((float) r.distanceMeters)).append(" — ").append(!r.list.isEmpty() ? r.list : r.sign).append('\n');
+        android.content.Intent send = new android.content.Intent(android.content.Intent.ACTION_SEND);
+        send.setType("text/plain");
+        send.putExtra(android.content.Intent.EXTRA_TEXT, b.toString());
+        getContext().startActivity(android.content.Intent.createChooser(send, "Share").addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK));
+        DiagLog.log("iosnav details share");
+    }
+
     /** "Then" row background: glass + quinary layer; bottom corners round, or square when the step list hangs below it. */
     private android.graphics.drawable.Drawable thenBackground(boolean roundBottom) {
         float r = roundBottom ? MD_SIGN_RADIUS : 0;
@@ -2146,7 +2416,7 @@ final class IosNavView extends FrameLayout {
      */
     private void updateThenSign(int stepIdx) {
         DemoStep next = stepIdx + 1 < steps.size() ? steps.get(stepIdx + 1) : null;
-        boolean show = next != null && !next.arrow.equals("reroute") && next.meters <= 300;
+        boolean show = !stepsMode && next != null && !next.arrow.equals("reroute") && next.meters <= 300;
         if (show) { thenArrow.setKind(next.arrow); thenText.setText("Then"); }
         boolean was = thenRow.getVisibility() == VISIBLE;
         if (show == was) return;
@@ -2288,6 +2558,20 @@ final class IosNavView extends FrameLayout {
                     b.moveTo(22, 36); b.lineTo(22, 43); b.lineTo(29, 36); b.close();
                     c.drawPath(b, ink);
                     ink.setColor(inkColor == LABEL ? 0xFFFFFFFF : 0xFF2C2C2E); c.drawRoundRect(28.6f, 21.5f, 31.4f, 30, 1.4f, 1.4f, ink); c.drawCircle(30, 33.2f, 1.6f, ink);
+                    ink.setColor(inkColor);
+                    break;
+                }
+                case "list": {   // 'Details' row: three dots + three bars (SF list.bullet). STAND-IN drawing.
+                    for (int i = 0; i < 3; i++) {
+                        float y = 21 + i * 9;
+                        c.drawCircle(18, y, 2.2f, ink);
+                        c.drawRoundRect(24, y - 1.5f, 43, y + 1.5f, 1.5f, 1.5f, ink);
+                    }
+                    break;
+                }
+                case "pin": {   // destination: pink disc with a white map pin (sim1 dark-08). STAND-IN drawing.
+                    ink.setColor(0xFFE8386A); c.drawCircle(30, 30, 24, ink);
+                    ink.setColor(0xFFFFFFFF); c.drawCircle(30, 25, 6, ink); c.drawRoundRect(28.6f, 27, 31.4f, 40, 1.4f, 1.4f, ink);
                     ink.setColor(inkColor);
                     break;
                 }

@@ -65,6 +65,29 @@ final class NavMapOverlay extends View {
     void setOnCamera(Runnable r) { onCamera = r; }
     double bearingDeg() { return Math.toDegrees(map.bearingRad()); }
 
+    /**
+     * Steps mode (iOS 'Steps', rc1 simrc-0042/0046: each swipe reframes the map on that maneuver): flat, north-up view
+     * centred on the maneuver point, 0.5 s ease-in-out. Zoom hook NAV_STEPS_ZOOM_Z (16); zoom/curve STAND-IN.
+     */
+    void frameStep(double lat, double lng) {
+        if (following) setFollowing(false, "steps");
+        if (glide != null) glide.cancel();
+        entering = false;
+        final double sLat = map.centerLat(), sLng = map.centerLng(), b0 = Math.toDegrees(map.bearingRad()), db = NavEngine.angleDiff(0, b0);
+        final float sZoom = Math.max(1e-6f, map.zoomValue()), sPitch = map.pitch();
+        final float zoom = (float) (Math.pow(2, FlyoverRules.INSTANCE.dbl("NAV_STEPS_ZOOM_Z", 16d) - 17) * 16 * dp);
+        glide = ValueAnimator.ofFloat(0f, 1f);
+        glide.setDuration(500);
+        glide.setInterpolator(IosNavView.IOS_EASE_IN_OUT);
+        glide.addUpdateListener(a -> {
+            float t = (float) a.getAnimatedValue();
+            map.setNavCamera(sLat + (lat - sLat) * t, sLng + (lng - sLng) * t, (float) (sZoom * Math.pow(zoom / sZoom, t)),
+                    (float) Math.toRadians(b0 + db * t), sPitch * (1 - t), 0.5f);
+        });
+        glide.start();
+        DiagLog.log("iosnav steps frame " + Math.round(lat * 1e5) / 1e5 + "," + Math.round(lng * 1e5) / 1e5);
+    }
+
     /** Compass tap: turn the map north up around the screen centre, 0.25 s ease-in-out (iOS curve/duration STAND-IN). */
     void northUp() {
         if (glide != null) glide.cancel();

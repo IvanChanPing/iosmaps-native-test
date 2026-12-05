@@ -19,6 +19,10 @@
 - The round map buttons (route, speaker, Recenter, compass) are now see-through glass with a soft shadow, like iOS.
 - The map behind those round buttons is now blurred (frosted glass), like iOS.
 - The map is now also blurred behind the top direction sign (and the open step list) and the bottom arrival card.
+- Before your first trip, a "Getting There Safely" reminder appears once, like on iPhone.
+- New "Steps" button on a place card: browse the route one turn at a time on a black sign with page dots. Swipe to move between turns and the map follows. The bottom card shows "To <place>" and the trip time, with Details and End Route. No voice in this mode.
+- Details shows the whole route: your location, every turn with its exact distance, the destination, plus Report an Issue and Share.
+- Closing a place card now shows your Recents: the places you navigated to, with a ••• menu to remove one.
 - The step list now opens and closes as one smooth rounded panel: the bottom corners stay round the whole way, the "Then" row joins the list without a seam, and the list always starts at its first step.
 
 ## 2026-12-05 Satellite mode (iOS mode 3): Apple style-7 imagery as a fourth mode button

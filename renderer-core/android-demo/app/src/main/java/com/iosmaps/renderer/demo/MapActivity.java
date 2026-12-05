@@ -25,7 +25,10 @@ public final class MapActivity extends Activity {
     // Live trips (2026-12-05): long-press the map -> droppedPinCard -> "Directions" -> NavSession + NavService.
     private NavMapOverlay navOverlay;        // route line / car / pins over the map, follow camera
     private LinearLayout droppedPinCard, resumeBanner;
-    private TextView droppedPinText, droppedPinTitle;   // title: 'Dropped Pin' or the place name after End Route
+    private TextView droppedPinText, droppedPinTitle;
+    private boolean pendingSteps;            // the trip about to start is an iOS 'Steps' trip (browse, no voice)
+    private FrameLayout rootRef;
+    private LinearLayout recentsCard, recentsRows;   // iOS home 'Recents' (simrc-0056), shown after a place card closes   // title: 'Dropped Pin' or the place name after End Route
     private double[] pendingDest;            // destination waiting for the location permission answer
     private String pendingName;
     private LinearLayout controlsRef; private TextView statusRef;
@@ -174,6 +177,7 @@ public final class MapActivity extends Activity {
         map.setLongPressListener((lat, lng) -> {
             if (navView.isLive() || navView.getVisibility() == android.view.View.VISIBLE) return;   // not while navigating
             DiagLog.log("iosnav dropped pin");
+            if (recentsCard.getVisibility() == android.view.View.VISIBLE) IosNavView.fade(recentsCard, false);
             navOverlay.setDroppedPin(new double[]{lat, lng});
             pendingDest = new double[]{lat, lng}; pendingName = "Dropped Pin";
             droppedPinTitle.setText("Dropped Pin");
@@ -219,9 +223,17 @@ public final class MapActivity extends Activity {
         TextView go = new TextView(this); go.setText("Directions"); go.setTextSize(17); go.setTypeface(null, android.graphics.Typeface.BOLD);
         go.setTextColor(0xFFFFFFFF); go.setGravity(Gravity.CENTER); go.setPadding((int) (18 * d), (int) (10 * d), (int) (18 * d), (int) (10 * d));
         android.graphics.drawable.GradientDrawable gb = new android.graphics.drawable.GradientDrawable(); gb.setColor(0xFF007AFF); gb.setCornerRadius(22 * d); go.setBackground(gb);
-        go.setOnClickListener(v -> { DiagLog.log("iosnav directions tapped"); requestTrip(pendingDest, pendingName); });
+        go.setOnClickListener(v -> { DiagLog.log("iosnav directions tapped"); pendingSteps = false; requestTrip(pendingDest, pendingName); });
         droppedPinCard.addView(go);
-        droppedPinCard.addView(closeX(d, () -> { IosNavView.fade(droppedPinCard, false); navOverlay.setDroppedPin(null); }));
+        // stepsButton — blue capsule 'Steps' beside Directions. iOS shows 'Steps' on route cards when guidance is not offered
+        // (rc1 simrc-0010 'StepsLabel'); it opens the same Steps view: the route maneuver by maneuver, no voice.
+        TextView stepsBtn = new TextView(this); stepsBtn.setText("Steps"); stepsBtn.setTextSize(17); stepsBtn.setTypeface(null, android.graphics.Typeface.BOLD);
+        stepsBtn.setTextColor(0xFFFFFFFF); stepsBtn.setGravity(Gravity.CENTER); stepsBtn.setPadding((int) (16 * d), (int) (10 * d), (int) (16 * d), (int) (10 * d));
+        android.graphics.drawable.GradientDrawable sb = new android.graphics.drawable.GradientDrawable(); sb.setColor(0xFF007AFF); sb.setCornerRadius(22 * d); stepsBtn.setBackground(sb);
+        stepsBtn.setOnClickListener(v -> { DiagLog.log("iosnav steps tapped"); pendingSteps = true; requestTrip(pendingDest, pendingName); });
+        LinearLayout.LayoutParams stLp = new LinearLayout.LayoutParams(-2, -2); stLp.leftMargin = (int) (8 * d);
+        droppedPinCard.addView(stepsBtn, stLp);
+        droppedPinCard.addView(closeX(d, () -> { IosNavView.fade(droppedPinCard, false); navOverlay.setDroppedPin(null); showRecents(); }));
         FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM);
         lp.setMargins((int) (12 * d), 0, (int) (12 * d), (int) (170 * d));
         root.addView(droppedPinCard, root.indexOfChild(navView), lp);
@@ -232,6 +244,125 @@ public final class MapActivity extends Activity {
         FrameLayout.LayoutParams rl = new FrameLayout.LayoutParams(-1, -2, Gravity.TOP);
         rl.setMargins((int) (12 * d), (int) (60 * d), (int) (12 * d), 0);
         root.addView(resumeBanner, root.indexOfChild(navView), rl);
+        rootRef = root;
+        // recentsCard — iOS home sheet 'Recents' section (simrc-0056): bold 'Recents ›' header, rows with a dark round
+        // turn-arrow icon, the place name, grey 'From My Location' and a '•••' menu. Shown when a place card is closed.
+        // STAND-IN: the iOS home sheet (search field, Places, Your Guides) is not built in this test app; only Recents.
+        recentsCard = new LinearLayout(this);
+        recentsCard.setOrientation(LinearLayout.VERTICAL);
+        android.graphics.drawable.GradientDrawable rg = new android.graphics.drawable.GradientDrawable(); rg.setColor(0xF2FFFFFF); rg.setCornerRadius(28 * d);
+        recentsCard.setBackground(rg); recentsCard.setElevation(8 * d); recentsCard.setPadding((int) (16 * d), (int) (14 * d), (int) (12 * d), (int) (10 * d));
+        recentsCard.setVisibility(android.view.View.GONE); recentsCard.setClickable(true);
+        LinearLayout rHead = new LinearLayout(this); rHead.setGravity(Gravity.CENTER_VERTICAL);
+        TextView rTitle = new TextView(this); rTitle.setText("Recents ›"); rTitle.setTextSize(22); rTitle.setTypeface(null, android.graphics.Typeface.BOLD); rTitle.setTextColor(0xFF000000);
+        rHead.addView(rTitle, new LinearLayout.LayoutParams(0, -2, 1f));
+        rHead.addView(closeX(d, () -> IosNavView.fade(recentsCard, false)));
+        recentsCard.addView(rHead);
+        recentsRows = new LinearLayout(this); recentsRows.setOrientation(LinearLayout.VERTICAL);
+        recentsCard.addView(recentsRows);
+        FrameLayout.LayoutParams rcl = new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM);
+        rcl.setMargins((int) (12 * d), 0, (int) (12 * d), (int) (170 * d));
+        root.addView(recentsCard, root.indexOfChild(navView), rcl);
+    }
+
+    // ---- Recents (prefs "recents": one 'lat\tlng\tname' line per trip, newest first, max 10) ----
+    private java.util.List<String[]> recents() {
+        java.util.List<String[]> out = new java.util.ArrayList<>();
+        String all = getSharedPreferences("recents", MODE_PRIVATE).getString("list", "");
+        for (String line : all.split("\n")) { String[] f = line.split("\t", 3); if (f.length == 3) out.add(f); }
+        return out;
+    }
+
+    private void saveRecents(java.util.List<String[]> list) {
+        StringBuilder b = new StringBuilder();
+        for (int i = 0; i < list.size() && i < 10; i++) b.append(list.get(i)[0]).append('\t').append(list.get(i)[1]).append('\t').append(list.get(i)[2]).append('\n');
+        getSharedPreferences("recents", MODE_PRIVATE).edit().putString("list", b.toString()).apply();
+    }
+
+    private void addRecent(String name, double lat, double lng) {
+        java.util.List<String[]> list = recents();
+        for (java.util.Iterator<String[]> it = list.iterator(); it.hasNext(); ) if (it.next()[2].equals(name)) it.remove();
+        list.add(0, new String[]{String.valueOf(lat), String.valueOf(lng), name});
+        saveRecents(list);
+        DiagLog.log("iosnav recents add " + name + " n=" + Math.min(10, list.size()));
+    }
+
+    /** Fill and show the Recents card (nothing when there are no trips yet). */
+    private void showRecents() {
+        java.util.List<String[]> list = recents();
+        if (list.isEmpty()) return;
+        float d = getResources().getDisplayMetrics().density;
+        recentsRows.removeAllViews();
+        for (int i = 0; i < list.size() && i < 3; i++) {
+            final String[] r = list.get(i);
+            LinearLayout row = new LinearLayout(this); row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setPadding(0, (int) (10 * d), 0, (int) (10 * d));
+            TextView icon = new TextView(this); icon.setText("↱"); icon.setTextSize(20); icon.setTextColor(0xFFFFFFFF); icon.setGravity(Gravity.CENTER);
+            android.graphics.drawable.GradientDrawable ig = new android.graphics.drawable.GradientDrawable(); ig.setColor(0xFF3A3A3C); ig.setCornerRadius(22 * d); icon.setBackground(ig);
+            row.addView(icon, new LinearLayout.LayoutParams((int) (44 * d), (int) (44 * d)));
+            LinearLayout tx = new LinearLayout(this); tx.setOrientation(LinearLayout.VERTICAL);
+            TextView n = new TextView(this); n.setText(r[2]); n.setTextSize(19); n.setTypeface(null, android.graphics.Typeface.BOLD); n.setTextColor(0xFF000000);
+            TextView f = new TextView(this); f.setText("From My Location"); f.setTextSize(16); f.setTextColor(0x993C3C43);
+            tx.addView(n); tx.addView(f);
+            LinearLayout.LayoutParams txl = new LinearLayout.LayoutParams(0, -2, 1f); txl.leftMargin = (int) (12 * d);
+            row.addView(tx, txl);
+            TextView more = new TextView(this); more.setText("•••"); more.setTextSize(18); more.setTextColor(0xFF3C3C43);
+            more.setPadding((int) (12 * d), (int) (8 * d), (int) (8 * d), (int) (8 * d)); more.setContentDescription("More");
+            more.setOnClickListener(v -> {
+                android.widget.PopupMenu m = new android.widget.PopupMenu(this, v);
+                m.getMenu().add("Remove");
+                m.setOnMenuItemClickListener(it -> {
+                    java.util.List<String[]> cur = recents();
+                    for (java.util.Iterator<String[]> x = cur.iterator(); x.hasNext(); ) if (x.next()[2].equals(r[2])) x.remove();
+                    saveRecents(cur);
+                    DiagLog.log("iosnav recents remove " + r[2]);
+                    if (cur.isEmpty()) IosNavView.fade(recentsCard, false); else showRecents();
+                    return true;
+                });
+                m.show();
+            });
+            row.addView(more);
+            row.setOnClickListener(v -> {
+                IosNavView.fade(recentsCard, false);
+                showPlaceCard(Double.parseDouble(r[0]), Double.parseDouble(r[1]), r[2]);
+            });
+            recentsRows.addView(row);
+        }
+        if (recentsCard.getVisibility() != android.view.View.VISIBLE) IosNavView.fade(recentsCard, true);
+        DiagLog.log("iosnav recents shown n=" + Math.min(3, list.size()));
+    }
+
+    /**
+     * 'Getting There Safely' (iOS alert before the first trip, simrc-0009): glass card, bold title, grey body
+     * "Be safe and pay attention to your surroundings. Always observe posted signs and local laws." and a grey 'OK'
+     * capsule. Shown once (prefs ios-nav-settings 'safetyAck'); OK continues to the trip that was asked for.
+     */
+    private void showSafetyAlert(Runnable then) {
+        float d = getResources().getDisplayMetrics().density;
+        FrameLayout layer = new FrameLayout(this);
+        layer.setBackgroundColor(0x33000000); layer.setClickable(true); layer.setElevation(30 * d);
+        LinearLayout card = new LinearLayout(this); card.setOrientation(LinearLayout.VERTICAL);
+        android.graphics.drawable.GradientDrawable cg = new android.graphics.drawable.GradientDrawable(); cg.setColor(0xF2F7F7F7); cg.setCornerRadius(34 * d);
+        card.setBackground(cg); card.setPadding((int) (30 * d), (int) (22 * d), (int) (16 * d), (int) (16 * d));
+        TextView t = new TextView(this); t.setText("Getting There Safely"); t.setTextSize(20); t.setTypeface(null, android.graphics.Typeface.BOLD); t.setTextColor(0xFF000000);
+        TextView b = new TextView(this); b.setText("Be safe and pay attention to your surroundings. Always observe posted signs and local laws.");
+        b.setTextSize(17); b.setTextColor(0x993C3C43); b.setPadding(0, (int) (6 * d), (int) (14 * d), (int) (20 * d));
+        TextView ok = new TextView(this); ok.setText("OK"); ok.setTextSize(17); ok.setTextColor(0xFF000000); ok.setGravity(Gravity.CENTER);
+        android.graphics.drawable.GradientDrawable og = new android.graphics.drawable.GradientDrawable(); og.setColor(0x1F787880); og.setCornerRadius(24 * d); ok.setBackground(og);
+        card.addView(t); card.addView(b);
+        card.addView(ok, new LinearLayout.LayoutParams(-1, (int) (48 * d)));
+        FrameLayout.LayoutParams cl = new FrameLayout.LayoutParams((int) (320 * d), -2, Gravity.CENTER);
+        layer.addView(card, cl);
+        ok.setOnClickListener(v -> {
+            getSharedPreferences("ios-nav-settings", MODE_PRIVATE).edit().putBoolean("safetyAck", true).apply();
+            rootRef.removeView(layer);
+            DiagLog.log("iosnav safety alert OK");
+            then.run();
+        });
+        layer.setAlpha(0f);
+        rootRef.addView(layer, new FrameLayout.LayoutParams(-1, -1));
+        layer.animate().alpha(1f).setDuration(250).start();
+        DiagLog.log("iosnav safety alert shown");
     }
 
     /**
@@ -270,7 +401,7 @@ public final class MapActivity extends Activity {
     private void showResume(double lat, double lng, String name) {
         TextView t = (TextView) resumeBanner.getChildAt(0);
         t.setText("Resume Route to " + name);
-        t.setOnClickListener(v -> { IosNavView.fade(resumeBanner, false); requestTrip(new double[]{lat, lng}, name); });
+        t.setOnClickListener(v -> { IosNavView.fade(resumeBanner, false); pendingSteps = false; requestTrip(new double[]{lat, lng}, name); });
         IosNavView.fade(resumeBanner, true);
         DiagLog.log("iosnav resume banner shown");
     }
@@ -278,6 +409,10 @@ public final class MapActivity extends Activity {
     // Location permission first (precise for turn-by-turn; Android 13+ also asks to post the navigation notification).
     private void requestTrip(double[] dest, String name) {
         if (dest == null) return;
+        if (!getSharedPreferences("ios-nav-settings", MODE_PRIVATE).getBoolean("safetyAck", false)) {   // once, before the first trip
+            showSafetyAlert(() -> requestTrip(dest, name));
+            return;
+        }
         pendingDest = dest; pendingName = name;
         boolean fine = checkSelfPermission(android.Manifest.permission.ACCESS_FINE_LOCATION) == android.content.pm.PackageManager.PERMISSION_GRANTED;
         boolean coarse = checkSelfPermission(android.Manifest.permission.ACCESS_COARSE_LOCATION) == android.content.pm.PackageManager.PERMISSION_GRANTED;
@@ -320,7 +455,9 @@ public final class MapActivity extends Activity {
         if (pendingDest == null) return;
         IosNavView.fade(droppedPinCard, false);
         if (resumeBanner.getVisibility() == android.view.View.VISIBLE) IosNavView.fade(resumeBanner, false);
-        NavSession s = NavSession.start(this, pendingDest[0], pendingDest[1], pendingName);
+        if (recentsCard.getVisibility() == android.view.View.VISIBLE) IosNavView.fade(recentsCard, false);
+        addRecent(pendingName, pendingDest[0], pendingDest[1]);
+        NavSession s = NavSession.start(this, pendingDest[0], pendingDest[1], pendingName, pendingSteps);
         attachLive(s);
     }
 
@@ -328,7 +465,7 @@ public final class MapActivity extends Activity {
         IosNavView.fade(controlsRef, false);
         IosNavView.fade(statusRef, false);
         navOverlay.setDroppedPin(null);
-        enterNavMap();
+        if (!s.stepsOnly) enterNavMap();   // Steps mode stays on the flat map (rc1 simrc-0037)
         navView.startLive(s, navOverlay);
     }
 

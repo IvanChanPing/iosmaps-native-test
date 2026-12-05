@@ -52,6 +52,7 @@ final class NavSession {
     NavEngine.Status status;              // latest engine result (null before the route)
     NavEngine.Fix lastFix;                // latest real GPS fix
     long lastFixMs;                       // System.currentTimeMillis() of it
+    boolean stepsOnly;                    // iOS 'Steps' mode: browse the route, no turn-by-turn voice
     boolean preciseLocation = true;       // false when only approximate location is allowed
     int routeVersion;                     // +1 whenever a new route is installed (screen rebuilds its step list)
     private final Context app;
@@ -70,9 +71,13 @@ final class NavSession {
     }
 
     /** Starts a live trip (ends any previous one) and the foreground service that owns GPS. */
-    static NavSession start(Context ctx, double lat, double lng, String name) {
+    static NavSession start(Context ctx, double lat, double lng, String name) { return start(ctx, lat, lng, name, false); }
+
+    /** steps = iOS 'Steps' trip: same route + GPS, but the screen browses maneuvers and nothing is spoken. */
+    static NavSession start(Context ctx, double lat, double lng, String name, boolean steps) {
         if (current != null) current.end("replaced");
         current = new NavSession(ctx, lat, lng, name);
+        current.stepsOnly = steps;
         current.prompter = new NavPrompter(ctx);
         ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
                 .putLong("lat", Double.doubleToLongBits(lat)).putLong("lng", Double.doubleToLongBits(lng))
@@ -281,7 +286,7 @@ final class NavSession {
     }
 
     private void notifyListeners() {
-        if (prompter != null && !ended) prompter.onSession(this);
+        if (prompter != null && !ended && !stepsOnly) prompter.onSession(this);
         for (Listener l : new ArrayList<>(listeners)) l.onSession(this);
     }
 }
