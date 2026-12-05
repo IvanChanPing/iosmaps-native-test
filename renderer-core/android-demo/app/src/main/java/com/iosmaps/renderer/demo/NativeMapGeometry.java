@@ -848,7 +848,7 @@ public final class NativeMapGeometry {
     // Appearance group style/attrs are serialized explicitly: composed base-label groups may not be drawn roads.
     // Readback interns groups within a tile; no per-label 24-row appearance array is allocated.
     // Verification: source/reader order and real NXYP/7 labels checked; Android presentation remains separate.
-    static final int CACHE_FORMAT = 19;   // 19 (2026-12-05): native ground material IDs and per-corner UVs; rejects old STYL-only 3D caches.
+    static final int CACHE_FORMAT = 20;   // 20 (2026-12-05): grouped source ribbon XYZ; rejects round-cap/per-strip 3D caches. MAP paths unchanged.
     // 11: drops tiles saved without buildings after a failed building child (2026-12-04)
     // was 10:  // 10: merge of road-label polyline/anchor (main 9) + source building-number points (numbers 9)
     void writeCache(java.io.DataOutputStream out) throws IOException {

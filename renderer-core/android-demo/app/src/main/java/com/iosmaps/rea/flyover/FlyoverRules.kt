@@ -49,6 +49,11 @@ object FlyoverRules {
             "TESTAPP_SHADOW_FADE_START" to 1.5, "TESTAPP_SHADOW_FADE_SPAN" to 0.5,
             "TESTAPP_TREE_SHADOW_CAST" to 0.0,
             "TESTAPP_GROUND_UPLOAD_MS" to 4.0,
+            // Native RibbonStyle: negative width/metric select material/tile values.
+            "TESTAPP_RIBBON_WIDTH_M" to -1.0, "TESTAPP_RIBBON_DEFAULT_WIDTH_M" to 0.2,
+            "TESTAPP_RIBBON_UNITS_PER_METRE" to -1.0, "TESTAPP_RIBBON_V_SCALE" to 1.0,
+            "TESTAPP_RIBBON_ELEVATION_M" to 0.0, "TESTAPP_RIBBON_EPSILON_SQ" to 1e-10,
+            "TESTAPP_RIBBON_TEXTURES" to 1.0,
             "TESTAPP_LIGHT_ATTENUATION_START" to 0.1, "TESTAPP_LIGHT_ATTENUATION_SPAN" to 0.1,
             "TESTAPP_LIGHT_ATTENUATION_SCALE" to 10.0,
             "TESTAPP_AO_U" to -1.0, "TESTAPP_AO_Q" to -1.0, "TESTAPP_AO_C" to -1.0,

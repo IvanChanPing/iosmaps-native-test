@@ -19,13 +19,20 @@ final class DaVinciMaterial {
     final byte[] texture;
     final int textureFormat;
     final float ssaoIntensity;
+    final Float lineWidth; // key10 FULL metres; null remains absent until live default selection
 
-    private DaVinciMaterial(float[] factor, byte[] texture, int format, float ssao) {
+    private DaVinciMaterial(float[] factor, byte[] texture, int format, float ssao, Float lineWidth) {
         this.factor = factor; this.texture = texture; this.textureFormat = format;
         this.ssaoIntensity = ssao;
+        this.lineWidth = lineWidth;
     }
 
     static DaVinciMaterial decode(byte[] bytes, float zoom, Map<Integer, Integer> attributes) throws IOException {
+        return decode(bytes, zoom, attributes, 0);
+    }
+    // Purpose: ribbon client0=3 selects native line-width ranges without changing
+    // existing ground/building client0=0. Same parent/sheet resolver, including zero.
+    static DaVinciMaterial decode(byte[] bytes, float zoom, Map<Integer, Integer> attributes, int client) throws IOException {
         ByteBuffer in = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN);
         try {
             if (in.getInt() != 0x744d7644) throw new IOException("Not a DvMt material");
@@ -35,7 +42,7 @@ final class DaVinciMaterial {
             int[] parent = new int[count];
             List<Map<Integer, Object>> records = new ArrayList<>(count);
             Map<Integer, Integer> selectors = new HashMap<>(attributes);
-            selectors.put(0, 0); selectors.put(1, 0); selectors.put(69, 1); selectors.put(81, 1);
+            selectors.put(0, client); selectors.put(1, 0); selectors.put(69, 1); selectors.put(81, 1);
             int selected = -1, specificity = -1;
             for (int i = 0; i < count; i++) {
                 int link = version >= 19 ? in.getShort() & 65535 : 0;
@@ -58,6 +65,9 @@ final class DaVinciMaterial {
             // Invocation: existing selected/parent resolver. Contract: float kind3,
             // absent -> 1, explicit zero -> no receiver. Verification: real road fixture.
             Object ssao = resolve(35, selected, records, parent, base);
+            Object width = resolve(10, selected, records, parent, base);
+            if (width != null && (!(width instanceof Float) || !Float.isFinite((Float) width) || (Float) width < 0))
+                throw new IOException("Invalid DvMt line width");
             if (ssao != null && (!(ssao instanceof Float) || !Float.isFinite((Float) ssao)))
                 throw new IOException("Invalid DvMt SSAO intensity");
             if (alpha != null && !(alpha instanceof Float)) throw new IOException("Invalid DvMt alpha type");
@@ -78,7 +88,7 @@ final class DaVinciMaterial {
             if (selectedTexture >= textures) throw new IOException("DvMt texture outside table");
             if (in.hasRemaining()) throw new IOException("Trailing DvMt data");
             for (float f : factor) if (!Float.isFinite(f)) throw new IOException("Nonfinite DvMt factor");
-            return new DaVinciMaterial(factor, texture, format, ssao == null ? 1f : (Float) ssao);
+            return new DaVinciMaterial(factor, texture, format, ssao == null ? 1f : (Float) ssao, (Float) width);
         } catch (java.nio.BufferUnderflowException | IllegalArgumentException bad) {
             throw new IOException("Malformed DvMt material", bad);
         }

@@ -5,6 +5,7 @@
 #include "live_flyover.hpp"
 #include "davinci_lighting.hpp"
 #include "davinci_ssao.hpp"
+#include "davinci_ribbon.hpp"
 #include <array>
 #include <cmath>
 #include <cstring>
@@ -440,8 +441,8 @@ void main() {
     // Purpose: retain detailed XYZ and per-face normals at float precision.
     // Invocation: JNI addDetailed, within the Java tile upload budget.
     // Contract: input six floats (XYZ, expansion XY, disk); output nine floats with
-    // a face normal and optional float2 UV (eleven output floats). Lanes reuse
-    // TilePath topology; width is a uniform, Z is never
+    // a face normal and optional float2 UV (eleven output floats). addRibbon supplies
+    // native lane triangles and UVs; width is a uniform, Z is never
     // quantized into the building format. Degenerate triangles have a zero normal.
     // Verification: actual captured meshes through the host EGL owner.
     std::uint64_t addDetailed(std::vector<std::uint8_t> vertices, const std::vector<float>& uv = {}) {
@@ -473,6 +474,36 @@ void main() {
         const auto id = ++next_; items_.emplace(id, std::move(item)); return id;
     }
 
+    // Purpose: native RibbonMesh topology with the shared ground VBO/texture lifetime.
+    // Contract: one input group retains phase across every strip; source retained only
+    // for live epsilon rebuilds. MAP has no caller. Verification: real24-strip host test.
+    std::uint64_t addRibbon(std::vector<std::uint8_t> source) {
+        auto mesh=daVinciRibbon(source);
+        auto id=addDetailed(std::move(mesh.vertices),mesh.uv);
+        Item& item=*items_.at(id);item.ribbon=true;item.ribbonSource=std::move(source);
+        return id;
+    }
+    // Purpose/invocation: live native layout before every ribbon colour/depth draw.
+    // Contract: width/metric/phase are uniforms; epsilon rebuilds from original XYZ,
+    // never expanded geometry. Verification: real-tile GPU live-toggle/rebuild probe.
+    void ribbonStyle(std::uint64_t id,float width,float unitsPerMetre,float vScale,
+                     float elevation,float epsilon,bool textured) {
+        Item& item=*items_.at(id);
+        if(!item.ribbon)throw std::invalid_argument("Not a ribbon resource");
+        for(float f : {width,unitsPerMetre,vScale,elevation,epsilon})
+            if(!std::isfinite(f))throw std::invalid_argument("Nonfinite ribbon style");
+        if(width<0 || unitsPerMetre<=0 || epsilon<0)throw std::invalid_argument("Invalid ribbon style");
+        if(item.ribbonEpsilon!=epsilon) {
+            auto mesh=daVinciRibbon(item.ribbonSource,epsilon);
+            const auto replacement=addDetailed(std::move(mesh.vertices),mesh.uv);
+            item.buffer.replace(items_.at(replacement)->buffer.data());
+            remove(replacement);item.ribbonEpsilon=epsilon;
+        }
+        item.ribbonRadius=.5f*width*unitsPerMetre;
+        item.ribbonVScale=ribbonVScale(width,unitsPerMetre,item.textureWidth,item.textureHeight)*vScale;
+        item.ribbonElevation=elevation*unitsPerMetre;item.ribbonTextured=textured;
+    }
+
     // Purpose: upload worker-decoded native texture once when a material changes.
     // Invocation: Java GL upload budget. Contract: RGBA bytes use repeat UVs and
     // multiply float factor RGBA. No filesystem/image decode on this thread.
@@ -480,6 +511,7 @@ void main() {
     void surfaceMaterial(std::uint64_t id,const float* factor,const std::vector<std::uint8_t>& pixels,int w,int h,float ssao=1) {
         Item& item=*items_.at(id);
         item.ssao=ssao;
+        item.textureWidth=w;item.textureHeight=h;
         std::copy_n(factor,4,item.factor.begin()); item.hasMaterial=true;
         if(item.surfaceTex){glDeleteTextures(1,&item.surfaceTex);item.surfaceTex=0;}
         if(pixels.empty())return;
@@ -503,6 +535,7 @@ void main() {
         auto it = items_.find(id);
         if (it == items_.end() || !it->second->surface) throw std::invalid_argument("Missing detailed resource");
         Item& item = *it->second;
+        if(item.ribbon)radius=item.ribbonRadius;
         if (collectingShadows_) {
             shadowBounds(item,tx,ty,unit,unit,radius);
             const std::array<float,4> bounds{clip[0],clip[1],clip[2],clip[3]};
@@ -518,13 +551,16 @@ void main() {
         glUniformMatrix4fv(surfaceMVP_, 1, GL_FALSE, mvpNdc_);
         glUniform4f(surfaceTransform_, 2*unit/width_, 2*unit/height_, 2*tx/width_-1, 1-2*ty/height_);
         glUniform1f(surfaceUnit_, unit); glUniform1f(surfaceRadius_, radius);
+        glUniform1i(glGetUniformLocation(surfaceProgram_,"uRibbon"),item.ribbon?1:0);
+        glUniform1f(glGetUniformLocation(surfaceProgram_,"uRibbonVScale"),item.ribbonVScale);
+        glUniform1f(glGetUniformLocation(surfaceProgram_,"uRibbonElevation"),item.ribbonElevation);
         glUniform4fv(surfaceClip_, 1, clip); glUniform4fv(surfaceStripe_, 1, stripe);
         glUniform3fv(surfaceSteep_, 1, steep);
         glUniform4f(surfaceColour_, ((argb>>16)&255)/255.f, ((argb>>8)&255)/255.f, (argb&255)/255.f, (argb>>24)/255.f);
         if(item.hasMaterial)glUniform4fv(surfaceColour_,1,item.factor.data());
         glActiveTexture(GL_TEXTURE0);glBindTexture(GL_TEXTURE_2D,item.surfaceTex);
         glUniform1i(glGetUniformLocation(surfaceProgram_,"uDiffuse"),0);
-        glUniform1i(glGetUniformLocation(surfaceProgram_,"uDiffuseEnabled"),item.surfaceTex?1:0);
+        glUniform1i(glGetUniformLocation(surfaceProgram_,"uDiffuseEnabled"),item.surfaceTex && (!item.ribbon || item.ribbonTextured)?1:0);
         geometry(item);
         glDisable(GL_DEPTH_TEST); glUseProgram(program_);
         check("Draw detailed surfaces");
@@ -941,6 +977,10 @@ private:
         bool building = false;   // 12-byte building vertices (bldg142.hpp), drawn only by drawBuildings
         bool absolute = false;   // optional source-Z building/instance layout
         bool surface = false;    // float XYZ/expansion/face normal, drawDetailed only
+        bool ribbon=false,ribbonTextured=true;
+        std::vector<std::uint8_t> ribbonSource;
+        float ribbonRadius=0,ribbonVScale=1,ribbonElevation=0,ribbonEpsilon=1e-10f;
+        int textureWidth=0,textureHeight=0;
         std::vector<std::uint64_t> materials;
         std::array<float,6> bounds{}; bool boundsReady=false;
         GLuint surfaceTex=0; bool hasMaterial=false;
@@ -973,8 +1013,11 @@ private:
     }
     void shadowBounds(Item& item,float tx,float ty,float unit,float zScale,float radius=0) {
         const auto b=itemBounds(item);
+        // Collection must bound the same live elevation used by the ribbon vertex
+        // shader; default0 and every non-ribbon retain their exact prior bounds.
+        const float elevation=item.ribbon?item.ribbonElevation:0;
         for(int c=0;c<8;++c)shadowPoints_.push_back({tx-width_*.5f+(b[(c&1)?3:0]+((c&1)?radius:-radius))*unit,
-            height_*.5f-ty+(b[(c&2)?4:1]+((c&2)?radius:-radius))*unit,b[(c&4)?5:2]*zScale});
+            height_*.5f-ty+(b[(c&2)?4:1]+((c&2)?radius:-radius))*unit,(b[(c&4)?5:2]+elevation)*zScale});
     }
     // Per-mesh VAO (Claude 2026-12-01, perf): the vertex layout (3 attribute enables + 3 attribute pointers + 2 buffer
     // binds) used to be re-specified on EVERY draw (~170 draws/frame). Now it is recorded once per mesh and each draw
@@ -1148,6 +1191,8 @@ layout(location=3) in vec2 aUV;
 uniform mat4 uMVP;
 uniform vec4 uTransform;
 uniform float uUnit, uRadius;
+uniform highp int uRibbon;
+uniform float uRibbonVScale, uRibbonElevation;
 out highp vec2 vTile;
 out highp vec3 vExpansion;
 out highp vec3 vNormal;
@@ -1156,8 +1201,8 @@ out highp vec2 vUV;
 void main() {
     vTile = aPosition.xy + aExpansion.xy * uRadius;
     vExpansion = aExpansion; vNormal = daVinciVertex(aNormal);
-    vUV = aUV;
-    vec4 world=vec4(vTile*uTransform.xy+uTransform.zw,aPosition.z*uUnit,1.0);
+    vUV = uRibbon!=0 ? vec2(aUV.x,aUV.y*uRibbonVScale) : aUV;
+    vec4 world=vec4(vTile*uTransform.xy+uTransform.zw,(aPosition.z+(uRibbon!=0?uRibbonElevation:0.0))*uUnit,1.0);
     gl_Position = shadowPosition(world,uMVP*world);
 })";
         const std::string fragment = std::string(R"(#version 300 es
@@ -1168,6 +1213,7 @@ in vec3 vNormal;
 in highp vec2 vUV;
 uniform highp sampler2D uDiffuse;
 uniform int uDiffuseEnabled;
+uniform highp int uRibbon;
 uniform vec4 uClip, uColour;
 uniform vec3 uSteep;
 out vec4 colour;
@@ -1182,7 +1228,9 @@ void main() {
         float t = clamp((s-uSteep.y)/(uSteep.z-uSteep.y),0.0,1.0);
         light *= 1.0-uSteep.x*t;
     }
-    vec4 albedo=uColour*(uDiffuseEnabled!=0?texture(uDiffuse,vUV):vec4(1.0));
+    // ribbon_fragment consumes RED as a scalar for all four material channels.
+    vec4 sampleColour=uDiffuseEnabled!=0?texture(uDiffuse,vUV):vec4(1.0);
+    vec4 albedo=uColour*(uRibbon!=0?vec4(sampleColour.r):sampleColour);
     colour = daVinciFog(vec4(albedo.rgb * daVinciLight(vNormal,0.0) * light,albedo.a));
 })";
         GLuint vs = shader(GL_VERTEX_SHADER, vertex.c_str()), fs = 0;

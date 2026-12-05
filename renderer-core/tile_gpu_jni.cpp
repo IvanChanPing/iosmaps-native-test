@@ -104,13 +104,14 @@ Java_com_iosmaps_renderer_demo_NativeGpuRenderer_draw(JNIEnv* env, jclass, jlong
                            static_cast<std::uint32_t>(color), stripe, direct == JNI_TRUE);
     } catch (const std::exception& error) { fail(env, error); }
 }
-// Purpose: detailed-surface JNI: immutable XYZ/expansion plus optional float2 UVs in,
+// Purpose: detailed-surface JNI: immutable XYZ/expansion plus optional float2 UVs,
+// or one counted-XYZ ribbon group whose topology/UVs are generated natively,
 // retained resource ID out; drawing changes uniforms only. Invocation: 3D pass.
 // Contract: float tile XYZ never enters the decimetre building format. Exceptions
 // use the existing renderer failure route; Java LRU owns remove/context-loss.
 // Verification: host native/JNI syntax and real-data GLES checks; Android UI separate.
 extern "C" JNIEXPORT jlong JNICALL
-Java_com_iosmaps_renderer_demo_NativeGpuRenderer_addDetailed(JNIEnv* env, jclass, jlong handle, jbyteArray vertices, jfloatArray uv) {
+Java_com_iosmaps_renderer_demo_NativeGpuRenderer_addDetailed(JNIEnv* env, jclass, jlong handle, jbyteArray vertices, jfloatArray uv, jboolean ribbon) {
     try {
         if (!vertices) throw std::invalid_argument("Missing detailed vertices");
         std::vector<std::uint8_t> bytes(static_cast<std::size_t>(env->GetArrayLength(vertices)));
@@ -119,9 +120,17 @@ Java_com_iosmaps_renderer_demo_NativeGpuRenderer_addDetailed(JNIEnv* env, jclass
         if(!coords.empty())env->GetFloatArrayRegion(uv,0,coords.size(),coords.data());
         if (env->ExceptionCheck()) return 0;
         auto& value = owner(handle);
-        const auto id = value.addDetailed(std::move(bytes),coords); value.uploadNow(id);
+        const auto id = ribbon ? value.addRibbon(std::move(bytes)) : value.addDetailed(std::move(bytes),coords); value.uploadNow(id);
         return static_cast<jlong>(id);
     } catch (const std::exception& error) { fail(env, error); return 0; }
+}
+// Purpose: live ribbon layout shared by colour, shadow and camera-depth draws.
+// Contract: native validates finite values; JNI retains no references. Host GLES tested.
+extern "C" JNIEXPORT void JNICALL
+Java_com_iosmaps_renderer_demo_NativeGpuRenderer_ribbonStyle(JNIEnv* env,jclass,jlong handle,jlong item,
+        jfloat width,jfloat units,jfloat scale,jfloat elevation,jfloat epsilon,jboolean textured) {
+    try { owner(handle).ribbonStyle(item,width,units,scale,elevation,epsilon,textured); }
+    catch(const std::exception& error){fail(env,error);}
 }
 // Purpose: upload decoded ground RGBA/factor under the renderer's existing GL budget.
 // Invocation: receiver preparation. Contract: no retained JNI refs or image decode;

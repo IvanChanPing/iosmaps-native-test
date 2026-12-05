@@ -94,9 +94,11 @@ final class TreeAssets {
         final byte[] pixels;
         final int width, height;
         final float ssaoIntensity; // native key35, independent of global SSAO strength
-        GroundMaterial(float[] factor, byte[] pixels, int width, int height, float ssaoIntensity) {
+        final Float lineWidth; // selected key10; absent uses the live native 0.2m default
+        GroundMaterial(float[] factor, byte[] pixels, int width, int height, float ssaoIntensity, Float lineWidth) {
             this.factor=factor; this.pixels=pixels; this.width=width; this.height=height;
             this.ssaoIntensity=ssaoIntensity;
+            this.lineWidth=lineWidth;
         }
     }
     private static final class GroundEntry {
@@ -110,10 +112,15 @@ final class TreeAssets {
      * decoded RGBA array. Failures use existing automatic DiagLog delivery and retry window.
      * Visual: native factors/images replace STYL fills. Verification: material host corpus. */
     GroundMaterial material(long id, float zoom, java.util.Map<Integer,Integer> attrs) {
+        return material(id, zoom, attrs, false);
+    }
+    // Ribbon selection uses client0=3 and a distinct cache key; ground/building
+    // selectors and cached results remain unchanged. The same worker owns decode.
+    GroundMaterial material(long id, float zoom, java.util.Map<Integer,Integer> attrs, boolean ribbon) {
         String version=version60;
         if(version==null || token==null || id==0)return null;
         java.util.Map<Integer,Integer> selected=new java.util.TreeMap<>(attrs);
-        String key=version+":"+Long.toUnsignedString(id)+":"+selected;
+        String key=version+":"+Long.toUnsignedString(id)+":"+selected+":"+ribbon;
         GroundEntry e=groundMaterials.computeIfAbsent(key,k->new GroundEntry());
         GroundMaterial[] ready=e.ready;
         if(ready!=null)return ready[Math.max(0,Math.min(26,(int)Math.floor(zoom)))];
@@ -126,7 +133,7 @@ final class TreeAssets {
                 java.util.ArrayList<byte[]> encoded=new java.util.ArrayList<>();
                 java.util.ArrayList<GroundMaterial> decoded=new java.util.ArrayList<>();
                 for(int z=0;z<resolved.length;z++) {
-                    DaVinciMaterial m=DaVinciMaterial.decode(source,z,selected);
+                    DaVinciMaterial m=DaVinciMaterial.decode(source,z,selected,ribbon?3:0);
                     GroundMaterial image=null;
                     if(m.texture!=null) {
                         for(int i=0;i<encoded.size();i++)if(java.util.Arrays.equals(encoded.get(i),m.texture)){image=decoded.get(i);break;}
@@ -140,11 +147,11 @@ final class TreeAssets {
                                 int[] argb=new int[Math.multiplyExact(w,h)];bitmap.getPixels(argb,0,w,0,0,w,h);
                                 byte[] rgba=new byte[Math.multiplyExact(argb.length,4)];
                                 for(int p=0;p<argb.length;p++){int c=argb[p];rgba[p*4]=(byte)(c>>16);rgba[p*4+1]=(byte)(c>>8);rgba[p*4+2]=(byte)c;rgba[p*4+3]=(byte)(c>>>24);}
-                                image=new GroundMaterial(m.factor,rgba,w,h,m.ssaoIntensity);encoded.add(m.texture);decoded.add(image);
+                                image=new GroundMaterial(m.factor,rgba,w,h,m.ssaoIntensity,m.lineWidth);encoded.add(m.texture);decoded.add(image);
                             } finally {bitmap.recycle();}
                         }
                     }
-                    resolved[z]=new GroundMaterial(m.factor,image==null?null:image.pixels,image==null?0:image.width,image==null?0:image.height,m.ssaoIntensity);
+                    resolved[z]=new GroundMaterial(m.factor,image==null?null:image.pixels,image==null?0:image.width,image==null?0:image.height,m.ssaoIntensity,m.lineWidth);
                 }
                 e.ready=resolved;e.failedAt=0;
                 DiagLog.log("nativeGroundMaterial id="+Long.toUnsignedString(id)+" resolved attrs="+selected);

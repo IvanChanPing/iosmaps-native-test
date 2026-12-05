@@ -643,8 +643,8 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             if (item.detailedIds[i] != 0) continue;
             if (uploadPiecesFrame > 0 && uploadNanosFrame >= UPLOAD_TIME_BUDGET_NS) return false;
             long t = System.nanoTime();
-            item.detailedIds[i] = addDetailed(owner, g.detailed[i].vertices, g.detailed[i].uv);
-            long bytes = g.detailed[i].vertices.length / 24L * 44L; // face normals and native UVs
+            item.detailedIds[i] = addDetailed(owner, g.detailed[i].vertices, g.detailed[i].uv, g.detailed[i].lane);
+            long bytes = g.detailed[i].vertexCount * 44L; // face normals and native UVs
             item.bytes += bytes; gpuBytes += bytes; uploadedThisFrame += bytes;
             uploadNanosFrame += System.nanoTime() - t; uploadPiecesFrame++;
         }
@@ -694,25 +694,26 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             float tx = (float) ((tile.x - s.x) * s.unit + width / 2.0);
             float ty = (float) ((tile.y + tile.span - s.y) * s.unit + height / 2.0);
             double lat = Math.atan(Math.sinh(Math.PI * (1 - 2 * (tile.y + tile.span / 2) / 4096.0)));
-            double metres = tile.span * 40075016.686 / 4096.0 * Math.cos(lat);
             configureDaVinci(s, tile, unit, z);
             for (int i : item.detailed) {
                 DetailedSurface d = g.detailed[i];
                 if (item.detailedIds[i] == 0) continue;
                 // Purpose: use the native bound material for every 3D surface.
-                // Invocation: receiver pass only; casters never inspect diffuse alpha.
+                // Invocation: every ribbon pass needs key10; casters never inspect diffuse alpha.
                 // Contract: background decode, budgeted GL upload; full feature attrs.
                 // Missing UVs never become invented stripes. Verification: host corpus/GLES.
+                TreeAssets.GroundMaterial material=TreeAssets.INSTANCE.material(d.materialId,z,d.attrs,d.lane);
+                // Native width is required for every ribbon pass, including depth.
+                if(d.lane && material==null)continue;
                 if (!shadowCollection) {
-                    TreeAssets.GroundMaterial material=TreeAssets.INSTANCE.material(d.materialId,z,d.attrs);
                     if(material==null)continue;
                     if(item.detailedMaterials[i]!=material) {
                         double budget=rules.dbl("TESTAPP_GROUND_UPLOAD_MS",4)*1_000_000;
                         if(uploadPiecesFrame>0 && uploadNanosFrame>=budget){deferredThisFrame++;continue;}
                         long start=System.nanoTime();
-                        if(material.pixels!=null && d.uv.length==0)
+                        if(material.pixels!=null && d.uv.length==0 && !d.lane)
                             DiagLog.log("nativeGroundMaterial id="+Long.toUnsignedString(d.materialId)+" UV-unavailable factor-only lane="+d.lane);
-                        surfaceMaterial(owner,item.detailedIds[i],material.factor,d.uv.length==0?null:material.pixels,material.width,material.height,material.ssaoIntensity);
+                        surfaceMaterial(owner,item.detailedIds[i],material.factor,d.uv.length==0 && !d.lane?null:material.pixels,material.width,material.height,material.ssaoIntensity);
                         item.detailedMaterials[i]=material;uploadPiecesFrame++;uploadNanosFrame+=System.nanoTime()-start;
                     }
                     if(material.factor[3]<=0)continue;
@@ -720,11 +721,17 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
                 int color=0xffffffff;
                 float radius = 0;
                 if (d.lane) {
-                    // Lane width still uses the matched STYL width table; retain its
-                    // absent-style guard while native triangle albedo stays independent.
-                    if (d.style < 0) continue;
-                    if (!styles.widths(d.style, d.variant, z, widths)) continue;
-                    radius = (float) (widths[0] / (2 * metres));
+                    // Native +0x518 uses the same meridional metric as SSAO; never
+                    // substitute zDiv or the flat MAP cosine approximation here.
+                    float fullWidth=(float)rules.dbl("TESTAPP_RIBBON_WIDTH_M",-1);
+                    if(fullWidth<0)fullWidth=material.lineWidth==null?(float)rules.dbl("TESTAPP_RIBBON_DEFAULT_WIDTH_M",.2):material.lineWidth;
+                    float units=(float)rules.dbl("TESTAPP_RIBBON_UNITS_PER_METRE",-1);
+                    if(units<0)units=(float)(1/IosSceneLighting.metresPerPixel(lat,4096/tile.span));
+                    ribbonStyle(owner,item.detailedIds[i],fullWidth,units,
+                            (float)rules.dbl("TESTAPP_RIBBON_V_SCALE",1),
+                            (float)rules.dbl("TESTAPP_RIBBON_ELEVATION_M",0),
+                            (float)rules.dbl("TESTAPP_RIBBON_EPSILON_SQ",1e-10),
+                            rules.dbl("TESTAPP_RIBBON_TEXTURES",1)>0);
                 }
                 drawDetailed(owner, item.detailedIds[i], tx, ty, unit,
                         tile.left, 1-tile.bottom, tile.right, 1-tile.top, radius, color,
@@ -1135,7 +1142,9 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             float a, float b, float c, float stripe, boolean direct);
     private static native long stats(long owner);
     private static native long addBuildings(long owner, byte[] vertices, boolean terrain);
-    private static native long addDetailed(long owner, byte[] vertices, float[] uv);
+    private static native long addDetailed(long owner, byte[] vertices, float[] uv, boolean ribbon);
+    private static native void ribbonStyle(long owner, long item, float width, float units, float scale,
+            float elevation, float epsilon, boolean textured);
     private static native void surfaceMaterial(long owner, long item, float[] factor, byte[] pixels, int width, int height, float ssao);
     private static native void drawDetailed(long owner, long item, float tx, float ty, float unit,
             float left, float bottom, float right, float top, float radius, int color,
