@@ -58,6 +58,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         long bytes;         // vertex+index bytes this tile holds on the GPU (cache budget)
         boolean uploaded;   // every path of this tile has been sent to the GPU once
         long buildingsId;   // retained 3D building mesh (0 = none / not uploaded yet)
+        long terrainBuildingsId; // float source-Z mesh; legacy MAP mesh is separate
         long[] detailedIds;  // float source surfaces; same upload budget and LRU as other geometry
         long[] treeInstanceIds;   // iOS trees: one retained instance buffer per (model, material map) group, null = not uploaded
         BuildingFootprints footprints;   // flat-map fill/outline taken from the geometry once built (Java arrays freed after upload)
@@ -116,6 +117,12 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
     private long owner, frame;
     private int width, height;
     private boolean failed;
+    // Purpose: one live terrain choice for the whole GL frame, including flat-copy
+    // suppression and model bases. Invocation: MODE_3D + TESTAPP_TERRAIN (default 1).
+    // Contract: toggle uses retained buffers; MAP and Flyover stay on their old paths.
+    // Visual: raised ground and sections; 0 restores flat terrain/model placement.
+    // Verification: host geometry/shader checks; no phone rendering claim.
+    private boolean terrain;
 
     private final MapRoadLabels roadLabels;
     NativeGpuRenderer(android.content.Context context, Consumer<String> failure) {
@@ -179,6 +186,8 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
                 if (raster != null) raster.draw(value, labelCamera);
                 return;
             }
+            terrain = value.mode == NativeMapView.MODE_3D
+                    && com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_TERRAIN", 1d) > 0d;
             frame++;
             IosRoadStyles styles = IosRoadStyles.loaded();
             float z = (float) (Math.log(16.0 * value.unit / value.density) / Math.log(2));
@@ -312,6 +321,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
                 if (item.frame == frame) continue;
                 item.paths.forEachValue(id -> remove(owner, id));
                 if (item.buildingsId != 0) remove(owner, item.buildingsId);
+                if (item.terrainBuildingsId != 0) remove(owner, item.terrainBuildingsId);
                 if (item.detailedIds != null) for (long id : item.detailedIds) if (id != 0) remove(owner, id);
                 if (item.treeInstanceIds != null) for (long id : item.treeInstanceIds) remove(owner, id);
                 gpuBytes -= item.bytes;
@@ -536,7 +546,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         // Purpose: replace only the same detailed source records in 3D, never roads
         // beneath a bridge. Contract: MAP/Flyover and older XY-only streams unchanged.
         // Visual: no duplicate flat bridge/paint. Verification: real-tile source checks.
-        boolean detailed3d = s.mode == NativeMapView.MODE_3D && g.detailed.length > 0;
+        boolean detailed3d = terrain && g.detailed.length > 0;
         // Purpose: draw matched Apple landcover from full feature attrs before higher-order water.
         // Invocation: one resident tile in Apple-colors mode; current-colors mode omits these new fills.
         // Contract: reuse stable PID104 index order; paths and tile geometry remain immutable.
@@ -588,7 +598,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             }
             for (int i = 0; i < g.surfaces.length; i++) {
                 NativeMapGeometry.SurfaceGroup surface = g.surfaces[s.appleColors ? item.surfaces[i] : i];
-                if (detailed3d && DetailedSurface.selected(surface.attrs)) continue;
+                if (detailed3d) continue;
                 int color = s.appleColors ? styles.appleFill(surface.style, surface.variant, z)
                         : styles.fill(surface.style, z);
                 if ((color >>> 24) != 0) path(item, surface.path, tile, tx, ty, unit, 0, color, 0, 0, 0, 0);
@@ -632,10 +642,18 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         if (done && g.buildings.length > 0 && item.buildingsId == 0) {   // 3D buildings: same per-frame time budget
             if (uploadPiecesFrame > 0 && uploadNanosFrame >= UPLOAD_TIME_BUDGET_NS) return false;
             long t = System.nanoTime();
-            item.buildingsId = addBuildings(owner, g.buildings);
+            item.buildingsId = addBuildings(owner, g.buildings, false);
             item.bytes += g.buildings.length; gpuBytes += g.buildings.length;
             uploadNanosFrame += System.nanoTime() - t;
             uploadedThisFrame += g.buildings.length; uploadPiecesFrame++;
+        }
+        if (done && g.terrainBuildings.length > 0 && item.terrainBuildingsId == 0) {
+            if (uploadPiecesFrame > 0 && uploadNanosFrame >= UPLOAD_TIME_BUDGET_NS) return false;
+            long t = System.nanoTime();
+            item.terrainBuildingsId = addBuildings(owner, g.terrainBuildings, true);
+            item.bytes += g.terrainBuildings.length; gpuBytes += g.terrainBuildings.length;
+            uploadedThisFrame += g.terrainBuildings.length;
+            uploadNanosFrame += System.nanoTime() - t; uploadPiecesFrame++;
         }
         return done;
     }
@@ -647,6 +665,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
     // Visual: source-shaped pale bridge deck and elevated paint, with bevel shading.
     // Verification: host data/GLES tests; Android click path remains separate.
     private void drawDetailedPass(Scene s, java.util.List<Tile> drawn) {
+        if (!terrain) return;
         IosRoadStyles styles = IosRoadStyles.loaded();
         if (styles == null) return;
         float z = (float) (Math.log(16.0 * s.unit / s.density) / Math.log(2));
@@ -671,7 +690,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
                 // PID92 is unresolved magenta (no attr101 condition in these records).
                 // Lane attr101 colors DO resolve through the full stylesheet variant.
                 int color = Integer.valueOf(11).equals(d.attrs.get(100)) ? 0xffffffff
-                        : styles.appleFill(d.style, d.variant, z);
+                        : s.appleColors ? styles.appleFill(d.style, d.variant, z) : styles.fill(d.style, z);
                 if ((color >>> 24) == 0) continue;
                 float radius = 0;
                 if (d.lane) {
@@ -700,7 +719,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             NativeMapGeometry g = tile.geometry;
             boolean hasTrees = trees && g.trees.groupAsset.length > 0;
             if (g.trees.count() > 0 || !g.trees.error.isEmpty()) noteTreeTile(g);
-            if ((g.buildings.length == 0 && !hasTrees) || done.put(g, Boolean.TRUE) != null) continue;
+            if (((terrain ? g.terrainBuildings.length : g.buildings.length) == 0 && !hasTrees) || done.put(g, Boolean.TRUE) != null) continue;
             Cached item = cache.get(g.gpuId);
             if (item == null) continue;
             if (hasTrees) {   // instances are tiny (24 B each): upload once per resident tile, outside the vertex budget
@@ -711,14 +730,15 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
                 drawTileTrees(item, g.trees, tx, ty, unit, distance);
                 treeNanosFrame += System.nanoTime() - treeStart;
             }
-            if (item.buildingsId == 0) continue;
+            long buildingId = terrain ? item.terrainBuildingsId : item.buildingsId;
+            if (buildingId == 0) continue;
             float unit = (float) (s.unit * tile.span);
             float tx = (float) ((tile.x - s.x) * s.unit + width / 2.0);
             float ty = (float) ((tile.y + tile.span - s.y) * s.unit + height / 2.0);
             double yc = tile.y + tile.span / 2;
             double lat = Math.atan(Math.sinh(Math.PI * (1 - 2 * yc / 4096.0)));
             double metres = tile.span * 40075016.686 / 4096.0 * Math.cos(lat);   // ground metres across this tile
-            drawBuildings(owner, item.buildingsId, tx, ty, unit, (float) (unit / metres / distance));
+            drawBuildings(owner, buildingId, tx, ty, unit, (float) (unit / metres / distance));
         }
         endBuildings(owner);
         treeDiag();
@@ -764,8 +784,8 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
                 mesh = addTreeMesh(owner, bytes, TreeAssets.INSTANCE.atlas(key));
                 treeMeshes.put(meshKey, mesh);
             }
-            drawTrees(owner, mesh, item.treeInstanceIds[i], tx, ty, unit, (float) (unit / distance), textured);
-            treeGroupsDrawn++; treeLodDraws[lod]++; treeInstancesDrawn += t.groupBytes[i].length / 24;
+            drawTrees(owner, mesh, item.treeInstanceIds[i], tx, ty, unit, (float) (unit / distance), textured, terrain);
+            treeGroupsDrawn++; treeLodDraws[lod]++; treeInstancesDrawn += t.groupBytes[i].length / 28;
         }
     }
     /** Auto-uploaded (DiagLog) once per second while the 3D pass runs: tiles with trees, draws per LOD, pending meshes. */
@@ -937,7 +957,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             float left, float bottom, float right, float top, float radius, int color,
             float a, float b, float c, float stripe, boolean direct);
     private static native long stats(long owner);
-    private static native long addBuildings(long owner, byte[] vertices);
+    private static native long addBuildings(long owner, byte[] vertices, boolean terrain);
     private static native long addDetailed(long owner, byte[] vertices);
     private static native void drawDetailed(long owner, long item, float tx, float ty, float unit,
             float left, float bottom, float right, float top, float radius, int color,
@@ -946,7 +966,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
     private static native void endBuildings(long owner);
     private static native long addTreeMesh(long owner, byte[] vertices, byte[] atlas);
     private static native long addTreeInstances(long owner, byte[] instances);
-    private static native void drawTrees(long owner, long mesh, long instances, float tx, float ty, float unit, float lift, boolean textured);
+    private static native void drawTrees(long owner, long mesh, long instances, float tx, float ty, float unit, float lift, boolean textured, boolean terrain);
     private static native long[] bench(int bytes);
     private static native void setPitch(long owner, float radians);
     private static native void setBearing(long owner, float radians);

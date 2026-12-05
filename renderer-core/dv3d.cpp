@@ -264,6 +264,15 @@ std::vector<SurfaceMesh> read_surface_meshes(const std::uint8_t* data, std::size
                     TreeInstance ti;
                     ti.x = static_cast<float>(pc.points[i][0] * double(xyScale));
                     ti.y = static_cast<float>(pc.points[i][1] * double(xyScale));
+                    // Purpose: decode the transform point cloud's absolute Z domain.
+                    // Contract: GeoServices dequantizePointCloud 0x192f94ed8 uses
+                    // (zMin + rawZ * zScale * (zMax-zMin)) / zDiv, WITHOUT zOffset.
+                    // Unlike mesh residuals, cloud coordinates already encode that
+                    // origin. Inline transforms below are already dequantized.
+                    // Verification: retained trees-dequantize-point-cloud.json and
+                    // real Queensboro/Central Park model elevation host checks.
+                    ti.z = static_cast<float>((double(zMin) + double(pc.points[i][2])
+                        * std::ldexp(1.0, 1 - int(zScaleBits)) * (double(zMax) - zMin)) / zDiv);
                     ti.yaw = static_cast<float>(pc.attrs[0].values[i * 3] * rotStep - 3.14159265358979323846);
                     ti.sx = static_cast<float>(smin + pc.attrs[1].values[i * 3] * scaleStep);
                     ti.sy = static_cast<float>(smin + pc.attrs[1].values[i * 3 + 1] * scaleStep);
@@ -289,7 +298,7 @@ std::vector<SurfaceMesh> read_surface_meshes(const std::uint8_t* data, std::size
                         float v[10];
                         for (auto& x : v) x = r.get<float>();
                         if (version >= 0x14) r.get<std::uint16_t>();
-                        TreeInstance ti; ti.x = v[0]; ti.y = v[1]; ti.sx = v[3]; ti.sy = v[4]; ti.sz = v[5];
+                        TreeInstance ti; ti.x = v[0]; ti.y = v[1]; ti.z = v[2]; ti.sx = v[3]; ti.sy = v[4]; ti.sz = v[5];
                         ti.yaw = 2.f * std::atan2(v[8], v[9]);   // quaternion (x,y,z,w): rotation about z
                         inst.push_back(ti);
                     }

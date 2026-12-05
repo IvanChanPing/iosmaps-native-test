@@ -61,6 +61,11 @@ public final class NativeMapGeometry {
     /** Apple 3D buildings (Claude 2026-12-01): style-73 BUILDINGS_V2 triangles in bldg142.hpp's 12-byte vertex format,
      *  uploaded to the GPU as is and drawn by NativeGpuRenderer's building pass. Empty when the tile has none. */
     final byte[] buildings;
+    // Purpose: preserve absolute section Z without touching MAP footprints.
+    // Invocation: tile worker/JNI and cache format 17. Contract: 16-byte vertices,
+    // legacy attributes plus destination-tile float Z; immutable after publication.
+    // Verification: host mesh/cache checks; Android pixels not yet tested.
+    byte[] terrainBuildings = new byte[0];
     /** iOS 3D trees (Claude 2026-12-04, NXYP/9): instances placed by the style-58 tag-100 point cloud. Set only by the
      *  worker before publication (like sourceVersion); EMPTY when the tile has none or came from an older stream. */
     TreeInstances trees = TreeInstances.EMPTY;
@@ -255,28 +260,36 @@ public final class NativeMapGeometry {
         copy.trees = value;
         return copy;
     }
-    private static NativeMapGeometry keepTrees(NativeMapGeometry next, TreeInstances value, DetailedSurface[] detailed) {
-        next.trees = value; next.detailed = detailed; return next;
+    private NativeMapGeometry keepTrees(NativeMapGeometry next, TreeInstances value, DetailedSurface[] detailed) {
+        next.trees = value; next.detailed = detailed; next.terrainBuildings = terrainBuildings; return next;
     }
 
     /** Purpose: iOS 3D tree instances of one tile (Claude 2026-12-04).
      * Source: GeoServices 24B156 via REA - _readDaVinci3DData -> readRenderableTransforms (G-PCC point cloud) ->
      * _decodeDaVinciRenderables; decoded natively by dv3d.cpp (TreeResult) and sent as the NXYP/9 trailer (tile_wire.cpp).
      * Contract: per instance asset key (DVas model, kind 8), material-map key, x/y tile units (y up), yaw radians, scale
-     * x/y/z (tile units). Instances are grouped by (asset, map) and packed once into the renderer's 24-byte instance
-     * layout (f32 x, y, yaw, sx, sy, sz, native order). error = decoder message (empty = ok), kept for diagnostics.
+     * x/y/z (tile units). Instances are grouped by (asset, map) and packed once into the renderer's 28-byte instance
+     * layout (f32 x, y, yaw, sx, sy, sz, absolute Z, native order). error = decoder message (empty = ok), kept for diagnostics.
      * Verification: Central Park z15 9651/12311 host decode = 540 instances identical to the Python decode. */
     static final class TreeInstances {
         static final TreeInstances EMPTY = new TreeInstances(new long[0], new long[0], new float[0], "", 0, 0);
         final long[] asset, map;
         final float[] data;   // 6 floats per instance: x, y, yaw, sx, sy, sz
+        final float[] elevations; // absolute Z in this tile's units; source-owned, no terrain sampling
         final String error;
         final int points, renderables;
         final long[] groupAsset, groupMap;
         final byte[][] groupBytes;
         final float[] groupMeanHeight;   // mean sz (tile units) of each group, for LOD choice
         TreeInstances(long[] asset, long[] map, float[] data, String error, int points, int renderables) {
+            this(asset, map, data, error, points, renderables, new float[asset.length]);
+        }
+        // Purpose: pack source Z alongside existing transforms for the live terrain toggle.
+        // Contract: 28 bytes per GPU instance; six original floats then elevation.
+        // Invocation: wire/cache/child placement. Verification: host source round trip.
+        TreeInstances(long[] asset, long[] map, float[] data, String error, int points, int renderables, float[] elevations) {
             this.asset = asset; this.map = map; this.data = data; this.error = error;
+            this.elevations = elevations;
             this.points = points; this.renderables = renderables;
             LinkedHashMap<String, java.util.ArrayList<Integer>> groups = new LinkedHashMap<>();
             for (int i = 0; i < asset.length; i++)
@@ -284,37 +297,53 @@ public final class NativeMapGeometry {
             int n = groups.size(), g = 0;
             groupAsset = new long[n]; groupMap = new long[n]; groupBytes = new byte[n][]; groupMeanHeight = new float[n];
             for (java.util.ArrayList<Integer> list : groups.values()) {
-                ByteBuffer packed = ByteBuffer.allocate(list.size() * 24).order(java.nio.ByteOrder.nativeOrder());
+                ByteBuffer packed = ByteBuffer.allocate(list.size() * 28).order(java.nio.ByteOrder.nativeOrder());
                 double height = 0;
-                for (int i : list) { for (int k = 0; k < 6; k++) packed.putFloat(data[i * 6 + k]); height += data[i * 6 + 5]; }
+                for (int i : list) { for (int k = 0; k < 6; k++) packed.putFloat(data[i * 6 + k]); packed.putFloat(elevations[i]); height += data[i * 6 + 5]; }
                 groupAsset[g] = asset[list.get(0)]; groupMap[g] = map[list.get(0)];
                 groupBytes[g] = packed.array(); groupMeanHeight[g] = (float) (height / list.size()); g++;
             }
         }
         int count() { return asset.length; }
         /** These instances (a finer child tile at column col / row row, row 0 = north, of a scale x scale grid) moved into
-         *  the parent tile's units: x, y and the three scales divide by scale; yaw is unchanged. */
+         *  the parent tile's units: x, y, Z and the three scales divide by scale; yaw is unchanged. */
         TreeInstances placedIn(int col, int row, int scale) {
             float[] moved = data.clone();
+            float[] z = elevations.clone();
             for (int i = 0; i < asset.length; i++) {
                 moved[i * 6] = (col + moved[i * 6]) / scale;
                 moved[i * 6 + 1] = (scale - 1 - row + moved[i * 6 + 1]) / scale;
                 for (int k = 3; k < 6; k++) moved[i * 6 + k] /= scale;
+                z[i] /= scale;
             }
-            return new TreeInstances(asset, map, moved, error, points, renderables);
+            return new TreeInstances(asset, map, moved, error, points, renderables, z);
         }
         /** All parts in order; error = first non-empty part error; points/renderables summed. */
         static TreeInstances merge(java.util.List<TreeInstances> parts) {
             int n = 0, points = 0, renderables = 0; String error = "";
             for (TreeInstances p : parts) { n += p.asset.length; points += p.points; renderables += p.renderables; if (error.isEmpty()) error = p.error; }
             long[] asset = new long[n], map = new long[n]; float[] data = new float[n * 6]; int at = 0;
+            float[] z = new float[n];
             for (TreeInstances p : parts) {
                 System.arraycopy(p.asset, 0, asset, at, p.asset.length); System.arraycopy(p.map, 0, map, at, p.map.length);
-                System.arraycopy(p.data, 0, data, at * 6, p.data.length); at += p.asset.length;
+                System.arraycopy(p.data, 0, data, at * 6, p.data.length);
+                System.arraycopy(p.elevations, 0, z, at, p.elevations.length); at += p.asset.length;
             }
-            return n == 0 && error.isEmpty() && points == 0 ? EMPTY : new TreeInstances(asset, map, data, error, points, renderables);
+            return n == 0 && error.isEmpty() && points == 0 ? EMPTY : new TreeInstances(asset, map, data, error, points, renderables, z);
         }
-        long byteSize() { return 64L + asset.length * (16L + 24L + 24L) + error.length() * 2L; }
+        long byteSize() { return 64L + asset.length * (16L + 24L + 28L + 4L) + error.length() * 2L; }
+        static TreeInstances readTerrainWire(DataInputStream in) throws IOException {
+            return readWire(in).readElevations(in);
+        }
+        TreeInstances readElevations(DataInputStream in) throws IOException {
+            if (in.readInt() != asset.length) throw new IOException("Tree elevation count");
+            float[] z = new float[asset.length];
+            for (int i = 0; i < z.length; i++) {
+                z[i] = in.readFloat();
+                if (!Float.isFinite(z[i])) throw new IOException("Tree elevation nonfinite");
+            }
+            return new TreeInstances(asset, map, data, error, points, renderables, z);
+        }
         /** NXYP/9 trailer: u32 error bytes + UTF-8, u32 points, u32 renderables, u32 count, per instance
          *  asset hi/lo, map hi/lo (u32), 6 raw floats (all big-endian). */
         static TreeInstances readWire(DataInputStream in) throws IOException {
@@ -332,11 +361,13 @@ public final class NativeMapGeometry {
                 out.writeLong(asset[i]); out.writeLong(map[i]);
                 for (int k = 0; k < 6; k++) out.writeFloat(data[i * 6 + k]);
             }
+            out.writeInt(elevations.length);
+            for (float z : elevations) out.writeFloat(z);
         }
         static TreeInstances readCache(DataInputStream in) throws IOException {
             String error = in.readUTF();
             int points = in.readInt(), renderables = in.readInt();
-            return readInstances(in, error, points, renderables, true);
+            return readInstances(in, error, points, renderables, true).readElevations(in);
         }
         private static TreeInstances readInstances(DataInputStream in, String error, int points, int renderables,
                                                    boolean longs) throws IOException {
@@ -391,6 +422,7 @@ public final class NativeMapGeometry {
         labels = source.labels; places = names; unmatchedRoads = source.unmatchedRoads;
         crosswalks = source.crosswalks; surfaces = source.surfaces; lanes = source.lanes;
         buildings = source.buildings;
+        terrainBuildings = source.terrainBuildings;
         trees = source.trees;
         detailed = source.detailed;
         sourceVersion = source.sourceVersion;
@@ -467,7 +499,7 @@ public final class NativeMapGeometry {
     public static NativeMapGeometry read(InputStream stream, IosRoadStyles styles) throws IOException {
         DataInputStream input = new DataInputStream(stream);
         int version;
-        if (input.readInt() != 0x4e585950 || ((version = input.readInt()) < 1 || version > 10)
+        if (input.readInt() != 0x4e585950 || ((version = input.readInt()) < 1 || version > 11)
                 || input.readInt() != 3) {
             throw new IOException("Unsupported map geometry");
         }
@@ -734,6 +766,7 @@ public final class NativeMapGeometry {
         }
         TreeInstances trees = version >= 9 ? TreeInstances.readWire(input) : TreeInstances.EMPTY;
         DetailedSurface[] detailed = version >= 10 ? DetailedSurface.readWire(input, styles) : DetailedSurface.EMPTY;
+        if (version >= 11) trees = trees.readElevations(input);
         if (input.read() != -1) throw new IOException("Trailing map geometry data");
         NativeMapGeometry result = new NativeMapGeometry(paths[1], paths[2], points, water,
                 polygonGroups.values().toArray(new PolygonGroup[0]),
@@ -815,7 +848,7 @@ public final class NativeMapGeometry {
     // Appearance group style/attrs are serialized explicitly: composed base-label groups may not be drawn roads.
     // Readback interns groups within a tile; no per-label 24-row appearance array is allocated.
     // Verification: source/reader order and real NXYP/7 labels checked; Android presentation remains separate.
-    static final int CACHE_FORMAT = 16;   // 16 (2026-12-05): detailed float XYZ/material/mapping trailer; invalidate old slab-bearing caches.
+    static final int CACHE_FORMAT = 17;   // 17 (2026-12-05): all detailed materials, absolute building/model Z; reject flat caches.
     // 11: drops tiles saved without buildings after a failed building child (2026-12-04)
     // was 10:  // 10: merge of road-label polyline/anchor (main 9) + source building-number points (numbers 9)
     void writeCache(java.io.DataOutputStream out) throws IOException {
@@ -855,6 +888,7 @@ public final class NativeMapGeometry {
         }
         trees.writeCache(out);
         DetailedSurface.writeCache(out, detailed);
+        out.writeInt(terrainBuildings.length); out.write(terrainBuildings);
     }
     static NativeMapGeometry readCache(java.io.DataInputStream in, IosRoadStyles styles) throws IOException {
         if (in.readInt() != 0x4e4d4731 || in.readInt() != CACHE_FORMAT) throw new IOException("Old decoded-tile cache");
@@ -929,6 +963,9 @@ public final class NativeMapGeometry {
         }
         TreeInstances trees = TreeInstances.readCache(in);
         DetailedSurface[] detailed = DetailedSurface.readCache(in, styles);
+        int terrainBytes = in.readInt();
+        if (terrainBytes < 0 || terrainBytes > (64 << 20) || terrainBytes % 48 != 0) throw new IOException("Bad terrain building mesh");
+        byte[] terrainBuildings = new byte[terrainBytes]; in.readFully(terrainBuildings);
         if (in.read() != -1) throw new IOException("Trailing decoded-tile data");
         NativeMapGeometry g = new NativeMapGeometry(new TilePath(), new TilePath(), new float[0], water,
                 polygons, roads, labels, places, unmatched,
@@ -936,6 +973,7 @@ public final class NativeMapGeometry {
         g.pointPath.copyPackedFrom(points);
         g.trees = trees;
         g.detailed = detailed;
+        g.terrainBuildings = terrainBuildings;
         g.gpuPrepared = true;
         return g;
     }
@@ -972,7 +1010,7 @@ public final class NativeMapGeometry {
 
     // Bytes held by the prepared vertex arrays (TileStore sizes its LRU by this; Claude 2026-12-01).
     long byteSize() {
-        long total = water.byteSize() + pointPath.byteSize() + buildings.length + trees.byteSize();   // footprints are transient (see requestFootprints)
+        long total = water.byteSize() + pointPath.byteSize() + buildings.length + terrainBuildings.length + trees.byteSize();   // footprints are transient (see requestFootprints)
         for (PolygonGroup group : polygons) total += group.path.byteSize();
         java.util.IdentityHashMap<RoadLabelGroup, Boolean> appearanceGroups = new java.util.IdentityHashMap<>();
         for (RoadGroup group : roads) {

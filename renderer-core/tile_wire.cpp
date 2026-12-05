@@ -272,6 +272,16 @@ void append_trees(std::vector<std::uint8_t>& out, const TreeResult& trees) {
         for (float f : {t.x, t.y, t.yaw, t.sx, t.sy, t.sz}) { std::uint32_t raw; std::memcpy(&raw, &f, 4); be(out, raw); }
     }
 }
+// Purpose: append source model elevations without changing the legacy MAP prefix.
+// Invocation: NXYP/11 after detailed surfaces; tree-only stream after its old trailer.
+// Contract: count followed by big-endian float Z in the exact instance order.
+// Verification: real capture count reconciliation and Java round trip.
+void append_tree_z(std::vector<std::uint8_t>& out, const TreeResult& trees) {
+    be(out, static_cast<std::uint32_t>(trees.instances.size()));
+    for (const auto& t : trees.instances) {
+        std::uint32_t raw; std::memcpy(&raw, &t.z, 4); be(out, raw);
+    }
+}
 }
 
 // iOS 3D landmarks (Claude 2026-12-04, user: "CN Tower missing"): style-73 tag-147 chapter = u32 version, u16 renderable
@@ -280,7 +290,7 @@ void append_trees(std::vector<std::uint8_t>& out, const TreeResult& trees) {
 // bit2 u16 count (else 1), bit3 inline transforms count x (10 f32: x, y, z, sx, sy, sz, qx, qy, qz, qw; + u16 if >= 0x14).
 // Box-verified 2026-12-04: CN Tower z15 9158/11960 -> DVas 0x1108af5648882e39 (552 m tall model) at x 0.0107 y 0.7922
 // (tile units, y up; geographic 0.0097 / 1-0.179), scale 0.0008 (~1/1223 m per z15 tile unit). Only kind-8 DVas models
-// are kept; z (ground elevation) is ignored like the flat s73 buildings. Errors land in trees.error, never thrown.
+// are kept; source z is retained in tile units for terrain-mode placement. Errors land in trees.error, never thrown.
 void read_landmarks(const std::vector<std::uint8_t>& d, TreeResult& trees) {
     std::size_t p = 0;
     auto need = [&](std::size_t n) { if (n > d.size() - p) throw DecodeError("ch147 truncated"); };
@@ -303,7 +313,7 @@ void read_landmarks(const std::vector<std::uint8_t>& d, TreeResult& trees) {
             if (version >= 0x14) u(2);
             if (((asset >> 48) & 0xff) != 8) continue;
             TreeInstance t; t.assetKey = asset; t.materialMapKey = key2;
-            t.x = v[0]; t.y = v[1]; t.sx = v[3]; t.sy = v[4]; t.sz = v[5]; t.yaw = 2.f * std::atan2(v[8], v[9]);
+            t.x = v[0]; t.y = v[1]; t.z = v[2]; t.sx = v[3]; t.sy = v[4]; t.sz = v[5]; t.yaw = 2.f * std::atan2(v[8], v[9]);
             trees.instances.push_back(t);
         }
     }
@@ -328,6 +338,7 @@ std::vector<std::uint8_t> tile_trees(const std::vector<std::uint8_t>& tile) {
     }
     std::vector<std::uint8_t> out;
     append_trees(out, trees);
+    append_tree_z(out, trees);
     return out;
 }
 
@@ -380,7 +391,7 @@ std::vector<std::uint8_t> tile_geometry(const std::vector<std::uint8_t>& tile, u
         }
     }
     std::vector<std::uint8_t> out;
-    be(out, 0x4e585950); be(out, 10); be(out, 3);
+    be(out, 0x4e585950); be(out, 11); be(out, 3);
     for (const auto& pool : pools) {
         be(out, static_cast<std::uint32_t>(pool.shapes.size()));
         be(out, static_cast<std::uint32_t>(pool.vertices.size()));
@@ -492,7 +503,7 @@ std::vector<std::uint8_t> tile_geometry(const std::vector<std::uint8_t>& tile, u
     // Invocation: NativeMapGeometry -> DetailedSurface.readWire on the tile worker.
     // Contract: same material order as the flattened records; each record carries
     // attrs, mapping, XYZ triangle floats, then XYZ strips. Z is local tile units.
-    // Existing tree-only caller still consumes TreeResult and ignores surface Z.
+    // NXYP/11 follows this trailer with per-instance source Z.
     // Verification: real capture decoder ranges and Java cache/wire host checks.
     be(out, static_cast<std::uint32_t>(surface.size()));
     auto fp = [&](float f) { std::uint32_t raw; std::memcpy(&raw, &f, 4); be(out, raw); };
@@ -513,6 +524,7 @@ std::vector<std::uint8_t> tile_geometry(const std::vector<std::uint8_t>& tile, u
             }
         }
     }
+    append_tree_z(out, trees);
     return out;
 }
 }

@@ -247,12 +247,19 @@ void main() {
     // screen centre by D/(D - h_px)). D (camera distance) comes from NativeGpuRenderer.BUILDING_FOV_DEG - our value,
     // NOT read from VectorKit. Not clipped to the tile: Apple stores each border building whole in every tile it
     // touches, so neighbours draw identical copies that the depth test (GL_LESS) collapses.
-    std::uint64_t addBuildings(std::vector<std::uint8_t> vertices) {
-        if (vertices.size() % kBuildingStride != 0) throw std::invalid_argument("Invalid building vertex stride");
+    // Purpose: reuse building shading/retention with absolute source heights.
+    // Invocation: JNI upload, terrain=true for 16-byte source-Z vertices.
+    // Contract: legacy stride/shader arithmetic unchanged when false; absolute
+    // heights use tile units like detailed ground, including negative values.
+    // Verification: host GLES and legacy-byte comparison; device UI separate.
+    std::uint64_t addBuildings(std::vector<std::uint8_t> vertices, bool terrain = false) {
+        const auto stride = terrain ? 16U : kBuildingStride;
+        if (vertices.size() % stride != 0) throw std::invalid_argument("Invalid building vertex stride");
         ensureBuildingProgram();
         auto item = std::make_unique<Item>(false);
         item->building = true;
-        item->count = static_cast<GLsizei>(vertices.size() / kBuildingStride);
+        item->absolute = terrain;
+        item->count = static_cast<GLsizei>(vertices.size() / stride);
         item->buffer.replace(std::move(vertices));
         const auto id = ++next_;
         items_.emplace(id, std::move(item)); return id;
@@ -272,7 +279,8 @@ void main() {
             glUniform1f(buildingDist_, distance_);
         } else resumeBuildingProgram();
         glUniform4f(buildingTransform_, 2 * unit / width_, 2 * unit / height_, 2 * tx / width_ - 1, 1 - 2 * ty / height_);
-        glUniform1f(buildingLift_, lift / 10.f);   // vertices carry decimetres
+        glUniform1f(buildingLift_, item.absolute ? unit / distance_ : lift / 10.f);
+        glUniform1i(buildingAbsolute_, item.absolute ? 1 : 0);
         geometry(item);
         buildingDraws++;
     }
@@ -358,14 +366,20 @@ void main() {
         item->buffer.replace(std::move(vertices));
         const auto id = ++next_; items_.emplace(id, std::move(item)); return id;
     }
-    std::uint64_t addTreeInstances(std::vector<std::uint8_t> instances) {
-        if (instances.empty() || instances.size() % kTreeInstanceStride != 0) throw std::invalid_argument("Invalid tree instance stride");
+    // Purpose: retain the source model base Z without rebuilding on live toggles.
+    // Invocation: JNI uses elevated=true, legacy host callers retain 24-byte input.
+    // Contract: optional seventh float is tile-local absolute Z; same LRU ownership.
+    // Verification: host shader and source transform checks.
+    std::uint64_t addTreeInstances(std::vector<std::uint8_t> instances, bool elevated = false) {
+        const auto stride = elevated ? 28U : kTreeInstanceStride;
+        if (instances.empty() || instances.size() % stride != 0) throw std::invalid_argument("Invalid tree instance stride");
         auto item = std::make_unique<Item>(false);
-        item->treeInstances = true; item->count = static_cast<GLsizei>(instances.size() / kTreeInstanceStride);
+        item->absolute = elevated;
+        item->treeInstances = true; item->count = static_cast<GLsizei>(instances.size() / stride);
         item->buffer.replace(std::move(instances));
         const auto id = ++next_; items_.emplace(id, std::move(item)); return id;
     }
-    void drawTrees(std::uint64_t mesh, std::uint64_t instances, float tx, float ty, float unit, float lift, bool textured) {
+    void drawTrees(std::uint64_t mesh, std::uint64_t instances, float tx, float ty, float unit, float lift, bool textured, bool terrain = false) {
         auto m = items_.find(mesh), in = items_.find(instances);
         if (m == items_.end() || !m->second->tree || in == items_.end() || !in->second->treeInstances)
             throw std::invalid_argument("Missing tree resource");
@@ -382,6 +396,7 @@ void main() {
         }
         glUniform4f(treeTransform_, 2 * unit / width_, 2 * unit / height_, 2 * tx / width_ - 1, 1 - 2 * ty / height_);
         glUniform1f(treeLift_, lift);
+        glUniform1i(treeTerrain_, terrain && ii.absolute ? 1 : 0);
         const bool sample = textured && treeTexture(mi);
         glUniform1f(treeUseTex_, sample ? 1.f : 0.f);
         if (sample) { glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, mi.tex); }
@@ -397,8 +412,14 @@ void main() {
         glVertexAttribDivisor(0, 0); glVertexAttribDivisor(1, 0); glVertexAttribDivisor(2, 0); glVertexAttribDivisor(5, 0);
         glBindBuffer(GL_ARRAY_BUFFER, ii.buffer.name());
         glEnableVertexAttribArray(3); glEnableVertexAttribArray(4);
-        glVertexAttribPointer(3, 2, GL_FLOAT, GL_FALSE, kTreeInstanceStride, nullptr);
-        glVertexAttribPointer(4, 4, GL_FLOAT, GL_FALSE, kTreeInstanceStride, reinterpret_cast<void*>(8));
+        const auto stride = ii.absolute ? 28U : kTreeInstanceStride;
+        glVertexAttribPointer(3, 2, GL_FLOAT, GL_FALSE, stride, nullptr);
+        glVertexAttribPointer(4, 4, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<void*>(8));
+        if (ii.absolute) {
+            glEnableVertexAttribArray(6);
+            glVertexAttribPointer(6, 1, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<void*>(24));
+            glVertexAttribDivisor(6, 1);
+        } else { glDisableVertexAttribArray(6); glVertexAttrib1f(6, 0); }
         glVertexAttribDivisor(3, 1); glVertexAttribDivisor(4, 1);
         glDrawArraysInstanced(GL_TRIANGLES, 0, mi.count, ii.count);
         treeDraws++;
@@ -606,6 +627,7 @@ private:
         explicit Item(bool value) : buffer(GL_ARRAY_BUFFER), indices(GL_ELEMENT_ARRAY_BUFFER), stroke(value) {}
         RetainedGpuBuffer buffer; RetainedGpuBuffer indices; bool stroke; bool indexed = false;
         bool building = false;   // 12-byte building vertices (bldg142.hpp), drawn only by drawBuildings
+        bool absolute = false;   // optional source-Z building/instance layout
         bool surface = false;    // float XYZ/expansion/face normal, drawDetailed only
         bool tree = false, treeInstances = false;   // iOS tree mesh (28 B/vertex) / instances (24 B), drawTrees only
         std::vector<std::uint8_t> astc; GLuint tex = 0;   // tree mesh atlas (.astc file) and its lazily made texture
@@ -622,7 +644,7 @@ private:
         if (item.vao == 0 || item.vaoBuffer != buffer || item.vaoIndices != indices) {
             if (item.vao == 0) glGenVertexArrays(1, &item.vao);
             glBindVertexArray(item.vao);
-            if (item.surface) bindSurface(buffer); else if (item.building) bindBuilding(buffer); else bind(buffer);
+            if (item.surface) bindSurface(buffer); else if (item.building) bindBuilding(buffer, item.absolute); else bind(buffer);
             if (item.indexed) glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, indices);
             item.vaoBuffer = buffer; item.vaoIndices = indices;
         } else glBindVertexArray(item.vao);
@@ -642,9 +664,11 @@ private:
     GLuint coverVao_ = 0, coverVaoBuffer_ = 0;
     static constexpr std::size_t kBuildingStride = 12;
     GLuint buildingProgram_ = 0; GLint buildingTransform_ = -1, buildingLift_ = -1, buildingMVP_ = -1, buildingDist_ = -1;
+    GLint buildingAbsolute_ = -1;
     bool buildingsOn_ = false;
     static constexpr std::size_t kTreeStride = 28, kTreeInstanceStride = 24;
     GLuint treeProgram_ = 0, treeVao_ = 0; GLint treeTransform_ = -1, treeLift_ = -1, treeMVP_ = -1, treeDist_ = -1, treeUseTex_ = -1;
+    GLint treeTerrain_ = -1;
     bool treesOn_ = false;
     // Purpose: upload a tree mesh's ASTC 8x8 atlas once (lazily, GL thread). Contract: file = 16-byte .astc header
     // (magic 13 AB A1 5C, block 8x8x1, 24-bit LE w/h/d) + blocks; false (draw untextured colour) if the GPU lacks ASTC
@@ -705,6 +729,8 @@ layout(location=2) in vec4 aColour;   // unorm8 rgb
 layout(location=3) in vec2 iXY;       // tile units, y up
 layout(location=4) in vec4 iYawScale; // yaw radians, sx, sy, sz (tile units)
 layout(location=5) in vec2 aUV;       // atlas uv (TreeAssets.atlas)
+layout(location=6) in float iZ;       // source absolute base, tile units
+uniform int uTerrain;
 uniform vec4 uTransform;
 uniform float uLift;   // tile-unit height -> k (= unit px / camera distance)
 uniform mat4 uMVP;
@@ -717,7 +743,7 @@ void main() {
     vec2 q = aPos.xy * iYawScale.yz;
     vec2 tile = iXY + vec2(c * q.x - s * q.y, s * q.x + c * q.y);
     vec2 ndc = tile * uTransform.xy + uTransform.zw;
-    float k = min(aPos.z * iYawScale.w * uLift, 0.9);
+    float k = uTerrain != 0 ? (iZ + aPos.z * iYawScale.w) * uLift : min(aPos.z * iYawScale.w * uLift, 0.9);
     vec3 n = normalize(vec3(c * aNormal.x - s * aNormal.y, s * aNormal.x + c * aNormal.y, aNormal.z));
     float light = 0.62 + 0.38 * max(dot(n, normalize(vec3(-0.35, 0.45, 0.82))), 0.0);   // ours
     vColour = aColour.rgb * light;
@@ -753,6 +779,7 @@ void main() {
         treeMVP_ = glGetUniformLocation(treeProgram_, "uMVP");
         treeDist_ = glGetUniformLocation(treeProgram_, "uDist");
         treeUseTex_ = glGetUniformLocation(treeProgram_, "uUseTex");
+        treeTerrain_ = glGetUniformLocation(treeProgram_, "uTerrain");
         glUseProgram(treeProgram_); glUniform1i(glGetUniformLocation(treeProgram_, "uTex"), 0);
         if (treeUseTex_ < 0 || treeTransform_ < 0 || treeLift_ < 0 || treeMVP_ < 0 || treeDist_ < 0) throw std::runtime_error("Missing tree uniform");
     }
@@ -836,6 +863,7 @@ void main() {
 layout(location=0) in vec2 aPosition;   // int16, tile units * 16384, y up
 layout(location=1) in float aHeight;    // uint16 decimetres
 layout(location=2) in vec4 aColour;     // unorm8 rgb + pad
+uniform int uAbsolute; // aHeight is float tile-local absolute Z when enabled
 uniform vec4 uTransform;
 uniform float uLift;
 uniform mat4 uMVP;    // map camera (Claude 2026-12-01 pitch)
@@ -843,7 +871,7 @@ uniform float uDist;  // camera distance in px; height px = k * uDist (k = old l
 out vec3 vColour;
 void main() {
     vec2 ndc = (aPosition / 16384.0) * uTransform.xy + uTransform.zw;
-    float k = min(aHeight * uLift, 0.9);
+    float k = uAbsolute != 0 ? aHeight * uLift : min(aHeight * uLift, 0.9);
     vColour = aColour.rgb;
     gl_Position = uMVP * vec4(ndc, k * uDist, 1.0);   // pitch 0: = (ndc, ., 1-k) like the old pitch-0 lift
 })";
@@ -867,15 +895,17 @@ void main() { colour = vec4(vColour, 1.0); })";
         buildingLift_ = glGetUniformLocation(buildingProgram_, "uLift");
         buildingMVP_ = glGetUniformLocation(buildingProgram_, "uMVP");
         buildingDist_ = glGetUniformLocation(buildingProgram_, "uDist");
+        buildingAbsolute_ = glGetUniformLocation(buildingProgram_, "uAbsolute");
         if (buildingTransform_ < 0 || buildingLift_ < 0 || buildingMVP_ < 0 || buildingDist_ < 0)
             throw std::runtime_error("Missing building uniform");
     }
-    static void bindBuilding(GLuint name) {
+    static void bindBuilding(GLuint name, bool terrain) {
+        const auto stride = terrain ? 16U : kBuildingStride;
         glBindBuffer(GL_ARRAY_BUFFER, name);
         glEnableVertexAttribArray(0); glEnableVertexAttribArray(1); glEnableVertexAttribArray(2);
-        glVertexAttribPointer(0, 2, GL_SHORT, GL_FALSE, kBuildingStride, nullptr);
-        glVertexAttribPointer(1, 1, GL_UNSIGNED_SHORT, GL_FALSE, kBuildingStride, reinterpret_cast<void*>(4));
-        glVertexAttribPointer(2, 4, GL_UNSIGNED_BYTE, GL_TRUE, kBuildingStride, reinterpret_cast<void*>(8));
+        glVertexAttribPointer(0, 2, GL_SHORT, GL_FALSE, stride, nullptr);
+        glVertexAttribPointer(1, 1, terrain ? GL_FLOAT : GL_UNSIGNED_SHORT, GL_FALSE, stride, reinterpret_cast<void*>(terrain ? 12 : 4));
+        glVertexAttribPointer(2, 4, GL_UNSIGNED_BYTE, GL_TRUE, stride, reinterpret_cast<void*>(8));
     }
     static void check(const char* operation) {
         auto error = glGetError();

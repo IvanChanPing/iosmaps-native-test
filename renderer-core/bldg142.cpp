@@ -453,7 +453,7 @@ BuildingTopology building_topology(const std::uint8_t* raw, std::size_t size) {
 }
 
 namespace {
-struct V2 { float x, y; };   // tile units, y up
+struct V2 { float x, y, z = 0; };   // XY tile units, y up; optional absolute Z in destination tile units
 float cross(V2 a, V2 b, V2 c) { return (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x); }
 bool inside(V2 p, V2 a, V2 b, V2 c) { return cross(a, b, p) >= 0 && cross(b, c, p) >= 0 && cross(c, a, p) >= 0; }
 
@@ -500,7 +500,8 @@ void put(std::vector<std::uint8_t>& out, const V2& p, float h, const std::uint8_
 }
 }  // namespace
 
-void building_mesh(const std::vector<std::uint8_t>& tile, const MeshPlacement& placement, std::vector<std::uint8_t>& out) {
+void building_mesh(const std::vector<std::uint8_t>& tile, const MeshPlacement& placement, std::vector<std::uint8_t>& out,
+                   std::vector<std::uint8_t>* terrain) {
     if (tile.size() < 8) throw DecodeError("bldg tile header");
     const unsigned count = tile[6] | (tile[7] << 8);
     const std::uint8_t* chapter = nullptr; std::size_t chapterSize = 0;
@@ -517,6 +518,14 @@ void building_mesh(const std::vector<std::uint8_t>& tile, const MeshPlacement& p
     const BuildingTopology t = building_topology(raw.data(), raw.size());
     const double xyScale = 1.0 / double(std::uint64_t{1} << (t.xyScaleBits - 1));
     const double metresPerRaw = double(t.zMax - t.zMin) / double(std::uint64_t{1} << (t.zScaleBits - 1));
+    // Purpose: one shared absolute datum for roofs and each ring vertex, not a
+    // sampled ground clamp. Invocation: optional terrain output on the tile worker.
+    // Contract: header metres -> destination tile units using zDiv and placement;
+    // legacy output/footprints stay byte-identical. Verification: real-tile host gate.
+    if (terrain && (!std::isfinite(t.zDiv) || t.zDiv <= 0)) throw DecodeError("bldg z divisor");
+    auto absolute = [&](std::int32_t raw) {
+        return static_cast<float>((t.zMin + (double(t.zOffset) + raw) * metresPerRaw) / t.zDiv * placement.scale);
+    };
     // Default building colour (no spr14, or spr16 == 0): OUR neutral grey, not read from Apple's STYL.
     const std::uint8_t grey[3] = {216, 213, 207};
     const auto& s = t.stream;
@@ -548,29 +557,41 @@ void building_mesh(const std::vector<std::uint8_t>& tile, const MeshPlacement& p
             // grey "stick" in Central Park 3D, nothing in Flyover). Host scan: they are 3-vertex ~1 m triangles on exact 1/8-tile
             // grid points with roof ~61 m (CP z15 9651/12312: 5 of 577; CN Tower tile: 4 of 107; 9651/12313: 0 of 1260); every
             // real building carries terrain z. OUR filter from that evidence - iOS's own rule for them is NOT REA-confirmed.
-            if (!anyZ) { i = scan; continue; }
+            if (!anyZ && !terrain) { i = scan; continue; }
             const float roof = static_cast<float>(std::max(0.0, double(roofRaw - ground) * metresPerRaw));
+            const float roofZ = terrain ? absolute(roofRaw) : 0;
+            auto emit = [&](const V2& p, float h, float z, float shade, std::uint8_t face) {
+                const auto before = out.size();
+                put(out, p, h, rgb, shade, face, placement);
+                if (terrain) {
+                    terrain->insert(terrain->end(), out.begin() + before, out.end());
+                    const auto at = terrain->size(); terrain->resize(at + 4);
+                    std::memcpy(terrain->data() + at, &z, 4);
+                }
+                if (!anyZ || roof <= 0) out.resize(before);
+            };
             for (std::uint32_t r = 0; r <= rings; ++r) {
                 const std::uint32_t nv = s[i++];
                 ring.clear();
                 for (std::uint32_t v = 0; v < nv; ++v, i += 3)
                     ring.push_back({static_cast<float>((t.xyOffset + double(static_cast<std::int32_t>(s[i]))) * xyScale),
-                                    static_cast<float>((t.xyOffset + double(static_cast<std::int32_t>(s[i + 1]))) * xyScale)});
+                                    static_cast<float>((t.xyOffset + double(static_cast<std::int32_t>(s[i + 1]))) * xyScale),
+                                    terrain ? absolute(static_cast<std::int32_t>(s[i + 2])) : 0});
                 if (ring.size() > 1 && ring.front().x == ring.back().x && ring.front().y == ring.back().y) ring.pop_back();
-                if (roof <= 0 || ring.size() < 2) continue;
+                if ((!terrain && roof <= 0) || ring.size() < 2) continue;
                 // Walls: one quad per edge, ground (0 m) to roof. Shade by edge direction (fixed light, NOT Apple's).
                 for (std::size_t e = 0; e < ring.size(); ++e) {
                     const V2 a = ring[e], b = ring[(e + 1) % ring.size()];
                     const float dx = b.x - a.x, dy = b.y - a.y, len = std::sqrt(dx * dx + dy * dy);
                     if (len <= 0) continue;
                     const float shade = 0.62f + 0.22f * std::fabs(dx / len) + 0.08f * (dy / len);
-                    put(out, a, 0, rgb, shade, 1, placement); put(out, b, 0, rgb, shade, 1, placement);
-                    put(out, b, roof, rgb, shade, 1, placement); put(out, a, 0, rgb, shade, 1, placement);
-                    put(out, b, roof, rgb, shade, 1, placement); put(out, a, roof, rgb, shade, 1, placement);
+                    emit(a, 0, a.z, shade, 1); emit(b, 0, b.z, shade, 1);
+                    emit(b, roof, roofZ, shade, 1); emit(a, 0, a.z, shade, 1);
+                    emit(b, roof, roofZ, shade, 1); emit(a, roof, roofZ, shade, 1);
                 }
                 if (r != 0) continue;   // roof from the outer ring only (holes not cut, see header)
                 tris.clear(); triangulate(ring, tris);
-                for (std::uint32_t k : tris) put(out, ring[k], roof, rgb, 1.08f, 0, placement);
+                for (std::uint32_t k : tris) emit(ring[k], roof, roofZ, 1.08f, 0);
             }
         }
     }

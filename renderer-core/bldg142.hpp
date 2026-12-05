@@ -33,7 +33,12 @@ struct MeshPlacement { double scale = 1, offsetX = 0, offsetY = 0; };
 // tile edge because Apple stores each border building whole in every tile it touches), uint16 height (decimetres
 // above the part's lowest ring vertex), u8 face (0 roof, 1 wall), u8 0, u8 r, g, b (Apple spr14 colour times a
 // fixed face shade - the shade is ours, not Apple's lighting), u8 0. A tile without chapter 142 appends nothing.
-void building_mesh(const std::vector<std::uint8_t>& tile, const MeshPlacement& placement, std::vector<std::uint8_t>& out);
+// Purpose: optionally retain section elevations beside the unchanged MAP mesh.
+// Invocation: decodeBuildings requests both outputs in one decode. Contract: terrain
+// vertices are the same 12-byte attributes plus float32 absolute Z in destination
+// tile units; all sections retained, including upper tiers. Verification: datum probe.
+void building_mesh(const std::vector<std::uint8_t>& tile, const MeshPlacement& placement, std::vector<std::uint8_t>& out,
+                   std::vector<std::uint8_t>* terrain = nullptr);
 
 // Generic gcl::gpcc point cloud (Claude 2026-12-04, iOS trees). Same TLV stream as chapter 142 without the building
 // prefix: GeoServices geo::codec::decodePointCloud 0x192f95ba8 hands the raw bytes to gcl::gpcc::Decoder::decode.

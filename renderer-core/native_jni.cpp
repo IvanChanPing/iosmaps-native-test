@@ -77,7 +77,10 @@ Java_com_iosmaps_renderer_demo_NativeTileClient_bridgeMesh(JNIEnv* env, jclass, 
         return nullptr;
     }
 }
-extern "C" JNIEXPORT jbyteArray JNICALL
+// Purpose: decode once into legacy MAP bytes and float-Z terrain bytes.
+// Invocation: NativeTileClient worker; Contract: two byte arrays, same child placement,
+// no retained JNI refs. Verification: host mesh equality and JNI syntax checks.
+extern "C" JNIEXPORT jobjectArray JNICALL
 Java_com_iosmaps_renderer_demo_NativeTileClient_decodeBuildings(JNIEnv* env, jclass, jobjectArray tiles, jdoubleArray placement) {
     try {
         if (tiles == nullptr || placement == nullptr) throw std::invalid_argument("Missing building tiles");
@@ -85,7 +88,7 @@ Java_com_iosmaps_renderer_demo_NativeTileClient_decodeBuildings(JNIEnv* env, jcl
         if (env->GetArrayLength(placement) != 3 * n) throw std::invalid_argument("Building placement size");
         std::vector<jdouble> place(static_cast<std::size_t>(3 * n));
         if (n > 0) env->GetDoubleArrayRegion(placement, 0, 3 * n, place.data());
-        std::vector<std::uint8_t> mesh;
+        std::vector<std::uint8_t> mesh, terrain;
         for (jsize i = 0; i < n; ++i) {
             auto array = static_cast<jbyteArray>(env->GetObjectArrayElement(tiles, i));
             if (array == nullptr) continue;
@@ -93,11 +96,21 @@ Java_com_iosmaps_renderer_demo_NativeTileClient_decodeBuildings(JNIEnv* env, jcl
             env->GetByteArrayRegion(array, 0, static_cast<jsize>(bytes.size()), reinterpret_cast<jbyte*>(bytes.data()));
             env->DeleteLocalRef(array);
             if (env->ExceptionCheck()) return nullptr;
-            iosmaps::building_mesh(bytes, {place[3 * i], place[3 * i + 1], place[3 * i + 2]}, mesh);
+            iosmaps::building_mesh(bytes, {place[3 * i], place[3 * i + 1], place[3 * i + 2]}, mesh, &terrain);
         }
-        auto output = env->NewByteArray(static_cast<jsize>(mesh.size()));
-        if (output != nullptr && !mesh.empty())
-            env->SetByteArrayRegion(output, 0, static_cast<jsize>(mesh.size()), reinterpret_cast<const jbyte*>(mesh.data()));
+        auto type = env->FindClass("[B");
+        if (!type) return nullptr;
+        auto output = env->NewObjectArray(2, type, nullptr); env->DeleteLocalRef(type);
+        if (!output) return nullptr;
+        const std::vector<std::uint8_t>* streams[] = {&mesh, &terrain};
+        for (int k = 0; k < 2; ++k) {
+            const auto& bytes = *streams[k];
+            auto array = env->NewByteArray(static_cast<jsize>(bytes.size()));
+            if (!array) return nullptr;
+            if (!bytes.empty()) env->SetByteArrayRegion(array, 0, static_cast<jsize>(bytes.size()), reinterpret_cast<const jbyte*>(bytes.data()));
+            env->SetObjectArrayElement(output, k, array); env->DeleteLocalRef(array);
+            if (env->ExceptionCheck()) return nullptr;
+        }
         return output;
     } catch (const std::exception& error) {
         auto type = env->FindClass("java/io/IOException");

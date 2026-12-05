@@ -140,7 +140,8 @@ public final class NativeTileClient {
             java.util.concurrent.FutureTask<NativeMapGeometry.PlaceLabel[]>> placeSources = new java.util.concurrent.ConcurrentHashMap<>();
     private final java.util.concurrent.ConcurrentHashMap<String, TileRetryPolicy> placeFailures = new java.util.concurrent.ConcurrentHashMap<>();
     private static native byte[] decode(byte[] tile, int zoom) throws IOException;
-    private static native byte[] decodeBuildings(byte[][] tiles, double[] placement) throws IOException;
+    /** One decode returns unchanged MAP mesh and absolute-Z terrain mesh, in that order. */
+    private static native byte[][] decodeBuildings(byte[][] tiles, double[] placement) throws IOException;
     private static native byte[] bridgeMesh(byte[] tile, float halfWidth, float deckMetres, int rgb) throws IOException;
     /** iOS 3D trees of one finer style-58 tile: NXYP/9 tree trailer only (tile_wire.hpp tile_trees). */
     private static native byte[] decodeTrees(byte[] tile) throws IOException;
@@ -454,7 +455,7 @@ public final class NativeTileClient {
                             int childSeen = generation;
                             try { childResponse = request(58, child, childTrace); }
                             catch (AuthenticationExpired expired) { if (!refreshIfStale(childSeen)) throw expired; childResponse = request(58, child, childTrace); }
-                            return NativeMapGeometry.TreeInstances.readWire(new java.io.DataInputStream(
+                            return NativeMapGeometry.TreeInstances.readTerrainWire(new java.io.DataInputStream(
                                     new java.io.ByteArrayInputStream(decodeTrees(childResponse)))).placedIn(c, r, scale);
                         } finally { interest.remove(); }
                     }));
@@ -509,6 +510,7 @@ public final class NativeTileClient {
                 // used to drop all four children's buildings, and that building-less tile was then kept in the decoded
                 // disk cache for good. Failed children now only lose their own quarter, and the tile is not disk-cached.
                 java.io.ByteArrayOutputStream joined = new java.io.ByteArrayOutputStream();
+                java.io.ByteArrayOutputStream joinedTerrain = new java.io.ByteArrayOutputStream();
                 // iOS 3D landmarks (Claude 2026-12-04, user: "CN Tower missing", Statue of Liberty): each s73 child's tag-147
                 // single renderables (DVas models, inline transforms) are drawn like trees (decodeTrees reads ch147 too).
                 java.util.List<NativeMapGeometry.TreeInstances> landmarkParts = new java.util.ArrayList<>();
@@ -517,7 +519,7 @@ public final class NativeTileClient {
                 for (int i = 0; i < 4; i++) {
                     if (parts[i] == null) continue;
                     try {
-                        NativeMapGeometry.TreeInstances lm = NativeMapGeometry.TreeInstances.readWire(new java.io.DataInputStream(
+                        NativeMapGeometry.TreeInstances lm = NativeMapGeometry.TreeInstances.readTerrainWire(new java.io.DataInputStream(
                                 new java.io.ByteArrayInputStream(decodeTrees(parts[i])))).placedIn(i & 1, i >> 1, 2);
                         if (!lm.error.isEmpty()) trace.append(" s73child").append(i).append("=landmarkErr:").append(lm.error);
                         landmarks += lm.count();
@@ -531,8 +533,11 @@ public final class NativeTileClient {
                 for (int i = 0; i < 4; i++) {
                     if (parts[i] == null) continue;
                     try {
-                        byte[] part = decodeBuildings(new byte[][] { parts[i] }, java.util.Arrays.copyOfRange(placement, 3 * i, 3 * i + 3));
-                        if (part != null) joined.write(part, 0, part.length);
+                        byte[][] part = decodeBuildings(new byte[][] { parts[i] }, java.util.Arrays.copyOfRange(placement, 3 * i, 3 * i + 3));
+                        if (part != null) {
+                            joined.write(part[0], 0, part[0].length);
+                            joinedTerrain.write(part[1], 0, part[1].length);
+                        }
                     } catch (IOException bad) {
                         buildingsIncomplete = true;
                         trace.append(" s73child").append(i).append("=decodefail:").append(bad.getMessage());
@@ -564,6 +569,7 @@ public final class NativeTileClient {
                 }
                 byte[] mesh = joined.toByteArray();
                 tile = tile.withBuildings(mesh.length == 0 ? null : mesh);
+                tile.terrainBuildings = joinedTerrain.toByteArray(); // worker-owned, before publication; slabs stay flat-fallback only
                 trace.append(" buildings=").append(mesh.length / 12).append("v");
                 decodeNanos += System.nanoTime() - t;
             }

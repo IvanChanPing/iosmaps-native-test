@@ -31,7 +31,11 @@ struct SurfaceMesh {
 // tree seen, so only yaw is applied - not Apple's full quaternion). sx, sy, sz: model scale in tile units (a DVas model is
 // ~1 unit tall, so height in metres = sz * tile size in metres). assetKey / materialMapKey: u64 DVas model id and the
 // u64 material-map id the model's materials are chosen by.
-struct TreeInstance { std::uint64_t assetKey = 0, materialMapKey = 0; float x = 0, y = 0, yaw = 0, sx = 0, sy = 0, sz = 0; };
+// Purpose: preserve source placement Z for terrain-mode trees and landmarks.
+// Invocation: ch100/ch147 decode. Contract: z is absolute tile-local height;
+// legacy six-float transport is unchanged, with Z appended separately in NXYP/11.
+// Verification: real capture decoder and wire host checks.
+struct TreeInstance { std::uint64_t assetKey = 0, materialMapKey = 0; float x = 0, y = 0, yaw = 0, sx = 0, sy = 0, sz = 0, z = 0; };
 struct TreeResult { std::vector<TreeInstance> instances; std::string error; std::uint32_t points = 0, renderables = 0; };
 // Decoded tag-100 chapter bytes (compression byte already removed). Throws DecodeError on malformed input.
 // trees (optional): filled with the ch100 instanced library models; a decode failure sets trees->error and keeps the

@@ -133,14 +133,14 @@ Java_com_iosmaps_renderer_demo_NativeGpuRenderer_drawDetailed(JNIEnv* env, jclas
 }
 // 3D buildings (Claude 2026-12-01): retain/upload one building mesh, draw it, close the building pass.
 extern "C" JNIEXPORT jlong JNICALL
-Java_com_iosmaps_renderer_demo_NativeGpuRenderer_addBuildings(JNIEnv* env, jclass, jlong handle, jbyteArray vertices) {
+Java_com_iosmaps_renderer_demo_NativeGpuRenderer_addBuildings(JNIEnv* env, jclass, jlong handle, jbyteArray vertices, jboolean terrain) {
     try {
         if (!vertices) throw std::invalid_argument("Missing building vertices");
         std::vector<std::uint8_t> bytes(static_cast<std::size_t>(env->GetArrayLength(vertices)));
         if (!bytes.empty()) env->GetByteArrayRegion(vertices, 0, static_cast<jsize>(bytes.size()), reinterpret_cast<jbyte*>(bytes.data()));
         if (env->ExceptionCheck()) return 0;
         auto& value = owner(handle);
-        const auto id = value.addBuildings(std::move(bytes));
+        const auto id = value.addBuildings(std::move(bytes), terrain == JNI_TRUE);
         value.uploadNow(id);
         return static_cast<jlong>(id);
     } catch (const std::exception& error) { fail(env, error); return 0; }
@@ -176,15 +176,15 @@ Java_com_iosmaps_renderer_demo_NativeGpuRenderer_addTreeInstances(JNIEnv* env, j
         if (!bytes.empty()) env->GetByteArrayRegion(instances, 0, static_cast<jsize>(bytes.size()), reinterpret_cast<jbyte*>(bytes.data()));
         if (env->ExceptionCheck()) return 0;
         auto& value = owner(handle);
-        const auto id = value.addTreeInstances(std::move(bytes));
+        const auto id = value.addTreeInstances(std::move(bytes), true);
         value.uploadNow(id);
         return static_cast<jlong>(id);
     } catch (const std::exception& error) { fail(env, error); return 0; }
 }
 extern "C" JNIEXPORT void JNICALL
 Java_com_iosmaps_renderer_demo_NativeGpuRenderer_drawTrees(JNIEnv* env, jclass, jlong handle, jlong mesh, jlong instances,
-        jfloat tx, jfloat ty, jfloat unit, jfloat lift, jboolean textured) {
-    try { owner(handle).drawTrees(static_cast<std::uint64_t>(mesh), static_cast<std::uint64_t>(instances), tx, ty, unit, lift, textured == JNI_TRUE); }
+        jfloat tx, jfloat ty, jfloat unit, jfloat lift, jboolean textured, jboolean terrain) {
+    try { owner(handle).drawTrees(static_cast<std::uint64_t>(mesh), static_cast<std::uint64_t>(instances), tx, ty, unit, lift, textured == JNI_TRUE, terrain == JNI_TRUE); }
     catch (const std::exception& error) { fail(env, error); }
 }
 extern "C" JNIEXPORT void JNICALL

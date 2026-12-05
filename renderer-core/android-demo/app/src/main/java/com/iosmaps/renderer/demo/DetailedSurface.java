@@ -9,7 +9,7 @@ import java.util.ArrayList;
 import java.util.Map;
 import java.util.TreeMap;
 
-/** Purpose: retain the supplied bridge, roadbed, sidewalk, crosswalk and lane XYZ.
+/** Purpose: retain every supplied detailed-ground material and lane XYZ.
  * Invocation: NXYP/10 trailer on the tile worker; NativeGpuRenderer's 3D pass.
  * Contract: MAP keeps its original paths. GPU input is six native float32 values
  * per vertex: XYZ, width-expansion XY, analytic-disk flag. Native upload adds one
@@ -36,9 +36,7 @@ final class DetailedSurface {
     }
 
     static boolean selected(Map<Integer, Integer> attrs) {
-        if (!Integer.valueOf(19).equals(attrs.get(5))) return false;
-        Integer m = attrs.get(100);
-        return m != null && (m == 0 || m == 2 || m == 7 || m == 11 || m == 12);
+        return Integer.valueOf(19).equals(attrs.get(5));
     }
 
     // Purpose: consume the append-only wire trailer, preserving each source record.
@@ -60,7 +58,7 @@ final class DetailedSurface {
             int n = count(in, 1 << 22);
             if (n % 9 != 0) throw new IOException("Detailed triangle XYZ count");
             float[] xyz = floats(in, n);
-            if (selected(attrs) && n > 0) {
+            if (n > 0) {
                 ByteBuffer b = ByteBuffer.allocate(Math.multiplyExact(n, 8)).order(ByteOrder.nativeOrder());
                 for (int i = 0; i < n; i += 3) put(b, xyz, i, 0, 0, 0);
                 out.add(new DetailedSurface(attrs, false, stripe, b.array(), styles));
@@ -70,7 +68,7 @@ final class DetailedSurface {
                 int size = count(in, 1 << 22);
                 if (size % 3 != 0) throw new IOException("Detailed lane XYZ count");
                 float[] line = floats(in, size);
-                if (selected(attrs) && size >= 6)
+                if (size >= 6)
                     out.add(new DetailedSurface(attrs, true, new float[4], laneVertices(line), styles));
             }
         }
@@ -125,7 +123,7 @@ final class DetailedSurface {
         return out;
     }
 
-    // Purpose: persist prepared 3D geometry with the decoded tile, under CACHE_FORMAT 16.
+    // Purpose: persist all prepared 3D materials with the decoded tile, under CACHE_FORMAT 17.
     // Invocation: NativeMapGeometry cache read/write. Contract: same immutable packed
     // vertices/material/mapping, no duplicate reconstruction or rounded building format.
     static void writeCache(DataOutputStream out, DetailedSurface[] records) throws IOException {
