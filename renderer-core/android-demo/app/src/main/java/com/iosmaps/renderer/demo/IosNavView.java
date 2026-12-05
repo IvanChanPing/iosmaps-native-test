@@ -129,7 +129,7 @@ final class IosNavView extends FrameLayout {
     private static final int SIGN_ROAD_TEXT = 0xFFC2C2C4;
     private static final int SYSTEM_BLUE = 0xFF1766DF;   // road-name pill text measured from the screenshot (23,102,223)
     // Demo destination name for the tray title "To <destination>" (STAND-IN: the demo route has no real place).
-    private static final String DEST = "Pier 39";
+    static final String DEST = "Pier 39";   // demo destination (also the place card after a demo End Route)
     // Road the demo starts on (shown in the road pill before the first turn). STAND-IN demo data.
     private static final String START_ROAD = "Mission St";
 

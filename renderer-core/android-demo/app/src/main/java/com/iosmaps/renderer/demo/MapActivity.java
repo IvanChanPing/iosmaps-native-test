@@ -156,6 +156,15 @@ public final class MapActivity extends Activity {
         navButton.setContentDescription("Open iOS turn-by-turn navigation");
         navButton.setOnClickListener(view -> {
             DiagLog.log("iosnav open");
+            // the demo trip is a trip too: the one-time 'Getting There Safely' alert comes first (user phone 2026-12-05:
+            // the alert never showed because only long-press -> Directions went through it)
+            if (!getSharedPreferences("ios-nav-settings", MODE_PRIVATE).getBoolean("safetyAck", false)) {
+                showSafetyAlert(view::performClick);
+                return;
+            }
+            if (recentsCard.getVisibility() == android.view.View.VISIBLE) IosNavView.fade(recentsCard, false);
+            if (droppedPinCard.getVisibility() == android.view.View.VISIBLE) IosNavView.fade(droppedPinCard, false);
+            addRecent(IosNavView.DEST, IosNavView.DEST_LL[0], IosNavView.DEST_LL[1]);
             // map -> nav: browse controls leave and nav chrome enters together, 0.25 s ease-in-out (iOS GroupAnimation default)
             IosNavView.fade(controls, false);
             IosNavView.fade(status, false);
@@ -171,6 +180,7 @@ public final class MapActivity extends Activity {
             IosNavView.fade(controls, true);
             IosNavView.fade(status, true);
             if (ended != null) showPlaceCard(ended.destLat, ended.destLng, ended.destName);
+            else showPlaceCard(IosNavView.DEST_LL[0], IosNavView.DEST_LL[1], IosNavView.DEST);   // demo trip: its destination's card
         });
         controlsRef = controls; statusRef = status;
         buildTripCards(root);
