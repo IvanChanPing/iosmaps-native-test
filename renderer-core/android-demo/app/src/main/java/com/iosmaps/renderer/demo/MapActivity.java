@@ -20,6 +20,7 @@ import android.widget.TextView;
 public final class MapActivity extends Activity {
     private TileStore tiles;
     private NativeMapView map;
+    private int modeBeforeNav = -1;           // map mode to put back when the route ends (navigation switches Map -> 3D)
     private IosNavView navView;   // iOS turn-by-turn overlay, opened by the "Nav" button
     // Live trips (2026-12-05): long-press the map -> droppedPinCard -> "Directions" -> NavSession + NavService.
     private NavMapOverlay navOverlay;        // route line / car / pins over the map, follow camera
@@ -154,10 +155,12 @@ public final class MapActivity extends Activity {
             // map -> nav: browse controls leave and nav chrome enters together, 0.25 s ease-in-out (iOS GroupAnimation default)
             IosNavView.fade(controls, false);
             IosNavView.fade(status, false);
+            enterNavMap();
             navView.start();
         });
         navView.setOnEnd(() -> {
             navView.stop();   // a live trip ends here too (NavSession.end -> NavService stops)
+            leaveNavMap();
             navOverlay.setDroppedPin(null);
             IosNavView.fade(navView, false);
             IosNavView.fade(controls, true);
@@ -306,7 +309,27 @@ public final class MapActivity extends Activity {
         IosNavView.fade(controlsRef, false);
         IosNavView.fade(statusRef, false);
         navOverlay.setDroppedPin(null);
+        enterNavMap();
         navView.startLive(s, navOverlay);
+    }
+
+    /**
+     * iOS navigation runs on the tilted 3D map: the Simulator GO capture (2026-12-05) shows the close tilted 3D view with
+     * buildings ~1.7 s after GO, from a flat map. So a plain Map switches to 3D (its existing 0.5 s tilt); 3D, Flyover and
+     * Satellite stay as they are. The mode the user had is put back when the route ends (leaveNavMap).
+     */
+    private void enterNavMap() {
+        if (modeBeforeNav >= 0) return;
+        modeBeforeNav = map.mode();
+        if (modeBeforeNav == NativeMapView.MODE_MAP) map.setMode(NativeMapView.MODE_3D);
+        DiagLog.log("iosnav map mode " + NativeMapView.MODE_NAMES[modeBeforeNav] + " -> " + NativeMapView.MODE_NAMES[map.mode()]);
+    }
+
+    private void leaveNavMap() {
+        if (modeBeforeNav < 0) return;
+        if (map.mode() != modeBeforeNav) map.setMode(modeBeforeNav);
+        DiagLog.log("iosnav map mode back to " + NativeMapView.MODE_NAMES[modeBeforeNav]);
+        modeBeforeNav = -1;
     }
 
     // Purpose: name the active appearance branch for sighted users and accessibility services.

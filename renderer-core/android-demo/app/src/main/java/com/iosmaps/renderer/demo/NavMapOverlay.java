@@ -41,6 +41,7 @@ final class NavMapOverlay extends View {
     private boolean following = true;
     private Runnable onFollowChanged;
     private ValueAnimator glide;
+    private boolean entering; private double eLat, eLng, eBear;   // nav entry glide running + its newest target (enterGlide)
     private double camLat = Double.NaN, camLng, camBearing;   // where the follow camera currently is (deg)
 
     NavMapOverlay(Context ctx, NativeMapView map) {
@@ -100,6 +101,9 @@ final class NavMapOverlay extends View {
         float pitch = (float) Math.toRadians(r.dbl("NAV_FOLLOW_PITCH_DEG", 45d));
         float carY = (float) r.dbl("NAV_FOLLOW_CAR_Y", 0.68d);
         long ms = (long) r.dbl("NAV_FOLLOW_GLIDE_MS", 1000d);
+        if (entering) { eLat = toLat; eLng = toLng; eBear = toBearing; return; }   // entry glide steers to the newest fix
+        long enterMs = (long) r.dbl("NAV_ENTER_CAMERA_MS", 1000d);
+        if (Double.isNaN(camLat) && ms > 0 && enterMs > 0) { enterGlide(toLat, toLng, toBearing, zoom, pitch, carY, enterMs); return; }
         if (Double.isNaN(camLat) || ms <= 0) {
             camLat = toLat; camLng = toLng; camBearing = toBearing;
             map.setNavCamera(camLat, camLng, zoom, (float) Math.toRadians(camBearing), pitch, carY);
@@ -117,6 +121,40 @@ final class NavMapOverlay extends View {
             map.setNavCamera(camLat, camLng, zoom, (float) Math.toRadians(camBearing), pitch, carY);
         });
         glide.start();
+    }
+
+    /**
+     * Trip start / Recenter: glide from wherever the map is (flat or tilted, any zoom) into the tilted heading-up follow
+     * camera instead of jumping. iOS GO capture 2026-12-05 (simulator video, journal): the map ends in a close tilted 3D
+     * view ~1.7 s after GO; the motion itself fell in a recorder gap, so duration and curve are STAND-IN (live hook
+     * NAV_ENTER_CAMERA_MS 1000 ms, 0 = jump as before; UIKit ease-in-out). New fixes during the glide move its target.
+     * Zoom interpolates geometrically; the car's screen row moves from mid-screen to NAV_FOLLOW_CAR_Y.
+     */
+    private void enterGlide(double toLat, double toLng, double toBearing, float zoom, float pitch, float carY, long ms) {
+        final double sLat = map.centerLat(), sLng = map.centerLng(), sBear = Math.toDegrees(map.bearingRad());
+        final float sZoom = Math.max(1e-6f, map.zoomValue()), sPitch = map.pitch();
+        eLat = toLat; eLng = toLng; eBear = toBearing;
+        if (glide != null) glide.cancel();
+        entering = true;
+        glide = ValueAnimator.ofFloat(0f, 1f);
+        glide.setDuration(ms);
+        glide.setInterpolator(IosNavView.IOS_EASE_IN_OUT);
+        glide.addUpdateListener(a -> {
+            if (!following) return;
+            float t = (float) a.getAnimatedValue();
+            double b = sBear + NavEngine.angleDiff(eBear, sBear) * t;
+            camLat = sLat + (eLat - sLat) * t; camLng = sLng + (eLng - sLng) * t; camBearing = b;
+            map.setNavCamera(camLat, camLng, (float) (sZoom * Math.pow(zoom / sZoom, t)), (float) Math.toRadians(b),
+                    sPitch + (pitch - sPitch) * t, 0.5f + (carY - 0.5f) * t);
+        });
+        glide.addListener(new android.animation.AnimatorListenerAdapter() {
+            @Override public void onAnimationEnd(android.animation.Animator a) {
+                entering = false; camLat = eLat; camLng = eLng; camBearing = eBear;
+            }
+        });
+        glide.start();
+        DiagLog.log("iosnav enter camera glide ms=" + ms + " zoom " + sZoom + "->" + zoom
+                + " pitchDeg " + Math.round(Math.toDegrees(sPitch)) + "->" + Math.round(Math.toDegrees(pitch)));
     }
 
     @Override protected void onDraw(Canvas c) {

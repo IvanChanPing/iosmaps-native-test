@@ -219,6 +219,7 @@ final class IosNavView extends FrameLayout {
     // Nav entry (REA Maps 24B156 OverlayContainerViewController.applyTransitionWithProgress: 0x1005d0b64): signTop = the
     // top content (slides down from above the screen), overlayViews = speed sign + floating buttons + road pill (fade).
     private final View signTop, speedSignView, buttonColumn;
+    private View categoryScrim;             // invisible layer behind the Add Stop card: a tap outside closes it
     private LinearLayout categoryList;      // searchAlongRouteList card (Add Stop)          // white pill with the current road (blue), above the bottom card
     private Runnable onEnd;
     // Steps being driven: DEMO by default, replaced by the real iOS route when NavRoute returns (realSteps != null).
@@ -477,7 +478,9 @@ final class IosNavView extends FrameLayout {
         View speedView = getChildAt(getChildCount() - 2);
         speedSignView = speedView; buttonColumn = column;
         signStack.addOnLayoutChangeListener((v, l, t, r, bt, ol, ot, or, ob) -> {
-            if (bt == ob) return;
+            // While the step list is open the sign reaches almost the screen bottom; the speed sign and buttons are hidden
+            // then and must keep their collapsed place (following the open list pushed them off screen, phone 2026-12-05).
+            if (bt == ob || listExpanded) return;
             FrameLayout.LayoutParams a = (FrameLayout.LayoutParams) speedView.getLayoutParams();
             FrameLayout.LayoutParams c = (FrameLayout.LayoutParams) column.getLayoutParams();
             a.topMargin = bt + px(12); c.topMargin = bt + px(10 - 10);
@@ -546,7 +549,7 @@ final class IosNavView extends FrameLayout {
         LinearLayout actGroup = trayGroup(ctx);
         TextView plus = label(ctx, 34, Typeface.create("sans-serif-light", Typeface.NORMAL), 0xFF007AFF);
         plus.setText("+"); plus.setGravity(Gravity.CENTER);
-        trayRow(ctx, actGroup, plus, "Add Stop", () -> fade(categoryList, categoryList.getVisibility() != VISIBLE));
+        trayRow(ctx, actGroup, plus, "Add Stop", () -> showCategories(categoryList.getVisibility() != VISIBLE, "row"));
         View hair = new View(ctx);
         hair.setBackgroundColor(0x26000000);
         LinearLayout.LayoutParams hairLp = new LinearLayout.LayoutParams(-1, Math.max(1, Math.round(0.5f * dp)));
@@ -597,6 +600,23 @@ final class IosNavView extends FrameLayout {
         categoryList.setElevation(10 * dp);
         categoryList.setPadding(px(16), px(16), px(16), px(16));
         categoryList.setVisibility(GONE);
+        categoryList.setClickable(true);   // taps on the card itself must not reach the scrim behind it
+        // Closable (user phone 2026-12-05 "Can't exit menu"): round X in a title row, back gesture, or a tap outside.
+        // STAND-IN: iOS's Add Stop sheet layout is not captured yet; same close pattern as the settings sheet.
+        LinearLayout catHead = new LinearLayout(ctx);
+        catHead.setOrientation(LinearLayout.HORIZONTAL);
+        catHead.setGravity(Gravity.CENTER_VERTICAL);
+        TextView catTitle = label(ctx, 20, Typeface.DEFAULT_BOLD, LABEL);
+        catTitle.setText("Add Stop");
+        catHead.addView(catTitle, new LinearLayout.LayoutParams(0, -2, 1f));
+        TextView catClose = label(ctx, 14, Typeface.DEFAULT_BOLD, 0xFF8E8E93);
+        catClose.setText("✕");
+        catClose.setGravity(Gravity.CENTER);
+        catClose.setBackground(round(0xFFE5E5EA, 15, 15, 15, 15));
+        catClose.setContentDescription("Close");
+        catClose.setOnClickListener(v -> showCategories(false, "x"));
+        catHead.addView(catClose, new LinearLayout.LayoutParams(px(30), px(30)));
+        categoryList.addView(catHead, new LinearLayout.LayoutParams(-1, -2));
         String[] catIcons = {"⛽", "🍴", "☕", "P"};
         String[] catNames = {"Gas Stations", "Restaurants", "Coffee", "Parking"};
         int[] catColors = {0xFF0A84FF, 0xFFFF9F0A, 0xFFAC8E68, 0xFF0A84FF};   // STAND-IN category colours
@@ -616,11 +636,15 @@ final class IosNavView extends FrameLayout {
             LinearLayout.LayoutParams tLp = new LinearLayout.LayoutParams(0, -2, 1f);
             tLp.leftMargin = px(10);
             row.addView(t, tLp);
-            row.setOnClickListener(v -> { DiagLog.log("iosnav category " + name); fade(categoryList, false); });
+            row.setOnClickListener(v -> { DiagLog.log("iosnav category " + name); showCategories(false, "picked " + name); });
             categoryList.addView(row, new LinearLayout.LayoutParams(-1, px(78)));
         }
         FrameLayout.LayoutParams catLp = new FrameLayout.LayoutParams(-1, -2, Gravity.CENTER);
         catLp.setMargins(px(16), 0, px(16), 0);
+        categoryScrim = new View(ctx);
+        categoryScrim.setVisibility(GONE);
+        categoryScrim.setOnClickListener(v -> showCategories(false, "outside"));
+        addView(categoryScrim, new FrameLayout.LayoutParams(-1, -1));
         addView(categoryList, catLp);
         // roadPill — white rounded pill with the road you are on in bold blue (screenshot "Fisher Rd"), centred above
         // the bottom card. STAND-IN size/offset measured by eye from the screenshot.
@@ -946,6 +970,14 @@ final class IosNavView extends FrameLayout {
         return t;
     }
 
+    /** Add Stop card on/off with its tap-outside layer; reason: row | x | outside | back | picked <name> | end. */
+    private void showCategories(boolean show, String reason) {
+        if (show == (categoryList.getVisibility() == VISIBLE && categoryList.getAlpha() > 0f)) return;
+        categoryScrim.setVisibility(show ? VISIBLE : GONE);
+        fade(categoryList, show);
+        DiagLog.log("iosnav add stop " + (show ? "open" : "close reason=" + reason));
+    }
+
     private final Runnable voiceAutoClose = () -> closeVoiceSheet("auto");
 
     private void toggleVoiceSheet() { if (voiceOpen) closeVoiceSheet("toggle"); else openVoiceSheet(); }
@@ -1188,6 +1220,7 @@ final class IosNavView extends FrameLayout {
     /** Back button: closes the sheet and returns true; returns false when it was not open (normal back then runs). */
     boolean closeSettingsForBack() {
         if (voiceOpen) { closeVoiceSheet("back"); return true; }
+        if (categoryList.getVisibility() == VISIBLE) { showCategories(false, "back"); return true; }
         if (!settingsOpen) return false;
         closeSettings("back");
         return true;
@@ -1555,6 +1588,7 @@ final class IosNavView extends FrameLayout {
         running = false; ui.removeCallbacks(tick); routeGen++;
         closeSettings("end");   // ending the route also closes an open settings sheet (and its back-button hook)
         closeVoiceSheet("end");
+        if (categoryList.getVisibility() == VISIBLE) showCategories(false, "end");
         voice.stop();
         DiagLog.log("iosnav stop step=" + step);
     }
@@ -1919,6 +1953,10 @@ final class IosNavView extends FrameLayout {
         TransitionManager.beginDelayedTransition(IosNavView.this, cb);
         listPanel.setVisibility(listExpanded ? VISIBLE : GONE);
         signGrabberView.setVisibility(listExpanded ? INVISIBLE : VISIBLE);
+        // iOS step panel (simrc-0048): nothing else on screen while it is open — tray, road pill, speed sign and round
+        // buttons hide and come back when it folds (user phone screenshot 2026-12-05: they were drawn over the list).
+        for (View v : new View[]{tray, roadPill, buttonColumn}) fade(v, !listExpanded);
+        if (!live) fade(speedSignView, !listExpanded);
         boolean square = listExpanded || thenRow.getVisibility() == VISIBLE;
         banner.setBackground(round(SIGN_GLASS, MD_SIGN_RADIUS, MD_SIGN_RADIUS, square ? 0 : MD_SIGN_RADIUS, square ? 0 : MD_SIGN_RADIUS));
         DiagLog.log(listExpanded ? "iosnav [ManeuverList] Expand route steps" : "iosnav [ManeuverList] Collapse route steps");
