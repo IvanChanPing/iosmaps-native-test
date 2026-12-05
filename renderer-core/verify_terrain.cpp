@@ -36,9 +36,10 @@ int main(int argc, char** argv) {
     iosmaps::baseline_building_mesh(building, {}, baseline);
     iosmaps::building_mesh(building, {}, legacy, &terrain);
     require(baseline == legacy, "MAP building bytes changed");
-    require(!terrain.empty() && terrain.size()%48 == 0, "Terrain building count");
+    // The 3D-only material/base/normal extension doubles the former 16-byte stride.
+    require(!terrain.empty() && terrain.size()%96 == 0, "Terrain building count");
     float zlo = INFINITY, zhi = -INFINITY;
-    for (std::size_t p=12;p<terrain.size();p+=16) {
+    for (std::size_t p=12;p<terrain.size();p+=32) {
         float z; std::memcpy(&z,terrain.data()+p,4);
         require(std::isfinite(z), "Nonfinite building Z");
         zlo=std::min(zlo,z); zhi=std::max(zhi,z);
@@ -152,7 +153,7 @@ int main(int argc, char** argv) {
         glDeleteShader(id);pos=end+3;
     }
     renderer.release(true);
-    std::cout<<"SLICES_PASS legacyBytes="<<legacy.size()<<" terrainVertices="<<terrain.size()/16
+    std::cout<<"SLICES_PASS legacyBytes="<<legacy.size()<<" terrainVertices="<<terrain.size()/32
              <<" terrainZ="<<zlo<<':'<<zhi<<" surfaceRecords="<<meshes.size()
              <<" sourceVertices="<<vertices<<" treeInstances="<<trees.instances.size()<<" GLES=pass\n";
     return 0;

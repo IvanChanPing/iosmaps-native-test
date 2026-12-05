@@ -59,6 +59,8 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         boolean uploaded;   // every path of this tile has been sent to the GPU once
         long buildingsId;   // retained 3D building mesh (0 = none / not uploaded yet)
         long terrainBuildingsId; // float source-Z mesh; legacy MAP mesh is separate
+        long[] buildingMaterials;
+        int[] buildingColours;
         long[] detailedIds;  // float source surfaces; same upload budget and LRU as other geometry
         long[] treeInstanceIds;   // iOS trees: one retained instance buffer per (model, material map) group, null = not uploaded
         BuildingFootprints footprints;   // flat-map fill/outline taken from the geometry once built (Java arrays freed after upload)
@@ -651,6 +653,8 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             if (uploadPiecesFrame > 0 && uploadNanosFrame >= UPLOAD_TIME_BUDGET_NS) return false;
             long t = System.nanoTime();
             item.terrainBuildingsId = addBuildings(owner, g.terrainBuildings, true);
+            item.buildingMaterials = buildingMaterials(owner, item.terrainBuildingsId);
+            item.buildingColours = new int[item.buildingMaterials.length];
             item.bytes += g.terrainBuildings.length; gpuBytes += g.terrainBuildings.length;
             uploadedThisFrame += g.terrainBuildings.length;
             uploadNanosFrame += System.nanoTime() - t; uploadPiecesFrame++;
@@ -670,7 +674,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         if (styles == null) return;
         float z = (float) (Math.log(16.0 * s.unit / s.density) / Math.log(2));
         com.iosmaps.rea.flyover.FlyoverRules rules = com.iosmaps.rea.flyover.FlyoverRules.INSTANCE;
-        float factor = (float) rules.dbl("TESTAPP_SURFACE_STEEPNESS_FACTOR", 0.2);
+        float factor = (float) rules.dbl("TESTAPP_SURFACE_STEEPNESS_FACTOR", 0);
         float minimum = (float) rules.dbl("TESTAPP_SURFACE_STEEPNESS_MIN", 0.05);
         float maximum = (float) rules.dbl("TESTAPP_SURFACE_STEEPNESS_MAX", 0.3);
         for (Tile tile : drawn) {
@@ -683,13 +687,17 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             float ty = (float) ((tile.y + tile.span - s.y) * s.unit + height / 2.0);
             double lat = Math.atan(Math.sinh(Math.PI * (1 - 2 * (tile.y + tile.span / 2) / 4096.0)));
             double metres = tile.span * 40075016.686 / 4096.0 * Math.cos(lat);
+            configureDaVinci(s, tile, unit, z);
             for (int i : item.detailed) {
                 DetailedSurface d = g.detailed[i];
                 if (d.style < 0 || item.detailedIds[i] == 0) continue;
-                // PINECrosswalk retains the existing white stripe material: its
-                // PID92 is unresolved magenta (no attr101 condition in these records).
-                // Lane attr101 colors DO resolve through the full stylesheet variant.
-                int color = Integer.valueOf(11).equals(d.attrs.get(100)) ? 0xffffffff
+                // Purpose: fetched ordinary-day white/zoom alpha, with original
+                // source stripe direction retained. Loading/failure keeps old white.
+                // Verification: actual DvMt PNG has 960 transparent/960 white pixels;
+                // stripe phase is retained pending native UV image comparison.
+                boolean crosswalk = Integer.valueOf(11).equals(d.attrs.get(100));
+                int nativePaint = crosswalk ? TreeAssets.INSTANCE.materialColour(1225542048598196477L, z) : 0;
+                int color = crosswalk ? (nativePaint != 0 ? nativePaint : 0xffffffff)
                         : s.appleColors ? styles.appleFill(d.style, d.variant, z) : styles.fill(d.style, z);
                 if ((color >>> 24) == 0) continue;
                 float radius = 0;
@@ -738,10 +746,53 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             double yc = tile.y + tile.span / 2;
             double lat = Math.atan(Math.sinh(Math.PI * (1 - 2 * yc / 4096.0)));
             double metres = tile.span * 40075016.686 / 4096.0 * Math.cos(lat);   // ground metres across this tile
-            drawBuildings(owner, buildingId, tx, ty, unit, (float) (unit / metres / distance));
+            configureDaVinci(s, tile, unit, (float) (Math.log(16.0 * s.unit / s.density) / Math.log(2)));
+            // Purpose: live native albedo per material, 3D only; fetch/cache work stays
+            // on TreeAssets' worker. Zero retains old RGB while loading/failed.
+            // Verification: host material fixtures; phone presentation is separate.
+            if (terrain && item.buildingMaterials != null) {
+                float zoom = (float) (Math.log(16.0 * s.unit / s.density) / Math.log(2));
+                for (int m = 0; m < item.buildingMaterials.length; m++)
+                    item.buildingColours[m] = TreeAssets.INSTANCE.materialColour(item.buildingMaterials[m], zoom);
+            }
+            drawBuildings(owner, buildingId, tx, ty, unit, (float) (unit / metres / distance),
+                    terrain ? item.buildingColours : null);
         }
         endBuildings(owner);
         treeDiag();
+    }
+
+    private final float[] daVinciUniforms = new float[12];
+    // Purpose: live scene lighting shared by detailed ground and building materials.
+    // Invocation: 3D only, once per source tile draw. Contract: camera/geometry never
+    // rebuild for tuning; all defaults follow the supplied native scene. The native
+    // AO U is native 2^tileZoom/40075017; the Q/C camera mapping remains incomplete.
+    // -1 selects tile units/metre, map zoom and camera distance in Mercator metres;
+    // nonnegative
+    // overrides allow exact native values without another build. This boundary is
+    // reported rather than describing these equivalents as native parity.
+    // Verification: host native/GLES and real DvMt fixtures; device UI separate.
+    private void configureDaVinci(Scene s, Tile tile, float unit, float zoom) {
+        com.iosmaps.rea.flyover.FlyoverRules r = com.iosmaps.rea.flyover.FlyoverRules.INSTANCE;
+        daVinciUniforms[0] = (float) r.dbl(zoom < 12 ? "TESTAPP_LIGHT_AZIMUTH_LOW" : "TESTAPP_LIGHT_AZIMUTH", zoom < 12 ? 240 : 270);
+        daVinciUniforms[1] = (float) r.dbl(zoom < 14 ? "TESTAPP_LIGHT_ALTITUDE_LOW" : "TESTAPP_LIGHT_ALTITUDE", zoom < 14 ? 65 : 70);
+        int direct = (int) r.dbl("TESTAPP_LIGHT_COLOUR", 0xdedede);
+        int ambient = (int) r.dbl("TESTAPP_AMBIENT_COLOUR", 0xb4b4b4);
+        for (int k = 0; k < 3; k++) {
+            daVinciUniforms[2+k] = ((direct >> (16-8*k)) & 255) / 255f;
+            daVinciUniforms[5+k] = ((ambient >> (16-8*k)) & 255) / 255f;
+        }
+        double tileMetres = tile.span * 40075017.0 / 4096.0;
+        double u = r.dbl("TESTAPP_AO_U", -1), q = r.dbl("TESTAPP_AO_Q", -1), c = r.dbl("TESTAPP_AO_C", -1);
+        if (u < 0) u = 1.0 / tileMetres;
+        if (q < 0) q = zoom;
+        if (c < 0) c = (height / 2.0) / Math.tan(Math.toRadians(BUILDING_FOV_DEG) / 2) * tileMetres / unit;
+        daVinciUniforms[8] = (float) Math.max(0, r.dbl("TESTAPP_AO_RADIUS", 0.07) * u
+                * Math.max(0, 0.125*q-0.875) * Math.max(250, 0.5*c));
+        daVinciUniforms[9] = (float) Math.max(0, Math.min(1, r.dbl("TESTAPP_AO_INTENSITY", 0.5)));
+        daVinciUniforms[10] = r.dbl("TESTAPP_LIGHTING", 1) > 0 ? 1 : 0;
+        daVinciUniforms[11] = r.dbl("TESTAPP_AO", 1) > 0 ? 1 : 0;
+        setDaVinciLighting(owner, daVinciUniforms);
     }
 
     // iOS 3D trees (Claude 2026-12-04; spec TREES_JOURNAL.md). One instanced draw per (model, material map) group of a
@@ -962,7 +1013,9 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
     private static native void drawDetailed(long owner, long item, float tx, float ty, float unit,
             float left, float bottom, float right, float top, float radius, int color,
             float a, float b, float c, float stripe, float factor, float minimum, float maximum);
-    private static native void drawBuildings(long owner, long item, float tx, float ty, float unit, float lift);
+    private static native long[] buildingMaterials(long owner, long item);
+    private static native void setDaVinciLighting(long owner, float[] values);
+    private static native void drawBuildings(long owner, long item, float tx, float ty, float unit, float lift, int[] colours);
     private static native void endBuildings(long owner);
     private static native long addTreeMesh(long owner, byte[] vertices, byte[] atlas);
     private static native long addTreeInstances(long owner, byte[] instances);

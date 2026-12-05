@@ -3,6 +3,7 @@
 #include "retained_gpu_buffer.hpp"
 #include "flyover_scene.hpp"
 #include "live_flyover.hpp"
+#include "davinci_lighting.hpp"
 #include <array>
 #include <cmath>
 #include <cstring>
@@ -248,24 +249,41 @@ void main() {
     // NOT read from VectorKit. Not clipped to the tile: Apple stores each border building whole in every tile it
     // touches, so neighbours draw identical copies that the depth test (GL_LESS) collapses.
     // Purpose: reuse building shading/retention with absolute source heights.
-    // Invocation: JNI upload, terrain=true for 16-byte source-Z vertices.
+    // Invocation: JNI upload, terrain=true for 32-byte source-Z/material vertices.
     // Contract: legacy stride/shader arithmetic unchanged when false; absolute
     // heights use tile units like detailed ground, including negative values.
     // Verification: host GLES and legacy-byte comparison; device UI separate.
     std::uint64_t addBuildings(std::vector<std::uint8_t> vertices, bool terrain = false) {
-        const auto stride = terrain ? 16U : kBuildingStride;
+        const auto stride = terrain ? 32U : kBuildingStride;
         if (vertices.size() % stride != 0) throw std::invalid_argument("Invalid building vertex stride");
         ensureBuildingProgram();
         auto item = std::make_unique<Item>(false);
         item->building = true;
         item->absolute = terrain;
         item->count = static_cast<GLsizei>(vertices.size() / stride);
+        if (terrain) {
+            for (std::size_t p = 0; p < vertices.size(); p += stride) {
+                std::uint64_t material; std::memcpy(&material, vertices.data() + p + 20, 8);
+                auto found = std::find(item->materials.begin(), item->materials.end(), material);
+                const auto index = static_cast<unsigned>(found - item->materials.begin());
+                if (found == item->materials.end()) item->materials.push_back(material);
+                if (item->batches.empty() || item->batches.back()[2] != index)
+                    item->batches.push_back({static_cast<unsigned>(p / stride), 0, index});
+                ++item->batches.back()[1];
+            }
+        }
         item->buffer.replace(std::move(vertices));
         const auto id = ++next_;
         items_.emplace(id, std::move(item)); return id;
     }
     // lift = screen-pixels-per-metre / camera distance in pixels (k = height * lift, clamped to 0.9).
-    void drawBuildings(std::uint64_t id, float tx, float ty, float unit, float lift) {
+    const std::vector<std::uint64_t>& buildingMaterials(std::uint64_t id) const { return items_.at(id)->materials; }
+    void setDaVinciLighting(const DaVinciLighting& value) { lighting_ = value; }
+    // Purpose: resolve native albedo per retained material run without re-uploading
+    // geometry. Contract: zero/missing palette entries keep the exact old colour.
+    // Invocation: 3D JNI draw only. Verification: host material and GLES probes.
+    void drawBuildings(std::uint64_t id, float tx, float ty, float unit, float lift,
+                       const std::vector<std::uint32_t>& palette = {}) {
         auto it = items_.find(id);
         if (it == items_.end() || !it->second->building) throw std::invalid_argument("Missing building resource");
         Item& item = *it->second;
@@ -281,7 +299,17 @@ void main() {
         glUniform4f(buildingTransform_, 2 * unit / width_, 2 * unit / height_, 2 * tx / width_ - 1, 1 - 2 * ty / height_);
         glUniform1f(buildingLift_, item.absolute ? unit / distance_ : lift / 10.f);
         glUniform1i(buildingAbsolute_, item.absolute ? 1 : 0);
-        geometry(item);
+        applyDaVinciLighting(buildingProgram_);
+        glUniform4f(buildingAlbedo_, 0, 0, 0, 0);
+        if (item.absolute && !palette.empty()) {
+            geometry(item, false);
+            for (const auto& batch : item.batches) {
+                const auto c = batch[2] < palette.size() ? palette[batch[2]] : 0;
+                glUniform4f(buildingAlbedo_, ((c >> 16) & 255) / 255.f, ((c >> 8) & 255) / 255.f,
+                            (c & 255) / 255.f, c ? 1.f : 0.f);
+                glDrawArrays(GL_TRIANGLES, batch[0], batch[1]);
+            }
+        } else geometry(item);
         buildingDraws++;
     }
     // Purpose: retain detailed XYZ and per-face normals at float precision.
@@ -333,6 +361,7 @@ void main() {
         setStencil(false); setMask(true); glDisable(GL_SCISSOR_TEST); glDisable(GL_CULL_FACE);
         glEnable(GL_DEPTH_TEST); glDepthFunc(GL_LEQUAL); glDepthMask(GL_TRUE);
         glUseProgram(surfaceProgram_);
+        applyDaVinciLighting(surfaceProgram_);
         glUniformMatrix4fv(surfaceMVP_, 1, GL_FALSE, mvpNdc_);
         glUniform4f(surfaceTransform_, 2*unit/width_, 2*unit/height_, 2*tx/width_-1, 1-2*ty/height_);
         glUniform1f(surfaceUnit_, unit); glUniform1f(surfaceRadius_, radius);
@@ -567,6 +596,8 @@ void main() {
         buildingProgram_ = 0; buildingsOn_ = false;
         if (current && surfaceProgram_) glDeleteProgram(surfaceProgram_);
         surfaceProgram_ = 0;
+        if (current && ambientCube_) glDeleteTextures(1, &ambientCube_);
+        ambientCube_ = 0;
         if (current && treeProgram_) glDeleteProgram(treeProgram_);
         if (current && treeVao_) glDeleteVertexArrays(1, &treeVao_);
         treeProgram_ = 0; treeVao_ = 0; treesOn_ = false; astcSupport_ = 0;
@@ -580,6 +611,40 @@ void main() {
     std::size_t directDraws = 0, stencilDraws = 0;   // per frame, reset in begin (perf trace)
 
 private:
+    DaVinciLighting lighting_;
+    GLuint ambientCube_ = 0;
+    // Purpose: share the six actual 8x8 sky20Grey faces between both 3D programs.
+    // Invocation: GL draw, once per context for upload, then uniforms only.
+    // Contract: texture unit1; linear filtering, clamp edges, native face order.
+    // Lifetime: release with context; MAP program and vertex bytes untouched.
+    // Verification: six manifest SHA-1 matches and host GLES rendering.
+    void applyDaVinciLighting(GLuint program) {
+        if (!ambientCube_) {
+            glGenTextures(1, &ambientCube_);
+            glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_CUBE_MAP, ambientCube_);
+            for (int face = 0; face < 6; ++face)
+                glTexImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X + face, 0, GL_RGBA8, 8, 8, 0,
+                             GL_RGBA, GL_UNSIGNED_BYTE, sky20Grey + face * 256);
+            glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_R, GL_CLAMP_TO_EDGE);
+        }
+        const float az = lighting_.azimuth * 0.017453292519943295f;
+        const float alt = lighting_.altitude * 0.017453292519943295f;
+        glUniform3f(glGetUniformLocation(program,"uLightDirection"), std::sin(az)*std::cos(alt),
+                    std::cos(az)*std::cos(alt), std::sin(alt));
+        glUniform3fv(glGetUniformLocation(program,"uLightColour"),1,lighting_.direct.data());
+        glUniform3fv(glGetUniformLocation(program,"uAmbientColour"),1,lighting_.ambient.data());
+        glUniform2f(glGetUniformLocation(program,"uSunRotation"),std::cos(az),std::sin(az));
+        glUniform2f(glGetUniformLocation(program,"uGroundAO"),lighting_.aoRadius,
+                    lighting_.aoEnabled ? lighting_.aoIntensity : 0.f);
+        glUniform1i(glGetUniformLocation(program,"uLightingEnabled"),lighting_.enabled ? 1 : 0);
+        glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_CUBE_MAP,ambientCube_);
+        glUniform1i(glGetUniformLocation(program,"uAmbientCube"),1);
+        glActiveTexture(GL_TEXTURE0);
+    }
     float pitch_ = 0.f, bearing_ = 0.f, distance_ = 1.f, mvp_[16] = {}, mvpNdc_[16] = {};
     std::unique_ptr<FlyoverScene> flyover_;
     LiveFlyover live_;
@@ -629,6 +694,8 @@ private:
         bool building = false;   // 12-byte building vertices (bldg142.hpp), drawn only by drawBuildings
         bool absolute = false;   // optional source-Z building/instance layout
         bool surface = false;    // float XYZ/expansion/face normal, drawDetailed only
+        std::vector<std::uint64_t> materials;
+        std::vector<std::array<unsigned, 3>> batches; // first vertex, count, material palette index
         bool tree = false, treeInstances = false;   // iOS tree mesh (28 B/vertex) / instances (24 B), drawTrees only
         std::vector<std::uint8_t> astc; GLuint tex = 0;   // tree mesh atlas (.astc file) and its lazily made texture
         std::uint64_t texKey = 0;                          // FNV-1a of the atlas bytes: key into sharedTreeTextures_
@@ -639,7 +706,7 @@ private:
     // binds) used to be re-specified on EVERY draw (~170 draws/frame). Now it is recorded once per mesh and each draw
     // binds one VAO. Rebuilt if the retained buffer name changes (context recreation). Every raw bind() must run with
     // the VAO it is meant to modify bound, hence drawCover() for the shared quad.
-    void geometry(Item& item) {
+    void geometry(Item& item, bool draw = true) {
         const GLuint buffer = item.buffer.name(), indices = item.indexed ? item.indices.name() : 0;
         if (item.vao == 0 || item.vaoBuffer != buffer || item.vaoIndices != indices) {
             if (item.vao == 0) glGenVertexArrays(1, &item.vao);
@@ -648,6 +715,7 @@ private:
             if (item.indexed) glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, indices);
             item.vaoBuffer = buffer; item.vaoIndices = indices;
         } else glBindVertexArray(item.vao);
+        if (!draw) return;
         if (item.indexed) glDrawElements(GL_TRIANGLES, item.count, item.indexType, nullptr);
         else glDrawArrays(GL_TRIANGLES, 0, item.count);
     }
@@ -665,6 +733,7 @@ private:
     static constexpr std::size_t kBuildingStride = 12;
     GLuint buildingProgram_ = 0; GLint buildingTransform_ = -1, buildingLift_ = -1, buildingMVP_ = -1, buildingDist_ = -1;
     GLint buildingAbsolute_ = -1;
+    GLint buildingAlbedo_ = -1;
     bool buildingsOn_ = false;
     static constexpr std::size_t kTreeStride = 28, kTreeInstanceStride = 24;
     GLuint treeProgram_ = 0, treeVao_ = 0; GLint treeTransform_ = -1, treeLift_ = -1, treeMVP_ = -1, treeDist_ = -1, treeUseTex_ = -1;
@@ -787,8 +856,8 @@ void main() {
     GLint surfaceMVP_ = -1, surfaceTransform_ = -1, surfaceUnit_ = -1, surfaceRadius_ = -1;
     GLint surfaceClip_ = -1, surfaceColour_ = -1, surfaceStripe_ = -1, surfaceSteep_ = -1;
     // Purpose: dedicated float surface shader; buildings keep their existing format.
-    // Contract: exact item-17 slope formula, sRGB albedo decoded before multiplication
-    // and encoded for the existing framebuffer. Full iOS lighting/AO is outside scope.
+    // Contract: shared native diffuse/ambient/AO model; optional steepness keys are
+    // retained but default off because the native scene disables stylized shading.
     // Invocation: first detailed upload; lifecycle follows the native GL owner.
     // Verification: host GLES compilation and real mesh readback.
     void ensureSurfaceProgram() {
@@ -808,7 +877,7 @@ void main() {
     vExpansion = aExpansion; vNormal = aNormal;
     gl_Position = uMVP * vec4(vTile * uTransform.xy + uTransform.zw, aPosition.z * uUnit, 1.0);
 })";
-        const char* fragment = R"(#version 300 es
+        const std::string fragment = std::string(R"(#version 300 es
 precision highp float;
 in vec2 vTile;
 in vec3 vExpansion;
@@ -816,8 +885,7 @@ flat in vec3 vNormal;
 uniform vec4 uClip, uColour, uStripe;
 uniform vec3 uSteep;
 out vec4 colour;
-vec3 linearRGB(vec3 c) { return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), c)); }
-vec3 srgb(vec3 c) { return mix(12.92*c, 1.055*pow(c, vec3(1.0/2.4))-0.055, step(vec3(0.0031308), c)); }
+)" ) + daVinciShader + R"(
 void main() {
     if (vTile.x < uClip.x || vTile.y < uClip.y || vTile.x >= uClip.z || vTile.y >= uClip.w) discard;
     if (vExpansion.z > 0.5 && dot(vExpansion.xy,vExpansion.xy) > 1.0) discard;
@@ -828,10 +896,10 @@ void main() {
         float t = clamp((s-uSteep.y)/(uSteep.z-uSteep.y),0.0,1.0);
         light *= 1.0-uSteep.x*t;
     }
-    colour = vec4(srgb(max(vec3(0.0),linearRGB(uColour.rgb)*light)),uColour.a);
+    colour = vec4(uColour.rgb * daVinciLight(vNormal,0.0) * light,uColour.a);
 })";
         GLuint vs = shader(GL_VERTEX_SHADER, vertex), fs = 0;
-        try { fs = shader(GL_FRAGMENT_SHADER, fragment); } catch (...) { glDeleteShader(vs); throw; }
+        try { fs = shader(GL_FRAGMENT_SHADER, fragment.c_str()); } catch (...) { glDeleteShader(vs); throw; }
         surfaceProgram_ = glCreateProgram();
         glAttachShader(surfaceProgram_, vs); glAttachShader(surfaceProgram_, fs); glLinkProgram(surfaceProgram_);
         glDeleteShader(vs); glDeleteShader(fs);
@@ -863,25 +931,34 @@ void main() {
 layout(location=0) in vec2 aPosition;   // int16, tile units * 16384, y up
 layout(location=1) in float aHeight;    // uint16 decimetres
 layout(location=2) in vec4 aColour;     // unorm8 rgb + pad
+layout(location=3) in vec3 aNormal;
+layout(location=4) in float aBase;
 uniform int uAbsolute; // aHeight is float tile-local absolute Z when enabled
 uniform vec4 uTransform;
 uniform float uLift;
 uniform mat4 uMVP;    // map camera (Claude 2026-12-01 pitch)
 uniform float uDist;  // camera distance in px; height px = k * uDist (k = old lift, still clamped to 0.9)
 out vec3 vColour;
+out highp vec3 vNormal;
+out highp float vGroundDistance;
 void main() {
     vec2 ndc = (aPosition / 16384.0) * uTransform.xy + uTransform.zw;
     float k = uAbsolute != 0 ? aHeight * uLift : min(aHeight * uLift, 0.9);
     vColour = aColour.rgb;
+    vNormal = aNormal; vGroundDistance = aHeight-aBase;
     gl_Position = uMVP * vec4(ndc, k * uDist, 1.0);   // pitch 0: = (ndc, ., 1-k) like the old pitch-0 lift
 })";
-        const char* fragment = R"(#version 300 es
-precision mediump float;
+        const std::string fragment = std::string(R"(#version 300 es
+precision highp float;
 in vec3 vColour;
+in vec3 vNormal;
+in float vGroundDistance;
+uniform vec4 uAlbedo;
 out vec4 colour;
-void main() { colour = vec4(vColour, 1.0); })";
+)" ) + daVinciShader + R"(
+void main() { colour = vec4(uAlbedo.a > 0.5 ? uAlbedo.rgb * daVinciLight(vNormal,vGroundDistance) : vColour, 1.0); })";
         GLuint vs = shader(GL_VERTEX_SHADER, vertex), fs = 0;
-        try { fs = shader(GL_FRAGMENT_SHADER, fragment); } catch (...) { glDeleteShader(vs); throw; }
+        try { fs = shader(GL_FRAGMENT_SHADER, fragment.c_str()); } catch (...) { glDeleteShader(vs); throw; }
         buildingProgram_ = glCreateProgram();
         glAttachShader(buildingProgram_, vs); glAttachShader(buildingProgram_, fs); glLinkProgram(buildingProgram_);
         glDeleteShader(vs); glDeleteShader(fs);
@@ -896,16 +973,25 @@ void main() { colour = vec4(vColour, 1.0); })";
         buildingMVP_ = glGetUniformLocation(buildingProgram_, "uMVP");
         buildingDist_ = glGetUniformLocation(buildingProgram_, "uDist");
         buildingAbsolute_ = glGetUniformLocation(buildingProgram_, "uAbsolute");
+        buildingAlbedo_ = glGetUniformLocation(buildingProgram_, "uAlbedo");
         if (buildingTransform_ < 0 || buildingLift_ < 0 || buildingMVP_ < 0 || buildingDist_ < 0)
             throw std::runtime_error("Missing building uniform");
     }
     static void bindBuilding(GLuint name, bool terrain) {
-        const auto stride = terrain ? 16U : kBuildingStride;
+        const auto stride = terrain ? 32U : kBuildingStride;
         glBindBuffer(GL_ARRAY_BUFFER, name);
         glEnableVertexAttribArray(0); glEnableVertexAttribArray(1); glEnableVertexAttribArray(2);
         glVertexAttribPointer(0, 2, GL_SHORT, GL_FALSE, stride, nullptr);
         glVertexAttribPointer(1, 1, terrain ? GL_FLOAT : GL_UNSIGNED_SHORT, GL_FALSE, stride, reinterpret_cast<void*>(terrain ? 12 : 4));
         glVertexAttribPointer(2, 4, GL_UNSIGNED_BYTE, GL_TRUE, stride, reinterpret_cast<void*>(8));
+        if (terrain) {
+            glEnableVertexAttribArray(3); glEnableVertexAttribArray(4);
+            glVertexAttribPointer(3,3,GL_BYTE,GL_TRUE,stride,reinterpret_cast<void*>(28));
+            glVertexAttribPointer(4,1,GL_FLOAT,GL_FALSE,stride,reinterpret_cast<void*>(16));
+        } else {
+            glDisableVertexAttribArray(3); glDisableVertexAttribArray(4);
+            glVertexAttrib3f(3,0,0,1); glVertexAttrib1f(4,0);
+        }
     }
     static void check(const char* operation) {
         auto error = glGetError();

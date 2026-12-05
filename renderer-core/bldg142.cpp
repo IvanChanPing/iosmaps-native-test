@@ -13,7 +13,7 @@
 //     level start; per-leaf duplicate counts.
 //   RawAttributeDecoder::decode 0x192f7d8xx: n * dims * bits, MSB-first.
 //   BldgDecoderV1 lambda $_5 0x192f87b3c (TLV 254): building/part/ring topology with decEgk deltas.
-// Not decoded: TLV 253 (muid feature ids), _readMaterials. Roof triangulation ignores hole rings (courtyards):
+// Not decoded: TLV 253 (muid feature ids). Roof triangulation ignores hole rings (courtyards):
 // 7 of 1512 rings in the Manhattan sample are holes; their walls are still drawn.
 #include "bldg142.hpp"
 #include "native_tile.hpp"   // DecodeError
@@ -395,6 +395,28 @@ BuildingTopology building_topology(const std::uint8_t* raw, std::size_t size) {
         if (b < 0x80) break;
     }
     if (n == 0 || n > size - p) throw DecodeError("bldg block size");
+    // Purpose: decode _readMaterials(..., true), whose records OMIT the flags byte
+    // used by chapter 100. Invocation: after the exact G-PCC span. Contract: u16
+    // count, then u64 ID, u8 attribute count and (u16,u32) pairs; reject truncated
+    // tables before indexing. MAP topology/colour/mesh bytes remain unchanged.
+    // Verification: sample tail is 44 bytes, two IDs and two attributes per ID.
+    std::size_t materialAt = p + static_cast<std::size_t>(n);
+    auto materialNeed = [&](std::size_t bytes) {
+        if (bytes > size - materialAt) throw DecodeError("bldg material table truncated");
+    };
+    materialNeed(2);
+    const unsigned materialCount = raw[materialAt] | (unsigned(raw[materialAt + 1]) << 8);
+    materialAt += 2;
+    for (unsigned m = 0; m < materialCount; ++m) {
+        materialNeed(9);
+        std::uint64_t id = 0;
+        for (unsigned k = 0; k < 8; ++k) id |= std::uint64_t(raw[materialAt++]) << (8 * k);
+        const unsigned attributes = raw[materialAt++];
+        materialNeed(attributes * 6);
+        materialAt += attributes * 6;
+        t.materialIds.push_back(id);
+    }
+    if (materialAt != size) throw DecodeError("bldg material table trailing bytes");
     const std::uint8_t* blk = raw + p;
     const std::uint8_t byte0 = blk[0];
     std::size_t at = 0;
@@ -443,6 +465,11 @@ BuildingTopology building_topology(const std::uint8_t* raw, std::size_t size) {
     for (std::size_t i = 0; i < points.size(); ++i)
         records[i] = {points[i], i < a1.size() ? a1[i] : 0, i < a2.size() ? a2[i] : 0, i < a3.size() ? a3[i] : 0};
     t.stream = decode_topology(topo, topoSize, records, sps.origin, byte0);
+    for (const auto& record : records) {
+        const auto index = record.a1 & 0xffffu;
+        if (index >= t.materialIds.size()) throw DecodeError("bldg material index");
+        t.buildingMaterials.push_back(t.materialIds[index]);
+    }
     if (t.rgb.size() != points.size() * 3) t.rgb.clear();
     // spr16 (1 bit) = colour present. On 4 tiles every building with spr16 == 0 had spr14 == 0,0,0 (153 of 3873),
     // so those keep no colour of their own: mark them with the reserved value 0,0,1 for the mesh's default colour.
@@ -542,13 +569,14 @@ void building_mesh(const std::vector<std::uint8_t>& tile, const MeshPlacement& p
             need(4);
             const std::uint32_t rings = s[i]; const std::int32_t roofRaw = static_cast<std::int32_t>(s[i + 2]); i += 4;
             // Ground = lowest ring vertex of the part (vertex z follows terrain); roof = h0. Pass 1 finds the ground.
-            std::size_t scan = i; std::int32_t ground = INT32_MAX; bool anyZ = false;
+            std::size_t scan = i; std::int32_t ground = INT32_MAX, base = INT32_MIN; bool anyZ = false;
             for (std::uint32_t r = 0; r <= rings; ++r) {
                 if (scan >= s.size()) throw DecodeError("bldg stream truncated");
                 const std::uint32_t nv = s[scan++];
                 if (std::size_t{nv} * 3 > s.size() - scan) throw DecodeError("bldg stream truncated");
                 for (std::uint32_t v = 0; v < nv; ++v) {
                     ground = std::min(ground, static_cast<std::int32_t>(s[scan + v * 3 + 2]));
+                    base = std::max(base, static_cast<std::int32_t>(s[scan + v * 3 + 2]));
                     if (s[scan + v * 3 + 2] != 0) anyZ = true;
                 }
                 scan += std::size_t{nv} * 3;
@@ -560,13 +588,25 @@ void building_mesh(const std::vector<std::uint8_t>& tile, const MeshPlacement& p
             if (!anyZ && !terrain) { i = scan; continue; }
             const float roof = static_cast<float>(std::max(0.0, double(roofRaw - ground) * metresPerRaw));
             const float roofZ = terrain ? absolute(roofRaw) : 0;
+            // Purpose: carry DaVinci albedo identity, AO reference and outward normal
+            // only in the 3D stream. Contract: 32 bytes = legacy12, Z4, base4, ID8,
+            // snorm8 normal3 + pad. MAP's original put() output stays byte-identical.
+            // Invocation: terrain mesh emission. Verification: real-tile byte probe.
+            V2 normal{0, 0, 1};
             auto emit = [&](const V2& p, float h, float z, float shade, std::uint8_t face) {
                 const auto before = out.size();
                 put(out, p, h, rgb, shade, face, placement);
                 if (terrain) {
                     terrain->insert(terrain->end(), out.begin() + before, out.end());
-                    const auto at = terrain->size(); terrain->resize(at + 4);
+                    const auto at = terrain->size(); terrain->resize(at + 20, 0);
                     std::memcpy(terrain->data() + at, &z, 4);
+                    const float elevation = absolute(base);
+                    std::memcpy(terrain->data() + at + 4, &elevation, 4);
+                    const auto material = t.buildingMaterials[building - 1];
+                    std::memcpy(terrain->data() + at + 8, &material, 8);
+                    const float components[] = {normal.x, normal.y, normal.z};
+                    for (int k = 0; k < 3; ++k)
+                        (*terrain)[at + 16 + k] = static_cast<std::uint8_t>(static_cast<std::int8_t>(std::lround(components[k] * 127)));
                 }
                 if (!anyZ || roof <= 0) out.resize(before);
             };
@@ -579,11 +619,18 @@ void building_mesh(const std::vector<std::uint8_t>& tile, const MeshPlacement& p
                                     terrain ? absolute(static_cast<std::int32_t>(s[i + 2])) : 0});
                 if (ring.size() > 1 && ring.front().x == ring.back().x && ring.front().y == ring.back().y) ring.pop_back();
                 if ((!terrain && roof <= 0) || ring.size() < 2) continue;
+                double area = 0;
+                for (std::size_t e = 0; e < ring.size(); ++e) {
+                    const auto a = ring[e], b = ring[(e + 1) % ring.size()];
+                    area += double(a.x) * b.y - double(b.x) * a.y;
+                }
                 // Walls: one quad per edge, ground (0 m) to roof. Shade by edge direction (fixed light, NOT Apple's).
                 for (std::size_t e = 0; e < ring.size(); ++e) {
                     const V2 a = ring[e], b = ring[(e + 1) % ring.size()];
                     const float dx = b.x - a.x, dy = b.y - a.y, len = std::sqrt(dx * dx + dy * dy);
                     if (len <= 0) continue;
+                    const float outward = (area >= 0 ? 1.f : -1.f) * (r == 0 ? 1.f : -1.f);
+                    normal = {outward * dy / len, -outward * dx / len, 0};
                     const float shade = 0.62f + 0.22f * std::fabs(dx / len) + 0.08f * (dy / len);
                     emit(a, 0, a.z, shade, 1); emit(b, 0, b.z, shade, 1);
                     emit(b, roof, roofZ, shade, 1); emit(a, 0, a.z, shade, 1);
@@ -591,6 +638,7 @@ void building_mesh(const std::vector<std::uint8_t>& tile, const MeshPlacement& p
                 }
                 if (r != 0) continue;   // roof from the outer ring only (holes not cut, see header)
                 tris.clear(); triangulate(ring, tris);
+                normal = {0, 0, 1};
                 for (std::uint32_t k : tris) emit(ring[k], roof, roofZ, 1.08f, 0);
             }
         }

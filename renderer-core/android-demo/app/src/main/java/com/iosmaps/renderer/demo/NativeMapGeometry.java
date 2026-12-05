@@ -62,8 +62,8 @@ public final class NativeMapGeometry {
      *  uploaded to the GPU as is and drawn by NativeGpuRenderer's building pass. Empty when the tile has none. */
     final byte[] buildings;
     // Purpose: preserve absolute section Z without touching MAP footprints.
-    // Invocation: tile worker/JNI and cache format 17. Contract: 16-byte vertices,
-    // legacy attributes plus destination-tile float Z; immutable after publication.
+    // Invocation: tile worker/JNI and cache format 18. Contract: 32-byte vertices,
+    // legacy12, Z4, AO base4, native material ID8, normal4; immutable after publication.
     // Verification: host mesh/cache checks; Android pixels not yet tested.
     byte[] terrainBuildings = new byte[0];
     /** iOS 3D trees (Claude 2026-12-04, NXYP/9): instances placed by the style-58 tag-100 point cloud. Set only by the
@@ -848,7 +848,7 @@ public final class NativeMapGeometry {
     // Appearance group style/attrs are serialized explicitly: composed base-label groups may not be drawn roads.
     // Readback interns groups within a tile; no per-label 24-row appearance array is allocated.
     // Verification: source/reader order and real NXYP/7 labels checked; Android presentation remains separate.
-    static final int CACHE_FORMAT = 17;   // 17 (2026-12-05): all detailed materials, absolute building/model Z; reject flat caches.
+    static final int CACHE_FORMAT = 18;   // 18 (2026-12-05): native building materials, AO base and normals in 3D vertices.
     // 11: drops tiles saved without buildings after a failed building child (2026-12-04)
     // was 10:  // 10: merge of road-label polyline/anchor (main 9) + source building-number points (numbers 9)
     void writeCache(java.io.DataOutputStream out) throws IOException {
@@ -964,7 +964,7 @@ public final class NativeMapGeometry {
         TreeInstances trees = TreeInstances.readCache(in);
         DetailedSurface[] detailed = DetailedSurface.readCache(in, styles);
         int terrainBytes = in.readInt();
-        if (terrainBytes < 0 || terrainBytes > (64 << 20) || terrainBytes % 48 != 0) throw new IOException("Bad terrain building mesh");
+        if (terrainBytes < 0 || terrainBytes > (64 << 20) || terrainBytes % 96 != 0) throw new IOException("Bad terrain building mesh");
         byte[] terrainBuildings = new byte[terrainBytes]; in.readFully(terrainBuildings);
         if (in.read() != -1) throw new IOException("Trailing decoded-tile data");
         NativeMapGeometry g = new NativeMapGeometry(new TilePath(), new TilePath(), new float[0], water,

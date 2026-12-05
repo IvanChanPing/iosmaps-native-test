@@ -30,6 +30,19 @@ object FlyoverRules {
         pinVersion = emptyMap(),
         fallbackVersion = mapOf(98 to 1237L, 100 to 1237L),
         source = "built-in",
+        // Purpose: native daytime 3D lighting defaults before remote/cache rules.
+        // Invocation: renderer tune lookup. Contract: MAP never samples these keys;
+        // negative AO U/Q/C selects reported port equivalents until native calibration.
+        // Verification: source/default parity with flyover-rules.json and host shaders.
+        tune = mapOf(
+            "TESTAPP_SURFACE_STEEPNESS_FACTOR" to 0.0,
+            "TESTAPP_LIGHTING" to 1.0,
+            "TESTAPP_LIGHT_AZIMUTH" to 270.0, "TESTAPP_LIGHT_ALTITUDE" to 70.0,
+            "TESTAPP_LIGHT_AZIMUTH_LOW" to 240.0, "TESTAPP_LIGHT_ALTITUDE_LOW" to 65.0,
+            "TESTAPP_LIGHT_COLOUR" to 14606046.0, "TESTAPP_AMBIENT_COLOUR" to 11842740.0,
+            "TESTAPP_AO" to 1.0, "TESTAPP_AO_RADIUS" to 0.07, "TESTAPP_AO_INTENSITY" to 0.5,
+            "TESTAPP_AO_U" to -1.0, "TESTAPP_AO_Q" to -1.0, "TESTAPP_AO_C" to -1.0,
+        ),
     )
 
     const val URL_RULES = "https://raw.githubusercontent.com/IvanChanPing/iosmaps-native-test/main/renderer-core/flyover-rules.json"

@@ -140,7 +140,9 @@ public final class NativeTileClient {
             java.util.concurrent.FutureTask<NativeMapGeometry.PlaceLabel[]>> placeSources = new java.util.concurrent.ConcurrentHashMap<>();
     private final java.util.concurrent.ConcurrentHashMap<String, TileRetryPolicy> placeFailures = new java.util.concurrent.ConcurrentHashMap<>();
     private static native byte[] decode(byte[] tile, int zoom) throws IOException;
-    /** One decode returns unchanged MAP mesh and absolute-Z terrain mesh, in that order. */
+    /** One decode returns unchanged MAP mesh and the 32-byte absolute-Z terrain stream
+     * (native material ID, AO base and normal included), in that order. The worker
+     * joins these opaque streams; material fetching stays in TreeAssets. */
     private static native byte[][] decodeBuildings(byte[][] tiles, double[] placement) throws IOException;
     private static native byte[] bridgeMesh(byte[] tile, float halfWidth, float deckMetres, int rgb) throws IOException;
     /** iOS 3D trees of one finer style-58 tile: NXYP/9 tree trailer only (tile_wire.hpp tile_trees). */

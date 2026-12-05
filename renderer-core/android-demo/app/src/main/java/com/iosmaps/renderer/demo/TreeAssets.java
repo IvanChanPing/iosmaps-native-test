@@ -61,6 +61,8 @@ final class TreeAssets {
         Thread t = new Thread(r, "tree-assets"); t.setDaemon(true); return t;
     });
     private final ConcurrentHashMap<String, Entry> entries = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, ColourEntry> materialColours = new ConcurrentHashMap<>();
+    private final java.util.Set<Long> materialSourceMissing = ConcurrentHashMap.newKeySet();
     private volatile String token, version59, version60;
     private volatile File dir;
     private volatile Runnable renderAgain;
@@ -74,6 +76,100 @@ final class TreeAssets {
         volatile byte[] atlas;           // ASTC 8x8 atlas of the materials' texture 0 (.astc file), null = untextured
         volatile boolean queued;
         volatile long failedAt;          // System.nanoTime() of the last failure, 0 = none
+    }
+
+    private static final class ColourEntry {
+        volatile int[] colours;
+        volatile boolean queued;
+        volatile long failedAt;
+    }
+
+    /** Purpose: asynchronously resolve native building/crosswalk albedo through the existing signed cache.
+     * Invocation: 3D renderer only; zero means retain the old colour while loading or after failure.
+     * Contract: version-qualified cache, one worker, 30-second retry, no GL-thread IO or parsing.
+     * Integer zoom boundaries are sampled half-open; selectors are day=0, emphasis=1, GroundMode=1.
+     * Verification: actual pinned DvMt host fixtures; Android rendering remains a separate check. */
+    int materialColour(long id, float zoom) {
+        String version = version60;
+        if (version == null || token == null) {
+            if (materialSourceMissing.add(id))
+                DiagLog.log("nativeMaterial id=" + Long.toUnsignedString(id) + " fallback=manifest-unavailable");
+            return 0;
+        }
+        ColourEntry e = materialColours.computeIfAbsent(version + ":" + Long.toUnsignedString(id), k -> new ColourEntry());
+        int[] ready = e.colours;
+        if (ready != null) return ready[Math.max(0, Math.min(26, (int) Math.floor(zoom)))];
+        if (e.queued || e.failedAt != 0 && System.nanoTime() - e.failedAt < RETRY_NS) return 0;
+        e.queued = true;
+        DiagLog.log("nativeMaterial id=" + Long.toUnsignedString(id) + " fallback=loading");
+        worker.execute(() -> {
+            try {
+                byte[] data = fetch("material", id, version, 60);
+                int[] colours = new int[27];
+                for (int z = 0; z < colours.length; z++) colours[z] = nativeColour(data, z);
+                e.colours = colours; e.failedAt = 0;
+                DiagLog.log("nativeMaterial id=" + Long.toUnsignedString(id) + " resolved z16="
+                        + Integer.toHexString(colours[16]) + " z17=" + Integer.toHexString(colours[17]));
+                Runnable again = renderAgain;
+                if (again != null) again.run();
+            } catch (IOException | RuntimeException error) {
+                e.failedAt = System.nanoTime();
+                DiagLog.log("nativeMaterial id=" + Long.toUnsignedString(id) + " fallback=fetch-or-decode-failed "
+                        + error.getClass().getSimpleName());
+            } finally { e.queued = false; }
+        });
+        return 0;
+    }
+
+    /** Purpose: select ordinary daytime DaVinci material colour, preserving one-based parent inheritance.
+     * Invocation: material worker and host fixture probe. Contract: most-specific matching selector record;
+     * absent RGB key 27 inherits independently of RGBA key 8; missing both resolves white. Parent cycles and
+     * invalid references fail explicitly. Existing numeric tree-variant selection remains unchanged.
+     * Verification: both Queensboro materials and the crosswalk at native zoom boundaries. */
+    static int nativeColour(byte[] data, int zoom) throws IOException {
+        ByteBuffer in = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN);
+        try {
+            if (data.length < 20 || in.getInt() != 0x744d7644) throw new IOException("Not a DvMt material");
+            int version = in.getInt(); in.getLong(); in.getShort();
+            int start = in.position();
+            int sheetRgb = properties(in, version, zoom, 27, true);
+            in.position(start);
+            int sheetRgba = properties(in, version, zoom, 8, true);
+            int count = in.getShort() & 65535;
+            int[] parents = new int[count], rgb = new int[count], rgba = new int[count];
+            int chosen = -1, specificity = -1;
+            for (int m = 0; m < count; m++) {
+                parents[m] = version >= 19 ? (in.getShort() & 65535) - 1 : -1;
+                if (parents[m] >= count) throw new IOException("DvMt parent index");
+                int pairs = in.getShort() & 65535;
+                boolean matches = true;
+                for (int p = 0; p < pairs; p++) {
+                    int key = in.getShort() & 65535, value = in.getInt();
+                    int wanted = key == 1 || key == 0 ? 0 : key == 69 || key == 81 ? 1 : -1;
+                    if (wanted < 0 || wanted != value) matches = false;
+                }
+                start = in.position();
+                rgb[m] = properties(in, version, zoom, 27, true);
+                in.position(start);
+                rgba[m] = properties(in, version, zoom, 8, true);
+                if (version >= 20) varint(in);
+                if (matches && pairs > specificity) { chosen = m; specificity = pairs; }
+            }
+            int colour = inherited(rgb, parents, chosen, sheetRgb);
+            int factor = inherited(rgba, parents, chosen, sheetRgba);
+            return colour != 0 ? (colour & 0x00ffffff) | (factor != 0 ? factor & 0xff000000 : 0xff000000)
+                    : factor != 0 ? factor : 0xffffffff;
+        } catch (java.nio.BufferUnderflowException | IllegalArgumentException bad) {
+            throw new IOException("Truncated DvMt material", bad);
+        }
+    }
+
+    private static int inherited(int[] values, int[] parents, int selected, int sheet) throws IOException {
+        for (int hops = 0; selected >= 0; hops++, selected = parents[selected]) {
+            if (hops >= values.length) throw new IOException("DvMt parent cycle");
+            if (values[selected] != 0) return values[selected];
+        }
+        return sheet;
     }
 
     private TreeAssets() {
@@ -307,6 +403,13 @@ final class TreeAssets {
     }
 
     private static int properties(ByteBuffer in, int version, int zoom) throws IOException {
+        return properties(in, version, zoom, 8, false);
+    }
+
+    // Purpose: share the existing property grammar with native RGB selection.
+    // Contract: legacy tree calls retain inclusive range edges; DaVinci ranges use
+    // [start,end), with the final endpoint included. Invocation: both colour readers.
+    private static int properties(ByteBuffer in, int version, int zoom, int wantedKey, boolean halfOpen) throws IOException {
         int count = in.getShort() & 0xffff, colour = 0;
         for (int p = 0; p < count; p++) {
             int kind = in.get() & 0xff;
@@ -319,12 +422,12 @@ final class TreeAssets {
                 int start = 0, end = 24;
                 if (flag != 0) { start = in.get() & 0xff; end = in.get() & 0xff; }
                 int value = value(in, kind);
-                if (key == 8 && (kind == 0 || kind == 7)) {
+                if (key == wantedKey && (kind == 0 || kind == 7)) {
                     if (r == 0) first = value;
-                    if (inRange == 0 && zoom >= start && zoom <= end) inRange = value;
+                    if (inRange == 0 && zoom >= start && (zoom < end || zoom == end && (!halfOpen || r == ranges - 1))) inRange = value;
                 }
             }
-            if (key == 8 && (kind == 0 || kind == 7)) colour = inRange != 0 ? inRange : first;
+            if (key == wantedKey && (kind == 0 || kind == 7)) colour = inRange != 0 ? inRange : first;
         }
         return colour;
     }
