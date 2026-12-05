@@ -62,6 +62,13 @@ final class NavVoice {
     private volatile Voice bestOffline, bestOnline;   // "Google" / "Google (best online)"; null = engine default
     private MediaPlayer player;
     private Done onDone;
+    // Reliable delivery (2026-12-05, gap list "Reliable prompt delivery"): a prompt that arrives while another is playing,
+    // or before the phone voice has started, waits here (oldest first, at most 4) instead of cutting the current one off
+    // or being dropped. Callbacks from the speech engine come back on the main thread.
+    private final java.util.ArrayDeque<Object[]> pending = new java.util.ArrayDeque<>();
+    private final android.os.Handler main = new android.os.Handler(android.os.Looper.getMainLooper());
+    private boolean ttsSpeaking;
+    private volatile boolean ttsFailed;   // engine init failed: never wait for it
 
     NavVoice(Context ctx, AudioAttributes attrs) {
         this.ctx = ctx.getApplicationContext();
@@ -84,12 +91,13 @@ final class NavVoice {
                 logVoiceInventory(tts.getDefaultEngine(), all);
                 tts.setOnUtteranceProgressListener(new android.speech.tts.UtteranceProgressListener() {
                     @Override public void onStart(String id) { }
-                    @Override public void onDone(String id) { finished(); }
-                    @Override public void onError(String id) { finished(); DiagLog.log("iosnav voice google error id=" + id); }
+                    @Override public void onDone(String id) { main.post(NavVoice.this::finished); }
+                    @Override public void onError(String id) { main.post(NavVoice.this::finished); DiagLog.log("iosnav voice google error id=" + id); }
                 });
+                main.post(this::playNext);   // prompts that came before the engine was ready
                 DiagLog.log("iosnav voice google ready voice=" + (best == null ? "default" : best.getName()
                         + " quality=" + best.getQuality() + " network=" + best.isNetworkConnectionRequired()));
-            } else DiagLog.log("iosnav voice google init failed status=" + status);
+            } else { ttsFailed = true; DiagLog.log("iosnav voice google init failed status=" + status); main.post(this::playNext); }
         });
         DiagLog.log("iosnav voice relayToken=" + (hasRelay() ? "present" : "absent (Google voice only)"));
         probeOnPhoneGeminiVoice();
@@ -217,7 +225,12 @@ final class NavVoice {
 
     /** Speaks one line; calls done when playback ends (either engine). Volume 0..1. */
     void speak(String voice, String text, float volume, Done done) {
-        stop();
+        if (busy() || (!ttsReady && !ttsFailed && tts != null && !(isGemini(voice) && hasRelay() && file(voice, text).exists()))) {
+            if (pending.size() >= 4) { Object[] dropped = pending.pollFirst(); DiagLog.log("iosnav voice queue full, dropped \"" + dropped[1] + "\""); }
+            pending.addLast(new Object[]{voice, text, volume, done});
+            DiagLog.log("iosnav voice queued (" + (busy() ? "speaking" : "engine starting") + ") n=" + pending.size() + " \"" + text + "\"");
+            return;
+        }
         onDone = done;
         File f = file(voice, text);
         if (isGemini(voice) && hasRelay() && f.exists()) {
@@ -245,13 +258,24 @@ final class NavVoice {
         p.putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, volume);
         Voice want = GOOGLE_ONLINE.equals(voice) && bestOnline != null ? bestOnline : bestOffline;
         if (want != null && !want.equals(tts.getVoice())) tts.setVoice(want);
+        ttsSpeaking = true;
         tts.speak(text, TextToSpeech.QUEUE_FLUSH, p, "iosnav");
         DiagLog.log("iosnav voice engine=google voice=" + (want == null ? "default" : want.getName()) + " \"" + text + "\"");
     }
 
     void stop() {
+        pending.clear();
+        ttsSpeaking = false;
         if (player != null) { try { player.stop(); } catch (IllegalStateException ignored) { } player.release(); player = null; }
         if (tts != null) tts.stop();
+    }
+
+    private boolean busy() { return player != null || ttsSpeaking; }
+
+    private void playNext() {
+        if (busy() || pending.isEmpty()) return;
+        Object[] n = pending.pollFirst();
+        speak((String) n[0], (String) n[1], (Float) n[2], (Done) n[3]);
     }
 
     void release() {
@@ -262,8 +286,10 @@ final class NavVoice {
 
     private void finished() {
         if (player != null) { player.release(); player = null; }
+        ttsSpeaking = false;
         Done d = onDone; onDone = null;
         if (d != null) d.run();
+        playNext();
     }
 
     private static boolean isGemini(String voice) { return !GOOGLE.equals(voice) && !GOOGLE_ONLINE.equals(voice); }
