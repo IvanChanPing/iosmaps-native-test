@@ -25,3 +25,5 @@
 - Pushes to main now publish the debug APK and its sha256 to the main-latest GitHub prerelease, so one stable link always serves the newest build, with diagnostics and logging off.
 
 - Main-latest release notes now include new CHANGELOG.md entries and the commit list since the previous main-latest build.
+
+- Publishes the main-latest build as the repository's latest release instead of a prerelease.

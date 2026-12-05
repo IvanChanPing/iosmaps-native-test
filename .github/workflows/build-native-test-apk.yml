@@ -136,6 +136,6 @@ jobs:
           } | head -c 120000 > "$RUNNER_TEMP/notes.md"
           gh release delete main-latest --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes || true
           gh release create main-latest iosmaps-native-test-debug.apk iosmaps-native-test-debug.apk.sha256 \
-            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest \
             --title "Latest main build (${GITHUB_SHA::7})" --notes-file "$RUNNER_TEMP/notes.md"
           echo "Published main-latest: https://github.com/$GITHUB_REPOSITORY/releases/download/main-latest/iosmaps-native-test-debug.apk" >> "$GITHUB_STEP_SUMMARY"
