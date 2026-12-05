@@ -50,7 +50,12 @@ public final class MapActivity extends Activity {
             getWindow().setDecorFitsSystemWindows(false);
             int lightBars = android.view.WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
                     | android.view.WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
-            getWindow().getInsetsController().setSystemBarsAppearance(night ? 0 : lightBars, lightBars);
+            // getWindow().getInsetsController() dereferences the DecorView, which is null this early in onCreate (crash
+            // ef7f223, PhoneWindow.getInsetsController NPE). getDecorView() creates it; its controller is a pending one
+            // that applies once attached. Null-checked per View.getWindowInsetsController's @Nullable contract.
+            android.view.WindowInsetsController ic = getWindow().getDecorView().getWindowInsetsController();
+            if (ic != null) ic.setSystemBarsAppearance(night ? 0 : lightBars, lightBars);
+            else DiagLog.log("edge-to-edge: no insets controller, bar icon colour left default");
         } else {
             int flags = android.view.View.SYSTEM_UI_FLAG_LAYOUT_STABLE | android.view.View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
                     | android.view.View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION;
