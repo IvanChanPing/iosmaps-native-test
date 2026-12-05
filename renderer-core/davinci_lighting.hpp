@@ -21,6 +21,10 @@ struct DaVinciLighting {
     float lowAltitudeStart = .1f, lowAltitudeSpan = .1f, lowAltitudeScale = 10;
     bool enabled = true, aoEnabled = true;
     bool fogEnabled = false;
+    // Purpose: overall light exposure. <0 = auto (an upward face shows exactly its albedo,
+    // never brighter); 1 = raw iOS sum (can exceed 1 and clip to white). Live key
+    // TESTAPP_LIGHT_EXPOSURE (user 2026-12-05: buildings light but not pure white, roads visible).
+    float exposure = 1;
     float fogRangeK = 1.0309277772903442f;
     float worldMetresPerPixel=1;
     std::array<float,3> skyTop{}, skyBottom{};
@@ -60,6 +64,20 @@ inline float daVinciShadowFactor(float depth, float sample, float intensity, flo
 inline constexpr unsigned char sky20Grey[] = {
 #include "sky20grey.inc"
 };
+// Purpose: resolve DaVinciLighting::exposure. Auto = 1/max channel of the lit sum on an
+// upward face (direct*lowAltitude*sin(alt) + ambient*cube top centre), capped at 1 so it
+// only prevents blow-out and never brightens. Same face-4 centre texels as the CPU oracle.
+inline float daVinciExposure(const DaVinciLighting& l) {
+    if (l.exposure >= 0) return l.exposure;
+    const float alt = l.altitude * 0.017453292519943295f;
+    const float att = l.lowAltitudeScale*std::clamp(alt-l.lowAltitudeStart,0.f,l.lowAltitudeSpan);
+    float peak = 0;
+    for (int k = 0; k < 3; k++) {
+        float cube = 0; for (int y : {3,4}) for (int x : {3,4}) cube += sky20Grey[4*256+(y*8+x)*4+k]/(4.f*255);
+        peak = std::max(peak, l.direct[k]*att*std::max(0.f,std::sin(alt)) + l.ambient[k]*cube);
+    }
+    return peak > 1 ? 1/peak : 1;
+}
 // Purpose: shared planar shadow projection for the producer and its receivers.
 // Invocation: 3D vertex programs only. Contract: world units are flat screen pixels;
 // GLES bottom-origin texture coordinates replace Metal's top-origin Y flip on BOTH
@@ -141,6 +159,7 @@ uniform highp int uSSAOEnabled;
 uniform highp vec3 uFog; // boundary height (top-origin), forward-depth z, target height
 uniform highp vec3 uSkyTop, uSkyBottom;
 uniform highp int uLightingEnabled;
+uniform highp float uExposure;
 in highp vec3 vDirect, vIndirect;
 float dvHalf(float x) { return unpackHalf2x16(packHalf2x16(vec2(x,0))).x; }
 vec3 dvHalf3(vec3 x) { return vec3(unpackHalf2x16(packHalf2x16(x.xy)),dvHalf(x.z)); }
@@ -163,7 +182,7 @@ vec3 daVinciLight(vec3 normal, float distanceFromGround) {
         float s=dvHalf(texture(uSSAO,gl_FragCoord.xy/uRenderSize).r);
         indirect=dvHalf3(mix(dvHalf3(uSSAOTint),dvHalf3(vIndirect),dvHalf(1.0-dvHalf(dvHalf(1.0-s)*dvHalf(uMaterialSSAO)))));
     }
-    return shadowFactor()*vDirect + indirect;
+    return (shadowFactor()*vDirect + indirect)*uExposure;
 }
 )";
 }

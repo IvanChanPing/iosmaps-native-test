@@ -255,8 +255,8 @@ Java_com_iosmaps_renderer_demo_NativeGpuRenderer_buildingMaterials(JNIEnv* env, 
 extern "C" JNIEXPORT void JNICALL
 Java_com_iosmaps_renderer_demo_NativeGpuRenderer_setDaVinciLighting(JNIEnv* env, jclass, jlong handle, jfloatArray values) {
     try {
-        if (!values || env->GetArrayLength(values) != 24) throw std::invalid_argument("DaVinci uniform count");
-        float v[24]; env->GetFloatArrayRegion(values,0,24,v);
+        if (!values || env->GetArrayLength(values) != 25) throw std::invalid_argument("DaVinci uniform count");
+        float v[25]; env->GetFloatArrayRegion(values,0,25,v);
         if (env->ExceptionCheck()) return;
         iosmaps::DaVinciLighting light;
         light.azimuth=v[0]; light.altitude=v[1];
@@ -266,6 +266,7 @@ Java_com_iosmaps_renderer_demo_NativeGpuRenderer_setDaVinciLighting(JNIEnv* env,
         light.lowAltitudeStart=v[12];light.lowAltitudeSpan=std::max(0.f,v[13]);light.lowAltitudeScale=std::max(0.f,v[14]);
         light.fogEnabled=v[15]>0;light.fogRangeK=v[16];
         light.worldMetresPerPixel=v[23];
+        light.exposure=v[24];
         for(int k=0;k<3;++k){light.skyTop[k]=v[17+k];light.skyBottom[k]=v[20+k];}
         owner(handle).setDaVinciLighting(light);
     } catch (const std::exception& error) { fail(env,error); }

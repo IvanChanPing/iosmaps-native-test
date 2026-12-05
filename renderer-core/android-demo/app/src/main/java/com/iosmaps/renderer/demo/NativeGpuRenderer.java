@@ -1092,7 +1092,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         treeDiag();
     }
 
-    private final float[] daVinciUniforms = new float[24];
+    private final float[] daVinciUniforms = new float[25];
     // Purpose: live scene lighting shared by detailed ground and building materials.
     // Invocation: 3D only, once per source tile draw. Contract: camera/geometry never
     // rebuild for tuning; AO defaults sample the generated native scene asset. The native
@@ -1149,6 +1149,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         // Native half distance/style boundaries are in Mercator metres, before
         // this adapter's pixel-world remapping (same C convention as camera Q).
         daVinciUniforms[23]=(float)(cameraRange/((height/2.0)/Math.tan(Math.toRadians(BUILDING_FOV_DEG)/2)));
+        daVinciUniforms[24]=(float)r.dbl("TESTAPP_LIGHT_EXPOSURE",-1); // -1 auto: upward face = albedo, no white-out
         setDaVinciLighting(owner, daVinciUniforms);
     }
 

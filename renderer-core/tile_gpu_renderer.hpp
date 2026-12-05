@@ -330,7 +330,7 @@ void main() {
         lighting_=value;
         bool badLight=false;
         for(float f:{value.azimuth,value.altitude,value.lowAltitudeStart,value.lowAltitudeSpan,
-                value.lowAltitudeScale,value.worldMetresPerPixel})badLight|=!std::isfinite(f);
+                value.lowAltitudeScale,value.worldMetresPerPixel,value.exposure})badLight|=!std::isfinite(f);
         for(float f:value.direct)badLight|=!std::isfinite(f);
         for(float f:value.ambient)badLight|=!std::isfinite(f);
         if(badLight && !lightingUnavailable_){lightingUnavailable_=true;materialReport_="lighting disabled: nonfinite composed setting";}
@@ -973,7 +973,7 @@ private:
             const float ao=face && ribbonHalf(lighting_.aoRadius)>0?1-.5f*intensity:1;
             for(int k=0;k<3;k++) {
                 float cube=0;for(int y:{3,4})for(int x:{3,4})cube+=sky20Grey[(face?2:4)*256+(y*8+x)*4+k]/(4.f*255);
-                out[k]=factor[k]*(lighting_.enabled?lighting_.direct[k]*attenuation*lambert+ao*lighting_.ambient[k]*cube:1);
+                out[k]=factor[k]*(lighting_.enabled?(lighting_.direct[k]*attenuation*lambert+ao*lighting_.ambient[k]*cube)*daVinciExposure(lighting_):1);
             }
             out[3]=factor[3];
         }
@@ -1152,6 +1152,7 @@ private:
         glUniform2f(glGetUniformLocation(program,"uGroundAO"),ribbonHalf(lighting_.aoRadius),
                     lighting_.aoEnabled ? ribbonHalf(lighting_.aoIntensity) : 0.f);
         glUniform1i(glGetUniformLocation(program,"uLightingEnabled"),lighting_.enabled ? 1 : 0);
+        glUniform1f(glGetUniformLocation(program,"uExposure"),daVinciExposure(lighting_));
         glUniform1i(glGetUniformLocation(program,"uSSAOEnabled"),ssaoActive_ && !castingShadow_ && !castingDepth_?1:0);
         glUniform2f(glGetUniformLocation(program,"uRenderSize"),width_,height_);
         glUniform3fv(glGetUniformLocation(program,"uSSAOTint"),1,ssaoTint_.data());
