@@ -43,3 +43,5 @@
 - 2026-12-05 16:53 Reduce repeated local tile loading by remembering actual tile sizes, bounding prefetch admission and retaining visible coverage during cache trimming; host policy/source checks passed, phone validation pending.
 
 - 2026-12-05 22:31 — Made the project introduction and contribution instructions easier to understand.
+
+- 2026-12-05 22:34 — Clarified what the app does while preserving the project background and contribution guide.
