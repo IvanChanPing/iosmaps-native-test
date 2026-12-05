@@ -41,3 +41,7 @@
 - Publishes the main-latest build as the repository's latest release instead of a prerelease.
 
 - 2026-12-05 16:53 Reduce repeated local tile loading by remembering actual tile sizes, bounding prefetch admission and retaining visible coverage during cache trimming; host policy/source checks passed, phone validation pending.
+
+- 2026-12-05 21:17: Source-only navigation entry draft: ordinary Nav requests a live trip to the selected pin, with a selection hint when absent; long-press Nav explicitly starts the demo. Restored selection redraws the pin; close/end clear it. JDK parse-only and six source checks passed; Android compilation and phone UI/GPS acceptance incomplete. Uncommitted on codex/actual-nav-20261205; no APK.
+
+- 2026-12-05 21:50 Nav now uses your selected destination; touch and hold Nav for the demo. Selected pins return after rotation and dismissed pins clear. Source-only checkpoint; Android compilation and phone testing pending.

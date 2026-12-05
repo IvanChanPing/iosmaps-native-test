@@ -24,7 +24,7 @@ import android.view.animation.PathInterpolator;
 
 /**
  * IosNavView — "iOS turn-by-turn" screen: a full-screen overlay drawn over the native map, opened with the
- * "Nav" button in MapActivity's bottom row and closed with the red "End" button in its bottom tray.
+ * "Nav" button in MapActivity's bottom row (live selected pin; long-press for demo), closed with "End Route" in its tray.
  *
  * What it shows (iOS 26 Maps navigation look; values from REA reverse slice of Maps.app 24B156 + MapKit,
  * see Codex scaffold NAV_LOOK_DATA_SLICE.md):
@@ -40,7 +40,7 @@ import android.view.animation.PathInterpolator;
  *  - etaTray             — bottom glass card: grabber, "To <destination>" + time left; tap it to expand and show
  *                          the destination row, "Details" (route steps) and the red "End Route" capsule.
  *  - voice               — NavVoice: Gemini voice (via the box relay) with the best phone Google voice as fallback.
- * Data: on "Nav" the screen asks the box relay for a REAL iOS Maps route (NavRoute, iOS Maps' own directions server)
+ * Data: on a long press of "Nav" the demo asks the box relay for a REAL iOS Maps route (NavRoute, iOS Maps' own directions server)
  * from DEMO_ORIGIN (Mission St) to DEST_LL (Pier 39) and drives it at the demo speed: sign arrow/road/lanes, ETA,
  * and the spoken lines are iOS's own (per-turn lines with their start/end distance windows). Until the route arrives,
  * or if the fetch fails (no NAV_TTS_TOKEN -> HTTP 401, no network), the built-in DemoStep sequence plays instead;

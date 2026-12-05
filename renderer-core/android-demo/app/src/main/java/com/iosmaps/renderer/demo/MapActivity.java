@@ -20,7 +20,7 @@ import android.widget.TextView;
 public final class MapActivity extends Activity {
     private TileStore tiles;
     private NativeMapView map;
-    private IosNavView navView;   // iOS turn-by-turn overlay, opened by the "Nav" button
+    private IosNavView navView;   // live guidance from a selected pin; long-press "Nav" opens the demo
     // Live trips (2026-12-05): long-press the map -> droppedPinCard -> "Directions" -> NavSession + NavService.
     private NavMapOverlay navOverlay;        // route line / car / pins over the map, follow camera
     private LinearLayout droppedPinCard, resumeBanner;
@@ -139,26 +139,41 @@ public final class MapActivity extends Activity {
         }
         showMode(modeButtons, map.mode());
         root.addView(controls, new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL));
-        // Purpose: open the iOS turn-by-turn screen (IosNavView) over the map (user 2026-12-04: new view behind a button).
-        // Invocation: "Nav" button at the end of the bottom zoom row; the red "End" button in the nav tray closes it.
-        // Contract: overlay only — map, tiles and camera stay live underneath; normal controls/status hide while open.
-        // Verification: compile-only; tap path on phone UNVERIFIED.
+        // Purpose: make the ordinary Nav action start real guidance to the selected destination.
+        // Invocation: tap the bottom-row Nav button after dropping a pin; long-press it for the existing demo.
+        // Contract: reuse requestTrip for permissions/GPS/service; no destination means no trip or demo is started.
+        // Visual: the same Nav button; its accessibility description names the live action and explicit demo gesture.
+        // Verification: Java parse and source call-path review; Android compile and real taps remain UNVERIFIED.
         navView = new IosNavView(this);
         navView.setVisibility(android.view.View.GONE);
         root.addView(navView, new FrameLayout.LayoutParams(-1, -1));
         Button navButton = new Button(this);
         navButton.setText("Nav");
-        navButton.setContentDescription("Open iOS turn-by-turn navigation");
+        navButton.setContentDescription("Navigate to selected pin; touch and hold for navigation demo");
         navButton.setOnClickListener(view -> {
-            DiagLog.log("iosnav open");
+            if (pendingDest != null) {
+                DiagLog.log("iosnav navigate selected pin");
+                requestTrip(pendingDest, pendingName);
+                return;
+            }
+            String hint = "Touch and hold the map to choose a destination, then tap Directions or Nav.";
+            status.setText(hint);
+            android.widget.Toast.makeText(this, hint, android.widget.Toast.LENGTH_LONG).show();
+            DiagLog.log("iosnav choose destination");
+        });
+        navButton.setOnLongClickListener(view -> {
+            DiagLog.log("iosnav open demo");
             // map -> nav: browse controls leave and nav chrome enters together, 0.25 s ease-in-out (iOS GroupAnimation default)
             IosNavView.fade(controls, false);
             IosNavView.fade(status, false);
             navView.start();
+            return true;
         });
         navView.setOnEnd(() -> {
             navView.stop();   // a live trip ends here too (NavSession.end -> NavService stops)
             navOverlay.setDroppedPin(null);
+            pendingDest = null; pendingName = null;   // ending a trip also clears its selected destination
+            IosNavView.fade(droppedPinCard, false);
             IosNavView.fade(navView, false);
             IosNavView.fade(controls, true);
             IosNavView.fade(status, true);
@@ -167,12 +182,7 @@ public final class MapActivity extends Activity {
         buildTripCards(root);
         map.setLongPressListener((lat, lng) -> {
             if (navView.isLive() || navView.getVisibility() == android.view.View.VISIBLE) return;   // not while navigating
-            DiagLog.log("iosnav dropped pin");
-            navOverlay.setDroppedPin(new double[]{lat, lng});
-            pendingDest = new double[]{lat, lng}; pendingName = "Dropped Pin";
-            droppedPinText.setText(String.format(java.util.Locale.US, "%.5f, %.5f", lat, lng));
-            if (resumeBanner.getVisibility() == android.view.View.VISIBLE) IosNavView.fade(resumeBanner, false);
-            IosNavView.fade(droppedPinCard, true);
+            showDroppedPin(lat, lng);
         });
         zoomRow.addView(navButton, new LinearLayout.LayoutParams(0, -2, 1f));
         root.setOnApplyWindowInsetsListener((view, insets) -> {
@@ -191,13 +201,34 @@ public final class MapActivity extends Activity {
         // A live trip still running (activity recreated: rotation, back from the notification) -> show it again.
         NavSession running = NavSession.current();
         if (running != null && !running.isEnded()) attachLive(running);
+        else if (pendingDest != null) showDroppedPin(pendingDest[0], pendingDest[1]);
         else {
             Object[] saved = NavSession.savedTrip(this);   // the app process ended during a trip -> offer to resume
             if (saved != null) showResume((Double) saved[0], (Double) saved[1], (String) saved[2]);
         }
     }
 
-    // droppedPinCard — white rounded card at the bottom: "Dropped Pin" (bold), the coordinates in grey, a blue capsule
+    /**
+     * Purpose: show the selected live destination consistently after a map long press or activity recreation.
+     * Invocation: map long-press listener and onCreate when saved selection exists without a running trip.
+     * Contract: selection, overlay pin and Directions card change together; route fetching waits for a user action.
+     * Visual: red map pin and bottom white Dropped Pin card, coordinates, blue Directions capsule and grey close X.
+     * Verification: Java parse/source call-path checks only; phone selection and rotation remain UNVERIFIED.
+     */
+    private void showDroppedPin(double lat, double lng) {
+        DiagLog.log("iosnav dropped pin");
+        navOverlay.setDroppedPin(new double[]{lat, lng});
+        pendingDest = new double[]{lat, lng}; pendingName = "Dropped Pin";
+        droppedPinText.setText(String.format(java.util.Locale.US, "%.5f, %.5f", lat, lng));
+        if (resumeBanner.getVisibility() == android.view.View.VISIBLE) IosNavView.fade(resumeBanner, false);
+        IosNavView.fade(droppedPinCard, true);
+    }
+
+    // Purpose: keep the selected destination visible and removable before starting live guidance.
+    // Invocation: onCreate builds the cards; Directions reuses requestTrip, and the close X discards the selection.
+    // Contract: closing clears pendingDest/pendingName as well as the pin so Nav cannot start a dismissed trip.
+    // Verification: Java parse/source review; phone card taps remain UNVERIFIED.
+    // Visual: droppedPinCard — white rounded card at the bottom: "Dropped Pin" (bold), the coordinates in grey, a blue capsule
     // "Directions" and a round grey "✕". resumeBanner — same card style at the top: "Resume Route to <name>" (iOS
     // "[Navigation Top Banner View] Resume Route to %@") + "✕"; tap = start that trip again.
     private void buildTripCards(FrameLayout root) {
@@ -213,7 +244,11 @@ public final class MapActivity extends Activity {
         android.graphics.drawable.GradientDrawable gb = new android.graphics.drawable.GradientDrawable(); gb.setColor(0xFF007AFF); gb.setCornerRadius(22 * d); go.setBackground(gb);
         go.setOnClickListener(v -> { DiagLog.log("iosnav directions tapped"); requestTrip(pendingDest, pendingName); });
         droppedPinCard.addView(go);
-        droppedPinCard.addView(closeX(d, () -> { IosNavView.fade(droppedPinCard, false); navOverlay.setDroppedPin(null); }));
+        droppedPinCard.addView(closeX(d, () -> {
+            IosNavView.fade(droppedPinCard, false);
+            navOverlay.setDroppedPin(null);
+            pendingDest = null; pendingName = null;
+        }));
         FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM);
         lp.setMargins((int) (12 * d), 0, (int) (12 * d), (int) (170 * d));
         root.addView(droppedPinCard, root.indexOfChild(navView), lp);
