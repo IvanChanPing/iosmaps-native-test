@@ -765,7 +765,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
     private final float[] daVinciUniforms = new float[12];
     // Purpose: live scene lighting shared by detailed ground and building materials.
     // Invocation: 3D only, once per source tile draw. Contract: camera/geometry never
-    // rebuild for tuning; all defaults follow the supplied native scene. The native
+    // rebuild for tuning; AO defaults sample the generated native scene asset. The native
     // AO U is native 2^tileZoom/40075017; the Q/C camera mapping remains incomplete.
     // -1 selects tile units/metre, map zoom and camera distance in Mercator metres;
     // nonnegative
@@ -787,11 +787,21 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         if (u < 0) u = 1.0 / tileMetres;
         if (q < 0) q = zoom;
         if (c < 0) c = (height / 2.0) / Math.tan(Math.toRadians(BUILDING_FOV_DEG) / 2) * tileMetres / unit;
-        daVinciUniforms[8] = (float) Math.max(0, r.dbl("TESTAPP_AO_RADIUS", 0.07) * u
+        // Purpose: distinguish scene zeros from debug overrides. Invocation: 3D draws.
+        // Contract: negative overrides mean scene; unloaded scene disables AO. Both
+        // source values must be positive and scaled radius/intensity must meet native
+        // submission thresholds. Verification: 24 scene rows plus fractional host probe.
+        IosSceneLighting scene = IosSceneLighting.loaded();
+        double radius = r.dbl("TESTAPP_AO_RADIUS", -1), intensity = r.dbl("TESTAPP_AO_INTENSITY", -1);
+        if (radius < 0) radius = scene == null ? 0 : scene.sample(81, (float) q);
+        if (intensity < 0) intensity = scene == null ? 0 : scene.sample(82, (float) q);
+        daVinciUniforms[8] = (float) Math.max(0, radius * u
                 * Math.max(0, 0.125*q-0.875) * Math.max(250, 0.5*c));
-        daVinciUniforms[9] = (float) Math.max(0, Math.min(1, r.dbl("TESTAPP_AO_INTENSITY", 0.5)));
+        daVinciUniforms[9] = (float) Math.max(0, Math.min(1, intensity));
         daVinciUniforms[10] = r.dbl("TESTAPP_LIGHTING", 1) > 0 ? 1 : 0;
-        daVinciUniforms[11] = r.dbl("TESTAPP_AO", 1) > 0 ? 1 : 0;
+        daVinciUniforms[11] = r.dbl("TESTAPP_AO", 1) > 0 && radius > 0 && intensity > 0
+                && daVinciUniforms[8] >= r.dbl("TESTAPP_AO_MIN_RADIUS", 0.01)
+                && daVinciUniforms[9] >= r.dbl("TESTAPP_AO_MIN_INTENSITY", 0.01) ? 1 : 0;
         setDaVinciLighting(owner, daVinciUniforms);
     }
 

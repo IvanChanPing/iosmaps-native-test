@@ -32,7 +32,8 @@ object FlyoverRules {
         source = "built-in",
         // Purpose: native daytime 3D lighting defaults before remote/cache rules.
         // Invocation: renderer tune lookup. Contract: MAP never samples these keys;
-        // negative AO U/Q/C selects reported port equivalents until native calibration.
+        // negative AO radius/intensity selects scene; negative U/Q/C selects the
+        // reported port equivalents until native camera calibration.
         // Verification: source/default parity with flyover-rules.json and host shaders.
         tune = mapOf(
             "TESTAPP_SURFACE_STEEPNESS_FACTOR" to 0.0,
@@ -40,7 +41,9 @@ object FlyoverRules {
             "TESTAPP_LIGHT_AZIMUTH" to 270.0, "TESTAPP_LIGHT_ALTITUDE" to 70.0,
             "TESTAPP_LIGHT_AZIMUTH_LOW" to 240.0, "TESTAPP_LIGHT_ALTITUDE_LOW" to 65.0,
             "TESTAPP_LIGHT_COLOUR" to 14606046.0, "TESTAPP_AMBIENT_COLOUR" to 11842740.0,
-            "TESTAPP_AO" to 1.0, "TESTAPP_AO_RADIUS" to 0.07, "TESTAPP_AO_INTENSITY" to 0.5,
+            "TESTAPP_AO" to 1.0, "TESTAPP_AO_RADIUS" to -1.0, "TESTAPP_AO_INTENSITY" to -1.0,
+            "TESTAPP_AO_MIN_RADIUS" to 0.01, "TESTAPP_AO_MIN_INTENSITY" to 0.01,
+            "TESTAPP_SHADOW_INTENSITY" to -1.0,
             "TESTAPP_AO_U" to -1.0, "TESTAPP_AO_Q" to -1.0, "TESTAPP_AO_C" to -1.0,
         ),
     )

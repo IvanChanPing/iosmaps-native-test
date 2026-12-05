@@ -163,7 +163,18 @@ public final class NativeTileClient {
         // tile workers wait on this same synchronized load). Logs how long it takes.
         Thread preload = new Thread(() -> {
             long started = System.nanoTime();
-            try { IosRoadStyles.load(assets); IosBuildingAppearance.load(assets);
+            // Purpose: publish generated native scene scalars on the existing style worker.
+            // Invocation: startup preload. Contract: bounded ISL1 bytes; no GL-thread IO,
+            // failures use this worker's existing diagnostic path. MAP never samples it.
+            // Verification: real scene generator/sampler host test; Android UI separate.
+            try {
+                IosRoadStyles.load(assets); IosBuildingAppearance.load(assets);
+                try (InputStream scene = assets.open("ios_scene_lighting.bin")) {
+                    byte[] bytes = new byte[324];
+                    new java.io.DataInputStream(scene).readFully(bytes);
+                    if (scene.read() != -1) throw new IOException("Trailing ISL1 scene bytes");
+                    IosSceneLighting.publish(bytes);
+                }
                 DiagLog.log(String.format(java.util.Locale.US, "styles loaded ms=%.0f", (System.nanoTime() - started) / 1e6));
             } catch (IOException | RuntimeException failed) { DiagLog.log("styles preload failed " + failed); }
         }, "style-preload");
