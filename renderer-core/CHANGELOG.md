@@ -29,7 +29,8 @@
 - When you park before reaching the place, the arrival card says "Parking" and how far it is to walk, e.g. "100 ft to Pier 39".
 - The map dims a little behind the pulled-up bottom card and behind the Voice Controls card; the sign stays bright.
 - New Map button under the speaker button during navigation: switch between Standard and Satellite and turn the 3D map off or on. Your choice is remembered for the next trip.
-- The top sign is now see-through dark glass that takes on the colours of the map under it, and the bottom card and round buttons are lighter glass, like iOS.
+- The top sign and the bottom card now use the same see-through glass as the round buttons.
+- New 'iOS Glass' switch in the Map card flips between that glass and a stronger iOS-style look (darker sign, lighter card, slightly whiter buttons, more colourful map behind the glass). Your choice is remembered.
 - The map now fills the whole screen, under the status bar and the bottom bar, like iOS.
 - The bottom card now sits lower, closer to the bottom edge like iOS (just above the buttons if your phone shows navigation buttons).
 - Lane arrows in the demo trip now only appear as you get close to the turn, like iOS, instead of the whole time.

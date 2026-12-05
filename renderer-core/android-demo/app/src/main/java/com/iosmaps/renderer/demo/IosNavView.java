@@ -121,8 +121,8 @@ final class IosNavView extends FrameLayout {
     private static final int GLASS_STANDIN = 0xE6FFFFFF;
     // SwiftUI HierarchicalShapeStyle.quinary on light background: STAND-IN approximation (label at ~5 %).
     private static final int QUINARY_STANDIN = 0x0D000000;
-    // Dark sign tint over GlassBlurPass's vibrant map backdrop; alpha is read when each drawable is built.
-    // iOS 26.1 screenshot measurement: near-black at 70%; distance white, road name light grey (194,194,196).
+    // Dark sign tint over GlassBlurPass: classic shares the button alpha; iOS Glass uses the measured 70% tint.
+    // Alpha/mode are read when each drawable is built; distance white, road name light grey (194,194,196).
     private static final int SIGN_GLASS = 0xFF141414;
     private static final int SIGN_TEXT = 0xFFFFFFFF;
     private static final int SIGN_ROAD_TEXT = 0xFFC2C2C4;
@@ -260,7 +260,8 @@ final class IosNavView extends FrameLayout {
     private Object voiceBackCb;                 // OnBackInvokedCallback while the Voice Controls card is open (API 33+)
     private NavIcon mapButton;
     private MapCard mapSheet;
-    private View mapScrim, map3DRow, mapSwitchKnob, mapSwitchTrack;
+    private View mapScrim, map3DRow, mapGlassRow;
+    private boolean appliedIosGlassLook;
     private boolean mapOpen;
     private Object mapBackCb;
     private final java.util.List<FrameLayout> mapSegs = new java.util.ArrayList<>();
@@ -1015,6 +1016,7 @@ final class IosNavView extends FrameLayout {
 
         updateAudioButton();
         if (isNight()) applyNight();
+        refreshGlassLook();
     }
 
     // Voice Controls segment order -> guidance level (0 all, 1 alerts only, 2 muted) and volume row order -> volume choice.
@@ -1074,11 +1076,43 @@ final class IosNavView extends FrameLayout {
     private static int mapColor(String key, int fallback) {
         return (int) com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl(key, fallback);
     }
-    /** Purpose/Visual: shared dark sign and white/night tray glass over the renderer's blurred map.
-     * Invocation: drawable construction, including Then and step-list rows. Contract: clamp live alpha to 0..1;
-     * leave other cards' GLASS_STANDIN unchanged. Verification: javac/source checks; phone colours unexercised. */
-    private int signGlass() { return applyAlpha(SIGN_GLASS, Math.max(0f, Math.min(1f, mapTune("NAV_SIGN_TINT_ALPHA", 0.70)))); }
-    private int trayGlass() { return applyAlpha(isNight() ? NIGHT_CARD : 0xFFFFFFFF, Math.max(0f, Math.min(1f, mapTune("NAV_TRAY_GLASS_ALPHA", 0.55)))); }
+    /** Purpose: one UI-side glass mode. Invocation: glass construction, Map switch and pre-draw refresh.
+     * Contract: the saved choice defaults off; NAV_GLASS_IOS_LOOK > 0 forces it on until the live hook is cleared.
+     * Verification: source/javac only; phone switch unexercised. */
+    private boolean iosGlassLook() { return prefs.getBoolean("navGlassIos", false) || mapTune("NAV_GLASS_IOS_LOOK", 0) > 0; }
+
+    /** Purpose/Visual: dark sign glass, including Then and step-list rows, over the blurred map.
+     * Invocation: every sign drawable build. Contract: classic uses NAV_BUTTON_GLASS_ALPHA (0.6);
+     * iOS Glass uses NAV_SIGN_TINT_ALPHA (0.70); clamp to 0..1. Verification: source/javac; phone unexercised. */
+    private int signGlass() { return applyAlpha(SIGN_GLASS, Math.max(0f, Math.min(1f, iosGlassLook() ? mapTune("NAV_SIGN_TINT_ALPHA", 0.70) : mapTune("NAV_BUTTON_GLASS_ALPHA", 0.6)))); }
+
+    /** Purpose/Visual: white/day or NIGHT_CARD/night tray glass over the blurred map.
+     * Invocation: every tray drawable build. Contract: classic shares NAV_BUTTON_GLASS_ALPHA (0.6);
+     * iOS Glass uses NAV_TRAY_GLASS_ALPHA (0.55); clamp to 0..1. Verification: source/javac; phone unexercised. */
+    private int trayGlass() { return applyAlpha(isNight() ? NIGHT_CARD : 0xFFFFFFFF, Math.max(0f, Math.min(1f, iosGlassLook() ? mapTune("NAV_TRAY_GLASS_ALPHA", 0.55) : mapTune("NAV_BUTTON_GLASS_ALPHA", 0.6)))); }
+
+    /** Purpose: rebuild retained glass drawables when the saved or live mode changes.
+     * Invocation: construction, demo/live start, Map > iOS Glass tap, and changed mode at pre-draw.
+     * Contract: UI thread; preserve Steps styling, Then/list corner joins, list contents/scroll and ongoing motion.
+     * Only the saved preference crosses to GL; that thread reads the live hook itself, avoiding a latched override.
+     * Visual: tray, sign/list and all five round buttons change together; other cards retain their own materials.
+     * Verification: source/javac only; phone/GPU appearance unexercised. */
+    private void refreshGlassLook() {
+        appliedIosGlassLook = iosGlassLook();
+        GlassBlurPass.setIosLook(prefs.getBoolean("navGlassIos", false));
+        tray.setBackground(round(trayGlass(), 40, 40, 40, 40));
+        boolean square = listPanel.getVisibility() == VISIBLE || thenRow.getVisibility() == VISIBLE;
+        banner.setBackground(round(stepsMode ? STEPS_SIGN : signGlass(), MD_SIGN_RADIUS, MD_SIGN_RADIUS,
+                square ? 0 : MD_SIGN_RADIUS, square ? 0 : MD_SIGN_RADIUS));
+        thenRow.setBackground(thenBackground(listPanel.getVisibility() != VISIBLE));
+        listPanel.setBackground(round(signGlass(), 0, 0, MD_SIGN_RADIUS, MD_SIGN_RADIUS));
+        for (int i = 0; i < stepList.getChildCount(); i++)
+            stepList.getChildAt(i).setBackground(round(signGlass(), MD_SIGN_RADIUS, MD_SIGN_RADIUS, MD_SIGN_RADIUS, MD_SIGN_RADIUS));
+        // night: applyNight owns the round buttons (dark #2C2C2E / NIGHT_CARD); only day buttons take the glass mode
+        if (!isNight()) for (View v : new View[]{overviewButton, audioButton, mapButton, recenterPill, compass}) v.setBackground(glassButton());
+        refreshMapSheet(false);
+        if (glassMap != null) glassMap.requestRender();
+    }
 
     /** Purpose: extend navigation to the physical bottom while protecting actual navigation buttons.
      * Invocation: MapActivity's UI inset listener. Contract: raw inset is retained for diagnostics; the tappable
@@ -1117,7 +1151,7 @@ final class IosNavView extends FrameLayout {
     /** Purpose: Map card matching the Voice Controls container, header, segments and volume rows.
      * Invocation: third right-column circle. Contract: UI thread; every tap refreshes the timeout;
      * preferences are read on open, and every user action uses the existing auto-uploaded DiagLog.
-     * Visual: bottom glass card, Map title and round Close X, Standard/Satellite capsules, 3D Map switch.
+     * Visual: bottom glass card, Map title and round Close X, Standard/Satellite capsules, 3D Map and iOS Glass switches.
      * All new visual sizes/colors/timing have NAV_MAP_* live hooks. Verification: compile/source only; UI unexercised. */
     private void buildMapSheet(Context ctx) {
         mapScrim = new View(ctx);
@@ -1174,35 +1208,48 @@ final class IosNavView extends FrameLayout {
         capLp.topMargin = px(mapTune("NAV_MAP_CAPTION_TOP_PT", 10)); mapSheet.addView(caps, capLp);
         LinearLayout group = trayGroup(ctx);
         group.setBackground(mapRound(mapColor("NAV_MAP_ROW_COLOR", 0x0F000000), mapTune("NAV_MAP_ROW_RADIUS_PT", 32.6)));
+        map3DRow = addMapSwitchRow(ctx, group, "cube", "3D Map", () -> {
+            boolean on = !prefs.getBoolean("nav3D", true);
+            prefs.edit().putBoolean("nav3D", on).apply(); applyNavMap(); refreshMapSheet(true);
+            DiagLog.log("iosnav map 3D=" + on);
+        });
+        mapGlassRow = addMapSwitchRow(ctx, group, "glass", "iOS Glass", () -> {
+            boolean on = !iosGlassLook();
+            prefs.edit().putBoolean("navGlassIos", on).apply();
+            refreshGlassLook(); refreshMapSheet(true);
+            DiagLog.log("iosnav glass ios=" + on);
+        });
+        LinearLayout.LayoutParams groupLp = new LinearLayout.LayoutParams(-1, -2);
+        groupLp.topMargin = px(mapTune("NAV_MAP_ROW_TOP_PT", 28)); mapSheet.addView(group, groupLp);
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM);
+        int margin = px(mapTune("NAV_MAP_CARD_MARGIN_PT", 8)); lp.setMargins(margin, 0, margin, margin); addView(mapSheet, lp);
+    }
+
+    /** Purpose/Visual: shared Map-card row: grey icon well, label, green/grey track and white sliding knob.
+     * Invocation: buildMapSheet for 3D Map and iOS Glass. Contract: reuse the existing NAV_MAP_* geometry,
+     * colors and explicit easing; row owns taps, refreshMapSwitch owns state. Verification: source/javac only. */
+    private View addMapSwitchRow(Context ctx, LinearLayout group, String kind, String title, Runnable onTap) {
         LinearLayout row = new LinearLayout(ctx); row.setGravity(Gravity.CENTER_VERTICAL);
         row.setPadding(px(mapTune("NAV_MAP_ROW_INSET_PT", 12.6)), 0, px(mapTune("NAV_MAP_ROW_END_PT", 20)), 0);
-        NavIcon cube = new NavIcon(ctx, "cube");
-        cube.setInk(mapColor("NAV_MAP_CUBE_INK", 0xFF8E8E93));
+        NavIcon cube = new NavIcon(ctx, kind);
+        cube.setInk(mapColor(kind.equals("glass") ? "NAV_MAP_GLASS_INK" : "NAV_MAP_CUBE_INK", 0xFF8E8E93));
         cube.setBackground(mapRound(mapColor("NAV_MAP_ICON_WELL_COLOR", 0x14000000), mapTune("NAV_MAP_ICON_WELL_RADIUS_PT", 19)));
         int iconSize = px(mapTune("NAV_MAP_ROW_ICON_PT", 38)); row.addView(cube, new LinearLayout.LayoutParams(iconSize, iconSize));
-        TextView name = label(ctx, mapTune("NAV_MAP_ROW_TEXT_PT", 20), Typeface.DEFAULT, LABEL); name.setText("3D Map");
+        TextView name = label(ctx, mapTune("NAV_MAP_ROW_TEXT_PT", 20), Typeface.DEFAULT, LABEL); name.setText(title);
         LinearLayout.LayoutParams nameLp = new LinearLayout.LayoutParams(0, -2, 1f);
         nameLp.leftMargin = px(mapTune("NAV_MAP_ROW_TEXT_GAP_PT", 13.7)); row.addView(name, nameLp);
-        FrameLayout track = new FrameLayout(ctx); mapSwitchTrack = track;
+        FrameLayout track = new FrameLayout(ctx);
         track.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
         row.addView(track, new LinearLayout.LayoutParams(px(mapTune("NAV_MAP_SWITCH_WIDTH_PT", 51)), px(mapTune("NAV_MAP_SWITCH_HEIGHT_PT", 31))));
-        mapSwitchKnob = new View(ctx);
+        View mapSwitchKnob = new View(ctx);
         float knobSize = mapTune("NAV_MAP_SWITCH_KNOB_PT", 27);
         mapSwitchKnob.setBackground(mapRound(mapColor("NAV_MAP_SWITCH_KNOB_COLOR", 0xFFFFFFFF), knobSize / 2));
         mapSwitchKnob.setElevation(mapTune("NAV_MAP_SWITCH_SHADOW_PT", 2) * dp);
         FrameLayout.LayoutParams knobLp = new FrameLayout.LayoutParams(px(knobSize), px(knobSize), Gravity.TOP | Gravity.LEFT);
         knobLp.leftMargin = knobLp.topMargin = px(mapTune("NAV_MAP_SWITCH_INSET_PT", 2)); track.addView(mapSwitchKnob, knobLp);
-        row.setOnClickListener(v -> {
-            boolean on = !prefs.getBoolean("nav3D", true);
-            prefs.edit().putBoolean("nav3D", on).apply(); applyNavMap(); refreshMapSheet(true);
-            DiagLog.log("iosnav map 3D=" + on);
-        });
-        map3DRow = row;
+        row.setOnClickListener(v -> onTap.run());
         group.addView(row, new LinearLayout.LayoutParams(-1, px(mapTune("NAV_MAP_ROW_HEIGHT_PT", 65.3))));
-        LinearLayout.LayoutParams groupLp = new LinearLayout.LayoutParams(-1, -2);
-        groupLp.topMargin = px(mapTune("NAV_MAP_ROW_TOP_PT", 28)); mapSheet.addView(group, groupLp);
-        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM);
-        int margin = px(mapTune("NAV_MAP_CARD_MARGIN_PT", 8)); lp.setMargins(margin, 0, margin, margin); addView(mapSheet, lp);
+        return row;
     }
 
     /** Purpose/Invocation: count input anywhere inside Map, even on noninteractive padding/title.
@@ -1286,7 +1333,17 @@ final class IosNavView extends FrameLayout {
             ((NavIcon) cell.getChildAt(0)).setInk(chosen ? label : mapColor("NAV_MAP_UNCHOSEN_INK", 0xFF8E8E93));
             mapSegLabels.get(i).setTextColor(chosen ? label : secondary);
         }
-        map3DRow.setContentDescription("3D Map, " + (on ? "on" : "off")); map3DRow.setSelected(on);
+        refreshMapSwitch(map3DRow, "3D Map", on, animate);
+        refreshMapSwitch(mapGlassRow, "iOS Glass", iosGlassLook(), animate);
+    }
+
+    /** Purpose/Visual: shared selected/accessibility state and green/grey switch drawing for both Map rows.
+     * Invocation: refreshMapSheet. Contract: row child 2 is the track, its child 0 is the knob; cancel the prior
+     * explicit ease-in-out translation before reuse. Verification: source/javac; real taps unexercised. */
+    private void refreshMapSwitch(View row, String title, boolean on, boolean animate) {
+        row.setContentDescription(title + ", " + (on ? "on" : "off")); row.setSelected(on);
+        View mapSwitchTrack = ((LinearLayout) row).getChildAt(2);
+        View mapSwitchKnob = ((FrameLayout) mapSwitchTrack).getChildAt(0);
         float radius = mapTune("NAV_MAP_SWITCH_HEIGHT_PT", 31) / 2;
         mapSwitchTrack.setBackground(mapRound(on ? mapColor("NAV_MAP_SWITCH_ON_COLOR", 0xFF34C759) : mapColor("NAV_MAP_SWITCH_OFF_COLOR", 0x29787880), radius));
         float x = on ? px(mapTune("NAV_MAP_SWITCH_WIDTH_PT", 51)) - px(mapTune("NAV_MAP_SWITCH_KNOB_PT", 27)) - 2 * px(mapTune("NAV_MAP_SWITCH_INSET_PT", 2)) : 0;
@@ -1883,6 +1940,7 @@ final class IosNavView extends FrameLayout {
 
     /** Starts the demo guidance from the first step; clears any previous trip's reroute placeholders before values. */
     void start() {
+        refreshGlassLook();
         setStepsMode(false);   // the demo is always live-style guidance
         detachSession();
         metricsBlank = false;
@@ -1941,6 +1999,7 @@ final class IosNavView extends FrameLayout {
 
     /** Shows a live trip (new or reattached); resets placeholder styling before the initial empty values. */
     void startLive(NavSession s, NavMapOverlay ov) {
+        refreshGlassLook();
         detachSession();
         metricsBlank = false;
         for (TextView v : new TextView[]{etaArrival, etaLeft, etaDistance}) blankMetric(v, false);
@@ -2460,7 +2519,10 @@ final class IosNavView extends FrameLayout {
      */
     void setGlassMap(NativeMapView map) {
         glassMap = map;
-        getViewTreeObserver().addOnPreDrawListener(() -> { updateBottomLayout(); updateDim(); publishGlass(); return true; });
+        getViewTreeObserver().addOnPreDrawListener(() -> {
+            if (iosGlassLook() != appliedIosGlassLook) refreshGlassLook();
+            updateBottomLayout(); updateDim(); publishGlass(); return true;
+        });
     }
 
     /** Corner radius (px) of a glass surface: the sign uses the MapsDesign radius, others their background's corner. */
@@ -2508,11 +2570,12 @@ final class IosNavView extends FrameLayout {
     /**
      * Round map buttons (Overview, Audio, Recenter, Compass) are see-through glass with a soft shadow on iOS (user phone
      * screenshot of simrc-0025, 2026-12-05: the map shows through the button). Translucent white circle, live hooks
-     * NAV_BUTTON_GLASS_ALPHA (0.7) and NAV_BUTTON_SHADOW_DP (4). GlassBlurPass supplies the blurred map backdrop;
-     * iOS Liquid Glass refraction is not reproduced.
+     * NAV_BUTTON_GLASS_ALPHA (classic 0.6, iOS Glass 0.7) and NAV_BUTTON_SHADOW_DP (4). Mode is read on every
+     * drawable build; GlassBlurPass supplies an unboosted classic backdrop or the stronger iOS saturation.
+     * iOS Liquid Glass refraction is not reproduced. Verification: source/javac; phone appearance unexercised.
      */
     private GradientDrawable glassButton() {
-        float a = (float) com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("NAV_BUTTON_GLASS_ALPHA", 0.7d);
+        float a = mapTune("NAV_BUTTON_GLASS_ALPHA", iosGlassLook() ? 0.7d : 0.6d);
         return round(applyAlpha(0xFFFFFFFF, a), 30, 30, 30, 30);
     }
     private float glassShadow() { return (float) com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("NAV_BUTTON_SHADOW_DP", 4d) * dp; }
@@ -3004,10 +3067,10 @@ final class IosNavView extends FrameLayout {
             c.save(); c.translate((w - 60 * u) / 2, (h - 60 * u) / 2); c.scale(u, u);
             ink.setStyle(Paint.Style.FILL); ink.setStrokeCap(Paint.Cap.ROUND); ink.setStrokeJoin(Paint.Join.ROUND);
             switch (kind) {
-                // Purpose/Visual: Map button layers, folded Standard map, Satellite globe and 3D cube.
+                // Purpose/Visual: Map button layers, folded Standard map, Satellite globe, 3D cube and glass shine.
                 // Invocation: Map controls. Contract: same ink/stroke style; geometry is live-tunable.
                 // Verification: javac/source only, actual glyph appearance unexercised.
-                case "layers": case "mapstd": case "globe": case "cube": {
+                case "layers": case "mapstd": case "globe": case "cube": case "glass": {
                     float cx = mapTune("NAV_MAP_GLYPH_CENTER_X", 30), cy = mapTune("NAV_MAP_GLYPH_CENTER_Y", 30);
                     float rx = mapTune("NAV_MAP_GLYPH_RADIUS_X", 14), ry = mapTune("NAV_MAP_GLYPH_RADIUS_Y", 14);
                     ink.setStyle(Paint.Style.STROKE); ink.setStrokeWidth(mapTune("NAV_MAP_GLYPH_STROKE_PT", 2.6));
@@ -3025,6 +3088,10 @@ final class IosNavView extends FrameLayout {
                         c.drawOval(cx - rx, cy - ry, cx + rx, cy + ry, ink);
                         float meridian = mapTune("NAV_MAP_GLOBE_MERIDIAN_PT", 6);
                         c.drawOval(cx - meridian, cy - ry, cx + meridian, cy + ry, ink); c.drawLine(cx - rx, cy, cx + rx, cy, ink);
+                    } else if (kind.equals("glass")) {
+                        float radius = mapTune("NAV_MAP_GLASS_RADIUS_PT", 4), shine = mapTune("NAV_MAP_GLASS_SHINE_PT", 6);
+                        c.drawRoundRect(cx - rx, cy - ry, cx + rx, cy + ry, radius, radius, ink);
+                        p.moveTo(cx - shine, cy + shine); p.lineTo(cx + shine, cy - shine);
                     } else {
                         float top = mapTune("NAV_MAP_CUBE_TOP_PT", 7);
                         p.moveTo(cx, cy - ry); p.lineTo(cx + rx, cy - top); p.lineTo(cx + rx, cy + top); p.lineTo(cx, cy + ry);

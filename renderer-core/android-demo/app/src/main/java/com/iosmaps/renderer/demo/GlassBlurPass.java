@@ -28,6 +28,7 @@ import java.nio.FloatBuffer;
  * Status: compile-only; phone UNVERIFIED.
  */
 final class GlassBlurPass {
+    private static volatile boolean iosLook;
     private volatile float[] regions = new float[0];
     private boolean disabled, loggedOk, ready;
     private static final int STRIDE = 6;   // x, y, w, h, alpha, corner radius
@@ -39,6 +40,12 @@ final class GlassBlurPass {
     private final boolean[] bv = new boolean[4];
 
     void setRegions(float[] r) { regions = r; }
+
+    /** Purpose: publish the Map-card preference without GL-thread SharedPreferences access.
+     * Invocation: IosNavView construction, demo/live entry and glass refresh/toggle. Contract: app-wide glass
+     * choice, volatile visibility; draw separately reads the live override each frame so it cannot latch on.
+     * Verification: source/javac only; phone/GPU unexercised. */
+    static void setIosLook(boolean on) { iosLook = on; }
 
     /** New EGL context: every GL name of the old one is gone. */
     void contextLost() {
@@ -53,10 +60,12 @@ final class GlassBlurPass {
         com.iosmaps.rea.flyover.FlyoverRules rules = com.iosmaps.rea.flyover.FlyoverRules.INSTANCE;
         if (rules.dbl("NAV_BUTTON_BLUR", 1d) <= 0d) return;
         float blurPx = (float) rules.dbl("NAV_BUTTON_BLUR_DP", 12d) * density;
-        // Purpose/Visual: vibrant map colours under all glass tints. Invocation: once per GL frame.
-        // Contract: NAV_GLASS_SATURATION affects only final composite RGB, before premultiplication;
+        // Purpose/Visual: classic unboosted backdrop (1.0), or iOS Glass's vibrant map colours (default 1.6).
+        // Invocation: once per GL frame. Contract: saved preference OR live NAV_GLASS_IOS_LOOK (default off);
+        // NAV_GLASS_SATURATION affects only iOS final composite RGB, before premultiplication;
         // blur kernels and state restoration stay unchanged. Verification: javac/source; GPU output unexercised.
-        float saturation = (float) rules.dbl("NAV_GLASS_SATURATION", 1.6d);
+        boolean useIosLook = rules.dbl("NAV_GLASS_IOS_LOOK", 0d) > 0d || iosLook;
+        float saturation = useIosLook ? (float) rules.dbl("NAV_GLASS_SATURATION", 1.6d) : 1f;
         if (blurPx < 1f) return;
         int d = Math.max(2, Math.round(blurPx / 3f));   // downsample factor; 5-tap Gaussian ~ +-4 texels after it
         int pad = 6 * d;                                  // grab margin so the circle never samples the cut edge
