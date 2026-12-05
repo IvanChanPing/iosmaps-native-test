@@ -218,6 +218,13 @@ public final class MapActivity extends Activity {
         map.saveCamera(state);
         super.onSaveInstanceState(state);
     }
+    // Back closes the nav "Voice & Settings" sheet first when it is open (older back path; on Android 13+ IosNavView
+    // also registers an OnBackInvokedCallback while the sheet is open). Otherwise normal back.
+    @SuppressWarnings("deprecation")
+    @Override public void onBackPressed() {
+        if (navView != null && navView.closeSettingsForBack()) return;
+        super.onBackPressed();
+    }
     @Override protected void onDestroy() {
         if (tiles != null) tiles.close();
         if (navView != null) navView.release();   // drop the demo clock and shut down text-to-speech

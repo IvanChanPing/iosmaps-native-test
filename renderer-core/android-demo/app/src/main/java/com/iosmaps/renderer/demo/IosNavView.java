@@ -186,6 +186,11 @@ final class IosNavView extends FrameLayout {
     private final LinearLayout bannerContent;   // arrow + text, cross-faded when the next maneuver comes up
     private final NavIcon audioButton;
     private final LinearLayout settingsPanel;
+    private LinearLayout settingsRows;      // the setting rows inside settingsPanel's scroll area
+    private View settingsScrim;             // dimmed layer behind the open sheet
+    private boolean settingsOpen;
+    private Object settingsBackCb;          // android.window.OnBackInvokedCallback while the sheet is open (API 33+)
+    private float dragStartY; private android.view.VelocityTracker dragVel;
     private final SharedPreferences prefs;
     private final NavVoice voice; private int spokenStep = -1; private boolean spokeNear;
     private int shownStep = -1;
@@ -581,12 +586,60 @@ final class IosNavView extends FrameLayout {
         // Settings names/values from Maps.app: DrivePreferences (avoid tolls / highways), MapsSettings DistanceUnits
         // (FromLocale | Metric | Imperial), AudioPreferences guidance level (all / alerts only / muted).
         // STAND-IN: this panel's layout/look is not iOS's settings screen (RoutePlanningPreferences UI not extracted).
+        // Since 2026-12-05 (user: "make the menu closable and the sheet draggable") it is a bottom sheet: it slides up
+        // over a dimmed scrim and closes by the X, the back button, a tap on the scrim, or dragging it down.
+        // settingsScrim — translucent black layer over the whole nav screen while the sheet is open; tap it to close.
+        settingsScrim = new View(ctx);
+        settingsScrim.setBackgroundColor(0x66000000);
+        settingsScrim.setVisibility(GONE);
+        settingsScrim.setOnClickListener(v -> closeSettings("scrim"));
+        addView(settingsScrim, new FrameLayout.LayoutParams(-1, -1));
         settingsPanel = new LinearLayout(ctx);
         settingsPanel.setOrientation(LinearLayout.VERTICAL);
         settingsPanel.setBackground(round(0xFFFFFFFF, 14, 14, 14, 14));
         settingsPanel.setElevation(10 * dp);
-        settingsPanel.setPadding(px(16), px(16), px(16), px(16));
+        settingsPanel.setPadding(px(16), px(6), px(16), px(16));
         settingsPanel.setVisibility(GONE);
+        settingsPanel.setClickable(true);   // taps on the sheet itself must not fall through to the scrim
+        // sheetHeader — top of the sheet: sheetGrabber (small grey pill, centred) above a title row with
+        // "Voice & Settings" on the left and sheetCloseButton on the right. Dragging the header moves the sheet.
+        LinearLayout sheetHeader = new LinearLayout(ctx);
+        sheetHeader.setOrientation(LinearLayout.VERTICAL);
+        sheetHeader.setPadding(0, 0, 0, px(6));
+        View sheetGrabber = new View(ctx);
+        sheetGrabber.setBackground(round(0xFFC7C7CC, 2.5f, 2.5f, 2.5f, 2.5f));
+        LinearLayout.LayoutParams grabLp = new LinearLayout.LayoutParams(px(36), px(5));
+        grabLp.gravity = Gravity.CENTER_HORIZONTAL;
+        grabLp.bottomMargin = px(10);
+        sheetHeader.addView(sheetGrabber, grabLp);
+        LinearLayout titleRow = new LinearLayout(ctx);
+        titleRow.setOrientation(LinearLayout.HORIZONTAL);
+        titleRow.setGravity(Gravity.CENTER_VERTICAL);
+        TextView sheetTitle = label(ctx, 20, Typeface.DEFAULT_BOLD, LABEL);
+        sheetTitle.setText("Voice & Settings");
+        titleRow.addView(sheetTitle, new LinearLayout.LayoutParams(0, -2, 1f));
+        // sheetCloseButton — 30 dp light-grey circle with a grey bold "✕"; tapping it closes the sheet.
+        TextView sheetCloseButton = label(ctx, 14, Typeface.DEFAULT_BOLD, 0xFF8E8E93);
+        sheetCloseButton.setText("✕");
+        sheetCloseButton.setGravity(Gravity.CENTER);
+        sheetCloseButton.setBackground(round(0xFFE5E5EA, 15, 15, 15, 15));
+        sheetCloseButton.setContentDescription("Close settings");
+        sheetCloseButton.setOnClickListener(v -> closeSettings("x"));
+        titleRow.addView(sheetCloseButton, new LinearLayout.LayoutParams(px(30), px(30)));
+        sheetHeader.addView(titleRow);
+        sheetHeader.setOnTouchListener(this::dragSettings);
+        settingsPanel.addView(sheetHeader);
+        // settingsScroll — holds the setting rows; capped at 60% of the screen height and scrolls past that.
+        android.widget.ScrollView settingsScroll = new android.widget.ScrollView(ctx) {
+            @Override protected void onMeasure(int w, int h) {
+                int max = (int) (getResources().getDisplayMetrics().heightPixels * 0.6f);
+                super.onMeasure(w, MeasureSpec.makeMeasureSpec(max, MeasureSpec.AT_MOST));
+            }
+        };
+        settingsRows = new LinearLayout(ctx);
+        settingsRows.setOrientation(LinearLayout.VERTICAL);
+        settingsScroll.addView(settingsRows);
+        settingsPanel.addView(settingsScroll);
         addSettingRow(ctx, "Avoid Tolls", () -> prefs.getBoolean(KEY_AVOID_TOLLS, false) ? "On" : "Off",
                 () -> prefs.edit().putBoolean(KEY_AVOID_TOLLS, !prefs.getBoolean(KEY_AVOID_TOLLS, false)).apply());
         addSettingRow(ctx, "Avoid Highways", () -> prefs.getBoolean(KEY_AVOID_HIGHWAYS, false) ? "On" : "Off",
@@ -619,8 +672,8 @@ final class IosNavView extends FrameLayout {
                 () -> prefs.edit().putBoolean(KEY_DIRECTIONS_ON_RADIO, !prefs.getBoolean(KEY_DIRECTIONS_ON_RADIO, false)).apply());
         addSettingRow(ctx, "Directions Pause Spoken Audio", () -> prefs.getBoolean(KEY_PAUSE_SPOKEN_AUDIO, true) ? "On" : "Off",
                 () -> prefs.edit().putBoolean(KEY_PAUSE_SPOKEN_AUDIO, !prefs.getBoolean(KEY_PAUSE_SPOKEN_AUDIO, true)).apply());
-        FrameLayout.LayoutParams setLp = new FrameLayout.LayoutParams(-1, -2, Gravity.CENTER);
-        setLp.setMargins(px(24), 0, px(24), 0);
+        FrameLayout.LayoutParams setLp = new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM);
+        setLp.setMargins(px(8), 0, px(8), px(8));
         addView(settingsPanel, setLp);
 
         updateAudioButton();
@@ -640,7 +693,7 @@ final class IosNavView extends FrameLayout {
         row.addView(n, new LinearLayout.LayoutParams(0, -2, 1f));
         row.addView(v);
         row.setOnClickListener(x -> { change.run(); v.setText(value.get()); DiagLog.log("iosnav setting " + name + "=" + value.get()); });
-        settingsPanel.addView(row);
+        settingsRows.addView(row);
     }
 
     private interface Choice { int get(); }
@@ -672,14 +725,112 @@ final class IosNavView extends FrameLayout {
             });
             menu.show();
         });
-        settingsPanel.addView(row);
+        settingsRows.addView(row);
     }
 
     private static String unitsLabel(String u) { return u.equals("Metric") ? "Kilometres" : u.equals("Imperial") ? "Miles" : "Region default"; }
 
-    private void toggleSettings() {
-        boolean open = settingsPanel.getVisibility() != VISIBLE;
-        fade(settingsPanel, open);
+    private void toggleSettings() { if (settingsOpen) closeSettings("toggle"); else openSettings(); }
+
+    // Slides the sheet up from below the screen and fades the scrim in (0.25 s ease-in-out, like the other nav controls).
+    private void openSettings() {
+        if (settingsOpen) return;
+        settingsOpen = true;
+        fade(settingsScrim, true);
+        settingsPanel.animate().cancel();
+        settingsPanel.setAlpha(1f);
+        settingsPanel.setTranslationY(getResources().getDisplayMetrics().heightPixels);
+        settingsPanel.setVisibility(VISIBLE);
+        settingsPanel.animate().translationY(0f).setDuration(IOS_ANIM_MS).setInterpolator(IOS_EASE_IN_OUT).start();
+        registerSettingsBack();
+        DiagLog.log("iosnav settings open");
+    }
+
+    // Slides the sheet down off the screen and fades the scrim out. reason: x | back | scrim | drag | toggle | end.
+    private void closeSettings(String reason) {
+        if (!settingsOpen) return;
+        settingsOpen = false;
+        fade(settingsScrim, false);
+        settingsPanel.animate().cancel();
+        float off = settingsPanel.getHeight() + px(8);
+        settingsPanel.animate().translationY(off).setDuration(IOS_ANIM_MS).setInterpolator(IOS_EASE_IN_OUT)
+                .withEndAction(() -> { if (!settingsOpen) { settingsPanel.setVisibility(GONE); settingsPanel.setTranslationY(0f); } }).start();
+        unregisterSettingsBack();
+        DiagLog.log("iosnav settings close reason=" + reason);
+    }
+
+    /** Back button: closes the sheet and returns true; returns false when it was not open (normal back then runs). */
+    boolean closeSettingsForBack() {
+        if (!settingsOpen) return false;
+        closeSettings("back");
+        return true;
+    }
+
+    // Drag on the sheet header: the sheet follows the finger downward; letting go past a third of its height or with a
+    // fast downward flick closes it, otherwise it eases back up. Velocity is tracked in screen coordinates because the
+    // header itself moves with the sheet.
+    private boolean dragSettings(View v, MotionEvent e) {
+        float h = Math.max(1f, settingsPanel.getHeight());
+        MotionEvent screen = MotionEvent.obtain(e);
+        screen.setLocation(e.getRawX(), e.getRawY());
+        try {
+            switch (e.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    dragStartY = e.getRawY();
+                    settingsPanel.animate().cancel();
+                    settingsScrim.animate().cancel();
+                    if (dragVel != null) dragVel.recycle();
+                    dragVel = android.view.VelocityTracker.obtain();
+                    dragVel.addMovement(screen);
+                    return true;
+                case MotionEvent.ACTION_MOVE: {
+                    if (dragVel != null) dragVel.addMovement(screen);
+                    float dy = Math.max(0f, e.getRawY() - dragStartY);
+                    settingsPanel.setTranslationY(dy);
+                    settingsScrim.setAlpha(1f - Math.min(1f, dy / h));
+                    return true;
+                }
+                case MotionEvent.ACTION_UP:
+                case MotionEvent.ACTION_CANCEL: {
+                    float dy = Math.max(0f, e.getRawY() - dragStartY);
+                    float vy = 0f;
+                    if (dragVel != null) {
+                        dragVel.addMovement(screen);
+                        dragVel.computeCurrentVelocity(1000);
+                        vy = dragVel.getYVelocity();
+                        dragVel.recycle();
+                        dragVel = null;
+                    }
+                    if (dy > h / 3f || vy > 1200 * dp) closeSettings("drag");
+                    else {
+                        settingsPanel.animate().translationY(0f).setDuration(IOS_ANIM_MS).setInterpolator(IOS_EASE_IN_OUT).start();
+                        settingsScrim.animate().alpha(1f).setDuration(IOS_ANIM_MS).setInterpolator(IOS_EASE_IN_OUT).start();
+                    }
+                    return true;
+                }
+                default:
+                    return true;
+            }
+        } finally {
+            screen.recycle();
+        }
+    }
+
+    // Android 13+ back gestures go to an OnBackInvokedCallback while the sheet is open; older back presses reach
+    // MapActivity.onBackPressed, which calls closeSettingsForBack(). Either path closes the sheet once.
+    private void registerSettingsBack() {
+        if (android.os.Build.VERSION.SDK_INT < 33 || settingsBackCb != null || !(getContext() instanceof android.app.Activity)) return;
+        android.window.OnBackInvokedCallback cb = () -> closeSettings("back");
+        ((android.app.Activity) getContext()).getOnBackInvokedDispatcher()
+                .registerOnBackInvokedCallback(android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, cb);
+        settingsBackCb = cb;
+    }
+
+    private void unregisterSettingsBack() {
+        if (android.os.Build.VERSION.SDK_INT < 33 || settingsBackCb == null || !(getContext() instanceof android.app.Activity)) return;
+        ((android.app.Activity) getContext()).getOnBackInvokedDispatcher()
+                .unregisterOnBackInvokedCallback((android.window.OnBackInvokedCallback) settingsBackCb);
+        settingsBackCb = null;
     }
 
     private void showIncident() {
@@ -922,6 +1073,7 @@ final class IosNavView extends FrameLayout {
 
     void stop() {
         running = false; ui.removeCallbacks(tick); routeGen++;
+        closeSettings("end");   // ending the route also closes an open settings sheet (and its back-button hook)
         voice.stop();
         DiagLog.log("iosnav stop step=" + step);
     }
