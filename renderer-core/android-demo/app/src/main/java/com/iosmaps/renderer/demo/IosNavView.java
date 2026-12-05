@@ -265,6 +265,10 @@ final class IosNavView extends FrameLayout {
     private TextView trayDestName;              // destination row of the expanded tray
     private LinearLayout trayMetrics, arrivalBox; private TextView arrivalTitle, arrivalSub; private View trayGrabber;
     private boolean arrivedShown;
+    private View mapDim, trayHeader;            // mapDim: black layer under all nav views (map dims behind tray / Voice Controls)
+    private NavRoute.SignEvent activeSign;      // iOS sign text shown now (live trips), null = the step's own text
+    private String signKey;
+    private boolean metricsBlank;               // rerouting: arrival / min / mi values are blank grey bars
     private LinearLayout rerouteNext; private ArrowView rerouteNextArrow; private TextView rerouteNextText;
     private View signGrabberView; private LinearLayout listPanel;
     static final float MIN_FONT_SCALE = 0.85f, MAX_FONT_SCALE = 1.35f;   // OUR clamp: iOS rows have fixed heights
@@ -523,6 +527,7 @@ final class IosNavView extends FrameLayout {
         tray.setElevation(8 * dp);
         tray.setPadding(0, px(6), 0, px(6));   // metrics row carries its own 16 pt padding (was 20/18 by eye)
         LinearLayout header = new LinearLayout(ctx);
+        trayHeader = header;
         header.setOrientation(LinearLayout.VERTICAL);
         View grabber = new View(ctx);   // trayGrabber — 36 x 5 grey capsule centred at the top
         trayGrabber = grabber;
@@ -632,6 +637,13 @@ final class IosNavView extends FrameLayout {
         FrameLayout.LayoutParams trayLp = new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM);
         trayLp.setMargins(px(17), 0, px(17), px(20));
         addView(tray, trayLp);
+        // mapDim — iOS dims the map (not the sign) behind the expanded tray and the Voice Controls card (simrc-0039 -> 0042:
+        // map pixels x ~0.86; simrc-0072 -> 0073: x ~0.8). Black layer at index 0 = under every nav view; alpha follows the
+        // tray's open fraction / the card's slide (updateDim). Hooks NAV_DIM_TRAY (0.14), NAV_DIM_VOICE (0.2).
+        mapDim = new View(ctx);
+        mapDim.setBackgroundColor(0xFF000000);
+        mapDim.setAlpha(0f);
+        addView(mapDim, 0, new FrameLayout.LayoutParams(-1, -1));
         // ---------------- searchAlongRouteList: stop categories card (NavCategoryListViewController) ----------------
         // Background NavigationMaterialColor (#F7F7F7, Maps Assets.car), header padding 16; rows (NavCategoryCell) >= 78 pt,
         // 54x54 round icons (corner 27), icon leading 12, icon-to-text 10, content corner 10.
@@ -1117,11 +1129,13 @@ final class IosNavView extends FrameLayout {
      * Arrival (simrc-0096): sign, buttons, speed sign and road pill go away; the tray shows the title and
      * '<distance> to <destination>' with End Route under it. sub = the grey line.
      */
-    private void showArrival(String sub) {
+    private void showArrival(String sub) { showArrival("Arrived", sub); }
+
+    private void showArrival(String title, String sub) {
         if (!sub.contentEquals(arrivalSub.getText())) arrivalSub.setText(sub);
+        if (!title.contentEquals(arrivalTitle.getText())) arrivalTitle.setText(title);
         if (arrivedShown) return;
         arrivedShown = true;
-        arrivalTitle.setText("Arrived");
         if (listExpanded) toggleStepList();
         ChangeBounds grow = new ChangeBounds();
         grow.setDuration(IOS_CARD_MS);
@@ -1159,7 +1173,9 @@ final class IosNavView extends FrameLayout {
 
     private void updateRerouteNext(boolean rerouting) {
         DemoStep s = steps.get(Math.max(0, Math.min(steps.size() - 1, step)));
-        boolean show = rerouting && !s.arrow.equals("reroute") && !s.arrow.equals("arrival");
+        // iOS 26.1 (simrc-0024): compact 'Rerouting…' sign, no band under it. Band kept behind hook NAV_REROUTE_NEXT_BAND (0 off).
+        boolean show = rerouting && com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("NAV_REROUTE_NEXT_BAND", 0d) > 0
+                && !s.arrow.equals("reroute") && !s.arrow.equals("arrival");
         if (show) { rerouteNextArrow.setKind(s.arrow); rerouteNextText.setText(shortManeuver(s.arrow)); }
         rerouteNext.setVisibility(show ? VISIBLE : GONE);
     }
@@ -1757,12 +1773,19 @@ final class IosNavView extends FrameLayout {
         boolean rerouting = s.phase == NavSession.Phase.REROUTING;
         bannerContent.setVisibility(rerouting ? GONE : VISIBLE);
         rerouteRow.setVisibility(rerouting ? VISIBLE : GONE);
+        if (rerouting && thenRow.getVisibility() == VISIBLE) thenRow.setVisibility(GONE);   // compact sign (simrc-0024)
         show();
         updateRerouteNext(rerouting);
         if (s.phase == NavSession.Phase.ARRIVED) {   // after show(), so the step swap cannot overwrite it (B22)
             road.setText("Arrived");   // iOS "Arrived [Driving/Walking Navigation]"
             bannerArrow.setKind("arrival"); lanes.setLanes(null, (boolean[]) null); laneKey = "arrived";
-            showArrival(formatDistance((float) st.remaining) + " to " + s.destName);
+            // iOS (simrc-0095): 'Parking · 100 ft to Pier 39' when the drive ends at a parking spot before the place — the
+            // route then has iOS's ARRIVE_END_OF_NAVIGATION step ("Prepare to park your car"); the grey line is the
+            // straight distance from the car to the place (walking part). Otherwise 'Arrived' + distance left on the route.
+            boolean parking = false;
+            for (NavRoute.Step x : s.route.steps) if (x.maneuver.contains("ARRIVE_END_OF_NAVIGATION")) { parking = true; break; }
+            float toPlace = parking ? (float) NavEngine.hav(st.lat, st.lng, s.destLat, s.destLng) : (float) st.remaining;
+            showArrival(parking ? "Parking" : "Arrived", formatDistance(toPlace) + " to " + s.destName);
         }
         overlay.update();
     }
@@ -1783,6 +1806,10 @@ final class IosNavView extends FrameLayout {
      */
     private void liveLanes() {
         if (realSteps == null || step >= realSteps.size() || previewStep >= 0 || "arrived".equals(laneKey)) return;
+        if (session != null && session.phase == NavSession.Phase.REROUTING) {   // compact 'Rerouting…' sign has no lanes
+            if (!"reroute".equals(laneKey)) { laneKey = "reroute"; lanes.setLanes(null, (boolean[]) null); }
+            return;
+        }
         NavRoute.LaneSet use = null;
         for (NavRoute.LaneSet ls : realSteps.get(step).lanes)
             if (metersLeft <= ls.start && metersLeft >= ls.end && !ls.lanes.isEmpty()) { use = ls; break; }
@@ -1893,8 +1920,12 @@ final class IosNavView extends FrameLayout {
         }
         // 'Start on <road>' (GO capture ~1.0 s): one line with the start glyph, no distance
         boolean startSign = steps.get(previewStep >= 0 ? previewStep : step).arrow.equals("start");
-        if (distance.getVisibility() != (startSign ? GONE : VISIBLE)) distance.setVisibility(startSign ? GONE : VISIBLE);
+        if (live && !stepsMode && previewStep < 0) liveSign(); else activeSign = null;
+        NavRoute.SignEvent ev = activeSign;
+        boolean hideDist = startSign || (ev != null && ev.title == null);   // iOS sign without a title has no distance line
+        if (distance.getVisibility() != (hideDist ? GONE : VISIBLE)) distance.setVisibility(hideDist ? GONE : VISIBLE);
         float shownMeters = previewStep >= 0 ? steps.get(previewStep).meters : metersLeft;
+        if (ev != null && "{valid_distance}".equals(ev.title)) shownMeters = Math.max(0f, metersLeft - ev.end);   // counts to the window's end
         distance.setText(stepsMode ? listDistance(shownMeters) : formatDistance(shownMeters));   // Steps shows '30 ft' exactly
         if (realSteps != null && !live) speakRealLines();   // iOS's own per-turn lines (live trips: NavPrompter speaks them)
         else if (step == 3 && !incidentShown) { incidentShown = true; showIncident(); }   // demo: one incident alert per run
@@ -1910,6 +1941,12 @@ final class IosNavView extends FrameLayout {
         setMetric(etaDistance, String.format(java.util.Locale.US, "%.1f", tripMeters / (km ? 1000f : 1609.344f)));
         TextView unit = (TextView) ((LinearLayout) etaDistance.getParent()).getChildAt(1);
         if (!unit.getText().toString().equals(km ? "km" : "mi")) unit.setText(km ? "km" : "mi");
+        boolean blank = s.arrow.equals("reroute") || (live && session != null && session.phase == NavSession.Phase.REROUTING);
+        if (blank != metricsBlank) {   // iOS rerouting (simrc-0024): values become blank grey bars, unit words stay
+            metricsBlank = blank;
+            for (TextView v : new TextView[]{etaArrival, etaLeft, etaDistance}) blankMetric(v, blank);
+            DiagLog.log("iosnav eta " + (blank ? "blank (rerouting)" : "values"));
+        }
         if (live && !stepsMode) liveLanes();
         String cur = step == 0 ? (live ? steps.get(0).road : START_ROAD) : steps.get(step - 1).road;
         if (!cur.contentEquals(roadPill.getText())) roadPill.setText(cur);
@@ -1947,6 +1984,130 @@ final class IosNavView extends FrameLayout {
         else lanes.setLanes(s.lanes, s.laneHighlight);
         java.util.regex.Matcher m = java.util.regex.Pattern.compile("\\b(?:US|I|CA|SR)-(\\d+)").matcher(s.road);
         if (m.find()) { shield.setText(m.group(1)); shield.setVisibility(VISIBLE); } else shield.setVisibility(GONE);
+        signKey = null;
+        if (live && !stepsMode && previewStep < 0 && !rerouting) liveSign();
+    }
+
+    /**
+     * Live trips: iOS's own sign text for the current distance (GuidanceEvent.signGuidance via the relay), e.g. "Stay on
+     * [I-280 shield] North" (simrc-0109) or "Merge onto [280] North". Valid windows are metres before the maneuver; when
+     * several hold, the lowest stackRanking wins, then the smallest window (STAND-IN pick rule; iOS's not read). The
+     * step's own text stays for the 'Start on …' sign and when no window holds. Hook NAV_SERVER_SIGNS (1 on, 0 off).
+     */
+    private void liveSign() {
+        NavRoute.SignEvent pick = null;
+        boolean rerouting = session != null && session.phase == NavSession.Phase.REROUTING;
+        if (realSteps != null && step < realSteps.size() && step < steps.size() && !rerouting && !"arrived".equals(laneKey)
+                && !steps.get(step).arrow.equals("start") && com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("NAV_SERVER_SIGNS", 1d) > 0) {
+            for (NavRoute.SignEvent e : realSteps.get(step).signs) {
+                boolean whole = e.start == 0 && e.end == 0;
+                if (e.detail.isEmpty() || (!whole && (metersLeft > e.start || metersLeft < e.end))) continue;
+                if (pick == null || e.rank < pick.rank || (e.rank == pick.rank && e.start - e.end < pick.start - pick.end)) pick = e;
+            }
+        }
+        String key = pick == null ? null : step + ":" + pick.start + ":" + pick.end + ":" + pick.rank + ":" + pick.detail;
+        boolean had = activeSign != null;
+        activeSign = pick;
+        if (java.util.Objects.equals(key, signKey)) return;
+        signKey = key;
+        DemoStep d = steps.get(Math.min(step, steps.size() - 1));
+        if (pick == null) {   // back to the step's own text
+            if (had) { road.setText(d.road); bannerArrow.setKind(d.arrow); }
+            return;
+        }
+        road.setText(signText(pick));
+        bannerArrow.setKind(pick.arrow.isEmpty() ? d.arrow : arrowFor(pick.arrow));
+        if (!pick.shields.isEmpty()) shield.setVisibility(GONE);   // the shield is inside the text now
+        DiagLog.log("iosnav sign step=" + step + " \"" + pick.detail + "\" window=" + pick.end + ".." + pick.start
+                + " rank=" + pick.rank + " title=" + pick.title + " shields=" + pick.shields.size());
+    }
+
+    /** Sign detail with {tokens} replaced by drawn shields (unknown tokens dropped). */
+    private CharSequence signText(NavRoute.SignEvent e) {
+        android.text.SpannableStringBuilder b = new android.text.SpannableStringBuilder();
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile("\\{[A-Za-z0-9_]+\\}").matcher(e.detail);
+        int at = 0;
+        while (m.find()) {
+            b.append(e.detail, at, m.start());
+            String[] sh = e.shields.get(m.group());
+            if (sh != null && !sh[0].isEmpty()) {
+                int st = b.length();
+                b.append(sh[0]);
+                b.setSpan(new ShieldSpan(sh[0], sh[1]), st, b.length(), android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            }
+            at = m.end();
+        }
+        b.append(e.detail, at, e.detail.length());
+        return b;
+    }
+
+    /**
+     * Route shield drawn inline in the sign text (simrc-0109 'Stay on [280] North'): Interstate (type 84000001) = blue
+     * shield with a red top band and white number, US route (84000011) = white shield with black number, others = white
+     * rounded box. Size ~1.2x the text height, centred on the line. STAND-IN shapes by eye (iOS VectorKit shield art
+     * not extracted).
+     */
+    private final class ShieldSpan extends android.text.style.ReplacementSpan {
+        private final String text, type;
+        private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+        ShieldSpan(String text, String type) { this.text = text; this.type = type; }
+        private float h(Paint tp) { return tp.getTextSize() * 1.2f; }
+        @Override public int getSize(Paint tp, CharSequence t, int s0, int e0, Paint.FontMetricsInt fm) {
+            p.setTextSize(h(tp) * 0.55f); p.setTypeface(Typeface.DEFAULT_BOLD);
+            return Math.round(Math.max(h(tp) * 0.95f, p.measureText(text) + h(tp) * 0.4f) + h(tp) * 0.3f);
+        }
+        @Override public void draw(Canvas c, CharSequence t, int s0, int e0, float x, int top, int y, int bottom, Paint tp) {
+            float H = h(tp), W = getSize(tp, t, s0, e0, null) - H * 0.3f, l = x + H * 0.15f, r = l + W;
+            Paint.FontMetrics fm = tp.getFontMetrics();
+            float cy = y + (fm.ascent + fm.descent) / 2f, tt = cy - H / 2f, bb = cy + H / 2f;
+            Path sh = new Path();
+            boolean inter = type.equals("84000001"), us = type.equals("84000011");
+            if (inter || us) {   // flat-ish top, sides bulge, point at the bottom
+                sh.moveTo(l, tt + H * 0.08f);
+                sh.quadTo((l + r) / 2f, tt - H * 0.06f, r, tt + H * 0.08f);
+                sh.cubicTo(r + W * 0.06f, tt + H * 0.55f, (l + r) / 2f + W * 0.25f, bb - H * 0.05f, (l + r) / 2f, bb);
+                sh.cubicTo((l + r) / 2f - W * 0.25f, bb - H * 0.05f, l - W * 0.06f, tt + H * 0.55f, l, tt + H * 0.08f);
+                sh.close();
+            } else sh.addRoundRect(l, tt + H * 0.08f, r, bb - H * 0.08f, H * 0.15f, H * 0.15f, Path.Direction.CW);
+            p.setStyle(Paint.Style.FILL);
+            p.setColor(inter ? 0xFF1E63D6 : 0xFFFFFFFF);
+            c.drawPath(sh, p);
+            if (inter) {   // red top band
+                c.save(); c.clipPath(sh); p.setColor(0xFFE8343A); c.drawRect(l - W, tt - H, r + W, tt + H * 0.3f, p); c.restore();
+            }
+            p.setStyle(Paint.Style.STROKE); p.setStrokeWidth(H * 0.06f);
+            p.setColor(inter ? 0xFFFFFFFF : 0xFF1C1C1E);
+            c.drawPath(sh, p);
+            p.setStyle(Paint.Style.FILL); p.setTextSize(H * 0.55f); p.setTypeface(Typeface.DEFAULT_BOLD);
+            p.setTextAlign(Paint.Align.CENTER); p.setColor(inter ? 0xFFFFFFFF : 0xFF1C1C1E);
+            c.drawText(text, (l + r) / 2f, cy + (inter ? H * 0.12f : H * 0.05f) - (p.descent() + p.ascent()) / 2f, p);
+        }
+    }
+
+    /** Rerouting: the value becomes a blank grey bar (~58 x 24 pt, simrc-0024), unit word stays. Hook NAV_ETA_BLANK_ALPHA. */
+    private void blankMetric(TextView v, boolean blank) {
+        v.animate().cancel(); v.setAlpha(1f);
+        v.setTextColor(blank ? 0x00000000 : (isNight() ? NIGHT_LABEL : LABEL));
+        if (!blank) { v.setBackground(null); return; }
+        float a = (float) com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("NAV_ETA_BLANK_ALPHA", 0.07d);
+        int ih = Math.max(0, (v.getWidth() - px(58)) / 2), iv = Math.max(0, (v.getHeight() - px(24)) / 2);
+        v.setBackground(new android.graphics.drawable.InsetDrawable(round(applyAlpha(0xFF000000, a), 8, 8, 8, 8), ih, iv, ih, iv));
+    }
+
+    /** Map dim behind the expanded tray / Voice Controls card (see mapDim). Runs before every draw. */
+    private void updateDim() {
+        if (mapDim == null) return;
+        float trayF = 0f;
+        if (!arrivedShown && endRow.getVisibility() == VISIBLE && endRow.getHeight() > 0) {
+            int others = tray.getPaddingTop() + tray.getPaddingBottom();
+            for (int i = 0; i < tray.getChildCount(); i++) { View c = tray.getChildAt(i); if (c != endRow && c.getVisibility() != GONE) others += c.getHeight(); }
+            float full = Math.max(trayFullH, endRow.getMeasuredHeight());
+            trayF = Math.max(0f, Math.min(1f, (tray.getHeight() - others) / Math.max(1f, full)));
+        }
+        float voiceF = voiceSheet.getVisibility() == VISIBLE && voiceSheet.getHeight() > 0
+                ? Math.max(0f, Math.min(1f, 1f - voiceSheet.getTranslationY() / voiceSheet.getHeight())) : 0f;
+        float a = Math.max(trayF * (float) com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("NAV_DIM_TRAY", 0.14d), voiceF * (float) com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("NAV_DIM_VOICE", 0.2d));
+        if (Math.abs(a - mapDim.getAlpha()) > 0.002f) mapDim.setAlpha(a);
     }
 
     private final Runnable endPreview = () -> { previewStep = -1; applySign(step); show(); };
@@ -1989,11 +2150,16 @@ final class IosNavView extends FrameLayout {
         String u = prefs.getString(KEY_DISTANCE_UNITS, "FromLocale");
         boolean metric = u.equals("Metric") || (u.equals("FromLocale")
                 && !java.util.Locale.getDefault().getCountry().matches("US|LR|MM|GB"));
+        // whole numbers from NAV_WHOLE_UNITS_FROM (10) up: iOS '36 mi' on the I-280 sign (simrc-0108..0119 count 36 -> 33),
+        // '1.2 mi' / '0.4 mi' below. The exact iOS switch point is not read (STAND-IN 10).
+        float whole = (float) com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("NAV_WHOLE_UNITS_FROM", 10d);
         if (metric) return meters < 1000 ? Math.max(10, Math.round(meters / 10f) * 10) + " m"
+                : meters / 1000f >= whole ? Math.round(meters / 1000f) + " km"
                 : String.format(java.util.Locale.US, "%.1f km", meters / 1000f);
         float feet = meters * 3.28084f;
         if (feet < 1000) return Math.max(50, Math.round(feet / 50f) * 50) + " ft";
-        return String.format(java.util.Locale.US, "%.1f mi", meters / 1609.344f);
+        float mi = meters / 1609.344f;
+        return mi >= whole ? Math.round(mi) + " mi" : String.format(java.util.Locale.US, "%.1f mi", mi);
     }
 
     private TextView label(Context ctx, float pt, Typeface tf, int color) {
@@ -2024,7 +2190,7 @@ final class IosNavView extends FrameLayout {
      */
     void setGlassMap(NativeMapView map) {
         glassMap = map;
-        getViewTreeObserver().addOnPreDrawListener(() -> { publishGlass(); return true; });
+        getViewTreeObserver().addOnPreDrawListener(() -> { updateDim(); publishGlass(); return true; });
     }
 
     /** Corner radius (px) of a glass surface: the sign uses the MapsDesign radius, others their background's corner. */

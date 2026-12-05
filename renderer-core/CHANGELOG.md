@@ -4,7 +4,7 @@
 - The speaker button opens a Voice Controls card like on iPhone: pick Muted, Alerts Only or Unmuted, and the voice volume (Louder, Normal, Softer). It closes by itself after a few seconds. "More Settings" at the bottom still opens the full settings.
 - Only two round buttons on the right, as on iPhone. The route button switches to overview, and its icon changes so you can tap it again to go back to following the car.
 - Pull the bottom card up: your destination, Add Stop, Voice Controls and End Route, laid out like iOS.
-- While rerouting, the sign still shows the turn you were heading for, in grey underneath.
+- While rerouting, the sign is a compact "Rerouting…" with a spinner (no lanes or second row), and the arrival, minutes and miles turn into blank grey bars until the new route is ready, like iOS.
 - Pulling the sign down now opens the step list almost to the bottom of the screen; tap the arrow at the bottom or swipe up to close it.
 - When you arrive, the sign and buttons go away and the bottom card shows how far the destination is, with End Route.
 - After you move the map, a round Recenter button appears at the bottom left.
@@ -24,6 +24,10 @@
 - Details shows the whole route: your location, every turn with its exact distance, the destination, plus Report an Issue and Share.
 - Closing a place card now shows your Recents: the places you navigated to, with a ••• menu to remove one.
 - The step list now opens and closes as one smooth rounded panel: the bottom corners stay round the whole way, the "Then" row joins the list without a seam, and the list always starts at its first step.
+- The sign now shows iOS's own wording for where you are, with the road's shield drawn in the text, e.g. "Stay on [280] North" or "Merge onto [101] North". Long distances count down in whole miles ("36 mi").
+- Traffic lights on your route now show as small traffic-light icons on the map near you.
+- When you park before reaching the place, the arrival card says "Parking" and how far it is to walk, e.g. "100 ft to Pier 39".
+- The map dims a little behind the pulled-up bottom card and behind the Voice Controls card; the sign stays bright.
 
 ## 2026-12-05 Satellite mode (iOS mode 3): Apple style-7 imagery as a fourth mode button
 - User: "We need sat mode". iOS VectorKit 24B156 via REA (claude-review/sat-mode/SPEC_DRAFT.md): createMode case 3 = SatelliteMapEngineMode; its raster layer 9 = RasterRenderLayer type 2 ("Textured" pipeline, no CLUT, no reverse alpha, no time fade); RasterTileResourceDecoder stores 2 bytes/pixel as (rgb555<<1)|1; a 4-byte reply is an empty tile whose parent is kept in a 150-entry LRU; GridLogic satellite background (0.3176,0.3176,0.3176,1) read from the dyld cache.

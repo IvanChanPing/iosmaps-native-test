@@ -222,6 +222,7 @@ final class NavMapOverlay extends View {
             drawLine(c, pl, 0, carIdx + 1, done, null);
             drawLine(c, pl, carIdx, pl.size(), casing, null);
             drawLine(c, pl, carIdx, pl.size(), route, s.route);
+            drawSignals(c, s);
             drawWalk(c, pl.get(pl.size() - 1), s.destLat, s.destLng);
             if (s.status != null && s.phase != NavSession.Phase.ARRIVED) drawRoadCallout(c, s);
             drawPin(c, s.destLat, s.destLng);
@@ -272,6 +273,32 @@ final class NavMapOverlay extends View {
         c.drawLine(x - 0.5f * dp, y - 1.5f * dp, x + 3 * dp, y + 1 * dp, fill);         // arms
         c.drawLine(x - 0.5f * dp, y - 1.5f * dp, x - 3 * dp, y + 0.5f * dp, fill);
         fill.setStyle(Paint.Style.FILL); c.drawCircle(x + 0.5f * dp, y - 5.5f * dp, 1.7f * dp, fill);   // head
+    }
+
+    /**
+     * Traffic lights on the route (iOS SF drive 2026-12-05: traffic-light icons along the blue line). Positions are iOS's
+     * own (WaypointRoute.trafficSignals via the relay); only lights within NAV_TRAFFIC_LIGHT_RANGE_M (1500) of the car.
+     * Icon = small dark rounded box with red / yellow / green dots standing on the point: STAND-IN look by eye (iOS's
+     * VectorKit artwork not extracted). Hook NAV_TRAFFIC_LIGHTS (1 on, 0 off).
+     */
+    private void drawSignals(Canvas c, NavSession s) {
+        FlyoverRules r = FlyoverRules.INSTANCE;
+        if (r.dbl("NAV_TRAFFIC_LIGHTS", 1d) <= 0 || s.status == null || s.phase == NavSession.Phase.ARRIVED) return;
+        double range = r.dbl("NAV_TRAFFIC_LIGHT_RANGE_M", 1500d);
+        float w = 10 * dp, h = 22 * dp, cr = 3 * dp, dot = 2.5f * dp;
+        for (double[] g : s.route.signals) {
+            if (g[2] != 1 || NavEngine.hav(s.status.lat, s.status.lng, g[0], g[1]) > range) continue;
+            if (!map.latLngToScreen(g[0], g[1], xy)) continue;
+            float x = xy[0], b = xy[1] - 2 * dp, t = b - h;
+            fill.setStyle(Paint.Style.FILL);
+            fill.setColor(0x40000000); c.drawRoundRect(x - w / 2, t + 1.5f * dp, x + w / 2, b + 1.5f * dp, cr, cr, fill);
+            fill.setColor(0xFFFFFFFF); c.drawRoundRect(x - w / 2 - dp, t - dp, x + w / 2 + dp, b + dp, cr + dp, cr + dp, fill);
+            fill.setColor(0xFF2C2C2E); c.drawRoundRect(x - w / 2, t, x + w / 2, b, cr, cr, fill);
+            float cy = (t + b) / 2, step = 6.5f * dp;
+            fill.setColor(0xFFFF3B30); c.drawCircle(x, cy - step, dot, fill);
+            fill.setColor(0xFFFFCC00); c.drawCircle(x, cy, dot, fill);
+            fill.setColor(0xFF34C759); c.drawCircle(x, cy + step, dot, fill);
+        }
     }
 
     private final Paint calloutText = new Paint(Paint.ANTI_ALIAS_FLAG);

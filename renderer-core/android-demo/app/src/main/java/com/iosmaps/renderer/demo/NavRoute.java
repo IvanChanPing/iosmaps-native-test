@@ -55,6 +55,18 @@ final class NavRoute {
         int endIndex = -1;         // polyline index where this maneuver ends (-1 unknown)
         final List<Line> spoken = new ArrayList<>();   // per-turn voice lines (INITIAL / PREPARE / EXECUTE ...)
         final List<LaneSet> lanes = new ArrayList<>(); // lane arrows (LANE_MANEUVER / LANE_MID_STEP)
+        final List<SignEvent> signs = new ArrayList<>(); // iOS sign texts per distance window (signGuidance events)
+    }
+
+    /**
+     * One iOS sign text for a distance window (GuidanceEvent.signGuidance, relay 'signs'): detail e.g. "Stay on {Shield1}
+     * North" with shields {token -> text, type} (84000001 Interstate, 84000011 US route), valid while the distance to the
+     * maneuver is in [end, start] (both 0 = the whole step). title = "{distance}" (to the maneuver), "{valid_distance}"
+     * (to the window's end) or null (no distance line). rank = stackRanking; arrow = arrow override ("" none).
+     */
+    static final class SignEvent {
+        int start, end, rank; String detail = "", title, arrow = "";
+        final java.util.Map<String, String[]> shields = new java.util.LinkedHashMap<>();   // token -> {text, type}
     }
 
     /**
@@ -99,6 +111,8 @@ final class NavRoute {
     final List<Step> steps = new ArrayList<>();
     final List<Spoken> spoken = new ArrayList<>();
     final List<Integer> trafficColors = new ArrayList<>(), trafficColorOffsets = new ArrayList<>();
+    /** Traffic lights / stop signs on this route (iOS WaypointRoute.trafficSignals): {lat, lng, 1 light | 2 stop sign}. */
+    final List<double[]> signals = new ArrayList<>();
     /** The server's arrival rules for this leg (iOS _MNArrivalUpdaterState); null when it sent none. */
     NavEngine.Arrival arrival;
 
@@ -184,6 +198,11 @@ final class NavRoute {
             ints(r.optJSONArray("elevationCm"), n.elevationCm);
             ints(r.optJSONArray("trafficColors"), n.trafficColors);
             ints(r.optJSONArray("trafficColorOffsets"), n.trafficColorOffsets);
+            JSONArray sg = r.optJSONArray("signals");
+            for (int k = 0; sg != null && k < sg.length(); k++) {
+                JSONArray g = sg.optJSONArray(k);
+                if (g != null && g.length() == 3) n.signals.add(new double[]{g.optDouble(0), g.optDouble(1), g.optDouble(2)});
+            }
             JSONObject arv = r.optJSONObject("arrival");
             if (arv != null) {
                 NavEngine.Arrival a = new NavEngine.Arrival();
@@ -258,6 +277,21 @@ final class NavRoute {
                         ln.lanes.add(lane);
                     }
                     s.lanes.add(ln);
+                }
+                JSONArray sn = o.optJSONArray("signs");
+                for (int q = 0; sn != null && q < sn.length(); q++) {
+                    JSONObject x = sn.optJSONObject(q);
+                    if (x == null) continue;
+                    SignEvent e = new SignEvent();
+                    e.start = x.optInt("start"); e.end = x.optInt("end"); e.rank = x.optInt("rank");
+                    e.detail = x.optString("detail", ""); e.arrow = x.optString("arrow", "");
+                    e.title = x.isNull("title") ? null : x.optString("title", null);
+                    JSONObject sh = x.optJSONObject("shields");
+                    if (sh != null) for (java.util.Iterator<String> it = sh.keys(); it.hasNext(); ) {
+                        String tk = it.next(); JSONObject v = sh.optJSONObject(tk);
+                        if (v != null) e.shields.put(tk, new String[]{v.optString("text", ""), String.valueOf(v.optLong("type", 0))});
+                    }
+                    s.signs.add(e);
                 }
                 n.steps.add(s);
             }
