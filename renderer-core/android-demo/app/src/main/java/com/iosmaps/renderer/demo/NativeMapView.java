@@ -754,13 +754,23 @@ public final class NativeMapView extends GLSurfaceView {
         int previous = mode;
         mode = value;
         stopMotion();
-        float target = value == MODE_MAP || value == MODE_SATELLITE ? 0f : (float) Math.toRadians(value == MODE_3D
-                ? com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_3D_PITCH_DEG", 45d) : 45d);
+        float target = modePitch(value);
         boolean animated = (value == MODE_3D && previous == MODE_MAP) || (value == MODE_MAP && previous == MODE_3D);
         if (animated) animatePitchTo(target); else setPitchInternal(target);
         DiagLog.log("mode " + MODE_NAMES[value] + " pitchDeg=" + Math.round(Math.toDegrees(target)) + " zoom=" + zoom
                 + " tiltMs=" + (animated ? tiltMs : 0));
         refreshVisible();
+    }
+    private static float modePitch(int value) {
+        return value == MODE_MAP || value == MODE_SATELLITE ? 0f : (float) Math.toRadians(value == MODE_3D
+                ? com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_3D_PITCH_DEG", 45d) : 45d);
+    }
+    /** Purpose: end-of-navigation tilt reset when the mode itself did not change (leaveNavMap).
+     * Contract: UI thread; same 0.5 s tilt animation as a Map<->3D switch; no-op when already there. */
+    void restoreModePitch() {
+        float target = modePitch(mode);
+        if (Math.abs(target - pitch) > 1e-3f) { stopMotion(); animatePitchTo(target); }
+        DiagLog.log("mode pitch restore " + MODE_NAMES[mode] + " pitchDeg=" + Math.round(Math.toDegrees(target)));
     }
     private void reportFailure(String message) {
         DiagLog.log("FAILURE " + message);

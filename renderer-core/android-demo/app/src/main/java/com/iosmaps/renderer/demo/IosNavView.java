@@ -1065,9 +1065,14 @@ final class IosNavView extends FrameLayout {
     /** Purpose: one persisted navigation-mode mapping, shared with MapActivity entry.
      * Invocation: GO/demo entry and Map card selections. Contract: satellite wins over building mode;
      * nav3D independently controls camera tilt, including Satellite. Verification: javac/source checks. */
-    static int navMapMode(SharedPreferences p) {
-        return p.getBoolean("navSatellite", false) ? NativeMapView.MODE_SATELLITE
-                : p.getBoolean("nav3D", true) ? NativeMapView.MODE_3D : NativeMapView.MODE_MAP;
+    static int navMapMode(SharedPreferences p, int current) {
+        // A choice counts only once made in the nav Map card (key saved); until then the browse mode stays, as before
+        // 8b7afb7: plain Map -> 3D (iOS nav is the tilted 3D map), 3D / Flyover / Satellite kept (user 2026-12-05).
+        boolean sat = p.contains("navSatellite") ? p.getBoolean("navSatellite", false) : current == NativeMapView.MODE_SATELLITE;
+        if (sat) return NativeMapView.MODE_SATELLITE;
+        if (!p.contains("nav3D")) return current == NativeMapView.MODE_FLYOVER ? current : NativeMapView.MODE_3D;
+        return !p.getBoolean("nav3D", true) ? NativeMapView.MODE_MAP
+                : current == NativeMapView.MODE_FLYOVER ? current : NativeMapView.MODE_3D;
     }
 
     private static float mapTune(String key, double fallback) {
@@ -1089,7 +1094,8 @@ final class IosNavView extends FrameLayout {
     /** Purpose/Visual: white/day or NIGHT_CARD/night tray glass over the blurred map.
      * Invocation: every tray drawable build. Contract: classic shares NAV_BUTTON_GLASS_ALPHA (0.6);
      * iOS Glass uses NAV_TRAY_GLASS_ALPHA (0.55); clamp to 0..1. Verification: source/javac; phone unexercised. */
-    private int trayGlass() { return applyAlpha(isNight() ? NIGHT_CARD : 0xFFFFFFFF, Math.max(0f, Math.min(1f, iosGlassLook() ? mapTune("NAV_TRAY_GLASS_ALPHA", 0.55) : mapTune("NAV_BUTTON_GLASS_ALPHA", 0.6)))); }
+    private int trayGlass() { if (isNight()) return NIGHT_CARD;   // night: solid dark card, as before the glass change
+        return applyAlpha(0xFFFFFFFF, Math.max(0f, Math.min(1f, iosGlassLook() ? mapTune("NAV_TRAY_GLASS_ALPHA", 0.55) : mapTune("NAV_BUTTON_GLASS_ALPHA", 0.6)))); }
 
     /** Purpose: rebuild retained glass drawables when the saved or live mode changes.
      * Invocation: construction, demo/live start, Map > iOS Glass tap, and changed mode at pre-draw.
@@ -1269,7 +1275,7 @@ final class IosNavView extends FrameLayout {
      * Verification: javac/source only; actual camera/card taps remain device-unexercised. */
     private void applyNavMap() {
         if (stepsMode || glassMap == null) return;
-        glassMap.setMode(navMapMode(prefs));
+        glassMap.setMode(navMapMode(prefs, glassMap.mode()));
         boolean flat = !prefs.getBoolean("nav3D", true);
         if (live && overlay != null) { overlay.setFlat(flat); return; }
         // Demo / no overlay: GLIDE the tilt. A one-shot setNavCamera here (8b7afb7) ran stopMotion() and jumped the pitch,
@@ -1338,7 +1344,8 @@ final class IosNavView extends FrameLayout {
      * knob animation is explicit ease-in-out, canceled before reuse. Verification: javac/source only. */
     private void refreshMapSheet(boolean animate) {
         int label = isNight() ? NIGHT_LABEL : LABEL, secondary = isNight() ? NIGHT_SECONDARY : SECONDARY_LABEL;
-        boolean satellite = prefs.getBoolean("navSatellite", false), on = prefs.getBoolean("nav3D", true);
+        boolean satellite = glassMap != null ? glassMap.mode() == NativeMapView.MODE_SATELLITE : prefs.getBoolean("navSatellite", false);
+        boolean on = prefs.getBoolean("nav3D", true);   // segments show the map actually on screen (browse mode may be kept)
         for (int i = 0; i < mapSegs.size(); i++) {
             boolean chosen = satellite == (i == 1); FrameLayout cell = mapSegs.get(i);
             cell.setSelected(chosen);

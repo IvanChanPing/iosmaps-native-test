@@ -533,13 +533,14 @@ public final class MapActivity extends Activity {
     private void enterNavMap() {
         if (modeBeforeNav >= 0) return;
         modeBeforeNav = map.mode();
-        map.setMode(IosNavView.navMapMode(getSharedPreferences("ios-nav-settings", MODE_PRIVATE)));
+        map.setMode(IosNavView.navMapMode(getSharedPreferences("ios-nav-settings", MODE_PRIVATE), modeBeforeNav));
         DiagLog.log("iosnav map mode " + NativeMapView.MODE_NAMES[modeBeforeNav] + " -> " + NativeMapView.MODE_NAMES[map.mode()]);
     }
 
     private void leaveNavMap() {
         if (modeBeforeNav < 0) return;
         if (map.mode() != modeBeforeNav) map.setMode(modeBeforeNav);
+        else map.restoreModePitch();   // same mode (e.g. Satellite + nav 3D): nav's tilt must not stay after the route
         DiagLog.log("iosnav map mode back to " + NativeMapView.MODE_NAMES[modeBeforeNav]);
         modeBeforeNav = -1;
     }
