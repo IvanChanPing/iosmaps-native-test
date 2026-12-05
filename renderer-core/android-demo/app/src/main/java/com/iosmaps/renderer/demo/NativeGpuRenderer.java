@@ -125,6 +125,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
     // Visual: raised ground and sections; 0 restores flat terrain/model placement.
     // Verification: host geometry/shader checks; no phone rendering claim.
     private boolean terrain;
+    private boolean groundRelative = true;
 
     private final MapRoadLabels roadLabels;
     NativeGpuRenderer(android.content.Context context, Consumer<String> failure) {
@@ -188,8 +189,11 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
                 if (raster != null) raster.draw(value, labelCamera);
                 return;
             }
-            terrain = value.mode == NativeMapView.MODE_3D
-                    && com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_TERRAIN", 1d) > 0d;
+            double terrainKey = com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_TERRAIN", 1d);
+            terrain = value.mode == NativeMapView.MODE_3D && terrainKey > 0d;
+            // 1 = buildings, trees and bridges stand on the flat map (user 2026-12-05: objects floated);
+            // 2 = absolute sea-level heights (only right once the ground itself is hilly).
+            groundRelative = terrainKey < 1.5d;
             frame++;
             IosRoadStyles styles = IosRoadStyles.loaded();
             float z = (float) (Math.log(16.0 * value.unit / value.density) / Math.log(2));
@@ -762,7 +766,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         treeDiag();
     }
 
-    private final float[] daVinciUniforms = new float[15];
+    private final float[] daVinciUniforms = new float[16];
     // Purpose: live scene lighting shared by detailed ground and building materials.
     // Invocation: 3D only, once per source tile draw. Contract: camera/geometry never
     // rebuild for tuning; all defaults follow the supplied native scene. The native
@@ -797,6 +801,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         daVinciUniforms[12] = r.dbl("TESTAPP_BUILDING_LOOK", 1) > 0 ? 1 : 0;
         daVinciUniforms[13] = (float) r.dbl("TESTAPP_BUILDING_AMBIENT", 0.745);
         daVinciUniforms[14] = (float) r.dbl("TESTAPP_BUILDING_SUN", 0.186);
+        daVinciUniforms[15] = groundRelative ? 1 : 0;
         setDaVinciLighting(owner, daVinciUniforms);
     }
 

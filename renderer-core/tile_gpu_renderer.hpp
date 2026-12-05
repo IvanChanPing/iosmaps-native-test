@@ -299,6 +299,12 @@ void main() {
         glUniform4f(buildingTransform_, 2 * unit / width_, 2 * unit / height_, 2 * tx / width_ - 1, 1 - 2 * ty / height_);
         glUniform1f(buildingLift_, item.absolute ? unit / distance_ : lift / 10.f);
         glUniform1i(buildingAbsolute_, item.absolute ? 1 : 0);
+        // Ground-relative 3D (Claude 2026-12-05): height above the building's own base, from the vertex's
+        // decimetre field, so buildings stand on the flat map instead of floating at their sea-level height.
+        glUniform1i(glGetUniformLocation(buildingProgram_, "uGroundRelative"),
+                    item.absolute && lighting_.groundRelative ? 1 : 0);
+        glUniform2f(glGetUniformLocation(buildingProgram_, "uRelLift"), lift / 10.f,
+                    unit > 0 ? (lift / 10.f) / (unit / distance_) : 0.f);
         applyDaVinciLighting(buildingProgram_);
         glUniform3f(glGetUniformLocation(buildingProgram_, "uFlatLook"), lighting_.flatLook ? 1.f : 0.f,
                     lighting_.flatAmbient, lighting_.flatSun);
@@ -427,7 +433,7 @@ void main() {
         }
         glUniform4f(treeTransform_, 2 * unit / width_, 2 * unit / height_, 2 * tx / width_ - 1, 1 - 2 * ty / height_);
         glUniform1f(treeLift_, lift);
-        glUniform1i(treeTerrain_, terrain && ii.absolute ? 1 : 0);
+        glUniform1i(treeTerrain_, terrain && ii.absolute ? (lighting_.groundRelative ? 1 : 2) : 0);
         const bool sample = textured && treeTexture(mi);
         glUniform1f(treeUseTex_, sample ? 1.f : 0.f);
         if (sample) { glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, mi.tex); }
@@ -814,7 +820,8 @@ void main() {
     vec2 q = aPos.xy * iYawScale.yz;
     vec2 tile = iXY + vec2(c * q.x - s * q.y, s * q.x + c * q.y);
     vec2 ndc = tile * uTransform.xy + uTransform.zw;
-    float k = uTerrain != 0 ? (iZ + aPos.z * iYawScale.w) * uLift : min(aPos.z * iYawScale.w * uLift, 0.9);
+    float base = uTerrain == 2 ? iZ : 0.0;   // 1 = stand on the flat map, 2 = absolute source base
+    float k = uTerrain != 0 ? (base + aPos.z * iYawScale.w) * uLift : min(aPos.z * iYawScale.w * uLift, 0.9);
     vec3 n = normalize(vec3(c * aNormal.x - s * aNormal.y, s * aNormal.x + c * aNormal.y, aNormal.z));
     float light = 0.62 + 0.38 * max(dot(n, normalize(vec3(-0.35, 0.45, 0.82))), 0.0);   // ours
     vColour = aColour.rgb * light;
@@ -935,7 +942,10 @@ layout(location=1) in float aHeight;    // uint16 decimetres
 layout(location=2) in vec4 aColour;     // unorm8 rgb + pad
 layout(location=3) in vec3 aNormal;
 layout(location=4) in float aBase;
+layout(location=5) in float aRel;       // uint16 decimetres above the part's lowest ring vertex (3D layout too)
 uniform int uAbsolute; // aHeight is float tile-local absolute Z when enabled
+uniform int uGroundRelative;  // 3D only: use aRel on the flat map instead of absolute Z
+uniform vec2 uRelLift;        // k per decimetre, tile units per decimetre
 uniform vec4 uTransform;
 uniform float uLift;
 uniform mat4 uMVP;    // map camera (Claude 2026-12-01 pitch)
@@ -948,6 +958,10 @@ void main() {
     float k = uAbsolute != 0 ? aHeight * uLift : min(aHeight * uLift, 0.9);
     vColour = aColour.rgb;
     vNormal = aNormal; vGroundDistance = aHeight-aBase;
+    if (uGroundRelative != 0) {
+        if (aColour.a > 0.5) { gl_Position = vec4(0.0, 0.0, 2.0, 1.0); return; }   // part MAP drops: clipped away
+        k = aRel * uRelLift.x; vGroundDistance = aRel * uRelLift.y;
+    }
     gl_Position = uMVP * vec4(ndc, k * uDist, 1.0);   // pitch 0: = (ndc, ., 1-k) like the old pitch-0 lift
 })";
         const std::string fragment = std::string(R"(#version 300 es
@@ -997,9 +1011,11 @@ void main() {
             glEnableVertexAttribArray(3); glEnableVertexAttribArray(4);
             glVertexAttribPointer(3,3,GL_BYTE,GL_TRUE,stride,reinterpret_cast<void*>(28));
             glVertexAttribPointer(4,1,GL_FLOAT,GL_FALSE,stride,reinterpret_cast<void*>(16));
+            glEnableVertexAttribArray(5);
+            glVertexAttribPointer(5,1,GL_UNSIGNED_SHORT,GL_FALSE,stride,reinterpret_cast<void*>(4));
         } else {
-            glDisableVertexAttribArray(3); glDisableVertexAttribArray(4);
-            glVertexAttrib3f(3,0,0,1); glVertexAttrib1f(4,0);
+            glDisableVertexAttribArray(3); glDisableVertexAttribArray(4); glDisableVertexAttribArray(5);
+            glVertexAttrib3f(3,0,0,1); glVertexAttrib1f(4,0); glVertexAttrib1f(5,0);
         }
     }
     static void check(const char* operation) {

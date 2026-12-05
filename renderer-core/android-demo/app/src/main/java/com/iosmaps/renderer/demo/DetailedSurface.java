@@ -45,6 +45,9 @@ final class DetailedSurface {
     static DetailedSurface[] readWire(DataInputStream in, IosRoadStyles styles) throws IOException {
         ArrayList<DetailedSurface> out = new ArrayList<>();
         int records = count(in, 1 << 16);
+        ArrayList<Map<Integer, Integer>> recAttrs = new ArrayList<>();
+        ArrayList<float[]> recStripe = new ArrayList<>(), recXyz = new ArrayList<>();
+        ArrayList<ArrayList<float[]>> recLanes = new ArrayList<>();
         for (int r = 0; r < records; r++) {
             Map<Integer, Integer> attrs = attrs(in);
             boolean mapped = in.readInt() == 1;
@@ -58,21 +61,84 @@ final class DetailedSurface {
             int n = count(in, 1 << 22);
             if (n % 9 != 0) throw new IOException("Detailed triangle XYZ count");
             float[] xyz = floats(in, n);
-            if (n > 0) {
-                ByteBuffer b = ByteBuffer.allocate(Math.multiplyExact(n, 8)).order(ByteOrder.nativeOrder());
-                for (int i = 0; i < n; i += 3) put(b, xyz, i, 0, 0, 0);
-                out.add(new DetailedSurface(attrs, false, stripe, b.array(), styles));
-            }
+            ArrayList<float[]> lanes = new ArrayList<>();
             int strips = count(in, 1 << 20);
             for (int s = 0; s < strips; s++) {
                 int size = count(in, 1 << 22);
                 if (size % 3 != 0) throw new IOException("Detailed lane XYZ count");
                 float[] line = floats(in, size);
-                if (size >= 6)
-                    out.add(new DetailedSurface(attrs, true, new float[4], laneVertices(line), styles));
+                if (size >= 6) lanes.add(line);
+            }
+            recAttrs.add(attrs); recStripe.add(stripe); recXyz.add(xyz); recLanes.add(lanes);
+        }
+        float[] ground = groundGrid(recAttrs, recXyz);
+        for (int r = 0; r < recAttrs.size(); r++) {
+            float[] xyz = recXyz.get(r);
+            onGround(xyz, ground);
+            if (xyz.length > 0) {
+                ByteBuffer b = ByteBuffer.allocate(Math.multiplyExact(xyz.length, 8)).order(ByteOrder.nativeOrder());
+                for (int i = 0; i < xyz.length; i += 3) put(b, xyz, i, 0, 0, 0);
+                out.add(new DetailedSurface(recAttrs.get(r), false, recStripe.get(r), b.array(), styles));
+            }
+            for (float[] line : recLanes.get(r)) {
+                onGround(line, ground);
+                out.add(new DetailedSurface(recAttrs.get(r), true, new float[4], laneVertices(line), styles));
             }
         }
         return out.toArray(EMPTY);
+    }
+
+    // Purpose (Claude 2026-12-05, user: "objects float so I can look under them"): stand the detailed ground on
+    // the flat map. Source Z is height above sea level, but the rest of the map is drawn flat at 0, so every
+    // record is re-based on a per-tile ground map: the lowest non-bridge (attr 100 != 12) vertex in each of
+    // GROUND_CELLS^2 cells, empty cells filled from their neighbours (a river under a bridge takes its banks'
+    // height). Ground then lands at ~0 and bridge decks / ramps keep their height above the street.
+    // null = no ground samples in the tile (heights kept, sea-level datum ~ water level).
+    static final int GROUND_CELLS = 64;
+    static float[] groundGrid(java.util.List<Map<Integer, Integer>> attrs, java.util.List<float[]> xyz) {
+        int n = GROUND_CELLS;
+        float[] g = new float[n * n];
+        java.util.Arrays.fill(g, Float.NaN);
+        boolean any = false;
+        for (int r = 0; r < attrs.size(); r++) {
+            if (Integer.valueOf(12).equals(attrs.get(r).get(100))) continue;   // PINEBridge deck is not ground
+            float[] p = xyz.get(r);
+            for (int i = 0; i + 2 < p.length; i += 3) {
+                int c = cell(p[i + 1], n) * n + cell(p[i], n);
+                if (Float.isNaN(g[c]) || p[i + 2] < g[c]) g[c] = p[i + 2];
+                any = true;
+            }
+        }
+        if (!any) return null;
+        for (boolean missing = true; missing; ) {   // fill holes from filled 4-neighbours, ring by ring
+            missing = false;
+            float[] next = g.clone();
+            for (int y = 0; y < n; y++) for (int x = 0; x < n; x++) {
+                if (!Float.isNaN(g[y * n + x])) continue;
+                float sum = 0; int k = 0;
+                if (x > 0 && !Float.isNaN(g[y * n + x - 1])) { sum += g[y * n + x - 1]; k++; }
+                if (x < n - 1 && !Float.isNaN(g[y * n + x + 1])) { sum += g[y * n + x + 1]; k++; }
+                if (y > 0 && !Float.isNaN(g[(y - 1) * n + x])) { sum += g[(y - 1) * n + x]; k++; }
+                if (y < n - 1 && !Float.isNaN(g[(y + 1) * n + x])) { sum += g[(y + 1) * n + x]; k++; }
+                if (k > 0) next[y * n + x] = sum / k; else missing = true;
+            }
+            g = next;
+        }
+        return g;
+    }
+    private static int cell(float v, int n) { return Math.max(0, Math.min(n - 1, (int) Math.floor(v * n))); }
+    /** Z of each XYZ triple becomes height above the bilinear ground map (never below 0). */
+    static void onGround(float[] xyz, float[] g) {
+        if (g == null) return;
+        int n = GROUND_CELLS;
+        for (int i = 0; i + 2 < xyz.length; i += 3) {
+            float fx = Math.max(0, Math.min(n - 1, xyz[i] * n - 0.5f)), fy = Math.max(0, Math.min(n - 1, xyz[i + 1] * n - 0.5f));
+            int x0 = Math.min(n - 2, (int) fx), y0 = Math.min(n - 2, (int) fy);
+            float tx = fx - x0, ty = fy - y0;
+            float a = g[y0 * n + x0] + (g[y0 * n + x0 + 1] - g[y0 * n + x0]) * tx;
+            float b = g[(y0 + 1) * n + x0] + (g[(y0 + 1) * n + x0 + 1] - g[(y0 + 1) * n + x0]) * tx;
+            xyz[i + 2] = Math.max(0, xyz[i + 2] - (a + (b - a) * ty));
+        }
     }
 
     // Purpose: reuse TilePath's canonical round-strip tessellator, not a new join rule.

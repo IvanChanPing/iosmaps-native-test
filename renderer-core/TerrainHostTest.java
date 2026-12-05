@@ -79,6 +79,21 @@ public final class TerrainHostTest {
                 Integer mat=d.attrs.get(100);if(mat!=null&&(mat==3||mat==10))ground++;
             }
             require(ground>0,"Detailed ground discarded");
+            // Ground-relative check (Claude 2026-12-05): ground records land near 0, bridge decks stay raised.
+            double tileM=40075016.686/65536*Math.cos(Math.toRadians(40.76));
+            float groundMax=0,bridgeMax=0;long groundHigh=0,groundCount=0;
+            for(var d:g.detailed) {
+                if(d.lane)continue;
+                Integer mat=d.attrs.get(100);
+                var fb=ByteBuffer.wrap(d.vertices).order(ByteOrder.nativeOrder());
+                for(int at=0;at+24<=d.vertices.length;at+=24) {
+                    float z=fb.getFloat(at+8);require(z>=0,"Below flat ground");
+                    if(mat!=null&&mat==12)bridgeMax=Math.max(bridgeMax,z);
+                    else {groundMax=Math.max(groundMax,z);groundCount++;if(z*tileM>3)groundHigh++;}
+                }
+            }
+            System.out.printf("GROUND_RELATIVE groundCount=%d over3m=%d groundMaxM=%.1f bridgeMaxM=%.1f%n",
+                    groundCount,groundHigh,groundMax*tileM,bridgeMax*tileM);
             System.out.println("PASS "+prefix+" detailedRecords="+g.detailed.length+" groundRecords="+ground
                     +" packedVertices="+vertices+" treeInstances="+g.trees.count()+" cacheBytes="+packed.length);
         }

@@ -22,6 +22,9 @@ struct DaVinciLighting {
     // ~0.92 of the material colour, walls facing away from the sun ~0.745, never clipped to white. Buildings use
     // albedo * (flatAmbient + flatSun * sunLambert) when flatLook is on; ground and roads keep daVinciLight.
     bool flatLook = true;
+    // 3D placement (Claude 2026-12-05, user: objects float): true = every building/tree starts on the flat map
+    // ground (own height above its base); false = absolute source heights (real terrain, needs hilly ground).
+    bool groundRelative = true;
     float flatAmbient = 0.745f, flatSun = 0.186f;
 };
 inline constexpr unsigned char sky20Grey[] = {

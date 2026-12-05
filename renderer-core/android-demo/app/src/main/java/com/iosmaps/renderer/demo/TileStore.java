@@ -188,8 +188,29 @@ public final class TileStore {
         source.cancelObsolete();
         pump();
     }
+    // Purpose (Claude 2026-12-05, user: "lagged hard and crashed"): one memory budget like MapLibre/Mapbox.
+    // Phone log 10:26/14:xx: OutOfMemoryError at the 512 MB heap with the LRU full at 128 MB while visible
+    // (pinned) tiles were held OUTSIDE it. Now the LRU shrinks by whatever pinned tiles hold outside it, and
+    // when the Java heap itself runs high (70 % / 85 % of max) the LRU drops to 1/2 / 1/4 of its size, prefetch
+    // stops and fewer tiles decode at once. Visible tiles always still load. Numbers go to memDiag each second.
+    private int memoryPressure;
+    private long pinnedOutsideBytes;
+    private void fitMemoryBudget() {
+        java.util.Map<TileKey, NativeMapGeometry> lru = cache.snapshot();
+        long outside = 0;
+        for (Map.Entry<TileKey, NativeMapGeometry> e : pinned.entrySet())
+            if (!lru.containsKey(e.getKey())) outside += e.getValue().byteSize();
+        pinnedOutsideBytes = outside;
+        Runtime rt = Runtime.getRuntime();
+        long used = rt.totalMemory() - rt.freeMemory(), max = rt.maxMemory();
+        memoryPressure = used > max * 0.85 ? 2 : used > max * 0.70 ? 1 : 0;
+        long base = memoryPressure == 2 ? CACHE_BYTES / 4 : memoryPressure == 1 ? CACHE_BYTES / 2 : CACHE_BYTES;
+        int target = (int) Math.max(8L << 20, base - outside);
+        if (target != cache.maxSize()) cache.resize(target);
+    }
     private void pump() {
         if (closed) return;
+        fitMemoryBudget();
         long diagnosticNow = SystemClock.uptimeMillis();
         if (diagnosticNow - diagnosticWindow >= 1000) {
             diagnosticWindow = diagnosticNow;
@@ -198,6 +219,12 @@ public final class TileStore {
                     + " reloadAfterEvict=" + diagnosticReloads + " wanted=" + wanted.size()
                     + " visible=" + visibleWanted.size() + " pinned=" + pinned.size() + " inFlight=" + inFlight.size()
                     + " prefetchHeld=" + prefetchHeld);
+            Runtime rt = Runtime.getRuntime();
+            DiagLog.log("memDiag v=1 heapUsedMB=" + ((rt.totalMemory() - rt.freeMemory()) >> 20)
+                    + " heapMaxMB=" + (rt.maxMemory() >> 20) + " pressure=" + memoryPressure
+                    + " lruMB=" + (cache.size() >> 20) + " lruMaxMB=" + (cache.maxSize() >> 20)
+                    + " pinned=" + pinned.size() + " pinnedOutsideMB=" + (pinnedOutsideBytes >> 20)
+                    + " inFlight=" + inFlight.size());
             prefetchHeld = 0;
         }
         main.removeCallbacks(retry);
@@ -211,8 +238,9 @@ public final class TileStore {
         long sinceChange = SystemClock.uptimeMillis() - lastWantedChange;
         boolean visiblePending = false;
         for (TileKey key : wanted) {
-            if (inFlight.size() >= WORKERS) break;
+            if (inFlight.size() >= (memoryPressure == 2 ? 2 : WORKERS)) break;
             boolean isVisible = visibleSnapshot.contains(key);
+            if (!isVisible && memoryPressure > 0) { prefetchHeld++; continue; }   // low memory: visible tiles only
             if (!isVisible && idleMs > 0 && (visiblePending || sinceChange < idleMs)) {
                 // Hold all non-visible keys; a visible completion re-pumps, motion ending is a timed re-pump.
                 prefetchHeld++;

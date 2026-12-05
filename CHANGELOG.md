@@ -1,5 +1,7 @@
 # Changelog
 
+- 2026-12-05: 3D buildings, trees and bridges now stand on the map instead of floating above it. Bridges and ramps still rise above the street around them.
+- 2026-12-05: Less memory use while moving around in 3D, to stop the slowdowns and crashes when zoomed out.
 - 2026-12-05: 3D buildings now match the iPhone's brightness: roofs show slightly lighter than walls and are never pure white. Roads and ground are unchanged.
 - 2026-12-05: House numbers now show only once they fit inside their building. Zoom in and they appear; a number that would spill over its building's edge stays hidden.
 - 2026-12-05: Release notes are now written in plain words.

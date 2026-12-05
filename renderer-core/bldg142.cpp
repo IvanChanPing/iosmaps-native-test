@@ -597,7 +597,11 @@ void building_mesh(const std::vector<std::uint8_t>& tile, const MeshPlacement& p
                 const auto before = out.size();
                 put(out, p, h, rgb, shade, face, placement);
                 if (terrain) {
+                    const auto start = terrain->size();
                     terrain->insert(terrain->end(), out.begin() + before, out.end());
+                    // Byte 11 (legacy pad) = 1: MAP drops this part (no source height or zero roof). Ground-relative
+                    // 3D mode hides these too, so the Central Park sticks stay gone (Claude 2026-12-05).
+                    if (!anyZ || roof <= 0) (*terrain)[start + 11] = 1;
                     const auto at = terrain->size(); terrain->resize(at + 20, 0);
                     std::memcpy(terrain->data() + at, &z, 4);
                     const float elevation = absolute(base);
