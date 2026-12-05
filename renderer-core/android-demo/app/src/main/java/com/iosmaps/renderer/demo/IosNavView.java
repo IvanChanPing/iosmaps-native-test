@@ -40,8 +40,11 @@ import android.view.animation.PathInterpolator;
  *  - etaTray             — bottom glass card: grabber, "To <destination>" + time left; tap it to expand and show
  *                          the destination row, "Details" (route steps) and the red "End Route" capsule.
  *  - voice               — NavVoice: Gemini voice (via the box relay) with the best phone Google voice as fallback.
- * Data: a built-in demo guidance sequence (DemoStep) that steps through every maneuver kind so the look can be
- * judged without a route. Real route data (open-source routing) plugs into the same NavState later.
+ * Data: on "Nav" the screen asks the box relay for a REAL iOS Maps route (NavRoute, iOS Maps' own directions server)
+ * from DEMO_ORIGIN (Mission St) to DEST_LL (Pier 39) and drives it at the demo speed: sign arrow/road/lanes, ETA,
+ * and the spoken lines are iOS's own (per-turn lines with their start/end distance windows). Until the route arrives,
+ * or if the fetch fails (no NAV_TTS_TOKEN -> HTTP 401, no network), the built-in DemoStep sequence plays instead;
+ * DiagLog "iosnav route ..." says which. There is no GPS: position is simulated along the route.
  *
  * Every number below is tagged with where it came from. Things NOT extracted from iOS are marked STAND-IN
  * (grep STAND-IN) and are open items, not iOS values.
@@ -205,6 +208,13 @@ final class IosNavView extends FrameLayout {
     private final View signTop, speedSignView, buttonColumn;
     private LinearLayout categoryList;      // searchAlongRouteList card (Add Stop)          // white pill with the current road (blue), above the bottom card
     private Runnable onEnd;
+    // Steps being driven: DEMO by default, replaced by the real iOS route when NavRoute returns (realSteps != null).
+    private java.util.List<DemoStep> steps = java.util.Arrays.asList(DEMO);
+    private java.util.List<NavRoute.Step> realSteps;            // same index as steps when a real route plays
+    private final java.util.Set<String> spokenLines = new java.util.HashSet<>();   // "step:line" already spoken
+    private int routeGen;                                         // ignores a fetch that returns after stop/restart
+    // Demo trip ends (STAND-IN places): Mission St at 5th St -> Pier 39, San Francisco.
+    static final double[] DEMO_ORIGIN = {37.7826, -122.4070}, DEST_LL = {37.8087, -122.4098};
     private int step; private float metersLeft; private long tripSeconds = 23 * 60; private float tripMeters = 12_400;
     private boolean running;
 
@@ -298,7 +308,7 @@ final class IosNavView extends FrameLayout {
             @Override public boolean onFling(MotionEvent a, MotionEvent b, float vx, float vy) {
                 if (Math.abs(vx) < Math.abs(vy)) { if (vy > 0 && !listExpanded) toggleStepList(); return true; }
                 int from = previewStep >= 0 ? previewStep : step;
-                previewSign(Math.max(0, Math.min(DEMO.length - 1, from + (vx < 0 ? 1 : -1))));
+                previewSign(Math.max(0, Math.min(steps.size() - 1, from + (vx < 0 ? 1 : -1))));
                 return true;
             }
         });
@@ -431,7 +441,7 @@ final class IosNavView extends FrameLayout {
         endRow.setPadding(px(16), 0, px(16), px(10));   // NavTrayMetrics defaultHorizontalPadding 16; tray footer 10
         // trayActionRows — expanded ETA card rows (NavTrayActionCell): 70 pt tall, 46x46 round icon background
         // (corner 23, tertiarySystemFill), title Body 17 pt (STAND-IN: text style constant not resolved).
-        String[][] actions = {{"＋", "Add Stop"}, {"⇪", "Share ETA"}, {"⚠", "Report an Incident"}};
+        String[][] actions = {{"＋", "Add Stop"}, {"⇪", "Share ETA"}, {"⚠", "Report an Incident"}, {"⚙", "Voice & Settings"}};
         for (String[] a : actions) {
             LinearLayout row = new LinearLayout(ctx);
             row.setOrientation(LinearLayout.HORIZONTAL);
@@ -450,6 +460,7 @@ final class IosNavView extends FrameLayout {
                 DiagLog.log("iosnav tray action " + a[1]);
                 if (a[1].equals("Add Stop")) fade(categoryList, categoryList.getVisibility() != VISIBLE);
                 else if (a[1].equals("Report an Incident")) showIncident();
+                else if (a[1].equals("Voice & Settings")) toggleSettings();   // visible way into settingsPanel (user 2026-12-05)
             });
             endRow.addView(row, new LinearLayout.LayoutParams(-1, px(70)));
         }
@@ -589,7 +600,8 @@ final class IosNavView extends FrameLayout {
                     show();
                 });
         addSettingRow(ctx, "Voice", () -> VOICE_LEVEL_NAMES[voiceLevel()], this::cycleVoiceLevel);
-        addSettingRow(ctx, "Spoken Voice", () -> spokenVoice().equals("Google") ? "Google (phone)" : "Gemini · " + spokenVoice(),
+        addSettingRow(ctx, "Spoken Voice", () -> spokenVoice().equals("Google") ? "Google (phone)"
+                        : "Gemini · " + spokenVoice() + (NavVoice.hasRelay() ? "" : " (no token: Google plays)"),
                 () -> {
                     java.util.List<String> c = java.util.Arrays.asList(NavVoice.CHOICES);
                     prefs.edit().putString(KEY_SPOKEN_VOICE, NavVoice.CHOICES[(c.indexOf(spokenVoice()) + 1) % c.size()]).apply();
@@ -722,9 +734,13 @@ final class IosNavView extends FrameLayout {
         return formatDistance(meters).replace("ft", "feet").replace("mi", "miles") + ", " + instruction(s.arrow, s.road);
     }
 
-    /** Every line the demo route can speak, so NavVoice can make the Gemini audio before it is needed. */
+    /** Every line the route can speak, so NavVoice can make the Gemini audio before it is needed. */
     private java.util.List<String> routeLines() {
         java.util.List<String> l = new java.util.ArrayList<>();
+        if (realSteps != null) {
+            for (NavRoute.Step rs : realSteps) for (NavRoute.Line ln : rs.spoken) l.add(lineText(ln));
+            return l;
+        }
         for (DemoStep s : DEMO) {
             if (s.arrow.equals("reroute")) { l.add("Rerouting"); continue; }
             l.add(farLine(s, s.meters));
@@ -732,6 +748,102 @@ final class IosNavView extends FrameLayout {
         }
         l.add("Crash reported ahead");
         return l;
+    }
+
+    /**
+     * iOS spoken line ready for TTS: written road names (NavRoute.Line.forVoice, no voice here reads Apple phonetics)
+     * with "{distance}" filled in. The distance words are a STAND-IN: iOS's spoken distance formatter (rounding,
+     * "a quarter mile" style phrases) has not been read from iOS yet.
+     */
+    private String lineText(NavRoute.Line ln) {
+        String t = ln.forVoice(0, false);
+        return ln.distanceMeters >= 0 ? t.replace("{distance}", spokenDistance(ln.distanceMeters)) : t.replace("{distance}", "a moment");
+    }
+
+    /** STAND-IN spoken distance: "500 feet", "0.3 miles", "1 mile", "12 miles" / "200 metres", "1.5 kilometres". */
+    private String spokenDistance(float meters) {
+        if (isMetric()) {
+            if (meters < 1000) return Math.max(50, Math.round(meters / 50f) * 50) + " metres";
+            float km = meters / 1000f;
+            return km >= 10 ? Math.round(km) + " kilometres" : String.format(java.util.Locale.US, "%.1f kilometres", km);
+        }
+        float mi = meters / 1609.344f;
+        if (mi < 0.1f) return Math.max(100, Math.round(meters * 3.28084f / 100f) * 100) + " feet";
+        if (mi >= 10) return Math.round(mi) + " miles";
+        String v = String.format(java.util.Locale.US, "%.1f", mi);
+        return v.equals("1.0") ? "1 mile" : v + " miles";
+    }
+
+    private boolean isMetric() {
+        String u = prefs.getString(KEY_DISTANCE_UNITS, "FromLocale");
+        return u.equals("Metric") || (u.equals("FromLocale") && !java.util.Locale.getDefault().getCountry().matches("US|LR|MM|GB"));
+    }
+
+    /** iOS maneuver type -> the arrow outlines we have (11 MapKit shapes; iOS has more, so some share one: STAND-IN). */
+    static String arrowFor(String m) {
+        m = m.replace("STEP_MANEUVER_TYPE_", "");
+        if (m.startsWith("ARRIVE")) return "arrival";
+        if (m.contains("U_TURN")) return "uturn_rhd0";
+        if (m.equals("HIGHWAY_OFF_RAMP_LEFT")) return "exit_left";
+        if (m.equals("OFF_RAMP") || m.equals("HIGHWAY_OFF_RAMP_RIGHT")) return "exit_right";
+        if (m.equals("KEEP_LEFT") || m.equals("CHANGE_HIGHWAY_LEFT")) return "merge_left";
+        if (m.equals("KEEP_RIGHT") || m.equals("CHANGE_HIGHWAY_RIGHT") || m.equals("ON_RAMP")) return "merge_right";
+        if (m.contains("LEFT")) return "left";
+        if (m.contains("RIGHT")) return "right";
+        if (m.startsWith("START_ROUTE") || m.equals("LEAVE_ORIGIN")) return "proceed";
+        return "straight";
+    }
+
+    private static String laneArrow(String c) {
+        if (c.contains("UTURN") || c.contains("U_TURN")) return "uturn_rhd0";
+        if (c.contains("LEFT")) return c.contains("SLIGHT") ? "merge_left" : "left";
+        if (c.contains("RIGHT")) return c.contains("SLIGHT") ? "merge_right" : "right";
+        return "straight";
+    }
+
+    /** One real iOS step -> the sign model. Road: first road name, else iOS's sign text. Lanes: the LANE_MANEUVER set. */
+    private static DemoStep fromReal(NavRoute.Step r) {
+        String road = !r.names.isEmpty() ? r.names.get(0) : !r.sign.isEmpty() ? r.sign : r.list;
+        if (r.exit != null && !r.exit.isEmpty()) road = "Exit " + r.exit + " · " + road;
+        String[] lanes = null; int hi = -1;
+        NavRoute.LaneSet use = null;
+        for (NavRoute.LaneSet ls : r.lanes) if (ls.type.equals("LANE_MANEUVER")) use = ls;
+        if (use == null && !r.lanes.isEmpty()) use = r.lanes.get(0);
+        if (use != null && !use.lanes.isEmpty()) {
+            lanes = new String[use.lanes.size()];
+            for (int i = 0; i < lanes.length; i++) {
+                NavRoute.Lane l = use.lanes.get(i);
+                lanes[i] = l.arrows.isEmpty() ? "straight" : laneArrow(l.arrows.get(0));
+                if (l.ok && hi < 0) hi = i;   // STAND-IN: LaneStrip lights one lane; iOS lights every lane with ok
+            }
+        }
+        return new DemoStep(arrowFor(r.maneuver), road, (float) r.distanceMeters, lanes, hi);
+    }
+
+    /** Asks the box relay for the real iOS route; on success swaps it in at the first step. Falls back to the demo. */
+    private void loadRealRoute() {
+        final int gen = ++routeGen;
+        NavRoute.fetch(DEMO_ORIGIN[0], DEMO_ORIGIN[1], DEST_LL[0], DEST_LL[1], "drive", new NavRoute.Callback() {
+            @Override public void onRoutes(java.util.List<NavRoute> routes) {
+                post(() -> {
+                    if (gen != routeGen || !running) return;
+                    if (routes.isEmpty() || routes.get(0).steps.isEmpty()) { DiagLog.log("iosnav route empty -> demo"); return; }
+                    NavRoute r = routes.get(0);
+                    java.util.List<DemoStep> s = new java.util.ArrayList<>();
+                    for (NavRoute.Step rs : r.steps) s.add(fromReal(rs));
+                    realSteps = r.steps; steps = s;
+                    step = 0; metersLeft = steps.get(0).meters; shownStep = -1; spokenStep = -1; spokenLines.clear();
+                    tripSeconds = r.expectedTimeSec; tripMeters = (float) r.distanceMeters;
+                    voice.prefetch(spokenVoice(), routeLines());
+                    DiagLog.log("iosnav route real name=" + r.name + " steps=" + s.size() + " m=" + Math.round(r.distanceMeters)
+                            + " s=" + r.expectedTimeSec + " lines=" + routeLines().size());
+                    show();
+                });
+            }
+            @Override public void onError(String reason) {
+                post(() -> DiagLog.log("iosnav route failed (" + reason + ") -> demo route keeps playing"));
+            }
+        });
     }
 
     private static String instruction(String arrow, String road) {
@@ -751,6 +863,7 @@ final class IosNavView extends FrameLayout {
 
     /** Starts the demo guidance from the first step. */
     void start() {
+        steps = java.util.Arrays.asList(DEMO); realSteps = null; spokenLines.clear();
         step = 0; metersLeft = DEMO[0].meters; tripSeconds = 23 * 60; tripMeters = 12_400;
         endRow.setVisibility(GONE);
         running = true;
@@ -762,13 +875,14 @@ final class IosNavView extends FrameLayout {
         fade(startPill, true);
         ui.postDelayed(() -> fade(startPill, false), 2500);
         DiagLog.log("iosnav start demo steps=" + DEMO.length + " arrowsLoaded=" + arrows.has("straight"));
+        loadRealRoute();
         show();
         ui.removeCallbacks(tick);
         ui.postDelayed(tick, 100);
     }
 
     void stop() {
-        running = false; ui.removeCallbacks(tick);
+        running = false; ui.removeCallbacks(tick); routeGen++;
         voice.stop();
         DiagLog.log("iosnav stop step=" + step);
     }
@@ -783,9 +897,10 @@ final class IosNavView extends FrameLayout {
             metersLeft -= 2.5f; tripMeters = Math.max(0, tripMeters - 2.5f);
             if (tripSeconds > 0 && Math.random() < 0.1) tripSeconds--;
             if (metersLeft <= 0) {
-                step = (step + 1) % DEMO.length;
-                metersLeft = DEMO[step].meters;
-                DiagLog.log("iosnav step=" + step + " arrow=" + DEMO[step].arrow);
+                if (realSteps != null && step == steps.size() - 1) { metersLeft = 0; show(); return; }   // arrived
+                step = (step + 1) % steps.size();
+                metersLeft = steps.get(step).meters;
+                DiagLog.log("iosnav step=" + step + " arrow=" + steps.get(step).arrow);
             }
             show();
             ui.postDelayed(this, 100);
@@ -821,7 +936,7 @@ final class IosNavView extends FrameLayout {
     }
 
     private void show() {
-        DemoStep s = DEMO[step];
+        DemoStep s = steps.get(step);
         if (shownStep != step) {
             // Next maneuver: banner content (arrow + text) changes inside the 0.25 s ease-in-out GroupAnimation.
             // The arrow itself is swapped, not morphed (GuidanceManeuverView -setManeuverArtwork: just redraws).
@@ -838,22 +953,42 @@ final class IosNavView extends FrameLayout {
                 bannerContent.animate().alpha(1f).setDuration(IOS_ANIM_MS / 2).setInterpolator(IOS_EASE_IN_OUT).start();
             }).start();
         }
-        distance.setText(formatDistance(previewStep >= 0 ? DEMO[previewStep].meters : metersLeft));
-        if (step == 3 && !incidentShown) { incidentShown = true; showIncident(); }   // demo: one incident alert per run
-        if (s.arrow.equals("reroute")) { if (spokenStep != step) { spokenStep = step; speak("Rerouting"); } }
+        distance.setText(formatDistance(previewStep >= 0 ? steps.get(previewStep).meters : metersLeft));
+        if (realSteps != null) speakRealLines();   // iOS's own per-turn lines
+        else if (step == 3 && !incidentShown) { incidentShown = true; showIncident(); }   // demo: one incident alert per run
+        if (realSteps != null) { /* spoken above */ }
+        else if (s.arrow.equals("reroute")) { if (spokenStep != step) { spokenStep = step; speak("Rerouting"); } }
         else if (spokenStep != step) { spokenStep = step; spokeNear = false; speak(farLine(s, metersLeft)); }
         else if (!spokeNear && metersLeft < 60) { spokeNear = true; speak(instruction(s.arrow, s.road)); }
         long eta = System.currentTimeMillis() + tripSeconds * 1000L;
         setMetric(etaArrival, android.text.format.DateFormat.format("h:mm", eta).toString());
         setMetric(etaLeft, String.valueOf(Math.max(1, tripSeconds / 60)));
         setMetric(etaDistance, String.format(java.util.Locale.US, "%.1f", tripMeters / 1609.344f));
-        String cur = step == 0 ? START_ROAD : DEMO[step - 1].road;
+        String cur = step == 0 ? START_ROAD : steps.get(step - 1).road;
         if (!cur.contentEquals(roadPill.getText())) roadPill.setText(cur);
+    }
+
+    /**
+     * Real route: speak iOS's line for this step whose window [end, start] (metres before the maneuver) holds the
+     * current distance; each line once. When several qualify, the one with the smallest start (most recent) wins.
+     */
+    private void speakRealLines() {
+        NavRoute.Step rs = realSteps.get(step);
+        NavRoute.Line pick = null;
+        for (int i = 0; i < rs.spoken.size(); i++) {
+            NavRoute.Line ln = rs.spoken.get(i);
+            if (metersLeft > ln.start || metersLeft < ln.end || spokenLines.contains(step + ":" + i)) continue;
+            if (pick == null || ln.start < pick.start) pick = ln;
+        }
+        if (pick == null) return;
+        for (int i = 0; i < rs.spoken.size(); i++) if (rs.spoken.get(i).start >= pick.start) spokenLines.add(step + ":" + i);
+        DiagLog.log("iosnav line step=" + step + " type=" + pick.type + " window=" + pick.end + ".." + pick.start + " at=" + Math.round(metersLeft));
+        speak(lineText(pick));
     }
 
     /** Puts step idx's arrow, road, route shield and reroute state on the sign and lights its page dot. */
     private void applySign(int idx) {
-        DemoStep s = DEMO[idx];
+        DemoStep s = steps.get(idx);
         boolean rerouting = s.arrow.equals("reroute");
         bannerContent.setVisibility(rerouting ? GONE : VISIBLE);
         rerouteRow.setVisibility(rerouting ? VISIBLE : GONE);
@@ -946,8 +1081,8 @@ final class IosNavView extends FrameLayout {
     private void rebuildStepList() {
         stepList.removeAllViews();
         Context ctx = getContext();
-        for (int i = 0; i < DEMO.length; i++) {
-            DemoStep d = DEMO[i];
+        for (int i = 0; i < steps.size(); i++) {
+            DemoStep d = steps.get(i);
             LinearLayout row = new LinearLayout(ctx);
             row.setOrientation(LinearLayout.HORIZONTAL);
             row.setGravity(Gravity.CENTER_VERTICAL);
@@ -974,7 +1109,7 @@ final class IosNavView extends FrameLayout {
      * bottom corners go square while it is attached.
      */
     private void updateThenSign(int stepIdx) {
-        DemoStep next = stepIdx + 1 < DEMO.length ? DEMO[stepIdx + 1] : null;
+        DemoStep next = stepIdx + 1 < steps.size() ? steps.get(stepIdx + 1) : null;
         boolean show = next != null && !next.arrow.equals("reroute") && next.meters <= 300;
         if (show) { thenArrow.setKind(next.arrow); thenText.setText("Then"); }
         boolean was = thenRow.getVisibility() == VISIBLE;
