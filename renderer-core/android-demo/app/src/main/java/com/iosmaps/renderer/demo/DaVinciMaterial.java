@@ -19,12 +19,17 @@ final class DaVinciMaterial {
     final byte[] texture;
     final int textureFormat;
     final float ssaoIntensity;
+    // Purpose/invocation: retain resolved presence for first-use diagnostics only.
+    // Contract: bits0/1/2 = key27/26/8; never participates in factor selection.
+    // Verification: existing material fixture checks and Java parse.
+    final int diagnosticPresence;
     final Float lineWidth; // key10 FULL metres; null remains absent until live default selection
 
-    private DaVinciMaterial(float[] factor, byte[] texture, int format, float ssao, Float lineWidth) {
+    private DaVinciMaterial(float[] factor, byte[] texture, int format, float ssao, Float lineWidth, int diagnosticPresence) {
         this.factor = factor; this.texture = texture; this.textureFormat = format;
         this.ssaoIntensity = ssao;
         this.lineWidth = lineWidth;
+        this.diagnosticPresence = diagnosticPresence;
     }
 
     static DaVinciMaterial decode(byte[] bytes, float zoom, Map<Integer, Integer> attributes) throws IOException {
@@ -88,7 +93,8 @@ final class DaVinciMaterial {
             if (selectedTexture >= textures) throw new IOException("DvMt texture outside table");
             if (in.hasRemaining()) throw new IOException("Trailing DvMt data");
             for (float f : factor) if (!Float.isFinite(f)) throw new IOException("Nonfinite DvMt factor");
-            return new DaVinciMaterial(factor, texture, format, ssao == null ? 1f : (Float) ssao, (Float) width);
+            return new DaVinciMaterial(factor, texture, format, ssao == null ? 1f : (Float) ssao, (Float) width,
+                    (rgb != null ? 1 : 0) | (alpha != null ? 2 : 0) | (rgba != null ? 4 : 0));
         } catch (java.nio.BufferUnderflowException | IllegalArgumentException bad) {
             throw new IOException("Malformed DvMt material", bad);
         }

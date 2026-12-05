@@ -23,6 +23,24 @@ Java_com_iosmaps_renderer_demo_NativeGpuRenderer_create(JNIEnv* env, jclass) {
     try { return reinterpret_cast<jlong>(new iosmaps::TileGpuRenderer()); }
     catch (const std::exception& error) { fail(env, error); return 0; }
 }
+// Purpose: fixed-storage 3D observation through the existing Java DiagLog uploader.
+// Invocation: GL frame/stage boundaries; labels pass actual batch counts.
+// Contract: no retained Java arrays, strings only at 1 Hz, MAP disables the observer.
+// Verification: JNI host syntax and production EGL verifier comparisons.
+extern "C" JNIEXPORT void JNICALL
+Java_com_iosmaps_renderer_demo_NativeGpuRenderer_diagnosticsBegin(JNIEnv* env,jclass,jlong handle,jboolean enabled) {
+    try{owner(handle).diagnosticsBegin(enabled);}catch(const std::exception& e){fail(env,e);}
+}
+extern "C" JNIEXPORT jint JNICALL
+Java_com_iosmaps_renderer_demo_NativeGpuRenderer_diagnosticsStage(JNIEnv* env,jclass,jlong handle,jint stage,jboolean probe) {
+    try{auto& d=owner(handle).diagnostics;if(probe)d.probe();return d.enter(stage);}catch(const std::exception& e){fail(env,e);return 15;}
+}
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_iosmaps_renderer_demo_NativeGpuRenderer_diagnosticsEnd(JNIEnv* env,jclass,jlong handle,jlong labelDraws,jlong labelTriangles,jint labelErrors) {
+    try{auto& r=owner(handle);r.diagnostics.addCounts(iosmaps::ShadeDiagnostics::Label,labelDraws,labelTriangles);
+        r.diagnostics.errors[iosmaps::ShadeDiagnostics::Label]|=labelErrors;
+        auto s=r.diagnosticsEnd();return s.empty()?nullptr:env->NewStringUTF(s.c_str());}catch(const std::exception& e){fail(env,e);return nullptr;}
+}
 extern "C" JNIEXPORT void JNICALL
 Java_com_iosmaps_renderer_demo_NativeGpuRenderer_destroy(JNIEnv* env, jclass, jlong handle, jboolean current) {
     try { auto& value = owner(handle); value.release(current); delete &value; }

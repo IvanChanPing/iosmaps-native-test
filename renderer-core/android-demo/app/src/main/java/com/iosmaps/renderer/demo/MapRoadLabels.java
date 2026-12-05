@@ -294,6 +294,7 @@ final class MapRoadLabels {
         flush();
         trim();
         int error = GLES30.glGetError();
+        if(error!=GLES30.GL_NO_ERROR)diagnosticGlErrors|=1<<(error>=0x500 && error<=0x507?error-0x500:8);
         if (error != GLES30.GL_NO_ERROR) throw new IllegalStateException("Road label GL error " + error);
         return deferred;
     }
@@ -434,6 +435,12 @@ final class MapRoadLabels {
     }
 
     private static final int[] TRIANGLES = {0, 1, 2, 2, 1, 3};
+    // Purpose/invocation: actual GL batch totals sampled by the 3D frame observer.
+    // Contract: primitive counters only, including zero-work frames via caller deltas;
+    // no label admission or order changes. Verification: Java parser and diff review.
+    long diagnosticDraws, diagnosticTriangles;
+    int diagnosticGlErrors;
+    long diagnosticDrawCount() { return diagnosticDraws+occlusion.diagnosticDraws; }
 
     // Purpose: submit all admitted quads after depth queries; one upload, consecutive-page draws.
     // Invocation: end of the label pass. Contract: preserve candidate/fade submission order and per-word
@@ -449,6 +456,7 @@ final class MapRoadLabels {
         for (int[] run : runs) {
             GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, run[0]);
             GLES30.glDrawArrays(GLES30.GL_TRIANGLES, run[1], run[2]);
+            diagnosticDraws++; diagnosticTriangles+=run[2]/3;
         }
     }
 

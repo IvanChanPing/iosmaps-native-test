@@ -1,6 +1,7 @@
 #pragma once
 
 #include <GLES3/gl3.h>
+#include "shade_diagnostics.hpp"
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -128,7 +129,10 @@ public:
 
 private:
     static void check(const char* operation) {
-        GLenum error = glGetError();
+        // Purpose/invocation: keep pass-probed errors visible at this original check.
+        // Contract: same exception/dirtiness semantics; no observer means raw GL.
+        // Verification: optional-failure and retained-buffer host checks.
+        GLenum error = ShadeDiagnostics::renderError();
         if (error != GL_NO_ERROR) {
             throw std::runtime_error(std::string(operation) + " GLES error " + std::to_string(error));
         }

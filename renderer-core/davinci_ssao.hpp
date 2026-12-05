@@ -1,5 +1,6 @@
 #pragma once
 #include "retained_gpu_buffer.hpp"
+#include "shade_diagnostics.hpp"
 #include <array>
 #include <cmath>
 #include <random>
@@ -52,6 +53,10 @@ struct DaVinciSsaoSettings {
 // Visual: indirect-only corner occlusion. Verification: host GLES kernel/real tiles.
 class DaVinciSsao {
 public:
+    // Purpose/invocation: borrow the renderer's allocation-free pass observer.
+    // Contract: null for standalone callers; never owns GL rendering state.
+    // Verification: existing SSAO and optional-failure host probes.
+    ShadeDiagnostics* diagnostics=nullptr;
     DaVinciSsaoSettings settings;
     int depthWidth=0,depthHeight=0,width=0,height=0;
     std::string unavailable;
@@ -133,9 +138,11 @@ private:
         glFramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,texture_[i],0);
     }
     void pass(int output,int input,int mode) {
+        ShadeDiagnostics::Scope timing(diagnostics,ShadeDiagnostics::Downsample+mode);
         target(output);complete();glUniform1i(loc("uPass"),mode);
         glActiveTexture(GL_TEXTURE3);glBindTexture(GL_TEXTURE_2D,texture_[input]);
         glDrawArrays(GL_TRIANGLES,0,3);
+        if(diagnostics){diagnostics->count(1);diagnostics->ran();diagnostics->probe();}
     }
     static GLuint compile(GLenum type,const char* source) {
         GLuint shader=glCreateShader(type);glShaderSource(shader,1,&source,nullptr);glCompileShader(shader);

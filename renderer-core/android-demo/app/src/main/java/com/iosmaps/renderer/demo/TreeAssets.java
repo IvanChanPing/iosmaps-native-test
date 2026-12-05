@@ -93,6 +93,11 @@ final class TreeAssets {
      * factor alpha zero is a value. Texture decode never runs on GL. Verification:
      * actual material fixtures; Android bitmap execution remains a separate check. */
     static final class GroundMaterial {
+        // Purpose: carry worker-observed metadata to the once-per-id GL diagnostic.
+        // Invocation: assigned before volatile GroundEntry.ready publication.
+        // Contract: observational only; no new decode or readiness decisions.
+        // Verification: Java parse and material fixture tests.
+        int diagnosticPresence, diagnosticTextureBytes;
         final float[] factor;
         final byte[] pixels;
         final int width, height;
@@ -229,6 +234,8 @@ final class TreeAssets {
                         }
                     }
                     resolved[z]=new GroundMaterial(m.factor,image,m.ssaoIntensity,m.lineWidth);
+                    resolved[z].diagnosticPresence=m.diagnosticPresence;
+                    resolved[z].diagnosticTextureBytes=m.texture==null?0:m.texture.length;
                 }
                 synchronized(groundMaterials) {
                     if(!trimGround(resolved))throw new IOException("Pinned ground materials exhaust CPU payload budget");
@@ -244,6 +251,10 @@ final class TreeAssets {
         });
         return null;
     }
+    // Purpose/invocation: classify a null material lookup without scheduling work.
+    // Contract: volatile worker state only; failure remains governed by existing retry.
+    // Verification: existing readiness owner and Java parse.
+    static boolean diagnosticFailed(MaterialHandle h) { return h!=null && h.entry.ready==null && h.entry.failedAt!=0; }
 
     /** Purpose: asynchronously resolve native building/crosswalk albedo through the existing signed cache.
      * Invocation: 3D renderer only; null means pending/failure, including distinct valid RGBA zero.

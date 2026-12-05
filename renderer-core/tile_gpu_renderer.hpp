@@ -25,6 +25,44 @@ namespace iosmaps {
 // Android UI/seams/frame pacing remain subject to APK/Redroid acceptance.
 class TileGpuRenderer {
 public:
+    // Purpose: observe real 3D draws, uniforms and effect replay, through DiagLog JNI.
+    // Invocation: diagnosticsBegin/End bracket Java's MODE_3D frame.
+    // Contract: counters only; no shader, uniform, geometry or admission changes.
+    // Verification: host baseline/output comparisons; phone sampling requires new build.
+    ShadeDiagnostics diagnostics;
+    void diagnosticsBegin(bool enabled) {
+        diagnostics.begin(enabled);ssao_.diagnostics=&diagnostics;
+        diagnosticSample_=false;diagnosticUniformSeen_.fill(false);
+    }
+    std::string diagnosticsEnd() {
+        diagnostics.finish();if(!diagnostics.active || !diagnostics.due)return {};
+        std::ostringstream o;o<<std::setprecision(7)<<"DBG/shade3d native ";
+        for(int p=0;p<2;p++) {
+            o<<(p?" buildingUniforms":" groundUniforms")<<"Uploaded="<<diagnosticUniformSeen_[p];
+            if(!diagnosticUniformSeen_[p])continue;
+            const auto& v=diagnosticUniforms_[p];
+            if(v[11]==0){o<<" {lighting=0 fog=0 otherUniforms=not-uploaded}";continue;}
+            o<<" {direct="<<v[0]<<','<<v[1]<<','<<v[2]<<" ambient="<<v[3]<<','<<v[4]<<','<<v[5]
+             <<" az/alt="<<v[6]<<'/'<<v[7]<<" low="<<v[8]<<" groundAO_R/I="<<v[9]<<'/'<<v[10]
+             <<" AOenabled="<<(v[10]>0)<<" lighting="<<v[11]<<" fog="<<(v[12]>0)<<" fog_c="<<v[13]<<'}';
+        }
+        o<<" shadowIntensity="<<ribbonHalf(shadowIntensity_)<<" shadowTarget="<<shadowAllocated_<<'x'<<shadowAllocated_
+         <<" ssaoIntensity="<<ssao_.settings.intensity<<" ssaoRadius="<<ssao_.settings.radius
+         <<" ssaoActive="<<ssaoActive_<<" depthTarget="<<ssao_.depthWidth<<'x'<<ssao_.depthHeight
+         <<" downsample/kernel/blurTargets="<<ssao_.width<<'x'<<ssao_.height;
+        o<<" detailedActualDrawn="<<diagnosticGroundDrawn_<<" ribbonActualDrawn="<<diagnosticRibbonDrawn_
+         <<" ribbonSkippedDisabled="<<diagnosticRibbonSkipped_;
+        diagnosticGroundDrawn_=diagnosticRibbonDrawn_=diagnosticRibbonSkipped_=0;
+        o<<" buildingSample="<<diagnosticSample_;
+        if(diagnosticSample_) {
+            o<<" paletteRGBA=";for(int k=0;k<4;k++)o<<(k?",":"")<<diagnosticFactor_[k];
+            o<<" alpha="<<diagnosticFactor_[3]<<" roofRGBA=";
+            for(int k=0;k<4;k++)o<<(k?",":"")<<diagnosticRoof_[k];
+            o<<" wallFacingLightRGBA=";for(int k=0;k<4;k++)o<<(k?",":"")<<diagnosticWall_[k];
+            o<<" sampleAssumptions=base-distance0,shadow1,SSAO1,fog0;formula=factor*(direct*Lambert+groundAO*ambient*cube)";
+        }
+        o<<' '<<diagnostics.report();return o.str();
+    }
     TileGpuRenderer() : cover_(GL_ARRAY_BUFFER) {
         GLint stencil = 0;
         glGetIntegerv(GL_STENCIL_BITS, &stencil);
@@ -327,15 +365,17 @@ void main() {
         std::string report;
         try {
             glDisable(GL_BLEND);glDisable(GL_SCISSOR_TEST);setStencil(false);setMask(true);
+            ShadeDiagnostics::Scope timing(&diagnostics,ShadeDiagnostics::Depth);
             ssao_.beginDepth(width_,height_);castingDepth_=true;
             replaySubmissions();
             endBuildings();castingDepth_=false;
+            diagnostics.ran();diagnostics.probe();
             ssao_.finish(nearPlane_*ssao_.settings.metresPerPixel,farPlane_*ssao_.settings.metresPerPixel);
             check("DaVinci SSAO passes");ssaoActive_=true;
         } catch(const std::exception& error) {
             // Cleanup cannot throw before the saved main target is restored.
             castingDepth_=false;buildingsOn_=treesOn_=false;glDisable(GL_DEPTH_TEST);
-            while(glGetError()!=GL_NO_ERROR){}
+            while(diagnostics.getError()!=GL_NO_ERROR){}
             ssao_.release(true);
             ssao_.unavailable=report=error.what();ssaoActive_=false;
         }
@@ -400,6 +440,7 @@ void main() {
         shadowMatrix_[14]=hi[2]/(hi[2]-lo[2]);
         EffectState saved(*this);
         try {
+        ShadeDiagnostics::Scope timing(&diagnostics,ShadeDiagnostics::Shadow);
         ensureShadowTarget();
         glBindFramebuffer(GL_FRAMEBUFFER,shadowFbo_); glViewport(0,0,shadowSize_,shadowSize_);
         setStencil(false); setMask(true); glDisable(GL_BLEND); glDisable(GL_SCISSOR_TEST);
@@ -408,8 +449,9 @@ void main() {
         replaySubmissions();
         endBuildings();
         check("DaVinci shadow pass");
+        diagnostics.ran();
         } catch (const std::exception& refused) {
-            while (glGetError() != GL_NO_ERROR) {}
+            while (diagnostics.getError() != GL_NO_ERROR) {}
             releaseShadowTarget();
             shadowUnavailable_ = shadowReport_ = refused.what();
             shadowIntensity_ = 0;
@@ -428,9 +470,12 @@ void main() {
         Item& item = *it->second;
         if (item.count == 0) return;
         if (collectingShadows_) {
+            if(diagnostics.active){if(collectingDepth_)++diagnostics.depthSubmissions;else ++diagnostics.casters;}
             if(!collectingDepth_)shadowBounds(item,tx,ty,unit,item.absolute ? unit : lift*distance_/10.f);
             shadowCalls_.push_back({0,id,0,tx,ty,unit,lift,0,false,{}}); return;
         }
+        ShadeDiagnostics::Scope timing(&diagnostics,castingDepth_?ShadeDiagnostics::Depth:castingShadow_?ShadeDiagnostics::Shadow:ShadeDiagnostics::Building);
+        if(diagnostics.active && !castingDepth_ && !castingShadow_)++diagnostics.receivers;
         uploadedBytes += item.buffer.upload();
         if (!buildingsOn_) {
             setStencil(false); setMask(true);
@@ -460,8 +505,11 @@ void main() {
                 if(offset+5<=factors.size()) {
                     glUniform1i(glGetUniformLocation(buildingProgram_,"uHasAlbedo"),factors[offset]>0?1:0);
                     glUniform4fv(buildingAlbedo_,1,factors.data()+offset+1);
+                    if(diagnostics.active && diagnostics.due && !diagnosticSample_ && factors[offset]>0 && !castingDepth_ && !castingShadow_)
+                        diagnosticBuilding(factors.data()+offset+1);
                 }
                 glDrawArrays(GL_TRIANGLES, batch[0], batch[1]);
+                diagnostics.count(batch[1]/3);
             }
         } else geometry(item);
         buildingDraws++;
@@ -580,7 +628,7 @@ void main() {
             item.surfaceKey=key;item.surfaceTex=texture;materialTextureBytes_+=pixels.size();uploadedBytes+=pixels.size();
         } catch(const std::exception& error) {
             if(texture)glDeleteTextures(1,&texture);
-            while(glGetError()!=GL_NO_ERROR){}
+            while(diagnostics.getError()!=GL_NO_ERROR){}
             materialTexturesUnavailable_=true;materialReport_=error.what();
             for(auto& entry:items_)dropSurfaceTexture(*entry.second);
         }
@@ -599,12 +647,15 @@ void main() {
         if (it == items_.end() || !it->second->surface) throw std::invalid_argument("Missing detailed resource");
         Item& item = *it->second;
         if(item.ribbon)radius=item.ribbonRadius;
-        if(item.ribbon && ribbonUnavailable_)return;
+        if(item.ribbon && ribbonUnavailable_){if(diagnostics.active && !collectingShadows_ && !castingShadow_ && !castingDepth_)++diagnosticRibbonSkipped_;return;}
         if (collectingShadows_) {
+            if(diagnostics.active){if(collectingDepth_)++diagnostics.depthSubmissions;else ++diagnostics.casters;}
             if(!collectingDepth_)shadowBounds(item,tx,ty,unit,unit,radius);
             const std::array<float,4> bounds{clip[0],clip[1],clip[2],clip[3]};
             shadowCalls_.push_back({1,id,0,tx,ty,unit,0,radius,false,bounds}); return;
         }
+        ShadeDiagnostics::Scope timing(&diagnostics,castingDepth_?ShadeDiagnostics::Depth:castingShadow_?ShadeDiagnostics::Shadow:item.ribbon?ShadeDiagnostics::Ribbon:ShadeDiagnostics::Ground);
+        if(diagnostics.active && !castingDepth_ && !castingShadow_)++diagnostics.receivers;
         uploadedBytes += item.buffer.upload();
         setStencil(false); setMask(true); glDisable(GL_SCISSOR_TEST); glDisable(GL_CULL_FACE);
         glEnable(GL_DEPTH_TEST); glDepthFunc(GL_LEQUAL); glDepthMask(GL_TRUE);
@@ -628,6 +679,8 @@ void main() {
         geometry(item);
         glDisable(GL_DEPTH_TEST); glUseProgram(program_);
         check("Draw detailed surfaces");
+        if(diagnostics.active && !castingShadow_ && !castingDepth_){if(item.ribbon)++diagnosticRibbonDrawn_;else ++diagnosticGroundDrawn_;}
+        diagnostics.ran();
     }
     void endBuildings() {
         if (!buildingsOn_) return;
@@ -671,6 +724,7 @@ void main() {
             throw std::invalid_argument("Missing tree resource");
         Item& mi = *m->second; Item& ii = *in->second;
         if (collectingShadows_) {
+            if(diagnostics.active){if(collectingDepth_)++diagnostics.depthSubmissions;else ++diagnostics.casters;}
             if(!collectingDepth_) {
             const auto& data=ii.buffer.data(); const unsigned stride=ii.absolute?28:24;
             const auto box=itemBounds(mi);
@@ -730,6 +784,7 @@ void main() {
         } else { glDisableVertexAttribArray(6); glVertexAttrib1f(6, 0); }
         glVertexAttribDivisor(3, 1); glVertexAttribDivisor(4, 1);
         glDrawArraysInstanced(GL_TRIANGLES, 0, mi.count, ii.count);
+        diagnostics.count(static_cast<unsigned long long>(mi.count/3)*ii.count);
         treeDraws++;
         glBindVertexArray(0);
     }
@@ -891,11 +946,38 @@ void main() {
         if (current) { cover_.release(); glDeleteVertexArrays(1, &vao_); glDeleteProgram(program_); }
         else cover_.contextLost();
         vao_ = program_ = 0;
+        diagnostics.release(current);
     }
     std::size_t uploadedBytes = 0;
     std::size_t directDraws = 0, stencilDraws = 0;   // per frame, reset in begin (perf trace)
 
 private:
+    std::array<bool,2> diagnosticUniformSeen_{};
+    std::array<std::array<float,14>,2> diagnosticUniforms_{};
+    bool diagnosticSample_=false;
+    unsigned long long diagnosticGroundDrawn_=0,diagnosticRibbonDrawn_=0,diagnosticRibbonSkipped_=0;
+    std::array<float,4> diagnosticFactor_{},diagnosticRoof_{},diagnosticWall_{};
+    // Purpose: CPU reference colour using the existing verify_davinci face-centre oracle.
+    // Invocation: first resolved building batch in the due frame, once per second.
+    // Contract: roof + light-facing wall at base; screen-dependent shadow/SSAO/fog
+    // are explicitly neutral, not a claim about a sampled framebuffer fragment.
+    // Verification: same sky20Grey centre texels and diffuse/AO equation as host test.
+    void diagnosticBuilding(const float* factor) {
+        diagnosticSample_=true;std::copy_n(factor,4,diagnosticFactor_.begin());
+        const float alt=lighting_.altitude*.017453292519943295f;
+        const float attenuation=lighting_.lowAltitudeScale*std::clamp(alt-lighting_.lowAltitudeStart,0.f,lighting_.lowAltitudeSpan);
+        const float intensity=lighting_.aoEnabled?ribbonHalf(lighting_.aoIntensity):0;
+        for(int face=0;face<2;face++) {
+            auto& out=face?diagnosticWall_:diagnosticRoof_;
+            const float lambert=std::max(0.f,face?std::cos(alt):std::sin(alt));
+            const float ao=face && ribbonHalf(lighting_.aoRadius)>0?1-.5f*intensity:1;
+            for(int k=0;k<3;k++) {
+                float cube=0;for(int y:{3,4})for(int x:{3,4})cube+=sky20Grey[(face?2:4)*256+(y*8+x)*4+k]/(4.f*255);
+                out[k]=factor[k]*(lighting_.enabled?lighting_.direct[k]*attenuation*lambert+ao*lighting_.ambient[k]*cube:1);
+            }
+            out[3]=factor[3];
+        }
+    }
     // Purpose: transactional optional passes, including allocation and replay failure.
     // Invocation: SSAO/shadow entry, before the first GL mutation. Contract: restore
     // every touched binding/enable/value and matching CPU state on all exits; no
@@ -957,7 +1039,7 @@ public:
     void restoreOptionalState(bool failed) {
         if(optionalStates_.empty())throw std::invalid_argument("Unbalanced optional GL scope");
         if(failed) {
-            while(glGetError()!=GL_NO_ERROR){}
+            while(diagnostics.getError()!=GL_NO_ERROR){}
             collectingShadows_=castingShadow_=castingDepth_=false;
             shadowCalls_.clear();shadowPoints_.clear();
         }
@@ -1039,7 +1121,10 @@ private:
         glUniform1i(glGetUniformLocation(program,"uSSAO"),3);
         if(castingDepth_ || castingShadow_)return; // producer shaders do no receiver lighting/texture work
         glUniform1i(glGetUniformLocation(program,"uLightingEnabled"),lighting_.enabled?1:0);
-        if(!lighting_.enabled){glUniform3f(glGetUniformLocation(program,"uFog"),0,0,height_);return;}
+        if(!lighting_.enabled){
+            if(diagnostics.active){int p=program==buildingProgram_?1:0;diagnosticUniformSeen_[p]=true;diagnosticUniforms_[p].fill(0);}
+            glUniform3f(glGetUniformLocation(program,"uFog"),0,0,height_);return;
+        }
         if (!ambientCube_) {
             glGenTextures(1, &ambientCube_);
             glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_CUBE_MAP, ambientCube_);
@@ -1078,6 +1163,13 @@ private:
         const float boundary=daVinciFogBoundary(pitch_,kFovDeg*.017453292519943295f,farPlane_,distance_*std::cos(pitch_));
         const float start=daVinciFogStart(nearPlane_,farPlane_,lighting_.fogRangeK);
         const bool fog=lighting_.fogEnabled && boundary<1 && start<1;
+        if(diagnostics.active) {
+            const int p=program==buildingProgram_?1:0;diagnosticUniformSeen_[p]=true;
+            diagnosticUniforms_[p]={lighting_.direct[0]*attenuation,lighting_.direct[1]*attenuation,lighting_.direct[2]*attenuation,
+                lighting_.ambient[0],lighting_.ambient[1],lighting_.ambient[2],lighting_.azimuth,lighting_.altitude,attenuation,
+                ribbonHalf(lighting_.aoRadius),lighting_.aoEnabled?ribbonHalf(lighting_.aoIntensity):0.f,lighting_.enabled?1.f:0.f,
+                fog?1-boundary:0,fog?start/(1-start):0};
+        }
         glUniform3f(glGetUniformLocation(program,"uFog"),fog?1-boundary:0,fog?start/(1-start):0,height_);
         glUniform3fv(glGetUniformLocation(program,"uSkyTop"),1,lighting_.skyTop.data());
         glUniform3fv(glGetUniformLocation(program,"uSkyBottom"),1,lighting_.skyBottom.data());
@@ -1194,6 +1286,7 @@ private:
             item.vaoBuffer = buffer; item.vaoIndices = indices;
         } else glBindVertexArray(item.vao);
         if (!draw) return;
+        diagnostics.count(item.count/3);
         if (item.indexed) glDrawElements(GL_TRIANGLES, item.count, item.indexType, nullptr);
         else glDrawArrays(GL_TRIANGLES, 0, item.count);
     }
@@ -1206,6 +1299,7 @@ private:
             coverVaoBuffer_ = buffer;
         } else glBindVertexArray(coverVao_);
         glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        diagnostics.count(2);
     }
     GLuint coverVao_ = 0, coverVaoBuffer_ = 0;
     static constexpr std::size_t kBuildingStride = 12;
@@ -1263,7 +1357,7 @@ private:
         const bool valid = h[0] == 0x13 && h[1] == 0xAB && h[2] == 0xA1 && h[3] == 0x5C && h[4] == 8 && h[5] == 8 && h[6] == 1
             && w > 0 && ht > 0 && item.astc.size() == 16 + std::size_t((w + 7) / 8) * std::size_t((ht + 7) / 8) * 16;
         if (astcSupport_ < 0 || !valid) { item.astc.clear(); item.astc.shrink_to_fit(); return false; }
-        while (glGetError() != GL_NO_ERROR) {}
+        while (diagnostics.getError() != GL_NO_ERROR) {}
         glGenTextures(1, &item.tex);
         glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, item.tex);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
@@ -1272,7 +1366,7 @@ private:
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
         glCompressedTexImage2D(GL_TEXTURE_2D, 0, 0x93B7 /* GL_COMPRESSED_RGBA_ASTC_8x8_KHR */, w, ht, 0,
                                static_cast<GLsizei>(item.astc.size() - 16), item.astc.data() + 16);
-        if (glGetError() != GL_NO_ERROR) { glDeleteTextures(1, &item.tex); item.tex = 0; item.astc.clear(); item.astc.shrink_to_fit(); return false; }
+        if (diagnostics.getError() != GL_NO_ERROR) { glDeleteTextures(1, &item.tex); item.tex = 0; item.astc.clear(); item.astc.shrink_to_fit(); return false; }
         uploadedBytes += item.astc.size() - 16;
         item.texKey = key; sharedTreeTextures_[key] = {item.tex, 1};
         item.astc.clear(); item.astc.shrink_to_fit();   // uploaded; the CPU copy is no longer needed
@@ -1507,8 +1601,8 @@ void main() { if(uShadowPass!=0){colour=vec4(uShadowPass==2?vLinearDepth:vShadow
             glVertexAttrib3f(3,0,0,1); glVertexAttrib1f(4,0);
         }
     }
-    static void check(const char* operation) {
-        auto error = glGetError();
+    void check(const char* operation) {
+        auto error = diagnostics.getError();
         if (error != GL_NO_ERROR) throw std::runtime_error(std::string(operation) + ": " + std::to_string(error));
     }
     static GLuint shader(GLenum type, const char* source) {

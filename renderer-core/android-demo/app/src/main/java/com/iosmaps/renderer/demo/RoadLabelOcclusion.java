@@ -37,6 +37,10 @@ final class RoadLabelOcclusion {
     private int width, height, program, vao, vbo, cameraUniform;
     private double threshold, antenna, extension;
     private boolean enabled, pending;
+    // Purpose/invocation: count actual antenna draw calls in the 3D label summary.
+    // Contract: GL-thread primitive counter; line strips contribute zero triangles
+    // and never alter query admission/results. Verification: Java parse/caller audit.
+    long diagnosticDraws;
 
     // Purpose: invalidate completed depth evidence only when its camera/geometry/rules change.
     // Invocation: once per GL label frame. Contract: float radians on both sides preserve the exact
@@ -96,6 +100,7 @@ final class RoadLabelOcclusion {
             try {
                 GLES30.glBeginQuery(GLES30.GL_ANY_SAMPLES_PASSED, probe.id);
                 GLES30.glDrawArrays(GLES30.GL_LINE_STRIP, 0, probe.visible ? 3 : 2);
+                diagnosticDraws++;
                 GLES30.glEndQuery(GLES30.GL_ANY_SAMPLES_PASSED);
             } finally {
                 GLES30.glColorMask(true, true, true, true); GLES30.glDepthMask(true);

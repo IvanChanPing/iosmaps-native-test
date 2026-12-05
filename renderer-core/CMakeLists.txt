@@ -9,4 +9,5 @@ target_compile_features(iosmaps_renderer PRIVATE cxx_std_17)
 # which gives no -O flag (= -O0): the phone trace showed tile decoding at ~174 ms avg / 943 ms max. Box test on a
 # real tile: -O0 700-800 ms vs -O2 ~100 ms, byte-identical output. -g stays for symbolised crash traces.
 target_compile_options(iosmaps_renderer PRIVATE -O2)
-target_link_libraries(iosmaps_renderer PRIVATE z GLESv3)
+# Diagnostics resolves optional timer entry points through the platform EGL loader.
+target_link_libraries(iosmaps_renderer PRIVATE z GLESv3 EGL)
