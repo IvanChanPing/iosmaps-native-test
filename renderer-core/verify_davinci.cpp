@@ -28,15 +28,6 @@ int main(int argc,char** argv) {
     auto topo=iosmaps::building_topology(raw.data(),raw.size());
     require(topo.materialIds==std::vector<std::uint64_t>{1225542048598196492ull,1225542048598202226ull},"Native material table");
     require(topo.buildingMaterials.size()==topo.rgb.size()/3,"Building material count");
-    for(const auto& binding:topo.materialBindings)
-        require(binding.attributes.at(5)==19 && binding.attributes.at(100)==5,"Actual chapter material attrs retained");
-    std::vector<std::uint8_t> boundMap,boundTerrain;
-    std::vector<iosmaps::BuildingMaterialBinding> bindings;
-    iosmaps::building_mesh_bound(tile,{},boundMap,&boundTerrain,&bindings);
-    for(std::size_t p=20;p<boundTerrain.size();p+=32) {
-        std::uint64_t index;std::memcpy(&index,boundTerrain.data()+p,8);
-        require(index<bindings.size() && bindings[index].attributes.at(5)==19,"Bound geometry table index");
-    }
     std::vector<std::uint8_t> old,map,terrain;
     iosmaps::baseline_building_mesh(tile,{},old,nullptr);
     iosmaps::building_mesh(tile,{},map,&terrain);
@@ -75,12 +66,6 @@ int main(int argc,char** argv) {
             float albedo=((colour>>(16-8*k))&255)/255.f;
             float value=albedo*(222.f/255*lambert[f]+(f==0?1.f:.75f)*180.f/255*cube);
             std::cout<<(k?",":"")<<value;
-        }
-        std::cout<<" shadowRGB=";
-        for(int k=0;k<3;++k){
-            float cube=0;for(int y:{3,4})for(int x:{3,4})cube+=iosmaps::sky20Grey[faces[f]*256+(y*8+x)*4+k]/(4.f*255);
-            float albedo=((colour>>(16-8*k))&255)/255.f;
-            std::cout<<(k?",":"")<<albedo*(iosmaps::daVinciShadowFactor(.7f,.2f,.4f,1,1)*222.f/255*lambert[f]+(f==0?1.f:.75f)*180.f/255*cube);
         }
         std::cout<<'\n';
     }

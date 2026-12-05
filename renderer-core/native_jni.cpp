@@ -78,7 +78,7 @@ Java_com_iosmaps_renderer_demo_NativeTileClient_bridgeMesh(JNIEnv* env, jclass, 
     }
 }
 // Purpose: decode once into legacy MAP bytes and float-Z terrain bytes.
-// Invocation: NativeTileClient worker; Contract: MAP, terrain and binding-table arrays, same child placement,
+// Invocation: NativeTileClient worker; Contract: two byte arrays, same child placement,
 // no retained JNI refs. Verification: host mesh equality and JNI syntax checks.
 extern "C" JNIEXPORT jobjectArray JNICALL
 Java_com_iosmaps_renderer_demo_NativeTileClient_decodeBuildings(JNIEnv* env, jclass, jobjectArray tiles, jdoubleArray placement) {
@@ -89,7 +89,6 @@ Java_com_iosmaps_renderer_demo_NativeTileClient_decodeBuildings(JNIEnv* env, jcl
         std::vector<jdouble> place(static_cast<std::size_t>(3 * n));
         if (n > 0) env->GetDoubleArrayRegion(placement, 0, 3 * n, place.data());
         std::vector<std::uint8_t> mesh, terrain;
-        std::vector<iosmaps::BuildingMaterialBinding> bindings;
         for (jsize i = 0; i < n; ++i) {
             auto array = static_cast<jbyteArray>(env->GetObjectArrayElement(tiles, i));
             if (array == nullptr) continue;
@@ -97,21 +96,14 @@ Java_com_iosmaps_renderer_demo_NativeTileClient_decodeBuildings(JNIEnv* env, jcl
             env->GetByteArrayRegion(array, 0, static_cast<jsize>(bytes.size()), reinterpret_cast<jbyte*>(bytes.data()));
             env->DeleteLocalRef(array);
             if (env->ExceptionCheck()) return nullptr;
-            iosmaps::building_mesh_bound(bytes, {place[3 * i], place[3 * i + 1], place[3 * i + 2]}, mesh, &terrain,&bindings);
-        }
-        std::vector<std::uint8_t> metadata;
-        auto word=[&](std::uint32_t value){for(int shift=24;shift>=0;shift-=8)metadata.push_back(value>>shift);};
-        word(bindings.size());
-        for(const auto& binding:bindings) {
-            word(binding.id>>32);word(binding.id);word(binding.attributes.size());
-            for(const auto& attr:binding.attributes){word(attr.first);word(attr.second);}
+            iosmaps::building_mesh(bytes, {place[3 * i], place[3 * i + 1], place[3 * i + 2]}, mesh, &terrain);
         }
         auto type = env->FindClass("[B");
         if (!type) return nullptr;
-        auto output = env->NewObjectArray(3, type, nullptr); env->DeleteLocalRef(type);
+        auto output = env->NewObjectArray(2, type, nullptr); env->DeleteLocalRef(type);
         if (!output) return nullptr;
-        const std::vector<std::uint8_t>* streams[] = {&mesh, &terrain,&metadata};
-        for (int k = 0; k < 3; ++k) {
+        const std::vector<std::uint8_t>* streams[] = {&mesh, &terrain};
+        for (int k = 0; k < 2; ++k) {
             const auto& bytes = *streams[k];
             auto array = env->NewByteArray(static_cast<jsize>(bytes.size()));
             if (!array) return nullptr;

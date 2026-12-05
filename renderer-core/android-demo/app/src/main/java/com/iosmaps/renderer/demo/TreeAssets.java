@@ -57,15 +57,11 @@ final class TreeAssets {
 
     private final SecureRandom random = new SecureRandom();
     private final String sid;
-    private final java.util.concurrent.ScheduledExecutorService worker = Executors.newSingleThreadScheduledExecutor(r -> {
+    private final ExecutorService worker = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "tree-assets"); t.setDaemon(true); return t;
     });
     private final ConcurrentHashMap<String, Entry> entries = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, ColourEntry> materialColours = new ConcurrentHashMap<>();
-    private final java.util.LinkedHashMap<String, GroundEntry> groundMaterials = new java.util.LinkedHashMap<>(16,.75f,true);
-    private final java.util.HashMap<String, java.lang.ref.WeakReference<GroundImage>> groundImages = new java.util.HashMap<>();
-    private final AtomicLong imageIds = new AtomicLong();
-    private boolean groundCapacityReported;
     private final java.util.Set<Long> materialSourceMissing = ConcurrentHashMap.newKeySet();
     private volatile String token, version59, version60;
     private volatile File dir;
@@ -88,190 +84,22 @@ final class TreeAssets {
         volatile long failedAt;
     }
 
-    /** Purpose: immutable native factor/image result published by the asset worker.
-     * Invocation: ground and building draws. Contract: null means pending/failure;
-     * factor alpha zero is a value. Texture decode never runs on GL. Verification:
-     * actual material fixtures; Android bitmap execution remains a separate check. */
-    static final class GroundMaterial {
-        // Purpose: carry worker-observed metadata to the once-per-id GL diagnostic.
-        // Invocation: assigned before volatile GroundEntry.ready publication.
-        // Contract: observational only; no new decode or readiness decisions.
-        // Verification: Java parse and material fixture tests.
-        int diagnosticPresence, diagnosticTextureBytes;
-        final float[] factor;
-        final byte[] pixels;
-        final int width, height;
-        final float ssaoIntensity; // native key35, independent of global SSAO strength
-        final Float lineWidth; // selected key10; absent uses the live native 0.2m default
-        final GroundImage image;
-        final long imageId;
-        GroundMaterial(float[] factor, GroundImage image, float ssaoIntensity, Float lineWidth) {
-            this.factor=factor; this.image=image;this.pixels=image==null?null:image.pixels;
-            this.width=image==null?0:image.width;this.height=image==null?0:image.height;this.imageId=image==null?0:image.id;
-            this.ssaoIntensity=ssaoIntensity;
-            this.lineWidth=lineWidth;
-        }
-    }
-    private static final class GroundEntry {
-        volatile GroundMaterial[] ready;
-        volatile boolean queued;
-        volatile long failedAt;
-        volatile String error;
-        int pins, attempts;
-    }
-    private static final class GroundImage {
-        final long id;final byte[] pixels;final int width,height;
-        GroundImage(long id,byte[] pixels,int width,int height){this.id=id;this.pixels=pixels;this.width=width;this.height=height;}
-    }
-    /** Purpose: retain one immutable version/feature/client binding per cached tile.
-     * Invocation: prepare acquires; eviction/context loss releases. Contract: ready
-     * lookups index the integer zoom row without maps, keys or allocations. Pins
-     * protect active entries; decoded payload and entry count have live hard budgets.
-     * Verification: host binding/cache tests, no network/GL on this lookup path. */
-    static final class MaterialHandle {
-        final long id;final String version,key;final java.util.Map<Integer,Integer> attrs;final boolean ribbon;
-        final GroundEntry entry;
-        MaterialHandle(long id,String version,String key,java.util.Map<Integer,Integer> attrs,boolean ribbon,GroundEntry entry){
-            this.id=id;this.version=version;this.key=key;this.attrs=attrs;this.ribbon=ribbon;this.entry=entry;
-        }
-    }
-    MaterialHandle bindMaterial(long id,java.util.Map<Integer,Integer> attrs,boolean ribbon) {
-        String version=version60;if(version==null || token==null || id==0)return null;
-        java.util.Map<Integer,Integer> selected=java.util.Collections.unmodifiableMap(new java.util.TreeMap<>(attrs));
-        String key=version+":"+Long.toUnsignedString(id)+":"+selected+":"+ribbon;
-        synchronized(groundMaterials) {
-            GroundEntry e=groundMaterials.get(key);
-            if(e==null){
-                trimGround(null);
-                int limit=(int)com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_GROUND_CPU_ENTRIES",512);
-                if(groundMaterials.size()>=limit) {
-                    if(!groundCapacityReported){groundCapacityReported=true;DiagLog.log("nativeGroundMaterial pending: pinned entry budget exhausted");}
-                    return null;
-                }
-                groundCapacityReported=false;e=new GroundEntry();groundMaterials.put(key,e);
-            }
-            e.pins++;return new MaterialHandle(id,version,key,selected,ribbon,e);
-        }
-    }
-    void releaseMaterial(MaterialHandle handle) {
-        if(handle==null)return;
-        synchronized(groundMaterials){if(handle.entry.pins>0)handle.entry.pins--;trimGround(null);}
-        Runnable again=renderAgain;if(again!=null)again.run();
-    }
-    private long groundBudget() {return (long)(com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_GROUND_CPU_MB",32)*(1L<<20));}
-    private long groundBytes(GroundMaterial[] extra) {
-        java.util.Set<GroundImage> images=java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
-        long bytes=0;
-        for(GroundEntry e:groundMaterials.values())if(e.ready!=null) {
-            bytes+=e.ready.length*16L;for(GroundMaterial m:e.ready)if(m.image!=null)images.add(m.image);
-        }
-        if(extra!=null){bytes+=extra.length*16L;for(GroundMaterial m:extra)if(m!=null && m.image!=null)images.add(m.image);}
-        for(GroundImage image:images)bytes+=image.pixels.length;return bytes;
-    }
-    // Called under the entry lock; active bindings are never evicted. A publication
-    // that cannot fit after idle eviction fails visibly instead of exceeding budget.
-    private boolean trimGround(GroundMaterial[] extra) {
-        long budget=groundBudget();int limit=(int)com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_GROUND_CPU_ENTRIES",512);
-        java.util.Iterator<GroundEntry> it=groundMaterials.values().iterator();
-        while((groundBytes(extra)>budget || groundMaterials.size()>=limit) && it.hasNext()) {
-            GroundEntry e=it.next();if(e.pins==0 && !e.queued)it.remove();
-        }
-        return groundBytes(extra)<=budget && groundMaterials.size()<=limit;
-    }
-    /** Purpose: reuse signed versioned fetch and typed DvMt resolution for every ground binding.
-     * Invocation: GL lookup only schedules work; one asset worker decodes 27 integer ranges.
-     * Contract: key includes every feature attribute; repeated selected image bytes share one
-     * decoded RGBA array. Failures use existing automatic DiagLog delivery and retry window.
-     * Visual: native factors/images replace STYL fills. Verification: material host corpus. */
-    // Ribbon selection uses client0=3 and a distinct cache key; ground/building
-    // selectors and cached results remain unchanged. The same worker owns decode.
-    GroundMaterial material(MaterialHandle handle,float zoom) {
-        if(handle==null)return null;
-        long id=handle.id;String version=handle.version;java.util.Map<Integer,Integer> selected=handle.attrs;boolean ribbon=handle.ribbon;
-        GroundEntry e=handle.entry;
-        GroundMaterial[] ready=e.ready;
-        if(ready!=null)return ready[Math.max(0,Math.min(26,(int)Math.floor(zoom)))];
-        long retry=(long)(com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_GROUND_RETRY_MS",30000)*1_000_000);
-        int attempts=(int)com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_GROUND_RETRY_ATTEMPTS",3);
-        if(e.queued || e.attempts>=attempts || e.failedAt!=0 && System.nanoTime()-e.failedAt<retry)return null;
-        e.queued=true;
-        e.attempts++;
-        worker.execute(()->{
-            try {
-                byte[] source=fetch("material",id,version,60);
-                GroundMaterial[] resolved=new GroundMaterial[27];
-                for(int z=0;z<resolved.length;z++) {
-                    DaVinciMaterial m=DaVinciMaterial.decode(source,z,selected,ribbon?3:0);
-                    GroundImage image=null;
-                    if(m.texture!=null) {
-                        String imageKey=version+":"+Base64.getEncoder().encodeToString(MessageDigest.getInstance("SHA-256").digest(m.texture));
-                        java.lang.ref.WeakReference<GroundImage> cached=groundImages.get(imageKey);
-                        if(cached!=null)image=cached.get();
-                        if(image==null) {
-                            android.graphics.BitmapFactory.Options options=new android.graphics.BitmapFactory.Options();
-                            options.inScaled=false;options.inPremultiplied=false;
-                            options.inJustDecodeBounds=true;
-                            android.graphics.BitmapFactory.decodeByteArray(m.texture,0,m.texture.length,options);
-                            if(options.outWidth<=0 || options.outHeight<=0 || (long)options.outWidth*options.outHeight*4>groundBudget())
-                                throw new IOException("Ground image exceeds CPU payload budget");
-                            synchronized(groundMaterials) {
-                                trimGround(resolved);
-                                if(groundBytes(resolved)+(long)options.outWidth*options.outHeight*4>groundBudget())
-                                    throw new IOException("Ground image preparation exceeds remaining CPU payload budget");
-                            }
-                            options.inJustDecodeBounds=false;
-                            android.graphics.Bitmap bitmap=android.graphics.BitmapFactory.decodeByteArray(m.texture,0,m.texture.length,options);
-                            if(bitmap==null)throw new IOException("Unsupported ground texture format "+m.textureFormat);
-                            try {
-                                int w=bitmap.getWidth(),h=bitmap.getHeight();
-                                int[] argb=new int[Math.multiplyExact(w,h)];bitmap.getPixels(argb,0,w,0,0,w,h);
-                                byte[] rgba=new byte[Math.multiplyExact(argb.length,4)];
-                                for(int p=0;p<argb.length;p++){int c=argb[p];rgba[p*4]=(byte)(c>>16);rgba[p*4+1]=(byte)(c>>8);rgba[p*4+2]=(byte)c;rgba[p*4+3]=(byte)(c>>>24);}
-                                image=new GroundImage(imageIds.incrementAndGet(),rgba,w,h);
-                                groundImages.values().removeIf(ref->ref.get()==null);
-                                groundImages.put(imageKey,new java.lang.ref.WeakReference<>(image));
-                            } finally {bitmap.recycle();}
-                        }
-                    }
-                    resolved[z]=new GroundMaterial(m.factor,image,m.ssaoIntensity,m.lineWidth);
-                    resolved[z].diagnosticPresence=m.diagnosticPresence;
-                    resolved[z].diagnosticTextureBytes=m.texture==null?0:m.texture.length;
-                }
-                synchronized(groundMaterials) {
-                    if(!trimGround(resolved))throw new IOException("Pinned ground materials exhaust CPU payload budget");
-                    e.ready=resolved;e.failedAt=0;e.error=null;
-                }
-                DiagLog.log("nativeGroundMaterial id="+Long.toUnsignedString(id)+" resolved attrs="+selected);
-                Runnable again=renderAgain;if(again!=null)again.run();
-            } catch(IOException|RuntimeException|GeneralSecurityException error) {
-                e.failedAt=System.nanoTime();e.error=error.toString();
-                DiagLog.log("nativeGroundMaterial id="+Long.toUnsignedString(id)+" attempt="+e.attempts+" terminal="+(e.attempts>=attempts)+" failed="+error);
-                if(e.attempts<attempts)worker.schedule(()->{Runnable again=renderAgain;if(again!=null)again.run();},retry,java.util.concurrent.TimeUnit.NANOSECONDS);
-            } finally {e.queued=false;}
-        });
-        return null;
-    }
-    // Purpose/invocation: classify a null material lookup without scheduling work.
-    // Contract: volatile worker state only; failure remains governed by existing retry.
-    // Verification: existing readiness owner and Java parse.
-    static boolean diagnosticFailed(MaterialHandle h) { return h!=null && h.entry.ready==null && h.entry.failedAt!=0; }
-
     /** Purpose: asynchronously resolve native building/crosswalk albedo through the existing signed cache.
-     * Invocation: 3D renderer only; null means pending/failure, including distinct valid RGBA zero.
+     * Invocation: 3D renderer only; zero means retain the old colour while loading or after failure.
      * Contract: version-qualified cache, one worker, 30-second retry, no GL-thread IO or parsing.
      * Integer zoom boundaries are sampled half-open; selectors are day=0, emphasis=1, GroundMode=1.
      * Verification: actual pinned DvMt host fixtures; Android rendering remains a separate check. */
-    Integer materialColour(long id, float zoom) {
+    int materialColour(long id, float zoom) {
         String version = version60;
         if (version == null || token == null) {
             if (materialSourceMissing.add(id))
                 DiagLog.log("nativeMaterial id=" + Long.toUnsignedString(id) + " fallback=manifest-unavailable");
-            return null;
+            return 0;
         }
         ColourEntry e = materialColours.computeIfAbsent(version + ":" + Long.toUnsignedString(id), k -> new ColourEntry());
         int[] ready = e.colours;
         if (ready != null) return ready[Math.max(0, Math.min(26, (int) Math.floor(zoom)))];
-        if (e.queued || e.failedAt != 0 && System.nanoTime() - e.failedAt < RETRY_NS) return null;
+        if (e.queued || e.failedAt != 0 && System.nanoTime() - e.failedAt < RETRY_NS) return 0;
         e.queued = true;
         DiagLog.log("nativeMaterial id=" + Long.toUnsignedString(id) + " fallback=loading");
         worker.execute(() -> {
@@ -290,7 +118,7 @@ final class TreeAssets {
                         + error.getClass().getSimpleName());
             } finally { e.queued = false; }
         });
-        return null;
+        return 0;
     }
 
     /** Purpose: select ordinary daytime DaVinci material colour, preserving one-based parent inheritance.
@@ -299,12 +127,49 @@ final class TreeAssets {
      * invalid references fail explicitly. Existing numeric tree-variant selection remains unchanged.
      * Verification: both Queensboro materials and the crosswalk at native zoom boundaries. */
     static int nativeColour(byte[] data, int zoom) throws IOException {
-        // Purpose: share C's typed optional/parent/alpha26 resolver rather than a
-        // zero-sentinel colour parser. Contract: integer palette keeps its existing
-        // byte quantization; presence travels separately. Verification: real DvMt corpus.
-        float[] f=DaVinciMaterial.decode(data,zoom,java.util.Collections.emptyMap()).factor;
-        int[] c=new int[4];for(int i=0;i<4;i++)c[i]=(int)(Math.max(0,Math.min(1,f[i]))*255);
-        return c[3]<<24|c[0]<<16|c[1]<<8|c[2];
+        ByteBuffer in = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN);
+        try {
+            if (data.length < 20 || in.getInt() != 0x744d7644) throw new IOException("Not a DvMt material");
+            int version = in.getInt(); in.getLong(); in.getShort();
+            int start = in.position();
+            int sheetRgb = properties(in, version, zoom, 27, true);
+            in.position(start);
+            int sheetRgba = properties(in, version, zoom, 8, true);
+            int count = in.getShort() & 65535;
+            int[] parents = new int[count], rgb = new int[count], rgba = new int[count];
+            int chosen = -1, specificity = -1;
+            for (int m = 0; m < count; m++) {
+                parents[m] = version >= 19 ? (in.getShort() & 65535) - 1 : -1;
+                if (parents[m] >= count) throw new IOException("DvMt parent index");
+                int pairs = in.getShort() & 65535;
+                boolean matches = true;
+                for (int p = 0; p < pairs; p++) {
+                    int key = in.getShort() & 65535, value = in.getInt();
+                    int wanted = key == 1 || key == 0 ? 0 : key == 69 || key == 81 ? 1 : -1;
+                    if (wanted < 0 || wanted != value) matches = false;
+                }
+                start = in.position();
+                rgb[m] = properties(in, version, zoom, 27, true);
+                in.position(start);
+                rgba[m] = properties(in, version, zoom, 8, true);
+                if (version >= 20) varint(in);
+                if (matches && pairs > specificity) { chosen = m; specificity = pairs; }
+            }
+            int colour = inherited(rgb, parents, chosen, sheetRgb);
+            int factor = inherited(rgba, parents, chosen, sheetRgba);
+            return colour != 0 ? (colour & 0x00ffffff) | (factor != 0 ? factor & 0xff000000 : 0xff000000)
+                    : factor != 0 ? factor : 0xffffffff;
+        } catch (java.nio.BufferUnderflowException | IllegalArgumentException bad) {
+            throw new IOException("Truncated DvMt material", bad);
+        }
+    }
+
+    private static int inherited(int[] values, int[] parents, int selected, int sheet) throws IOException {
+        for (int hops = 0; selected >= 0; hops++, selected = parents[selected]) {
+            if (hops >= values.length) throw new IOException("DvMt parent cycle");
+            if (values[selected] != 0) return values[selected];
+        }
+        return sheet;
     }
 
     private TreeAssets() {
@@ -318,7 +183,6 @@ final class TreeAssets {
     /** Called by NativeTileClient after each manifest refresh; null versions mean the tileset is absent. */
     void setSource(String manifestToken, String style59, String style60) {
         token = manifestToken; version59 = style59; version60 = style60;
-        Runnable again=renderAgain;if(again!=null)again.run();
     }
     boolean available() { return token != null && version59 != null && version60 != null; }
 
@@ -449,18 +313,18 @@ final class TreeAssets {
             in.position(4);
             int version = in.getInt();
             in.getLong(); in.getShort();
-            Integer sheet = properties(in, version, zoom), chosen = null;
-            int count = in.getShort() & 0xffff;
+            int sheet = properties(in, version, zoom);
+            int count = in.getShort() & 0xffff, chosen = 0;
             for (int m = 0; m < count; m++) {
                 if (version >= 19) in.getShort();
                 int pairs = in.getShort() & 0xffff;
                 in.position(in.position() + pairs * 6);
-                Integer colour = properties(in, version, zoom);
+                int colour = properties(in, version, zoom);
                 if (version >= 20) varint(in);
                 if (m == variant) chosen = colour;
             }
-            if (chosen != null) return chosen;
-            return sheet != null ? sheet : fallback;
+            if (chosen != 0) return chosen;
+            return sheet != 0 ? sheet : fallback;
         } catch (java.nio.BufferUnderflowException | IllegalArgumentException bad) { throw new IOException("Truncated DvMt material", bad); }
     }
 
@@ -538,34 +402,32 @@ final class TreeAssets {
         return out;
     }
 
-    private static Integer properties(ByteBuffer in, int version, int zoom) throws IOException {
+    private static int properties(ByteBuffer in, int version, int zoom) throws IOException {
         return properties(in, version, zoom, 8, false);
     }
 
-    // Purpose: retain the legacy numeric tree-variant property grammar with explicit
-    // absence. Contract: null is absent, integer zero is real RGBA; legacy inclusive
-    // range/first-range fallback is unchanged. Native selection uses DaVinciMaterial.
-    // Invocation: tree variant/texture readers. Verification: host material fixtures.
-    private static Integer properties(ByteBuffer in, int version, int zoom, int wantedKey, boolean halfOpen) throws IOException {
-        int count = in.getShort() & 0xffff;
-        Integer colour = null;
+    // Purpose: share the existing property grammar with native RGB selection.
+    // Contract: legacy tree calls retain inclusive range edges; DaVinci ranges use
+    // [start,end), with the final endpoint included. Invocation: both colour readers.
+    private static int properties(ByteBuffer in, int version, int zoom, int wantedKey, boolean halfOpen) throws IOException {
+        int count = in.getShort() & 0xffff, colour = 0;
         for (int p = 0; p < count; p++) {
             int kind = in.get() & 0xff;
             long size = version >= 21 ? varint(in) : 0;
             if (kind >= 10) { in.position(in.position() + (int) size); continue; }
             int key = in.get() & 0xff, flag = in.get() & 0xff;
             int ranges = flag == 0 ? 1 : in.get() & 0xff;
-            Integer first = null, inRange = null;
+            int first = 0, inRange = 0;
             for (int r = 0; r < ranges; r++) {
                 int start = 0, end = 24;
                 if (flag != 0) { start = in.get() & 0xff; end = in.get() & 0xff; }
                 int value = value(in, kind);
                 if (key == wantedKey && (kind == 0 || kind == 7)) {
                     if (r == 0) first = value;
-                    if (inRange == null && zoom >= start && (zoom < end || zoom == end && (!halfOpen || r == ranges - 1))) inRange = value;
+                    if (inRange == 0 && zoom >= start && (zoom < end || zoom == end && (!halfOpen || r == ranges - 1))) inRange = value;
                 }
             }
-            if (key == wantedKey && (kind == 0 || kind == 7)) colour = inRange != null ? inRange : first;
+            if (key == wantedKey && (kind == 0 || kind == 7)) colour = inRange != 0 ? inRange : first;
         }
         return colour;
     }

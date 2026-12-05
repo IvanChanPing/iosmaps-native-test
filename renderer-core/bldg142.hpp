@@ -6,13 +6,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <vector>
-#include <map>
 
 namespace iosmaps {
-struct BuildingMaterialBinding {
-    std::uint64_t id=0;
-    std::map<std::uint32_t,std::uint32_t> attributes;
-};
 
 // Apple's BldgDecoderV1 topology u32 stream (lambda $_5 output) plus the per-building colour attribute spr14 (RGB,
 // one per building, in stream order) and the chapter's Mercator dequantiser. Type 253 feature ids are NOT decoded
@@ -25,7 +20,6 @@ struct BuildingTopology {
     // spr01 order; buildingMaterials has one resolved ID per decoded building.
     // Verification: original _readMaterials(true) and the two-entry Queensboro fixture.
     std::vector<std::uint64_t> materialIds, buildingMaterials;
-    std::vector<BuildingMaterialBinding> materialBindings;
     std::uint16_t xyScaleBits = 0, zScaleBits = 0;
     std::int32_t xyOffset = 0, zOffset = 0;
     std::int16_t zMin = 0, zMax = 0;
@@ -51,13 +45,6 @@ struct MeshPlacement { double scale = 1, offsetX = 0, offsetY = 0; };
 // including upper tiers. Verification: datum and MAP byte probes.
 void building_mesh(const std::vector<std::uint8_t>& tile, const MeshPlacement& placement, std::vector<std::uint8_t>& out,
                    std::vector<std::uint8_t>* terrain = nullptr);
-// Purpose: preserve feature-conditioned bindings beside unchanged 32-byte geometry.
-// Invocation: Android decodeBuildings. Contract: ID slot contains an index into the
-// accompanying table, including attrs; legacy building_mesh keeps raw IDs for host
-// callers. MAP bytes are identical. Verification: binding transport/cache host test.
-void building_mesh_bound(const std::vector<std::uint8_t>& tile,const MeshPlacement& placement,
-                         std::vector<std::uint8_t>& out,std::vector<std::uint8_t>* terrain,
-                         std::vector<BuildingMaterialBinding>* bindings);
 
 // Generic gcl::gpcc point cloud (Claude 2026-12-04, iOS trees). Same TLV stream as chapter 142 without the building
 // prefix: GeoServices geo::codec::decodePointCloud 0x192f95ba8 hands the raw bytes to gcl::gpcc::Decoder::decode.

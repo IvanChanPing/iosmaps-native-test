@@ -55,13 +55,13 @@ final class DiagLog {
     }
 
     /** Purpose: retain the appended Flyover heap fields on the existing HTTP path. Invocation: existing log callers.
-     *  Contract: Flyover and 1 Hz shade3d/perf3d summaries get 8192 chars; other lines keep 600, and total queued characters
+     *  Contract: only the 2 s Flyover summary gets 8192 chars; all other lines keep 600, and total queued characters
      *  keep the old 3000*600 bound. Logcat may truncate independently; uploader sends the retained complete line.
      *  Verification: source/parse review only; no Android build or runtime was requested. */
     static void log(String line) {
         if (!enabled) return;
         String text = String.format(java.util.Locale.US, "%.3f %s", (System.nanoTime() - START) / 1e9, line);
-        int limit = line.startsWith("flyover frame ") || line.startsWith("DBG/shade3d") || line.startsWith("DBG/perf3d") ? MAX_FRAME_LINE : MAX_LINE;
+        int limit = line.startsWith("flyover frame ") ? MAX_FRAME_LINE : MAX_LINE;
         if (text.length() > limit) text = text.substring(0, limit);
         Log.i("DBG/perf", text);
         if (ENDPOINT.isEmpty()) return;

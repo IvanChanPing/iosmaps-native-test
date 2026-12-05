@@ -21,13 +21,6 @@ struct SurfaceMesh {
     std::vector<float> triangle_z;
     std::vector<std::vector<float>> line_z;
     float z_div = 1;
-    // Purpose: carry native material identity and per-corner texture coordinates
-    // independently of MAP attributes/XY. Invocation: 3D material transport.
-    // Contract: ID comes from the bound chapter100 material, UVs from each direct
-    // vertex's type0/type1 mapping; absent mapping stays an empty vector.
-    // Verification: real style58 binding/UV host probe; no native frame claim.
-    std::uint64_t material_id = 0;
-    std::vector<float> triangle_uv;
 };
 // iOS 3D trees / instanced library models (Claude 2026-12-04). One instance of a DVas model placed by the ch100 tail:
 // GeoServices _readDaVinci3DData -> readRenderableTransforms 0x192f95a14 (u32 n, f32 scaleMin, f32 scaleMax, u16 rotBits,

@@ -75,8 +75,7 @@ std::vector<SurfaceMesh> read_surface_meshes(const std::uint8_t* data, std::size
         return static_cast<float>((double(zMin) + (double(zOffset) + raw)
             * std::ldexp(1.0, 1 - int(zScaleBits)) * (double(zMax) - zMin)) / zDiv);
     };
-    const auto uvBits = r.get<std::uint16_t>(), uvScaleBits = r.get<std::uint16_t>();
-    const auto uvOffset = r.get<std::int32_t>();
+    const auto uvBits = r.get<std::uint16_t>(); r.get<std::uint16_t>(); r.get<std::int32_t>();
     if (xyScaleBits == 0 || xyScaleBits > 31) throw DecodeError("dv3d xy scale");
     const float xyScale = 1.0f / static_cast<float>(1u << (xyScaleBits - 1));
     Bits b{data, size, r.p * 8};
@@ -89,42 +88,14 @@ std::vector<SurfaceMesh> read_surface_meshes(const std::uint8_t* data, std::size
     for (std::uint32_t i = 0; i < nA; ++i) z[i] = height(static_cast<std::int32_t>(b.get(zBits)));
     // texture mappings, keyed by the vertex start of the mesh they belong to
     std::vector<std::pair<std::uint32_t, std::array<float, 4>>> directional;
-    std::vector<std::uint32_t> directionalCounts;
-    // Purpose: decode the native mapping lookup without changing legacy MAP mapping.
-    // Invocation: direct mesh construction below. Contract: half-open source ranges;
-    // type1 retains direction magnitude, u=cross(q,D)/dot(D,D), v=dot(q,D)/dot(D,D).
-    // Type0 uses the declared quantizer. Verification: q3 native address 0x1b65f2a98
-    // and real sample UV probe; float values are retained until GPU upload.
-    std::map<std::uint32_t, std::array<float, 2>> vertexUV;
     const auto ntex = b.get(16);
     for (std::uint32_t t = 0; t < ntex; ++t) {
         const auto id = b.get(32); const auto cnt = b.get(16); const auto kind = b.get(8);
-        if (kind == 0) {
-            if (uvScaleBits == 0 || uvScaleBits > 32 || uvBits > 32)
-                throw DecodeError("dv3d explicit UV quantizer");
-            for (std::uint32_t k = 0; k < cnt; ++k) {
-                std::array<float, 2> uv{};
-                for (auto& f : uv) {
-                    // Native unsigned addition wraps before signed conversion and double scaling.
-                    const std::uint32_t bits=std::uint32_t(uvOffset)+b.get(uvBits);
-                    std::int32_t signedValue;std::memcpy(&signedValue,&bits,4);
-                    f=static_cast<float>(double(signedValue)*std::ldexp(1.0,1-int(uvScaleBits)));
-                }
-                vertexUV[id + k] = uv;
-            }
-        }
+        if (kind == 0) { for (std::uint32_t k = 0; k < cnt * 2; ++k) b.get(uvBits); }
         else if (kind == 1) {
             std::array<float, 4> m{};
             for (auto& f : m) { auto raw = b.get(32); std::memcpy(&f, &raw, 4); }
             directional.emplace_back(id, m);
-            directionalCounts.push_back(cnt);
-            const float denom = m[2]*m[2] + m[3]*m[3];
-            if (!(denom > 0) || !std::isfinite(denom)) throw DecodeError("dv3d directional UV scale");
-            for (std::uint32_t k = 0; k < cnt && std::uint64_t(id) + k < nA; ++k) {
-                const auto v = id + k;
-                const float qx = xy[v*2] - m[0], qy = xy[v*2+1] - m[1];
-                vertexUV[v] = {(qx*m[3]-qy*m[2])/denom, (qx*m[2]+qy*m[3])/denom};
-            }
         } else throw DecodeError("dv3d texture mapping kind");
     }
     r.p = (b.bit + 7) / 8;
@@ -134,10 +105,9 @@ std::vector<SurfaceMesh> read_surface_meshes(const std::uint8_t* data, std::size
     for (auto& v : idx) v = r.get<std::uint16_t>();
     // _readMaterials: u16 count; record u8 flags (bit0 = 8-byte id), u8 nAttr, nAttr x (u16 id, u32 value)
     std::vector<std::vector<std::pair<std::uint32_t, std::uint32_t>>> materials(r.get<std::uint16_t>());
-    std::vector<std::uint64_t> materialIds;
     for (auto& m : materials) {
         if (!(r.get<std::uint8_t>() & 1)) throw DecodeError("dv3d material without id not ported");
-        materialIds.push_back(r.get<std::uint64_t>());
+        r.skip(8);
         const auto na = r.get<std::uint8_t>();
         for (unsigned k = 0; k < na; ++k) { auto id = r.get<std::uint16_t>(); m.emplace_back(id, r.get<std::uint32_t>()); }
     }
@@ -153,9 +123,8 @@ std::vector<SurfaceMesh> read_surface_meshes(const std::uint8_t* data, std::size
         if (m.type > 3) throw DecodeError("dv3d mesh type");
     }
     std::vector<std::pair<std::size_t, std::size_t>> blobs(mB);   // mesh list B: u32, u32, varuint size, tmesh blob
-    std::vector<std::uint32_t> blobVertexStarts(mB);
     for (unsigned k = 0; k < mB; ++k) {
-        blobVertexStarts[k]=r.get<std::uint32_t>(); r.get<std::uint32_t>();
+        r.get<std::uint32_t>(); r.get<std::uint32_t>();
         const auto len = static_cast<std::size_t>(r.varint());
         r.need(len); blobs[k] = {r.p, len}; r.skip(len);
     }
@@ -225,7 +194,7 @@ std::vector<SurfaceMesh> read_surface_meshes(const std::uint8_t* data, std::size
                     if (km >= poly_first.size()) continue;
                     std::size_t pstart = 0;
                     for (std::size_t sidx = 0; sidx < poly_first[km]; ++sidx) pstart += std::size_t(poly.strip_len[sidx]);
-                    SurfaceMesh s; s.attributes = materials[mat]; s.z_div = zDiv; s.material_id = materialIds[mat];
+                    SurfaceMesh s; s.attributes = materials[mat]; s.z_div = zDiv;
                     for (int j = 0; j < poly.strips_per_mesh[km]; ++j) {
                         const std::size_t sidx = poly_first[km] + std::size_t(j);
                         if (sidx >= poly.strip_len.size()) break;
@@ -240,58 +209,31 @@ std::vector<SurfaceMesh> read_surface_meshes(const std::uint8_t* data, std::size
                     out.push_back(std::move(s));
                     continue;
                 }
-                SurfaceMesh s; s.attributes = materials[mat]; s.z_div = zDiv; s.material_id = materialIds[mat];
+                SurfaceMesh s; s.attributes = materials[mat]; s.z_div = zDiv;
                 const auto& range = logicalB[kb];
                 const auto& tm = decodedB.at(range.blob);
-                // Purpose: resolve compressed corners in the same global UV domain
-                // as list A. Invocation: list-B emission. Contract: first record u32
-                // is the global vertex start (native dv3d.c uVar79 -> position array);
-                // partial mappings produce no invented coordinates. Verification:
-                // reference loop and host decoder/complete-UV wire checks.
-                bool completeUV=true;
                 for (std::size_t ti = range.first; ti < range.first + range.count; ++ti)
                     for (int c3 = 0; c3 < 3; ++c3) {
-                        const auto local=static_cast<std::size_t>(tm.triangles[ti][c3]);
-                        const auto& p = tm.positions[local];
+                        const auto& p = tm.positions[static_cast<std::size_t>(tm.triangles[ti][c3])];
                         s.triangles.push_back((xyOffset + p[0]) * xyScale); s.triangles.push_back((xyOffset + p[1]) * xyScale);
                         s.triangle_z.push_back(height(p[2]));
-                        const auto global=std::uint64_t(blobVertexStarts[range.blob])+local;
-                        auto uv=global<=UINT32_MAX?vertexUV.find(static_cast<std::uint32_t>(global)):vertexUV.end();
-                        std::array<float,2> coords{};bool found=uv!=vertexUV.end();
-                        if(found)coords=uv->second;
-                        else for(std::size_t j=0;j<directional.size();j++) {
-                            const auto& mapping=directional[j];
-                            if(global<mapping.first || global-mapping.first>=directionalCounts[j])continue;
-                            const auto& m=mapping.second;
-                            const float qx=(xyOffset+p[0])*xyScale-m[0],qy=(xyOffset+p[1])*xyScale-m[1];
-                            const float denom=m[2]*m[2]+m[3]*m[3];
-                            coords={(qx*m[3]-qy*m[2])/denom,(qx*m[2]+qy*m[3])/denom};found=true;break;
-                        }
-                        if(found){s.triangle_uv.push_back(coords[0]);s.triangle_uv.push_back(coords[1]);}
-                        else completeUV=false;
                     }
-                if(!completeUV)s.triangle_uv.clear();
                 out.push_back(std::move(s));
                 continue;
             }
             const auto& m = meshes[mesh];
             if (m.type != 0) continue;  // only triangle lists observed in list A of real tiles
             if (std::size_t{m.istart} + m.icount > idx.size()) throw DecodeError("dv3d index range");
-            SurfaceMesh s; s.attributes = materials[mat]; s.z_div = zDiv; s.material_id = materialIds[mat];
-            bool completeUV = true;
+            SurfaceMesh s; s.attributes = materials[mat]; s.z_div = zDiv;
             for (std::uint32_t i = 0; i + 2 < m.icount; i += 3) {
                 for (int c = 0; c < 3; ++c) {
                     const auto v = std::size_t{m.vstart} + idx[m.istart + i + c];
                     if (v >= nA) throw DecodeError("dv3d vertex range");
                     s.triangles.push_back(xy[v * 2]); s.triangles.push_back(xy[v * 2 + 1]);
                     s.triangle_z.push_back(z[v]);
-                    const auto uv = vertexUV.find(static_cast<std::uint32_t>(v));
-                    if (uv == vertexUV.end()) completeUV = false;
-                    else { s.triangle_uv.push_back(uv->second[0]); s.triangle_uv.push_back(uv->second[1]); }
                 }
             }
             for (const auto& [id, mapping] : directional) if (id == m.vstart) { s.mapping = mapping; s.has_mapping = true; }
-            if (!completeUV) s.triangle_uv.clear();
             out.push_back(std::move(s));
         }
     }

@@ -32,8 +32,7 @@ object FlyoverRules {
         source = "built-in",
         // Purpose: native daytime 3D lighting defaults before remote/cache rules.
         // Invocation: renderer tune lookup. Contract: MAP never samples these keys;
-        // negative AO radius/intensity selects scene; negative U/Q/C selects the
-        // camera-derived values. Negative sky colours select the generated day STYL.
+        // negative AO U/Q/C selects reported port equivalents until native calibration.
         // Verification: source/default parity with flyover-rules.json and host shaders.
         tune = mapOf(
             "TESTAPP_SURFACE_STEEPNESS_FACTOR" to 0.0,
@@ -41,44 +40,8 @@ object FlyoverRules {
             "TESTAPP_LIGHT_AZIMUTH" to 270.0, "TESTAPP_LIGHT_ALTITUDE" to 70.0,
             "TESTAPP_LIGHT_AZIMUTH_LOW" to 240.0, "TESTAPP_LIGHT_ALTITUDE_LOW" to 65.0,
             "TESTAPP_LIGHT_COLOUR" to 14606046.0, "TESTAPP_AMBIENT_COLOUR" to 11842740.0,
-            "TESTAPP_AO" to 1.0, "TESTAPP_AO_RADIUS" to -1.0, "TESTAPP_AO_INTENSITY" to -1.0,
-            "TESTAPP_AO_MIN_RADIUS" to 0.01, "TESTAPP_AO_MIN_INTENSITY" to 0.01,
-            "TESTAPP_SHADOW_INTENSITY" to -1.0,
-            "TESTAPP_SHADOW_SCALE" to 0.25, "TESTAPP_SHADOW_MODE_SCALE" to 2.0/3.0,
-            "TESTAPP_SHADOW_EXPONENT" to -50.0,
-            "TESTAPP_SHADOW_FADE_START" to 1.5, "TESTAPP_SHADOW_FADE_SPAN" to 0.5,
-            "TESTAPP_TREE_SHADOW_CAST" to 0.0,
-            "TESTAPP_GROUND_UPLOAD_MS" to 4.0,
-            // Android residency/retry policy, not an asserted iOS numeric default.
-            "TESTAPP_GROUND_CPU_MB" to 32.0, "TESTAPP_GROUND_CPU_ENTRIES" to 512.0,
-            "TESTAPP_GROUND_RETRY_MS" to 30000.0, "TESTAPP_GROUND_RETRY_ATTEMPTS" to 3.0,
-            // Native RibbonStyle: negative width/metric select material/tile values.
-            "TESTAPP_RIBBON_WIDTH_M" to -1.0, "TESTAPP_RIBBON_DEFAULT_WIDTH_M" to 0.2,
-            "TESTAPP_RIBBON_UNITS_PER_METRE" to -1.0, "TESTAPP_RIBBON_V_SCALE" to 1.0,
-            "TESTAPP_RIBBON_ELEVATION_M" to 0.0, "TESTAPP_RIBBON_EPSILON_SQ" to 1e-10,
-            "TESTAPP_RIBBON_TEXTURES" to 1.0,
-            "TESTAPP_LIGHT_ATTENUATION_START" to 0.1, "TESTAPP_LIGHT_ATTENUATION_SPAN" to 0.1,
-            "TESTAPP_LIGHT_ATTENUATION_SCALE" to 10.0,
-            "TESTAPP_LIGHT_EXPOSURE" to -1.0,
+            "TESTAPP_AO" to 1.0, "TESTAPP_AO_RADIUS" to 0.07, "TESTAPP_AO_INTENSITY" to 0.5,
             "TESTAPP_AO_U" to -1.0, "TESTAPP_AO_Q" to -1.0, "TESTAPP_AO_C" to -1.0,
-            "TESTAPP_STYLE_RENDER_SCALE" to 1.0, "TESTAPP_STYLE_REFERENCE_WIDTH" to 512.0,
-            "TESTAPP_GROUND_FOG" to 1.0, "TESTAPP_FOG_RANGE_K" to 1.0309277772903442,
-            "TESTAPP_SKY_TOP" to -1.0, "TESTAPP_SKY_BOTTOM" to -1.0,
-            // Native SSAO defaults; negative style values use the generated STYL asset.
-            "TESTAPP_SSAO" to 1.0, "TESTAPP_SSAO_INTENSITY" to -1.0,
-            "TESTAPP_SSAO_TOP_DOWN" to -1.0, "TESTAPP_SSAO_RADIUS" to -1.0, "TESTAPP_SSAO_TINT" to -1.0,
-            "TESTAPP_SSAO_PITCH_SCALE" to 12.73239517211914, "TESTAPP_SSAO_RADIUS_SCALE" to 20.0,
-            "TESTAPP_SSAO_SCALE" to 0.4, "TESTAPP_DEPTH_SCALE" to 0.8,
-            "TESTAPP_SSAO_BIAS" to 0.02, "TESTAPP_SSAO_DEPTH_THRESHOLD" to 5.0,
-            "TESTAPP_SSAO_FALLOFF" to 40.0, "TESTAPP_SSAO_MAX_DISTANCE" to 0.04,
-            "TESTAPP_SSAO_MAX_INTENSITY" to 1.0, "TESTAPP_SSAO_BLURRINESS" to 4.0,
-            "TESTAPP_SSAO_DEPTH_BLURRINESS" to 0.1, "TESTAPP_SSAO_BLUR" to 1.0,
-            "TESTAPP_SSAO_HIGH_COUNT" to 1.0, "TESTAPP_SSAO_DEPTH_AWARE_BLUR" to 0.0,
-            "TESTAPP_SSAO_BLUR_SIZE" to 1.0, "TESTAPP_SSAO_MIN_INTENSITY" to 0.01,
-            "TESTAPP_SSAO_METRES_PER_PIXEL" to -1.0,
-            "TESTAPP_SSAO_RECONSTRUCTION_SCALE" to 1000.0, "TESTAPP_SSAO_DISTANCE_SCALE" to 0.0010000000474974513,
-            "TESTAPP_SSAO_GAIN" to 1.75, "TESTAPP_SSAO_DIAGONAL_SCALE" to 0.7070000171661377,
-            "TESTAPP_SSAO_NOISE_EPSILON" to 0.000010013580322265625,
         ),
     )
 
@@ -142,57 +105,7 @@ object FlyoverRules {
         }
         val tune = HashMap<String, Double>()
         o.optJSONObject("tune")?.let { j -> for (k in j.keys()) { val v = j.getDouble(k); require(v.isFinite()) { "bad tune.$k" }; tune[k] = v } }
-        validateShading(tune)
         return Rules(ver, markers, versions("pinVersion"), versions("fallbackVersion"), source, tune)
-    }
-
-    /** Purpose: reject an entire invalid optional-shading snapshot before publication.
-     * Invocation: parse, before apply/cache writes. Contract: existing refresh logging
-     * reports rejection once and current keeps the prior valid Rules. Check float
-     * representability as JNI consumes floats; negative automatic overrides are -1.
-     * Verification: host invalid-setting tests; no GL-thread parsing or retry loop. */
-    fun validateShading(tune: Map<String, Double>) {
-        fun range(key: String, lo: Double, hi: Double, open: Boolean = false, automatic: Boolean = false) {
-            val v = tune[key] ?: return
-            require(v.isFinite() && v.toFloat().isFinite() &&
-                (automatic && v == -1.0 || (if (open) v > lo && v.toFloat() > lo.toFloat() else v >= lo) && v <= hi)) { "bad tune.$key" }
-        }
-        for ((key, value) in tune) if (key.startsWith("TESTAPP_"))
-            require(value.toFloat().isFinite()) { "bad tune.$key float overflow" }
-        for (key in listOf("SSAO_SCALE", "DEPTH_SCALE", "SHADOW_SCALE", "SHADOW_MODE_SCALE"))
-            range("TESTAPP_$key", 0.0, 1.0, open = true)
-        for (key in listOf("SHADOW_FADE_SPAN", "SSAO_BLURRINESS", "SSAO_DEPTH_BLURRINESS",
-            "SSAO_RECONSTRUCTION_SCALE", "SSAO_NOISE_EPSILON", "STYLE_RENDER_SCALE", "STYLE_REFERENCE_WIDTH",
-            "GROUND_UPLOAD_MS")) range("TESTAPP_$key", 0.0, Float.MAX_VALUE.toDouble(), open = true)
-        for (key in listOf("SSAO_METRES_PER_PIXEL", "RIBBON_UNITS_PER_METRE"))
-            range("TESTAPP_$key", 0.0, Float.MAX_VALUE.toDouble(), open = true, automatic = true)
-        range("TESTAPP_SSAO_BLUR_SIZE", 0.0, 32.0)
-        range("TESTAPP_GROUND_CPU_MB", 0.0, 192.0, open = true)
-        range("TESTAPP_GROUND_CPU_ENTRIES", 1.0, 65536.0)
-        range("TESTAPP_GROUND_RETRY_MS", 0.0, 3600000.0, open = true)
-        range("TESTAPP_GROUND_RETRY_ATTEMPTS", 1.0, 100.0)
-        tune["TESTAPP_SSAO_BLUR_SIZE"]?.let { require(it == kotlin.math.floor(it)) { "bad tune.TESTAPP_SSAO_BLUR_SIZE integer" } }
-        for (key in listOf("SHADOW_INTENSITY", "SSAO_INTENSITY", "SSAO_TOP_DOWN", "AO_INTENSITY"))
-            range("TESTAPP_$key", 0.0, 1.0, automatic = true)
-        for (key in listOf("SSAO_RADIUS", "AO_RADIUS", "AO_U", "AO_C", "RIBBON_WIDTH_M"))
-            range("TESTAPP_$key", 0.0, Float.MAX_VALUE.toDouble(), automatic = true)
-        range("TESTAPP_AO_Q", 0.0, 26.0, automatic = true)
-        for (key in listOf("SURFACE_STEEPNESS_FACTOR", "AO_MIN_INTENSITY", "SSAO_MIN_INTENSITY", "SSAO_MAX_INTENSITY"))
-            range("TESTAPP_$key", 0.0, 1.0)
-        for (key in listOf("SSAO_BIAS", "SSAO_DEPTH_THRESHOLD", "SSAO_FALLOFF", "SSAO_MAX_DISTANCE",
-            "SSAO_PITCH_SCALE", "SSAO_RADIUS_SCALE", "SSAO_DISTANCE_SCALE", "SSAO_GAIN", "SSAO_DIAGONAL_SCALE",
-            "AO_MIN_RADIUS", "RIBBON_DEFAULT_WIDTH_M", "RIBBON_V_SCALE", "RIBBON_EPSILON_SQ",
-            "LIGHT_ATTENUATION_SPAN", "LIGHT_ATTENUATION_SCALE", "SHADOW_FADE_START"))
-            range("TESTAPP_$key", 0.0, Float.MAX_VALUE.toDouble())
-        range("TESTAPP_SHADOW_EXPONENT", -Float.MAX_VALUE.toDouble(), 0.0)
-        range("TESTAPP_FOG_RANGE_K", 1.0, 600.0, open = true)
-        for (key in listOf("LIGHT_ALTITUDE", "LIGHT_ALTITUDE_LOW")) range("TESTAPP_$key", -90.0, 90.0)
-        for (key in listOf("LIGHT_AZIMUTH", "LIGHT_AZIMUTH_LOW")) range("TESTAPP_$key", -360.0, 360.0)
-        for (key in listOf("LIGHT_COLOUR", "AMBIENT_COLOUR")) range("TESTAPP_$key", 0.0, 16777215.0)
-        for (key in listOf("SSAO_TINT", "SKY_TOP", "SKY_BOTTOM")) range("TESTAPP_$key", 0.0, 16777215.0, automatic = true)
-        val minimum = tune["TESTAPP_SURFACE_STEEPNESS_MIN"] ?: 0.05
-        val maximum = tune["TESTAPP_SURFACE_STEEPNESS_MAX"] ?: 0.3
-        require(minimum in 0.0..1.0 && maximum in minimum..1.0) { "bad surface steepness interval" }
     }
 
     private fun hex(s: String): ByteArray {

@@ -1,7 +1,6 @@
 #pragma once
 
 #include <GLES3/gl3.h>
-#include "shade_diagnostics.hpp"
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -98,10 +97,6 @@ public:
 
     GLuint name() const { return name_; }
     std::size_t size() const { return bytes_.size(); }
-    // Purpose: fit retained 3D caster bounds without a GPU readback or a second copy.
-    // Invocation: shadow collection on the GL owner. Contract: read-only until replace;
-    // caller caches the derived bounds. Verification: real-tile shadow host probe.
-    const std::vector<std::uint8_t>& data() const { return bytes_; }
 
     // Purpose: release a GPU allocation without discarding recoverable CPU bytes.
     // Invocation: render owner evicts tile or tears down its still-current context.
@@ -129,10 +124,7 @@ public:
 
 private:
     static void check(const char* operation) {
-        // Purpose/invocation: keep pass-probed errors visible at this original check.
-        // Contract: same exception/dirtiness semantics; no observer means raw GL.
-        // Verification: optional-failure and retained-buffer host checks.
-        GLenum error = ShadeDiagnostics::renderError();
+        GLenum error = glGetError();
         if (error != GL_NO_ERROR) {
             throw std::runtime_error(std::string(operation) + " GLES error " + std::to_string(error));
         }

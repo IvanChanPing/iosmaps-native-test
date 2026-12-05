@@ -8,8 +8,7 @@ namespace {
 // Contract: missing handles are errors; JNI allocation/copy exceptions stay pending.
 // Verification: host syntax/signature review; Android linking is not yet compiled.
 void fail(JNIEnv* env, const std::exception& error) {
-    auto type = env->FindClass(dynamic_cast<const std::logic_error*>(&error)
-            ? "java/lang/IllegalArgumentException" : "java/lang/IllegalStateException");
+    auto type = env->FindClass("java/lang/IllegalStateException");
     if (type) env->ThrowNew(type, error.what());
 }
 iosmaps::TileGpuRenderer& owner(jlong handle) {
@@ -22,24 +21,6 @@ extern "C" JNIEXPORT jlong JNICALL
 Java_com_iosmaps_renderer_demo_NativeGpuRenderer_create(JNIEnv* env, jclass) {
     try { return reinterpret_cast<jlong>(new iosmaps::TileGpuRenderer()); }
     catch (const std::exception& error) { fail(env, error); return 0; }
-}
-// Purpose: fixed-storage 3D observation through the existing Java DiagLog uploader.
-// Invocation: GL frame/stage boundaries; labels pass actual batch counts.
-// Contract: no retained Java arrays, strings only at 1 Hz, MAP disables the observer.
-// Verification: JNI host syntax and production EGL verifier comparisons.
-extern "C" JNIEXPORT void JNICALL
-Java_com_iosmaps_renderer_demo_NativeGpuRenderer_diagnosticsBegin(JNIEnv* env,jclass,jlong handle,jboolean enabled) {
-    try{owner(handle).diagnosticsBegin(enabled);}catch(const std::exception& e){fail(env,e);}
-}
-extern "C" JNIEXPORT jint JNICALL
-Java_com_iosmaps_renderer_demo_NativeGpuRenderer_diagnosticsStage(JNIEnv* env,jclass,jlong handle,jint stage,jboolean probe) {
-    try{auto& d=owner(handle).diagnostics;if(probe)d.probe();return d.enter(stage);}catch(const std::exception& e){fail(env,e);return 15;}
-}
-extern "C" JNIEXPORT jstring JNICALL
-Java_com_iosmaps_renderer_demo_NativeGpuRenderer_diagnosticsEnd(JNIEnv* env,jclass,jlong handle,jlong labelDraws,jlong labelTriangles,jint labelErrors) {
-    try{auto& r=owner(handle);r.diagnostics.addCounts(iosmaps::ShadeDiagnostics::Label,labelDraws,labelTriangles);
-        r.diagnostics.errors[iosmaps::ShadeDiagnostics::Label]|=labelErrors;
-        auto s=r.diagnosticsEnd();return s.empty()?nullptr:env->NewStringUTF(s.c_str());}catch(const std::exception& e){fail(env,e);return nullptr;}
 }
 extern "C" JNIEXPORT void JNICALL
 Java_com_iosmaps_renderer_demo_NativeGpuRenderer_destroy(JNIEnv* env, jclass, jlong handle, jboolean current) {
@@ -77,14 +58,6 @@ extern "C" JNIEXPORT void JNICALL
 Java_com_iosmaps_renderer_demo_NativeGpuRenderer_begin(JNIEnv* env, jclass, jlong handle, jint width, jint height) {
     try { owner(handle).begin(width, height); }
     catch (const std::exception& error) { fail(env, error); }
-}
-extern "C" JNIEXPORT void JNICALL
-Java_com_iosmaps_renderer_demo_NativeGpuRenderer_saveOptionalState(JNIEnv* env,jclass,jlong handle) {
-    try{owner(handle).saveOptionalState();}catch(const std::exception& error){fail(env,error);}
-}
-extern "C" JNIEXPORT void JNICALL
-Java_com_iosmaps_renderer_demo_NativeGpuRenderer_restoreOptionalState(JNIEnv* env,jclass,jlong handle,jboolean failed) {
-    try{owner(handle).restoreOptionalState(failed);}catch(const std::exception& error){fail(env,error);}
 }
 // Purpose: give the final label probes the exact camera that produced shared scene depth.
 // Invocation: GL thread after begin/draw; copies 16 column-major floats, never rebuilds projection.
@@ -131,66 +104,22 @@ Java_com_iosmaps_renderer_demo_NativeGpuRenderer_draw(JNIEnv* env, jclass, jlong
                            static_cast<std::uint32_t>(color), stripe, direct == JNI_TRUE);
     } catch (const std::exception& error) { fail(env, error); }
 }
-// Purpose: detailed-surface JNI: immutable XYZ/expansion plus optional float2 UVs,
-// or one counted-XYZ ribbon group whose topology/UVs are generated natively,
+// Purpose: minimal detailed-surface JNI: immutable six-float triangle vertices in,
 // retained resource ID out; drawing changes uniforms only. Invocation: 3D pass.
 // Contract: float tile XYZ never enters the decimetre building format. Exceptions
 // use the existing renderer failure route; Java LRU owns remove/context-loss.
 // Verification: host native/JNI syntax and real-data GLES checks; Android UI separate.
 extern "C" JNIEXPORT jlong JNICALL
-Java_com_iosmaps_renderer_demo_NativeGpuRenderer_addDetailed(JNIEnv* env, jclass, jlong handle, jbyteArray vertices, jfloatArray uv, jboolean ribbon) {
+Java_com_iosmaps_renderer_demo_NativeGpuRenderer_addDetailed(JNIEnv* env, jclass, jlong handle, jbyteArray vertices) {
     try {
         if (!vertices) throw std::invalid_argument("Missing detailed vertices");
         std::vector<std::uint8_t> bytes(static_cast<std::size_t>(env->GetArrayLength(vertices)));
         if (!bytes.empty()) env->GetByteArrayRegion(vertices, 0, static_cast<jsize>(bytes.size()), reinterpret_cast<jbyte*>(bytes.data()));
-        std::vector<float> coords(uv?env->GetArrayLength(uv):0);
-        if(!coords.empty())env->GetFloatArrayRegion(uv,0,coords.size(),coords.data());
         if (env->ExceptionCheck()) return 0;
         auto& value = owner(handle);
-        const auto id = ribbon ? value.addRibbon(std::move(bytes)) : value.addDetailed(std::move(bytes),coords); value.uploadNow(id);
+        const auto id = value.addDetailed(std::move(bytes)); value.uploadNow(id);
         return static_cast<jlong>(id);
     } catch (const std::exception& error) { fail(env, error); return 0; }
-}
-// Purpose: live ribbon layout shared by colour, shadow and camera-depth draws.
-// Contract: native validates finite values; JNI retains no references. Host GLES tested.
-extern "C" JNIEXPORT void JNICALL
-Java_com_iosmaps_renderer_demo_NativeGpuRenderer_ribbonStyle(JNIEnv* env,jclass,jlong handle,jlong item,
-        jfloat width,jfloat units,jfloat scale,jfloat elevation,jfloat epsilon,jboolean textured) {
-    try { owner(handle).ribbonStyle(item,width,units,scale,elevation,epsilon,textured); }
-    catch(const std::exception& error){fail(env,error);}
-}
-// Purpose: upload decoded ground RGBA/factor under the renderer's existing GL budget.
-// Invocation: receiver preparation. Contract: no retained JNI refs or image decode;
-// all four finite factor channels survive. Verification: host JNI syntax/GLES probes.
-extern "C" JNIEXPORT void JNICALL
-Java_com_iosmaps_renderer_demo_NativeGpuRenderer_surfaceMaterial(JNIEnv* env,jclass,jlong handle,jlong item,
-        jfloatArray factor,jbyteArray pixels,jint width,jint height,jfloat ssao,jlong image) {
-    try {
-        if(!factor||env->GetArrayLength(factor)!=4)throw std::invalid_argument("Ground factor length");
-        float f[4];env->GetFloatArrayRegion(factor,0,4,f);
-        for(float v:f)if(!std::isfinite(v))throw std::invalid_argument("Nonfinite ground factor");
-        std::vector<std::uint8_t> data(pixels?env->GetArrayLength(pixels):0);
-        if(!data.empty())env->GetByteArrayRegion(pixels,0,data.size(),reinterpret_cast<jbyte*>(data.data()));
-        if(env->ExceptionCheck())return;
-        if(!std::isfinite(ssao))throw std::invalid_argument("Nonfinite material SSAO");
-        owner(handle).surfaceMaterial(item,f,data,width,height,ssao,static_cast<std::uint64_t>(image));
-    }catch(const std::exception& error){fail(env,error);}
-}
-// Purpose/invocation: expose native shared residency to the existing Java GPU LRU.
-// Contract: GL-thread only, unique bytes and once-only optional failure diagnostics.
-// Verification: JNI syntax plus native texture accounting host probe.
-extern "C" JNIEXPORT jlong JNICALL
-Java_com_iosmaps_renderer_demo_NativeGpuRenderer_materialTextureBytes(JNIEnv* env,jclass,jlong handle) {
-    try{return owner(handle).materialTextureBytes();}catch(const std::exception& error){fail(env,error);return 0;}
-}
-extern "C" JNIEXPORT jboolean JNICALL
-Java_com_iosmaps_renderer_demo_NativeGpuRenderer_hasSurfaceTexture(JNIEnv* env,jclass,jlong handle,jlong image) {
-    try{return owner(handle).hasSurfaceTexture(image);}catch(const std::exception& error){fail(env,error);return false;}
-}
-extern "C" JNIEXPORT jstring JNICALL
-Java_com_iosmaps_renderer_demo_NativeGpuRenderer_takeMaterialReport(JNIEnv* env,jclass,jlong handle) {
-    try{auto report=owner(handle).takeMaterialReport();return report.empty()?nullptr:env->NewStringUTF(report.c_str());}
-    catch(const std::exception& error){fail(env,error);return nullptr;}
 }
 extern "C" JNIEXPORT void JNICALL
 Java_com_iosmaps_renderer_demo_NativeGpuRenderer_drawDetailed(JNIEnv* env, jclass, jlong handle, jlong item,
@@ -218,22 +147,16 @@ Java_com_iosmaps_renderer_demo_NativeGpuRenderer_addBuildings(JNIEnv* env, jclas
 }
 extern "C" JNIEXPORT void JNICALL
 Java_com_iosmaps_renderer_demo_NativeGpuRenderer_drawBuildings(JNIEnv* env, jclass, jlong handle, jlong item,
-        jfloat tx, jfloat ty, jfloat unit, jfloat lift, jfloatArray factors, jfloatArray ssao) {
+        jfloat tx, jfloat ty, jfloat unit, jfloat lift, jintArray colours) {
     // Purpose: material uniforms only, never vertex mutation. Invocation: 3D GL pass.
-    // Contract: null palette preserves old colour; presence plus float RGBA preserves
-    // alpha26 without byte quantization. Copied JNI arrays have no retained refs.
+    // Contract: null palette preserves old colour; copied JNI arrays have no retained refs.
     // Verification: host native/JNI syntax and exact fixture colour checks.
     try {
-        std::vector<float> values(factors ? env->GetArrayLength(factors) : 0);
-        if(values.size()%5!=0)throw std::invalid_argument("Building factor stride");
-        if (!values.empty()) env->GetFloatArrayRegion(factors, 0, values.size(), values.data());
-        for(float f:values)if(!std::isfinite(f))throw std::invalid_argument("Nonfinite building factor");
-        std::vector<float> strengths(ssao?env->GetArrayLength(ssao):0);
-        if(!strengths.empty())env->GetFloatArrayRegion(ssao,0,strengths.size(),strengths.data());
-        for(float f:strengths)if(!std::isfinite(f))throw std::invalid_argument("Nonfinite material SSAO");
+        std::vector<jint> values(colours ? env->GetArrayLength(colours) : 0);
+        if (!values.empty()) env->GetIntArrayRegion(colours, 0, values.size(), values.data());
         if (env->ExceptionCheck()) return;
         owner(handle).drawBuildings(static_cast<std::uint64_t>(item), tx, ty, unit, lift,
-                                    {},{},values,strengths);
+                                    std::vector<std::uint32_t>(values.begin(), values.end()));
     }
     catch (const std::exception& error) { fail(env, error); }
 }
@@ -248,75 +171,25 @@ Java_com_iosmaps_renderer_demo_NativeGpuRenderer_buildingMaterials(JNIEnv* env, 
     } catch (const std::exception& error) { fail(env, error); return nullptr; }
 }
 // Purpose: one live diffuse/AO uniform contract for both 3D geometry programs.
-// Invocation: GL thread before a tile's detailed/building draws. Contract: 24
-// scalars, no retained Java references; invalid composed optional values disable
-// their effect locally, while array/ownership errors remain programming failures.
+// Invocation: GL thread before a tile's detailed/building draws. Contract: twelve
+// finite scalars, no retained Java references; invalid input uses renderer error path.
 // Verification: host JNI syntax and common GLES shader tests.
 extern "C" JNIEXPORT void JNICALL
 Java_com_iosmaps_renderer_demo_NativeGpuRenderer_setDaVinciLighting(JNIEnv* env, jclass, jlong handle, jfloatArray values) {
     try {
-        if (!values || env->GetArrayLength(values) != 25) throw std::invalid_argument("DaVinci uniform count");
-        float v[25]; env->GetFloatArrayRegion(values,0,25,v);
+        if (!values || env->GetArrayLength(values) != 12) throw std::invalid_argument("DaVinci uniform count");
+        float v[12]; env->GetFloatArrayRegion(values,0,12,v);
         if (env->ExceptionCheck()) return;
+        for (float f : v) if (!std::isfinite(f)) throw std::invalid_argument("Nonfinite DaVinci uniform");
         iosmaps::DaVinciLighting light;
         light.azimuth=v[0]; light.altitude=v[1];
         for(int k=0;k<3;++k){light.direct[k]=v[2+k];light.ambient[k]=v[5+k];}
-        light.aoRadius=v[8];light.aoIntensity=v[9];
+        light.aoRadius=std::max(0.f,v[8]);light.aoIntensity=std::clamp(v[9],0.f,1.f);
         light.enabled=v[10]>0;light.aoEnabled=v[11]>0;
-        light.lowAltitudeStart=v[12];light.lowAltitudeSpan=std::max(0.f,v[13]);light.lowAltitudeScale=std::max(0.f,v[14]);
-        light.fogEnabled=v[15]>0;light.fogRangeK=v[16];
-        light.worldMetresPerPixel=v[23];
-        light.exposure=v[24];
-        for(int k=0;k<3;++k){light.skyTop[k]=v[17+k];light.skyBottom[k]=v[20+k];}
         owner(handle).setDaVinciLighting(light);
     } catch (const std::exception& error) { fail(env,error); }
 }
 // iOS 3D trees (Claude 2026-12-04): retained tree meshes (20 B/vertex, TreeAssets.buildMesh) and per-tile instance
-// Purpose: bridge the one-pass shadow collection contract; no Java references survive.
-// Invocation: 3D frame before receivers. Contract: finite live coefficients and positive
-// size/fade span; failures use the existing renderer error route. Verification: host syntax.
-extern "C" JNIEXPORT jboolean JNICALL
-Java_com_iosmaps_renderer_demo_NativeGpuRenderer_beginSsao(JNIEnv* env,jclass,jlong handle,jfloatArray values) {
-    // Purpose: validated live SSAO uniforms on GL thread; no retained JNI refs.
-    // Contract: array order matches Java; optional target errors use DiagLog.
-    // Verification: host JNI syntax and production GPU probes.
-    try {
-        if(!values || env->GetArrayLength(values)!=25)throw std::invalid_argument("SSAO uniform count");
-        float v[25];env->GetFloatArrayRegion(values,0,25,v);if(env->ExceptionCheck())return JNI_FALSE;
-        // Optional values are validated by the effect owner; only array/ownership
-        // contract errors cross JNI. Avoid undefined float-to-int conversion here.
-        iosmaps::DaVinciSsaoSettings s;
-        s.intensity=v[0];s.radius=v[1];s.scale=v[2];s.depthScale=v[3];s.bias=v[4];s.threshold=v[5];
-        s.falloff=v[6];s.maxDistance=v[7];s.maxIntensity=v[8];s.sigma=v[9];s.depthSigma=v[10];
-        s.blur=v[11]>0;s.highCount=v[12]>0;s.depthAware=v[13]>0;
-        s.blurSize=std::isfinite(v[14]) && v[14]>=0 && v[14]<=32 && std::floor(v[14])==v[14]?int(v[14]):-1;s.minIntensity=v[15];
-        s.metresPerPixel=v[19];
-        s.reconstructionScale=v[20];s.distanceScale=v[21];s.gain=v[22];s.diagonalScale=v[23];s.noiseEpsilon=v[24];
-        return owner(handle).beginSsao(s,{v[16],v[17],v[18]});
-    }catch(const std::exception& error){fail(env,error);return JNI_FALSE;}
-}
-extern "C" JNIEXPORT jstring JNICALL
-Java_com_iosmaps_renderer_demo_NativeGpuRenderer_finishSsao(JNIEnv* env,jclass,jlong handle) {
-    try {const auto report=owner(handle).finishSsao();return report.empty()?nullptr:env->NewStringUTF(report.c_str());}
-    catch(const std::exception& error){fail(env,error);return nullptr;}
-}
-extern "C" JNIEXPORT jboolean JNICALL
-Java_com_iosmaps_renderer_demo_NativeGpuRenderer_beginShadows(JNIEnv* env,jclass,jlong handle,
-        jfloat intensity,jfloat scale,jfloat modeScale,jfloat exponent,jfloat start,jfloat span) {
-    try {
-        return owner(handle).beginShadows(intensity,scale,modeScale,exponent,start,span);
-    } catch(const std::exception& error){fail(env,error);return JNI_FALSE;}
-}
-extern "C" JNIEXPORT jstring JNICALL
-Java_com_iosmaps_renderer_demo_NativeGpuRenderer_finishShadows(JNIEnv* env,jclass,jlong handle) {
-    try {
-        auto& r=owner(handle); r.finishShadows();
-        const std::string report=r.takeShadowReport();
-        return report.empty()?nullptr:env->NewStringUTF(report.c_str());
-    }catch(const std::exception& error){fail(env,error);}
-    return nullptr;
-}
-// iOS 3D trees: retained model meshes and per-tile instances.
 // lists (24 B/instance), drawn instanced inside the building pass (TileGpuRenderer::drawTrees).
 extern "C" JNIEXPORT jlong JNICALL
 Java_com_iosmaps_renderer_demo_NativeGpuRenderer_addTreeMesh(JNIEnv* env, jclass, jlong handle, jbyteArray vertices, jbyteArray atlas) {
