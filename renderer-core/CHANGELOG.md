@@ -9,7 +9,7 @@
 - When you arrive, the sign and buttons go away and the bottom card shows how far the destination is, with End Route.
 - After you move the map, a round Recenter button appears at the bottom left.
 - Starting navigation now switches a flat map to 3D with buildings and glides the camera into the tilted driving view (instead of jumping); ending the route puts your map mode back.
-- While the step list is open, the bottom card, road name, speed sign and round buttons hide so nothing covers the list.
+- While the step list is open, the bottom card, road name, speed sign and round buttons hide underneath it; closing the list slides it back up, and only then do they come back.
 - The Add Stop list can now be closed: tap outside it, use Back, or tap the X.
 
 ## 2026-12-05 Satellite mode (iOS mode 3): Apple style-7 imagery as a fourth mode button

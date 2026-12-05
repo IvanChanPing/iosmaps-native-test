@@ -214,6 +214,7 @@ final class IosNavView extends FrameLayout {
     private final ArrowView thenArrow; private final TextView thenText;
     private final LinearLayout stepList;        // MapsDesign ManeuverList expanded: every route step
     private boolean listExpanded;
+    private android.animation.ValueAnimator listAnim;   // step panel open/close height animation
     private final LinearLayout tray, endRow;
     private final TextView roadPill;
     // Nav entry (REA Maps 24B156 OverlayContainerViewController.applyTransitionWithProgress: 0x1005d0b64): signTop = the
@@ -1941,25 +1942,59 @@ final class IosNavView extends FrameLayout {
     /** Tap on the sign: expand/collapse the MapsDesign ManeuverList (every step as its own rounded sign). */
     private void toggleStepList() {
         listExpanded = !listExpanded;
-        if (listExpanded) {
+        final boolean open = listExpanded;
+        int target = 0;
+        if (open) {
             rebuildStepList();
             // panel bottom 51 pt above the screen bottom (simrc-0048: panel ends at y 823 of 874 pt)
             int h = getHeight() - signTop.getTop() - banner.getHeight() - (thenRow.getVisibility() == VISIBLE ? thenRow.getHeight() : 0) - px(51);
-            listPanel.getLayoutParams().height = Math.max(px(120), h);
+            target = Math.max(px(120), h);
         }
-        ChangeBounds cb = new ChangeBounds();
-        cb.setDuration(MD_SIGN_MS);
-        cb.setInterpolator(MD_SIGN_CURVE);
-        TransitionManager.beginDelayedTransition(IosNavView.this, cb);
-        listPanel.setVisibility(listExpanded ? VISIBLE : GONE);
-        signGrabberView.setVisibility(listExpanded ? INVISIBLE : VISIBLE);
-        // iOS step panel (simrc-0048): nothing else on screen while it is open — tray, road pill, speed sign and round
-        // buttons hide and come back when it folds (user phone screenshot 2026-12-05: they were drawn over the list).
-        for (View v : new View[]{tray, roadPill, buttonColumn}) fade(v, !listExpanded);
-        if (!live) fade(speedSignView, !listExpanded);
-        boolean square = listExpanded || thenRow.getVisibility() == VISIBLE;
-        banner.setBackground(round(SIGN_GLASS, MD_SIGN_RADIUS, MD_SIGN_RADIUS, square ? 0 : MD_SIGN_RADIUS, square ? 0 : MD_SIGN_RADIUS));
+        int cur = listPanel.getVisibility() == VISIBLE ? listPanel.getHeight() : 0;
+        if (listAnim != null) listAnim.cancel();
+        // Open: the sign is lifted above tray / road pill / buttons / speed sign (translationZ), which fade out UNDER the
+        // growing panel. Close: the panel slides back up (height -> 0) on the same MapsDesign curve; only after that do
+        // they fade back in. (User phone 2026-12-05: the panel vanished instead of sliding up — a ChangeBounds transition
+        // does not animate a view that goes GONE — and the controls, higher in elevation, faded in OVER it.)
+        signTop.setTranslationZ(px(12));
+        if (open) {
+            for (View v : new View[]{tray, roadPill, buttonColumn}) fade(v, false);
+            if (!live) fade(speedSignView, false);
+            signGrabberView.setVisibility(INVISIBLE);
+            banner.setBackground(round(SIGN_GLASS, MD_SIGN_RADIUS, MD_SIGN_RADIUS, 0, 0));
+            setListHeight(cur);
+            listPanel.setVisibility(VISIBLE);
+        }
+        listAnim = android.animation.ValueAnimator.ofInt(cur, target);
+        listAnim.setDuration(MD_SIGN_MS);
+        listAnim.setInterpolator(MD_SIGN_CURVE);
+        listAnim.addUpdateListener(an -> setListHeight((Integer) an.getAnimatedValue()));
+        listAnim.addListener(new android.animation.AnimatorListenerAdapter() {
+            private boolean cancelled;
+            @Override public void onAnimationCancel(android.animation.Animator an) { cancelled = true; }
+            @Override public void onAnimationEnd(android.animation.Animator an) {
+                if (cancelled || open) return;
+                listPanel.setVisibility(GONE);
+                signTop.setTranslationZ(0f);
+                signGrabberView.setVisibility(VISIBLE);
+                boolean square = thenRow.getVisibility() == VISIBLE;
+                banner.setBackground(round(SIGN_GLASS, MD_SIGN_RADIUS, MD_SIGN_RADIUS, square ? 0 : MD_SIGN_RADIUS, square ? 0 : MD_SIGN_RADIUS));
+                fade(tray, true);
+                if (!arrivedShown) {   // at arrival the road pill and buttons stay hidden (showArrival)
+                    fade(roadPill, true); fade(buttonColumn, true);
+                    if (!live) fade(speedSignView, true);
+                }
+            }
+        });
+        listAnim.start();
         DiagLog.log(listExpanded ? "iosnav [ManeuverList] Expand route steps" : "iosnav [ManeuverList] Collapse route steps");
+    }
+
+    /** Height of the open step panel (animated by toggleStepList). */
+    private void setListHeight(int h) {
+        android.view.ViewGroup.LayoutParams lp = listPanel.getLayoutParams();
+        lp.height = h;
+        listPanel.setLayoutParams(lp);
     }
 
     private void rebuildStepList() {
