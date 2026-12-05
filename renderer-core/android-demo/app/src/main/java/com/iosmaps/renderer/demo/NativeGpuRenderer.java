@@ -145,6 +145,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
     // Verification: AOSP lifecycle source reviewed; Android lifecycle test pending.
     @Override public void onSurfaceCreated(GL10 gl, EGLConfig config) {
         abandon(); failed = false;
+        glass.contextLost();
         try { System.loadLibrary("iosmaps_renderer"); owner = create(); }
         catch (RuntimeException | UnsatisfiedLinkError error) { fail(error); }
     }
@@ -169,7 +170,16 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
     // Contract: draw all current coverage before LRU eviction; no GL access from UI.
     // Visual: parent clips stay while detail loads, with the original Y-up mapping.
     // Verification: host submission/translation tests; device frame timing pending.
+    // Frosted glass under the round nav buttons (GlassBlurPass): blurred last, after the road names, on every frame.
+    final GlassBlurPass glass = new GlassBlurPass();
     @Override public void onDrawFrame(GL10 gl) {
+        drawMapFrame(gl);
+        if (failed || owner == 0 || width <= 0 || height <= 0) return;
+        Scene s = scene;
+        glass.draw(width, height, s == null ? 3f : s.density);
+    }
+
+    private void drawMapFrame(GL10 gl) {
         if (failed || owner == 0 || width <= 0 || height <= 0) return;
         try {
             long started = System.nanoTime();

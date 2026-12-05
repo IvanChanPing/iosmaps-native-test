@@ -237,6 +237,9 @@ final class IosNavView extends FrameLayout {
     private final NavSession.Listener sessionListener = this::onSession;
     private boolean live;                       // a real trip drives the screen (the demo clock is off)
     private String laneKey;                     // lane set on the sign right now (live; null = unknown -> always redraw)
+    private NativeMapView glassMap;            // map whose renderer blurs the area under the round buttons
+    private float[] glassSent = new float[0];
+    private final int[] glassLoc = new int[2], glassMapLoc = new int[2];
     private CompassView compass;               // round compass (iOS 'CompassView'), shown while the map is not following
     private View recenterPill;                  // round 'Recenter' button (iOS RecenterButton), shown after the map was moved
     private LinearLayout failCard;              // white card "Directions Not Available" + reason + "Try Again"
@@ -1958,6 +1961,44 @@ final class IosNavView extends FrameLayout {
     }
 
     private int px(float pt) { return Math.round(pt * dp); }
+
+    /**
+     * Frosted glass under the round buttons (user 2026-12-05 "and blur"): every UI frame, send the map the on-screen
+     * circle and effective alpha of Overview / Audio / Recenter / Compass; GlassBlurPass blurs the map there on the GL
+     * thread. Sent only when something changed (fades, moves, show/hide); empty when the nav screen is hidden.
+     */
+    void setGlassMap(NativeMapView map) {
+        glassMap = map;
+        getViewTreeObserver().addOnPreDrawListener(() -> { publishGlass(); return true; });
+    }
+
+    private void publishGlass() {
+        if (glassMap == null) return;
+        View[] views = {overviewButton, audioButton, recenterPill, compass};
+        float[] out = new float[views.length * 5];
+        int n = 0;
+        if (isShown()) {
+            glassMap.getLocationInWindow(glassMapLoc);
+            for (View v : views) {
+                if (v == null || !v.isShown() || v.getWidth() == 0) continue;
+                float a = 1f;
+                for (View p = v; p != null; p = p.getParent() instanceof View ? (View) p.getParent() : null) {
+                    a *= p.getAlpha();
+                    if (p == this) break;
+                }
+                if (a <= 0.01f) continue;
+                v.getLocationInWindow(glassLoc);
+                out[n++] = glassLoc[0] - glassMapLoc[0]; out[n++] = glassLoc[1] - glassMapLoc[1];
+                out[n++] = v.getWidth() * v.getScaleX(); out[n++] = v.getHeight() * v.getScaleY(); out[n++] = a;
+            }
+        }
+        float[] r = java.util.Arrays.copyOf(out, n);
+        if (java.util.Arrays.equals(r, glassSent)) return;
+        if ((r.length == 0) != (glassSent.length == 0) || r.length != glassSent.length)
+            DiagLog.log("iosnav glass regions=" + r.length / 5);
+        glassSent = r;
+        glassMap.setGlassRegions(r);
+    }
 
     /**
      * Round map buttons (Overview, Audio, Recenter, Compass) are see-through glass with a soft shadow on iOS (user phone

@@ -146,6 +146,7 @@ public final class MapActivity extends Activity {
         // Verification: compile-only; tap path on phone UNVERIFIED.
         navView = new IosNavView(this);
         navView.setVisibility(android.view.View.GONE);
+        navView.setGlassMap(map);   // frosted glass under the round nav buttons (GlassBlurPass)
         root.addView(navView, new FrameLayout.LayoutParams(-1, -1));
         Button navButton = new Button(this);
         navButton.setText("Nav");

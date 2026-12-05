@@ -711,6 +711,8 @@ public final class NativeMapView extends GLSurfaceView {
     static final int MODE_MAP = 0, MODE_3D = 1, MODE_FLYOVER = 2, MODE_SATELLITE = 3;
     static final String[] MODE_NAMES = {"Map", "3D", "Flyover", "Satellite"};
     public int mode() { return mode; }
+    /** Round nav buttons' screen circles for the frosted glass under them (IosNavView -> GlassBlurPass). */
+    void setGlassRegions(float[] regions) { gpu.glass.setRegions(regions); requestRender(); }
     double centerLat() { return latOf(centerY); }   // where the camera looks now (NavMapOverlay nav entry glide start)
     double centerLng() { return lngOf(centerX); }
     // Purpose: switch palette uniforms without refetching or repacking resident tile geometry.
