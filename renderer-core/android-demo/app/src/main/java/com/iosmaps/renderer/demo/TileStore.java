@@ -89,6 +89,37 @@ public final class TileStore {
     private List<DrawTile> scene = new ArrayList<>();
     private long dataGeneration;
     private long sceneGeneration = -1;
+    private long desiredGeneration;
+    private Object desiredTarget;
+    private SceneDemand sceneDemand;
+    /** Purpose: carry ideal membership through the unchanged coverage -> Tile -> Scene caller.
+     * Invocation: coverage publishes on UI; each newly placed renderer Tile captures that snapshot.
+     * Contract: thread-local handoff only, never read mutable TileStore state on GL. Reused Tile arrays
+     * retain their own snapshot, even if another viewport publishes on the same UI thread. Missing
+     * exact data stays null; optional names, prefetch and border requests do not extend the barrier.
+     * Verification: host parse/source checks; gesture/runtime presentation requires device testing. */
+    private static final ThreadLocal<SceneDemand> sceneHandoff = new ThreadLocal<>();
+    static SceneDemand currentSceneDemand() { return sceneHandoff.get(); }
+    /** Purpose: immutable ideal-visible membership and exact-data availability for one camera target.
+     * Invocation: coverage after resolving its ordinary draw plan; renderer snapshots this on UI.
+     * Contract: target identity spans data/name arrivals; absent or old-revision exact members stay null.
+     * No loader/admission/pin changes. Verification: host source/parser checks; device barrier untested. */
+    static final class SceneDemand {
+        final Object target;
+        final long generation;
+        final TileKey[] requested;
+        final NativeMapGeometry[] exact;
+        SceneDemand(Object target, long generation, List<TileKey> requested,
+                Map<TileKey, NativeMapGeometry> resident, String revision) {
+            this.target = target; this.generation = generation;
+            this.requested = requested.toArray(new TileKey[0]);
+            exact = new NativeMapGeometry[this.requested.length];
+            for (int i = 0; i < exact.length; i++) {
+                NativeMapGeometry g = resident.get(this.requested[i]);
+                if (g != null && (revision == null || revision.equals(g.sourceVersion))) exact[i] = g;
+            }
+        }
+    }
     private List<TileKey> wanted = new ArrayList<>();
     private List<TileKey> visibleWanted = new ArrayList<>();
     private final Listener listener;
@@ -125,10 +156,18 @@ public final class TileStore {
      * no per-layer publication or network calls. Empty cache skips JNI until loaded.
      * Reuses the immutable plan while requested keys and decoded-data generation
      * match; sub-tile camera motion needs only placement transforms, not JNI/cache copies.
+     * Publishes exact visible demand separately from resolved draws. Only changed ideal keys
+     * create a target generation; individual data/name arrivals preserve its hold deadline.
      * Verification: shared adapter host checks; Android execution remains pending.
      */
     public List<DrawTile> coverage(List<TileKey> requested) {
-        if (!closed && sceneGeneration == dataGeneration && sceneKeys.equals(requested)) return scene;
+        if (!closed && sceneGeneration == dataGeneration && sceneKeys.equals(requested)) {
+            sceneHandoff.set(sceneDemand);
+            return scene;
+        }
+        if (sceneDemand == null || !sceneKeys.equals(requested)) {
+            desiredTarget = new Object(); desiredGeneration++;
+        }
         Map<TileKey, NativeMapGeometry> resident = new HashMap<>(pinned);
         resident.putAll(cache.snapshot());
         List<DrawTile> draws = new ArrayList<>();
@@ -147,6 +186,8 @@ public final class TileStore {
         sceneKeys = new ArrayList<>(requested);
         sceneGeneration = dataGeneration;
         scene = java.util.Collections.unmodifiableList(draws);
+        sceneDemand = new SceneDemand(desiredTarget, desiredGeneration, requested, resident, source.versionKey());
+        sceneHandoff.set(sceneDemand);
         return scene;
     }
 
@@ -418,6 +459,9 @@ public final class TileStore {
         }
         if (wait != Long.MAX_VALUE) main.postDelayed(retryPlaces, wait);
     }
+    /** Purpose/Invocation: close the UI-owned store and its existing workers/callbacks.
+     * Contract: clear only this store's active thread-local handoff; published scenes stay immutable.
+     * Verification: lifecycle source review and host parsing; Android detach remains untested. */
     public void close() {
         closed = true;
         main.removeCallbacksAndMessages(null);
@@ -427,6 +471,8 @@ public final class TileStore {
         diagnosticEvicted.clear();
         admission.clear();
         visibleWanted.clear();
+        if (sceneHandoff.get() == sceneDemand) sceneHandoff.remove();
+        sceneDemand = null; desiredTarget = null;
         sceneKeys.clear(); scene = java.util.Collections.emptyList(); sceneGeneration = -1;
     }
 }

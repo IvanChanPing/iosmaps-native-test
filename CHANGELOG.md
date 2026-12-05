@@ -1,5 +1,6 @@
 # Changelog
 
+- 2026-12-05: Zooming in and out no longer fills the map one square at a time; the old view stays until the new one is ready, then it fades in all at once.
 - 2026-12-05: 3D landmarks like One World Trade Center are now brighter, matching the iPhone. Trees and plain buildings are unchanged.
 - 2026-12-05: 3D buildings, trees and bridges now stand on the map instead of floating above it. Bridges and ramps still rise above the street around them.
 - 2026-12-05: Less memory use while moving around in 3D, to stop the slowdowns and crashes when zoomed out.
