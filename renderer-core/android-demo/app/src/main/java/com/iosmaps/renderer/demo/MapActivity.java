@@ -480,14 +480,15 @@ public final class MapActivity extends Activity {
     }
 
     /**
-     * iOS navigation runs on the tilted 3D map: the Simulator GO capture (2026-12-05) shows the close tilted 3D view with
-     * buildings ~1.7 s after GO, from a flat map. So a plain Map switches to 3D (its existing 0.5 s tilt); 3D, Flyover and
-     * Satellite stay as they are. The mode the user had is put back when the route ends (leaveNavMap).
+     * Purpose: restore the remembered navigation Map choices on GO, demo and live reattachment.
+     * Invocation: enterNavMap before the navigation overlay starts. Contract: IosNavView.navMapMode is the
+     * sole preference-to-mode mapping; retain the pre-trip mode for unchanged leaveNavMap restoration.
+     * Visual: Standard flat/3D or Satellite; the overlay applies the saved tilt. Verification: javac/source only.
      */
     private void enterNavMap() {
         if (modeBeforeNav >= 0) return;
         modeBeforeNav = map.mode();
-        if (modeBeforeNav == NativeMapView.MODE_MAP) map.setMode(NativeMapView.MODE_3D);
+        map.setMode(IosNavView.navMapMode(getSharedPreferences("ios-nav-settings", MODE_PRIVATE)));
         DiagLog.log("iosnav map mode " + NativeMapView.MODE_NAMES[modeBeforeNav] + " -> " + NativeMapView.MODE_NAMES[map.mode()]);
     }
 

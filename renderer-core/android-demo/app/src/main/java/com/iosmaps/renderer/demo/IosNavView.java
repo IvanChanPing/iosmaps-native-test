@@ -259,6 +259,13 @@ final class IosNavView extends FrameLayout {
     private View voiceScrim;
     private boolean voiceOpen;
     private Object voiceBackCb;                 // OnBackInvokedCallback while the Voice Controls card is open (API 33+)
+    private NavIcon mapButton;
+    private MapCard mapSheet;
+    private View mapScrim, map3DRow, mapSwitchKnob, mapSwitchTrack;
+    private boolean mapOpen;
+    private Object mapBackCb;
+    private final java.util.List<FrameLayout> mapSegs = new java.util.ArrayList<>();
+    private final java.util.List<TextView> mapSegLabels = new java.util.ArrayList<>();
     private final java.util.List<View> voiceSegs = new java.util.ArrayList<>();
     private final java.util.List<TextView> voiceSegLabels = new java.util.ArrayList<>();
     private final java.util.List<View[]> volumeRows = new java.util.ArrayList<>();   // {round icon, check mark}
@@ -474,8 +481,8 @@ final class IosNavView extends FrameLayout {
         LinearLayout column = new LinearLayout(ctx);
         column.setOrientation(LinearLayout.VERTICAL);
         column.setGravity(Gravity.CENTER_HORIZONTAL);
-        // iOS 26.1 Simulator: only two buttons, 'OverviewButton' (x 326, y 168) and 'AudioControlButton' (10 pt below).
-        String[][] buttons = {{"route", "Overview Mode"}, {"audio0", "Audio Control"}};
+        // Visual: Map is the third glass circle, below Audio; column visibility/alpha owns all three together.
+        String[][] buttons = {{"route", "Overview Mode"}, {"audio0", "Audio Control"}, {"layers", "Map"}};
         NavIcon audio = null;
         for (String[] b : buttons) {
             NavIcon btn = new NavIcon(ctx, b[0]);
@@ -483,14 +490,18 @@ final class IosNavView extends FrameLayout {
             btn.setBackground(glassButton());
             btn.setElevation(glassShadow());
             btn.setOnClickListener(v -> {
+                if (b[1].equals("Map")) { toggleMapSheet(); return; }
                 DiagLog.log("iosnav button " + b[1]);
                 if (b[1].equals("Audio Control")) toggleVoiceSheet();   // iOS: opens the Voice Controls card (simrc-0030/0070)
                 else toggleOverview();                                  // Overview Mode <-> Turn-by-Turn Mode (simrc-0024/0027)
             });
             if (b[1].equals("Audio Control")) btn.setOnLongClickListener(v -> { toggleSettings(); return true; });
-            if (b[1].equals("Audio Control")) audio = btn; else overviewButton = btn;
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(px(60), px(60));
-            lp.topMargin = px(10);
+            if (b[1].equals("Audio Control")) audio = btn;
+            else if (b[1].equals("Map")) mapButton = btn;
+            else overviewButton = btn;
+            float size = b[1].equals("Map") ? mapTune("NAV_MAP_BUTTON_SIZE_PT", 60) : 60;
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(px(size), px(size));
+            lp.topMargin = px(b[1].equals("Map") ? mapTune("NAV_MAP_BUTTON_GAP_PT", 10) : 10);
             column.addView(btn, lp);
         }
         audioButton = audio;
@@ -998,6 +1009,7 @@ final class IosNavView extends FrameLayout {
         FrameLayout.LayoutParams vsLp = new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM);
         vsLp.setMargins(px(8), 0, px(8), px(8));
         addView(voiceSheet, vsLp);
+        buildMapSheet(ctx);
 
         updateAudioButton();
         if (isNight()) applyNight();
@@ -1046,11 +1058,209 @@ final class IosNavView extends FrameLayout {
 
     private final Runnable voiceAutoClose = () -> closeVoiceSheet("auto");
 
+    /** Purpose: one persisted navigation-mode mapping, shared with MapActivity entry.
+     * Invocation: GO/demo entry and Map card selections. Contract: satellite wins over building mode;
+     * nav3D independently controls camera tilt, including Satellite. Verification: javac/source checks. */
+    static int navMapMode(SharedPreferences p) {
+        return p.getBoolean("navSatellite", false) ? NativeMapView.MODE_SATELLITE
+                : p.getBoolean("nav3D", true) ? NativeMapView.MODE_3D : NativeMapView.MODE_MAP;
+    }
+
+    private static float mapTune(String key, double fallback) {
+        return (float) com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl(key, fallback);
+    }
+    private static int mapColor(String key, int fallback) {
+        return (int) com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl(key, fallback);
+    }
+    private GradientDrawable mapRound(int color, float radius) { return round(color, radius, radius, radius, radius); }
+
+    /** Purpose: Map card matching the Voice Controls container, header, segments and volume rows.
+     * Invocation: third right-column circle. Contract: UI thread; every tap refreshes the timeout;
+     * preferences are read on open, and every user action uses the existing auto-uploaded DiagLog.
+     * Visual: bottom glass card, Map title and round Close X, Standard/Satellite capsules, 3D Map switch.
+     * All new visual sizes/colors/timing have NAV_MAP_* live hooks. Verification: compile/source only; UI unexercised. */
+    private void buildMapSheet(Context ctx) {
+        mapScrim = new View(ctx);
+        mapScrim.setVisibility(GONE);
+        mapScrim.setOnClickListener(v -> closeMapSheet("scrim"));
+        addView(mapScrim, new FrameLayout.LayoutParams(-1, -1));
+        mapSheet = new MapCard(ctx);
+        mapSheet.setOrientation(LinearLayout.VERTICAL);
+        mapSheet.setBackground(mapRound(mapColor("NAV_MAP_CARD_COLOR", GLASS_STANDIN), mapTune("NAV_MAP_CARD_RADIUS_PT", 44)));
+        mapSheet.setElevation(mapTune("NAV_MAP_CARD_ELEVATION_PT", 12) * dp);
+        mapSheet.setPadding(px(mapTune("NAV_MAP_PAD_H_PT", 15.4)), px(mapTune("NAV_MAP_PAD_TOP_PT", 22)),
+                px(mapTune("NAV_MAP_PAD_H_PT", 15.4)), px(mapTune("NAV_MAP_PAD_BOTTOM_PT", 14)));
+        mapSheet.setOnClickListener(v -> DiagLog.log("iosnav map card tap"));
+        mapSheet.setVisibility(GONE);
+        LinearLayout head = new LinearLayout(ctx);
+        head.setGravity(Gravity.CENTER_VERTICAL);
+        TextView title = label(ctx, mapTune("NAV_MAP_TITLE_PT", 30), Typeface.DEFAULT_BOLD, LABEL);
+        title.setText("Map");
+        LinearLayout.LayoutParams titleLp = new LinearLayout.LayoutParams(0, -2, 1f);
+        titleLp.leftMargin = px(mapTune("NAV_MAP_TITLE_INSET_PT", 12));
+        head.addView(title, titleLp);
+        TextView close = label(ctx, mapTune("NAV_MAP_CLOSE_FONT_PT", 24), Typeface.DEFAULT, LABEL);
+        close.setText("✕"); close.setGravity(Gravity.CENTER); close.setContentDescription("Close");
+        float closeSize = mapTune("NAV_MAP_CLOSE_SIZE_PT", 42.2);
+        close.setBackground(mapRound(mapColor("NAV_MAP_CLOSE_COLOR", TERTIARY_FILL), closeSize / 2));
+        close.setOnClickListener(v -> closeMapSheet("x"));
+        head.addView(close, new LinearLayout.LayoutParams(px(closeSize), px(closeSize)));
+        mapSheet.addView(head, new LinearLayout.LayoutParams(-1, -2));
+        LinearLayout segs = new LinearLayout(ctx), caps = new LinearLayout(ctx);
+        segs.setBackground(mapRound(mapColor("NAV_MAP_SEGMENT_COLOR", 0x14000000), mapTune("NAV_MAP_SEGMENT_RADIUS_PT", 42)));
+        int pad = px(mapTune("NAV_MAP_SEGMENT_PAD_PT", 3.8));
+        segs.setPadding(pad, pad, pad, pad);
+        String[][] defs = {{"mapstd", "Standard"}, {"globe", "Satellite"}};
+        for (int i = 0; i < defs.length; i++) {
+            final boolean satellite = i == 1;
+            FrameLayout cell = new FrameLayout(ctx);
+            cell.addView(new NavIcon(ctx, defs[i][0]), new FrameLayout.LayoutParams(-1, -1));
+            cell.setContentDescription(defs[i][1]);
+            cell.setOnClickListener(v -> {
+                prefs.edit().putBoolean("navSatellite", satellite).apply();
+                applyNavMap(); refreshMapSheet(true);
+                DiagLog.log("iosnav map style=" + (satellite ? "Satellite" : "Standard"));
+            });
+            LinearLayout.LayoutParams cellLp = new LinearLayout.LayoutParams(0, px(mapTune("NAV_MAP_SEGMENT_HEIGHT_PT", 76.8)), 1f);
+            if (i > 0) cellLp.leftMargin = px(mapTune("NAV_MAP_SEGMENT_GAP_PT", 3.5));
+            segs.addView(cell, cellLp); mapSegs.add(cell);
+            TextView cap = label(ctx, mapTune("NAV_MAP_CAPTION_PT", 17), Typeface.create("sans-serif-medium", Typeface.NORMAL), SECONDARY_LABEL);
+            cap.setText(defs[i][1]); cap.setGravity(Gravity.CENTER_HORIZONTAL);
+            caps.addView(cap, new LinearLayout.LayoutParams(0, -2, 1f)); mapSegLabels.add(cap);
+        }
+        LinearLayout.LayoutParams segLp = new LinearLayout.LayoutParams(-1, -2);
+        segLp.topMargin = px(mapTune("NAV_MAP_SEGMENT_TOP_PT", 15.4)); mapSheet.addView(segs, segLp);
+        LinearLayout.LayoutParams capLp = new LinearLayout.LayoutParams(-1, -2);
+        capLp.topMargin = px(mapTune("NAV_MAP_CAPTION_TOP_PT", 10)); mapSheet.addView(caps, capLp);
+        LinearLayout group = trayGroup(ctx);
+        group.setBackground(mapRound(mapColor("NAV_MAP_ROW_COLOR", 0x0F000000), mapTune("NAV_MAP_ROW_RADIUS_PT", 32.6)));
+        LinearLayout row = new LinearLayout(ctx); row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(px(mapTune("NAV_MAP_ROW_INSET_PT", 12.6)), 0, px(mapTune("NAV_MAP_ROW_END_PT", 20)), 0);
+        NavIcon cube = new NavIcon(ctx, "cube");
+        cube.setInk(mapColor("NAV_MAP_CUBE_INK", 0xFF8E8E93));
+        cube.setBackground(mapRound(mapColor("NAV_MAP_ICON_WELL_COLOR", 0x14000000), mapTune("NAV_MAP_ICON_WELL_RADIUS_PT", 19)));
+        int iconSize = px(mapTune("NAV_MAP_ROW_ICON_PT", 38)); row.addView(cube, new LinearLayout.LayoutParams(iconSize, iconSize));
+        TextView name = label(ctx, mapTune("NAV_MAP_ROW_TEXT_PT", 20), Typeface.DEFAULT, LABEL); name.setText("3D Map");
+        LinearLayout.LayoutParams nameLp = new LinearLayout.LayoutParams(0, -2, 1f);
+        nameLp.leftMargin = px(mapTune("NAV_MAP_ROW_TEXT_GAP_PT", 13.7)); row.addView(name, nameLp);
+        FrameLayout track = new FrameLayout(ctx); mapSwitchTrack = track;
+        track.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
+        row.addView(track, new LinearLayout.LayoutParams(px(mapTune("NAV_MAP_SWITCH_WIDTH_PT", 51)), px(mapTune("NAV_MAP_SWITCH_HEIGHT_PT", 31))));
+        mapSwitchKnob = new View(ctx);
+        float knobSize = mapTune("NAV_MAP_SWITCH_KNOB_PT", 27);
+        mapSwitchKnob.setBackground(mapRound(mapColor("NAV_MAP_SWITCH_KNOB_COLOR", 0xFFFFFFFF), knobSize / 2));
+        mapSwitchKnob.setElevation(mapTune("NAV_MAP_SWITCH_SHADOW_PT", 2) * dp);
+        FrameLayout.LayoutParams knobLp = new FrameLayout.LayoutParams(px(knobSize), px(knobSize), Gravity.TOP | Gravity.LEFT);
+        knobLp.leftMargin = knobLp.topMargin = px(mapTune("NAV_MAP_SWITCH_INSET_PT", 2)); track.addView(mapSwitchKnob, knobLp);
+        row.setOnClickListener(v -> {
+            boolean on = !prefs.getBoolean("nav3D", true);
+            prefs.edit().putBoolean("nav3D", on).apply(); applyNavMap(); refreshMapSheet(true);
+            DiagLog.log("iosnav map 3D=" + on);
+        });
+        map3DRow = row;
+        group.addView(row, new LinearLayout.LayoutParams(-1, px(mapTune("NAV_MAP_ROW_HEIGHT_PT", 65.3))));
+        LinearLayout.LayoutParams groupLp = new LinearLayout.LayoutParams(-1, -2);
+        groupLp.topMargin = px(mapTune("NAV_MAP_ROW_TOP_PT", 28)); mapSheet.addView(group, groupLp);
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM);
+        int margin = px(mapTune("NAV_MAP_CARD_MARGIN_PT", 8)); lp.setMargins(margin, 0, margin, margin); addView(mapSheet, lp);
+    }
+
+    /** Purpose/Invocation: count input anywhere inside Map, even on noninteractive padding/title.
+     * Contract: preserve normal child dispatch and restart the timer through the entire touch sequence.
+     * Visual: unchanged glass card. Verification: source/compile only. */
+    private final class MapCard extends LinearLayout {
+        MapCard(Context ctx) { super(ctx); }
+        @Override public boolean dispatchTouchEvent(MotionEvent event) {
+            if (mapOpen) bumpMapSheet();
+            return super.dispatchTouchEvent(event);
+        }
+    }
+
+    /** Purpose: apply saved style and tilt together without assuming a live overlay exists.
+     * Invocation: Map selections and demo/live startup; Steps keeps its own framing.
+     * Contract: setMode first, then camera (which cancels competing mode tilt); no IO on UI.
+     * Verification: javac/source only; actual camera/card taps remain device-unexercised. */
+    private void applyNavMap() {
+        if (stepsMode || glassMap == null) return;
+        glassMap.setMode(navMapMode(prefs));
+        boolean flat = !prefs.getBoolean("nav3D", true);
+        if (live && overlay != null) overlay.setFlat(flat);
+        else glassMap.setNavCamera(glassMap.centerLat(), glassMap.centerLng(), glassMap.zoomValue(), glassMap.bearingRad(),
+                flat ? 0f : (float) Math.toRadians(mapTune("NAV_FOLLOW_PITCH_DEG", 45)), 0.5f);
+    }
+
+    private final Runnable mapAutoClose = () -> closeMapSheet("auto");
+    private void toggleMapSheet() { if (mapOpen) closeMapSheet("toggle"); else openMapSheet(); }
+
+    /** Purpose: Voice Controls-style Map lifecycle, with mutually exclusive sheets.
+     * Invocation: Map button, Close/outside/Back/timeout/end. Contract: UI-only; callbacks are
+     * removed on close/release; canceled exit cannot hide a reopened sheet. Visual: same card slide/curve.
+     * Verification: javac/source lifecycle review only; Android UI unexercised. */
+    private void openMapSheet() {
+        if (mapOpen || stepsMode) return;
+        closeVoiceSheet("map"); mapOpen = true; refreshMapSheet(false);
+        mapScrim.setVisibility(VISIBLE); mapSheet.animate().cancel();
+        mapSheet.setTranslationY(getHeight()); mapSheet.setVisibility(VISIBLE);
+        mapSheet.animate().translationY(0).setDuration((long) mapTune("NAV_MAP_CARD_MS", IOS_CARD_MS)).setInterpolator(IOS_CARD_CURVE).start();
+        bumpMapSheet();
+        if (android.os.Build.VERSION.SDK_INT >= 33 && mapBackCb == null && getContext() instanceof android.app.Activity) {
+            android.window.OnBackInvokedCallback cb = () -> closeMapSheet("back");
+            ((android.app.Activity) getContext()).getOnBackInvokedDispatcher()
+                    .registerOnBackInvokedCallback(android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, cb);
+            mapBackCb = cb;
+        }
+        DiagLog.log("iosnav map open satellite=" + prefs.getBoolean("navSatellite", false) + " 3D=" + prefs.getBoolean("nav3D", true));
+    }
+
+    private void closeMapSheet(String reason) {
+        if (!mapOpen) return;
+        mapOpen = false; ui.removeCallbacks(mapAutoClose); mapScrim.setVisibility(GONE);
+        mapSheet.animate().cancel();
+        mapSheet.animate().translationY(mapSheet.getHeight() + px(mapTune("NAV_MAP_CARD_MARGIN_PT", 8)))
+                .setDuration((long) mapTune("NAV_MAP_CARD_MS", IOS_CARD_MS)).setInterpolator(IOS_CARD_CURVE)
+                .withEndAction(() -> { if (!mapOpen) mapSheet.setVisibility(GONE); }).start();
+        if (android.os.Build.VERSION.SDK_INT >= 33 && mapBackCb != null && getContext() instanceof android.app.Activity) {
+            ((android.app.Activity) getContext()).getOnBackInvokedDispatcher()
+                    .unregisterOnBackInvokedCallback((android.window.OnBackInvokedCallback) mapBackCb);
+            mapBackCb = null;
+        }
+        DiagLog.log("iosnav map close reason=" + reason);
+    }
+
+    private void bumpMapSheet() {
+        ui.removeCallbacks(mapAutoClose);
+        long ms = Math.round(1000d * mapTune("NAV_MAP_SHEET_AUTOCLOSE_S", 6));
+        if (mapOpen && ms > 0) ui.postDelayed(mapAutoClose, ms);
+    }
+
+    /** Purpose/Visual: white selected capsule, real saved captions, green/grey iOS switch and sliding white knob.
+     * Invocation: open or selection. Contract: satellite accepts tilt (shared pitched selection/projection);
+     * knob animation is explicit ease-in-out, canceled before reuse. Verification: javac/source only. */
+    private void refreshMapSheet(boolean animate) {
+        int label = isNight() ? NIGHT_LABEL : LABEL, secondary = isNight() ? NIGHT_SECONDARY : SECONDARY_LABEL;
+        boolean satellite = prefs.getBoolean("navSatellite", false), on = prefs.getBoolean("nav3D", true);
+        for (int i = 0; i < mapSegs.size(); i++) {
+            boolean chosen = satellite == (i == 1); FrameLayout cell = mapSegs.get(i);
+            cell.setSelected(chosen);
+            cell.setBackground(chosen ? mapRound(mapColor("NAV_MAP_CHOSEN_COLOR", isNight() ? 0xFF3A3A3C : 0xFFFFFFFF), mapTune("NAV_MAP_CHOSEN_RADIUS_PT", 38.4)) : null);
+            ((NavIcon) cell.getChildAt(0)).setInk(chosen ? label : mapColor("NAV_MAP_UNCHOSEN_INK", 0xFF8E8E93));
+            mapSegLabels.get(i).setTextColor(chosen ? label : secondary);
+        }
+        map3DRow.setContentDescription("3D Map, " + (on ? "on" : "off")); map3DRow.setSelected(on);
+        float radius = mapTune("NAV_MAP_SWITCH_HEIGHT_PT", 31) / 2;
+        mapSwitchTrack.setBackground(mapRound(on ? mapColor("NAV_MAP_SWITCH_ON_COLOR", 0xFF34C759) : mapColor("NAV_MAP_SWITCH_OFF_COLOR", 0x29787880), radius));
+        float x = on ? px(mapTune("NAV_MAP_SWITCH_WIDTH_PT", 51)) - px(mapTune("NAV_MAP_SWITCH_KNOB_PT", 27)) - 2 * px(mapTune("NAV_MAP_SWITCH_INSET_PT", 2)) : 0;
+        mapSwitchKnob.animate().cancel();
+        if (animate) mapSwitchKnob.animate().translationX(x).setDuration((long) mapTune("NAV_MAP_SWITCH_MS", 200)).setInterpolator(IOS_EASE_IN_OUT).start();
+        else mapSwitchKnob.setTranslationX(x);
+    }
+
     private void toggleVoiceSheet() { if (voiceOpen) closeVoiceSheet("toggle"); else openVoiceSheet(); }
 
     /** Slides the Voice Controls card up from the bottom (tray card curve) and starts its auto-close timer. */
     private void openVoiceSheet() {
         if (voiceOpen) return;
+        closeMapSheet("voice");
         voiceOpen = true;
         refreshVoiceSheet();
         voiceScrim.setVisibility(VISIBLE);
@@ -1190,8 +1400,8 @@ final class IosNavView extends FrameLayout {
                 == android.content.res.Configuration.UI_MODE_NIGHT_YES;
     }
     private void applyNight() {
-        View[] cards = {tray, roadPill, settingsPanel, categoryList, incidentCard, failCard, recenterPill, voiceSheet, compass};
-        float[] radii = {40, 14, 14, 14, 30, 30, 30, 44};
+        View[] cards = {tray, roadPill, settingsPanel, categoryList, incidentCard, failCard, recenterPill, voiceSheet, compass, mapSheet};
+        float[] radii = {40, 14, 14, 14, 30, 30, 30, 44, 30, mapTune("NAV_MAP_CARD_RADIUS_PT", 44)};
         if (recenterPill instanceof NavIcon) ((NavIcon) recenterPill).setInk(NIGHT_LABEL);
         for (int i = 0; i < cards.length; i++) if (cards[i] != null) cards[i].setBackground(round(NIGHT_CARD, radii[i], radii[i], radii[i], radii[i]));
         for (int i = 0; i < ((LinearLayout) buttonColumn).getChildCount(); i++) {
@@ -1290,6 +1500,7 @@ final class IosNavView extends FrameLayout {
     /** Back button: closes the sheet and returns true; returns false when it was not open (normal back then runs). */
     boolean closeSettingsForBack() {
         if (detailsSheet != null && detailsSheet.getVisibility() == VISIBLE) { closeDetails("back"); return true; }
+        if (mapOpen) { closeMapSheet("back"); return true; }
         if (voiceOpen) { closeVoiceSheet("back"); return true; }
         if (categoryList.getVisibility() == VISIBLE) { showCategories(false, "back"); return true; }
         if (!settingsOpen) return false;
@@ -1634,6 +1845,7 @@ final class IosNavView extends FrameLayout {
     void start() {
         setStepsMode(false);   // the demo is always live-style guidance
         detachSession();
+        applyNavMap();
         speedSignView.setVisibility(VISIBLE);
         resetArrival(); setOverviewMode(false);
         trayDestName.setText(DEST);
@@ -1661,6 +1873,7 @@ final class IosNavView extends FrameLayout {
         running = false; ui.removeCallbacks(tick); routeGen++;
         closeSettings("end");   // ending the route also closes an open settings sheet (and its back-button hook)
         closeVoiceSheet("end");
+        closeMapSheet("end");
         if (categoryList.getVisibility() == VISIBLE) showCategories(false, "end");
         voice.stop();
         DiagLog.log("iosnav stop step=" + step);
@@ -1675,6 +1888,7 @@ final class IosNavView extends FrameLayout {
         running = false; ui.removeCallbacks(tick); routeGen++;
         closeSettings("end");
         closeVoiceSheet("end");
+        closeMapSheet("end");
         voice.release();
     }
 
@@ -1701,6 +1915,7 @@ final class IosNavView extends FrameLayout {
         bannerArrow.setKind("proceed"); setMetric(etaArrival, "–"); setMetric(etaLeft, "–"); setMetric(etaDistance, "–");
         ui.removeCallbacks(endPreview);
         ov.setSession(s);
+        applyNavMap();
         // Back to following (Recenter / Turn-by-Turn Mode) ends overview; the Recenter button is not shown in overview mode
         // (simrc-0027 has none) — only after the map was moved by hand.
         ov.setOnFollowChanged(() -> {
@@ -2106,7 +2321,9 @@ final class IosNavView extends FrameLayout {
         }
         float voiceF = voiceSheet.getVisibility() == VISIBLE && voiceSheet.getHeight() > 0
                 ? Math.max(0f, Math.min(1f, 1f - voiceSheet.getTranslationY() / voiceSheet.getHeight())) : 0f;
-        float a = Math.max(trayF * (float) com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("NAV_DIM_TRAY", 0.14d), voiceF * (float) com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("NAV_DIM_VOICE", 0.2d));
+        float mapF = mapSheet.getVisibility() == VISIBLE && mapSheet.getHeight() > 0
+                ? Math.max(0f, Math.min(1f, 1f - mapSheet.getTranslationY() / mapSheet.getHeight())) : 0f;
+        float a = Math.max(trayF * (float) com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("NAV_DIM_TRAY", 0.14d), Math.max(voiceF, mapF) * (float) com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("NAV_DIM_VOICE", 0.2d));
         if (Math.abs(a - mapDim.getAlpha()) > 0.002f) mapDim.setAlpha(a);
     }
 
@@ -2206,7 +2423,7 @@ final class IosNavView extends FrameLayout {
     private void publishGlass() {
         if (glassMap == null) return;
         // round buttons + the top sign (with the 'Then' row / open step list) + the bottom ETA card
-        View[] views = {overviewButton, audioButton, recenterPill, compass, signTop, tray};
+        View[] views = {overviewButton, audioButton, mapButton, recenterPill, compass, signTop, tray};
         float[] out = new float[views.length * 6];
         int n = 0;
         if (isShown()) {
@@ -2257,6 +2474,7 @@ final class IosNavView extends FrameLayout {
     private void setStepsMode(boolean on) {
         if (stepsMode == on) return;
         stepsMode = on;
+        if (on) closeMapSheet("steps");
         banner.setBackground(round(on ? STEPS_SIGN : SIGN_GLASS, MD_SIGN_RADIUS, MD_SIGN_RADIUS, MD_SIGN_RADIUS, MD_SIGN_RADIUS));
         stepsDots.setVisibility(on ? VISIBLE : GONE);
         signGrabberView.setVisibility(on ? GONE : VISIBLE);
@@ -2711,6 +2929,35 @@ final class IosNavView extends FrameLayout {
             c.save(); c.translate((w - 60 * u) / 2, (h - 60 * u) / 2); c.scale(u, u);
             ink.setStyle(Paint.Style.FILL); ink.setStrokeCap(Paint.Cap.ROUND); ink.setStrokeJoin(Paint.Join.ROUND);
             switch (kind) {
+                // Purpose/Visual: Map button layers, folded Standard map, Satellite globe and 3D cube.
+                // Invocation: Map controls. Contract: same ink/stroke style; geometry is live-tunable.
+                // Verification: javac/source only, actual glyph appearance unexercised.
+                case "layers": case "mapstd": case "globe": case "cube": {
+                    float cx = mapTune("NAV_MAP_GLYPH_CENTER_X", 30), cy = mapTune("NAV_MAP_GLYPH_CENTER_Y", 30);
+                    float rx = mapTune("NAV_MAP_GLYPH_RADIUS_X", 14), ry = mapTune("NAV_MAP_GLYPH_RADIUS_Y", 14);
+                    ink.setStyle(Paint.Style.STROKE); ink.setStrokeWidth(mapTune("NAV_MAP_GLYPH_STROKE_PT", 2.6));
+                    Path p = new Path();
+                    if (kind.equals("layers")) {
+                        float rise = mapTune("NAV_MAP_LAYERS_RISE_PT", 7), gap = mapTune("NAV_MAP_LAYERS_GAP_PT", 7);
+                        p.moveTo(cx, cy - rise - gap); p.lineTo(cx + rx, cy - gap); p.lineTo(cx, cy + rise - gap); p.lineTo(cx - rx, cy - gap); p.close();
+                        for (int i = 0; i < 2; i++) { float y = cy + i * gap; p.moveTo(cx - rx, y); p.lineTo(cx, y + rise); p.lineTo(cx + rx, y); }
+                    } else if (kind.equals("mapstd")) {
+                        float fold = mapTune("NAV_MAP_FOLD_OFFSET_PT", 5), x = rx / 3;
+                        p.moveTo(cx - rx, cy - ry + fold); p.lineTo(cx - x, cy - ry); p.lineTo(cx + x, cy - ry + fold); p.lineTo(cx + rx, cy - ry);
+                        p.lineTo(cx + rx, cy + ry - fold); p.lineTo(cx + x, cy + ry); p.lineTo(cx - x, cy + ry - fold); p.lineTo(cx - rx, cy + ry); p.close();
+                        p.moveTo(cx - x, cy - ry); p.lineTo(cx - x, cy + ry - fold); p.moveTo(cx + x, cy - ry + fold); p.lineTo(cx + x, cy + ry);
+                    } else if (kind.equals("globe")) {
+                        c.drawOval(cx - rx, cy - ry, cx + rx, cy + ry, ink);
+                        float meridian = mapTune("NAV_MAP_GLOBE_MERIDIAN_PT", 6);
+                        c.drawOval(cx - meridian, cy - ry, cx + meridian, cy + ry, ink); c.drawLine(cx - rx, cy, cx + rx, cy, ink);
+                    } else {
+                        float top = mapTune("NAV_MAP_CUBE_TOP_PT", 7);
+                        p.moveTo(cx, cy - ry); p.lineTo(cx + rx, cy - top); p.lineTo(cx + rx, cy + top); p.lineTo(cx, cy + ry);
+                        p.lineTo(cx - rx, cy + top); p.lineTo(cx - rx, cy - top); p.close();
+                        p.moveTo(cx - rx, cy - top); p.lineTo(cx, cy); p.lineTo(cx + rx, cy - top); p.moveTo(cx, cy); p.lineTo(cx, cy + ry);
+                    }
+                    c.drawPath(p, ink); break;
+                }
                 case "route": {
                     ink.setStyle(Paint.Style.STROKE); ink.setStrokeWidth(2.6f);
                     c.drawCircle(21, 19, 3.2f, ink);

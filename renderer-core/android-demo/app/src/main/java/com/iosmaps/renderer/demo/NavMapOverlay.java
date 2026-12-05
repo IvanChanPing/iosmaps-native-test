@@ -39,6 +39,7 @@ final class NavMapOverlay extends View {
     private NavSession session;
     private double[] droppedPin;          // {lat, lng} before a trip starts
     private boolean following = true;
+    private boolean flat;
     private Runnable onFollowChanged;
     private Runnable onCamera;            // compass redraw on every camera move
     private ValueAnimator glide;
@@ -64,6 +65,29 @@ final class NavMapOverlay extends View {
     void setOnFollowChanged(Runnable r) { onFollowChanged = r; }
     void setOnCamera(Runnable r) { onCamera = r; }
     double bearingDeg() { return Math.toDegrees(map.bearingRad()); }
+
+    /** Purpose: apply Map card tilt without changing arrival's independent pitch rule.
+     * Invocation: navigation entry and every saved style/3D change. Contract: UI thread; follow and
+     * entry reuse their glides; a paused camera changes only tilt, retaining its framing and follow state.
+     * Verification: javac/source review; on-device camera transitions unexercised. */
+    void setFlat(boolean value) {
+        flat = value;
+        if (following) { update(); return; }
+        if (glide != null) glide.cancel();
+        final double lat = map.centerLat(), lng = map.centerLng();
+        final float zoom = map.zoomValue(), bearing = map.bearingRad(), from = map.pitch(), to = followPitch();
+        glide = ValueAnimator.ofFloat(0f, 1f);
+        glide.setDuration(Math.max(0, (long) FlyoverRules.INSTANCE.dbl("NAV_FOLLOW_GLIDE_MS", 1000d)));
+        glide.setInterpolator(IosNavView.IOS_EASE_IN_OUT);
+        glide.addUpdateListener(a -> map.setNavCamera(lat, lng, zoom, bearing, from + (to - from) * (float) a.getAnimatedValue(), 0.5f));
+        glide.start();
+    }
+
+    private float followPitch() {
+        return (float) Math.toRadians(session != null && session.phase == NavSession.Phase.ARRIVED
+                ? FlyoverRules.INSTANCE.dbl("NAV_ARRIVAL_PITCH_DEG", 0d)
+                : flat ? 0d : FlyoverRules.INSTANCE.dbl("NAV_FOLLOW_PITCH_DEG", 45d));
+    }
 
     /**
      * Steps mode (iOS 'Steps', rc1 simrc-0042/0046: each swipe reframes the map on that maneuver): flat, north-up view
@@ -140,7 +164,7 @@ final class NavMapOverlay extends View {
         double toLat = s.status.lat, toLng = s.status.lng, toBearing = s.status.course;
         float zoom = (float) (Math.pow(2, r.dbl("NAV_FOLLOW_ZOOM_Z", 17d) - 17) * 16 * dp);   // z17 at 256-pt tiles = 16*density
         // arrival: iOS goes flat top-down (simrc-0096); hook NAV_ARRIVAL_PITCH_DEG 0
-        float pitch = (float) Math.toRadians(s.phase == NavSession.Phase.ARRIVED ? r.dbl("NAV_ARRIVAL_PITCH_DEG", 0d) : r.dbl("NAV_FOLLOW_PITCH_DEG", 45d));
+        float pitch = followPitch();
         float carY = (float) r.dbl("NAV_FOLLOW_CAR_Y", 0.68d);
         long ms = (long) r.dbl("NAV_FOLLOW_GLIDE_MS", 1000d);
         if (entering) { eLat = toLat; eLng = toLng; eBear = toBearing; return; }   // entry glide steers to the newest fix
@@ -188,7 +212,7 @@ final class NavMapOverlay extends View {
             double b = sBear + NavEngine.angleDiff(eBear, sBear) * t;
             camLat = sLat + (eLat - sLat) * t; camLng = sLng + (eLng - sLng) * t; camBearing = b;
             map.setNavCamera(camLat, camLng, (float) (sZoom * Math.pow(zoom / sZoom, t)), (float) Math.toRadians(b),
-                    sPitch + (pitch - sPitch) * t, 0.5f + (carY - 0.5f) * t);
+                    sPitch + (followPitch() - sPitch) * t, 0.5f + (carY - 0.5f) * t);
         });
         glide.addListener(new android.animation.AnimatorListenerAdapter() {
             @Override public void onAnimationEnd(android.animation.Animator a) {
