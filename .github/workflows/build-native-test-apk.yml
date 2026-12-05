@@ -4,6 +4,10 @@
 # Signing: NATIVE_TEST_DEBUG_KEYSTORE_BASE64 is required and preserves the installed
 # test app's key; missing or mismatched signing credentials stop the build.
 # Verification: YAML and shell syntax locally; GitHub compilation and APK checks below.
+# Publish (Claude 2026-12-05, user: auto-build main, no logging): every push to main replaces the
+# GitHub release "main-latest" with that build's APK, so the newest main is always one stable link:
+# https://github.com/IvanChanPing/iosmaps-native-test/releases/download/main-latest/iosmaps-native-test-debug.apk
+# Push builds never enable diagnostics (inputs.diagnostics is empty on push), so this APK has no logging.
 name: Build native test APK
 
 on:
@@ -24,7 +28,12 @@ on:
         default: false
 
 permissions:
-  contents: read
+  contents: write   # write is only used by the main-latest release step (push to main)
+
+# One main-latest publish at a time; manual (diagnostics) runs queue separately.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   build:
@@ -98,3 +107,16 @@ jobs:
             iosmaps-native-test-debug.apk.sha256
           if-no-files-found: error
           compression-level: 0
+
+      - name: Publish main-latest release (push to main only, no logging)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release delete main-latest --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes || true
+          gh release create main-latest iosmaps-native-test-debug.apk iosmaps-native-test-debug.apk.sha256 \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease \
+            --title "Latest main build (${GITHUB_SHA::7})" \
+            --notes "Automatic build of main at $GITHUB_SHA (run $GITHUB_RUN_NUMBER). Diagnostics/logging OFF. Device UI testing is separate."
+          echo "Published main-latest: https://github.com/$GITHUB_REPOSITORY/releases/download/main-latest/iosmaps-native-test-debug.apk" >> "$GITHUB_STEP_SUMMARY"

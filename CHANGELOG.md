@@ -18,3 +18,5 @@
 - Animate Map<->3D pitch with a tunable 500 ms ease-out tween and fill tiles with trees merged from finer style-58 child tiles
 
 - Adds a Satellite mode button that draws Apple style-7 raster tiles with ancestor fallback, parallel fetchers, GPU/disk budgets and per-tile "sat" diagnostics. Not checked on a phone yet.
+
+- Pushes to main now publish the debug APK and its sha256 to the main-latest GitHub prerelease, so one stable link always serves the newest build, with diagnostics and logging off.
