@@ -31,7 +31,7 @@ final class GlassBlurPass {
     private volatile float[] regions = new float[0];
     private boolean disabled, loggedOk, ready;
     private static final int STRIDE = 6;   // x, y, w, h, alpha, corner radius
-    private int prog, aPos, uDst, uSrc, uTex, uMode, uStep, uAlpha, uSize, uRadius, vao, vbo;
+    private int prog, aPos, uDst, uSrc, uTex, uMode, uStep, uAlpha, uSize, uRadius, uSat, vao, vbo;
     private int resolveTex, resolveFbo, resolveW, resolveH;
     private final int[] smallTex = new int[2], smallFbo = new int[2];
     private int capW, capH;
@@ -53,6 +53,10 @@ final class GlassBlurPass {
         com.iosmaps.rea.flyover.FlyoverRules rules = com.iosmaps.rea.flyover.FlyoverRules.INSTANCE;
         if (rules.dbl("NAV_BUTTON_BLUR", 1d) <= 0d) return;
         float blurPx = (float) rules.dbl("NAV_BUTTON_BLUR_DP", 12d) * density;
+        // Purpose/Visual: vibrant map colours under all glass tints. Invocation: once per GL frame.
+        // Contract: NAV_GLASS_SATURATION affects only final composite RGB, before premultiplication;
+        // blur kernels and state restoration stay unchanged. Verification: javac/source; GPU output unexercised.
+        float saturation = (float) rules.dbl("NAV_GLASS_SATURATION", 1.6d);
         if (blurPx < 1f) return;
         int d = Math.max(2, Math.round(blurPx / 3f));   // downsample factor; 5-tap Gaussian ~ +-4 texels after it
         int pad = 6 * d;                                  // grab margin so the circle never samples the cut edge
@@ -91,6 +95,7 @@ final class GlassBlurPass {
                 GLES30.glUseProgram(prog);
                 GLES30.glBindVertexArray(vao);
                 GLES30.glUniform1i(uTex, 0);
+                GLES30.glUniform1f(uSat, saturation);
                 for (int i = 0; i + STRIDE - 1 < r.length; i += STRIDE) {
                     float x = r[i], y = r[i + 1], w = r[i + 2], h = r[i + 3], alpha = r[i + 4];
                     float radius = Math.max(0f, Math.min(r[i + 5], Math.min(w, h) / 2f));
@@ -181,7 +186,7 @@ final class GlassBlurPass {
             + " gl_Position = vec4(mix(uDst.xy, uDst.zw, aPos), 0.0, 1.0); }\n";
     // mode 0: copy; 1: 5-tap linear-sampled Gaussian (9-tap weights) along uStep; 2: rounded-rect mask (SDF), premultiplied
     private static final String FS = "#version 300 es\nprecision mediump float;\n"
-            + "uniform sampler2D uTex;\nuniform int uMode;\nuniform vec2 uStep;\nuniform float uAlpha;\nuniform vec2 uSize;\nuniform float uRadius;\n"
+            + "uniform sampler2D uTex;\nuniform int uMode;\nuniform vec2 uStep;\nuniform float uAlpha;\nuniform vec2 uSize;\nuniform float uRadius;\nuniform float uSat;\n"
             + "in vec2 vUv;\nin vec2 vLocal;\nout vec4 o;\n"
             + "void main(){\n"
             + " if (uMode == 0) { o = texture(uTex, vUv); return; }\n"
@@ -193,7 +198,9 @@ final class GlassBlurPass {
             + " vec2 q = abs((vLocal - 0.5) * uSize) - (uSize * 0.5 - uRadius);\n"
             + " float dist = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - uRadius;\n"
             + " float a = clamp(0.5 - dist, 0.0, 1.0) * uAlpha;\n"
-            + " o = vec4(texture(uTex, vUv).rgb * a, a);\n"
+            + " vec3 rgb = texture(uTex, vUv).rgb;\n"
+            + " rgb = mix(vec3(dot(rgb, vec3(0.2126,0.7152,0.0722))), rgb, uSat);\n"
+            + " o = vec4(rgb * a, a);\n"
             + "}\n";
 
     private String init() {
@@ -210,6 +217,7 @@ final class GlassBlurPass {
         uTex = GLES30.glGetUniformLocation(prog, "uTex"); uMode = GLES30.glGetUniformLocation(prog, "uMode");
         uStep = GLES30.glGetUniformLocation(prog, "uStep"); uAlpha = GLES30.glGetUniformLocation(prog, "uAlpha");
         uSize = GLES30.glGetUniformLocation(prog, "uSize"); uRadius = GLES30.glGetUniformLocation(prog, "uRadius");
+        uSat = GLES30.glGetUniformLocation(prog, "uSat");
         FloatBuffer quad = ByteBuffer.allocateDirect(8 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer();
         quad.put(new float[]{0, 0, 1, 0, 0, 1, 1, 1}).position(0);
         GLES30.glGenVertexArrays(1, iv, 0); vao = iv[0];

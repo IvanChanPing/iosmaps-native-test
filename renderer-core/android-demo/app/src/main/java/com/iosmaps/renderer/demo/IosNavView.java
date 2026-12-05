@@ -121,10 +121,9 @@ final class IosNavView extends FrameLayout {
     private static final int GLASS_STANDIN = 0xE6FFFFFF;
     // SwiftUI HierarchicalShapeStyle.quinary on light background: STAND-IN approximation (label at ~5 %).
     private static final int QUINARY_STANDIN = 0x0D000000;
-    // iOS 26 nav sign: see-through dark grey glass (user's iOS screenshot "2.1 mi McKinley Ave", 2026-12-04, chosen over
-    // the earlier video's navy card). Card pixels over a light map measure ~RGB 89,90,86 -> ~85 % dark grey fill.
-    // STAND-IN: screenshot measurement, Liquid Glass blur not reproduced. Distance white, road name light grey (194,194,196).
-    private static final int SIGN_GLASS = 0xD93C3C3C;
+    // Dark sign tint over GlassBlurPass's vibrant map backdrop; alpha is read when each drawable is built.
+    // iOS 26.1 screenshot measurement: near-black at 70%; distance white, road name light grey (194,194,196).
+    private static final int SIGN_GLASS = 0xFF141414;
     private static final int SIGN_TEXT = 0xFFFFFFFF;
     private static final int SIGN_ROAD_TEXT = 0xFFC2C2C4;
     private static final int SYSTEM_BLUE = 0xFF1766DF;   // road-name pill text measured from the screenshot (23,102,223)
@@ -276,6 +275,9 @@ final class IosNavView extends FrameLayout {
     private NavRoute.SignEvent activeSign;      // iOS sign text shown now (live trips), null = the step's own text
     private String signKey;
     private boolean metricsBlank;               // rerouting: arrival / min / mi values are blank grey bars
+    private NavSession.Phase lastPhase;        // phase changes must restore the Then row even on the same step
+    private int demoLaneStep = -1; private boolean demoLanesShown;
+    private int navBottomInset, navButtonInset; private boolean trayInsetLogged;
     private LinearLayout rerouteNext; private ArrowView rerouteNextArrow; private TextView rerouteNextText;
     private View signGrabberView; private LinearLayout listPanel;
     static final float MIN_FONT_SCALE = 0.85f, MAX_FONT_SCALE = 1.35f;   // OUR clamp: iOS rows have fixed heights
@@ -297,7 +299,7 @@ final class IosNavView extends FrameLayout {
         signTop = signStack;
         banner = new LinearLayout(ctx);
         banner.setOrientation(LinearLayout.VERTICAL);
-        banner.setBackground(round(SIGN_GLASS, MD_SIGN_RADIUS, MD_SIGN_RADIUS, MD_SIGN_RADIUS, MD_SIGN_RADIUS));
+        banner.setBackground(round(signGlass(), MD_SIGN_RADIUS, MD_SIGN_RADIUS, MD_SIGN_RADIUS, MD_SIGN_RADIUS));
         banner.setElevation(6 * dp);
         banner.setPadding(px(MD_SIGN_PAD_H), px(MD_SIGN_PAD_TOP), px(MD_SIGN_PAD_H), px(MD_SIGN_PAD_BOTTOM));
         bannerContent = new LinearLayout(ctx);
@@ -435,7 +437,7 @@ final class IosNavView extends FrameLayout {
         // the sign's grabber hides while it is open. Height is set in toggleStepList from the real screen size.
         listPanel = new LinearLayout(ctx);
         listPanel.setOrientation(LinearLayout.VERTICAL);
-        listPanel.setBackground(round(SIGN_GLASS, 0, 0, MD_SIGN_RADIUS, MD_SIGN_RADIUS));
+        listPanel.setBackground(round(signGlass(), 0, 0, MD_SIGN_RADIUS, MD_SIGN_RADIUS));
         listPanel.setElevation(6 * dp);
         listPanel.setPadding(px(MD_SIGN_PAD_H), 0, px(MD_SIGN_PAD_H), 0);
         listPanel.addView(listScroll, new LinearLayout.LayoutParams(-1, 0, 1f));
@@ -525,16 +527,16 @@ final class IosNavView extends FrameLayout {
 
         // ---------------- etaTray: bottom glass pill (iOS screenshot, user 2026-12-04) ----------------
         // Collapsed: small grey grabber bar on top, then three equal columns: arrival time / minutes left / miles left
-        // (value ~24 pt semibold black over a ~17 pt grey title), inset ~17 pt from the sides and ~20 pt from the bottom.
+        // (value ~24 pt semibold black over a ~17 pt grey title), inset 17 pt from the sides; bottom follows system insets.
         // Tap: expands with the CardAnimation default curve to show a destination row (orange round icon, name,
         // round phone button), a "Details" row (list icon; opens the route steps) and the red "End Route" capsule.
         // STAND-IN: card radius/inset, row sizes and colours measured by eye from the video (not read from Maps);
-        // Liquid Glass is a translucent white fill.
+        // The white tint is 55% over GlassBlurPass's blurred map; updateBottomLayout owns the lower placement.
         tray = new LinearLayout(ctx);
         tray.setOrientation(LinearLayout.VERTICAL);
         // Corner radius: REA Maps NavTrayViewController updateCardCornerRadiusForLayout (0x10011c274) = headerHeight * 0.5
         // for the collapsed phone card -> 80 pt metrics row * 0.5 = 40.
-        tray.setBackground(round(GLASS_STANDIN, 40, 40, 40, 40));
+        tray.setBackground(round(trayGlass(), 40, 40, 40, 40));
         tray.setElevation(8 * dp);
         tray.setPadding(0, px(6), 0, px(6));   // metrics row carries its own 16 pt padding (was 20/18 by eye)
         LinearLayout header = new LinearLayout(ctx);
@@ -646,7 +648,7 @@ final class IosNavView extends FrameLayout {
         });
         header.setOnTouchListener(this::dragTray);   // drag the grabber/ETA row up or down; a plain tap still toggles
         FrameLayout.LayoutParams trayLp = new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM);
-        trayLp.setMargins(px(17), 0, px(17), px(20));
+        trayLp.setMargins(px(17), 0, px(17), px(mapTune("NAV_TRAY_BOTTOM_PT", 8)));
         addView(tray, trayLp);
         // mapDim — iOS dims the map (not the sign) behind the expanded tray and the Voice Controls card (simrc-0039 -> 0042:
         // map pixels x ~0.86; simrc-0072 -> 0073: x ~0.8). Black layer at index 0 = under every nav view; alpha follows the
@@ -1072,6 +1074,44 @@ final class IosNavView extends FrameLayout {
     private static int mapColor(String key, int fallback) {
         return (int) com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl(key, fallback);
     }
+    /** Purpose/Visual: shared dark sign and white/night tray glass over the renderer's blurred map.
+     * Invocation: drawable construction, including Then and step-list rows. Contract: clamp live alpha to 0..1;
+     * leave other cards' GLASS_STANDIN unchanged. Verification: javac/source checks; phone colours unexercised. */
+    private int signGlass() { return applyAlpha(SIGN_GLASS, Math.max(0f, Math.min(1f, mapTune("NAV_SIGN_TINT_ALPHA", 0.70)))); }
+    private int trayGlass() { return applyAlpha(isNight() ? NIGHT_CARD : 0xFFFFFFFF, Math.max(0f, Math.min(1f, mapTune("NAV_TRAY_GLASS_ALPHA", 0.55)))); }
+
+    /** Purpose: extend navigation to the physical bottom while protecting actual navigation buttons.
+     * Invocation: MapActivity's UI inset listener. Contract: raw inset is retained for diagnostics; the tappable
+     * inset is zero for pass-through gesture areas, so the tray can sit over the home-indicator area.
+     * Visual: 8 pt above the physical bottom, or above buttons plus 4 pt. Verification: source/javac only. */
+    void setNavigationInsets(int bottom, int buttons) {
+        navBottomInset = Math.max(0, bottom); navButtonInset = Math.max(0, buttons);
+        updateBottomLayout();
+    }
+
+    /** Purpose/Visual: keep the tray, road and Recenter pills together as the tray grows or insets/tunables change.
+     * Invocation: insets and pre-draw. Contract: UI thread; layout params change only when their value changes;
+     * Voice/Map cards share the button-safe bottom padding, while their existing own margins remain intact.
+     * Verification: javac and inset arithmetic checks; device layout/animation unexercised. */
+    private void updateBottomLayout() {
+        if (getPaddingBottom() != navButtonInset) setPadding(0, 0, 0, navButtonInset);
+        int bottom = Math.max(px(mapTune("NAV_TRAY_BOTTOM_PT", 8)), navButtonInset + px(mapTune("NAV_TRAY_NAV_GAP_PT", 4)));
+        FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) tray.getLayoutParams();
+        int margin = bottom - navButtonInset;
+        if (lp.bottomMargin != margin) { lp.bottomMargin = margin; tray.setLayoutParams(lp); }
+        if (tray.getHeight() > 0) {
+            FrameLayout.LayoutParams roadLp = (FrameLayout.LayoutParams) roadPill.getLayoutParams();
+            int roadBottom = margin + tray.getHeight() + px(mapTune("NAV_ROAD_TRAY_GAP_PT", 30));
+            if (roadLp.bottomMargin != roadBottom) { roadLp.bottomMargin = roadBottom; roadPill.setLayoutParams(roadLp); }
+            FrameLayout.LayoutParams rcLp = (FrameLayout.LayoutParams) recenterPill.getLayoutParams();
+            int rcBottom = margin + tray.getHeight() + px(mapTune("NAV_RECENTER_TRAY_GAP_PT", 16.3));
+            if (rcLp.bottomMargin != rcBottom) { rcLp.bottomMargin = rcBottom; recenterPill.setLayoutParams(rcLp); }
+        }
+        if (!trayInsetLogged) {
+            trayInsetLogged = true;
+            DiagLog.log("iosnav tray bottom px=" + bottom + " navInset=" + navBottomInset);
+        }
+    }
     private GradientDrawable mapRound(int color, float radius) { return round(color, radius, radius, radius, radius); }
 
     /** Purpose: Map card matching the Voice Controls container, header, segments and volume rows.
@@ -1403,7 +1443,7 @@ final class IosNavView extends FrameLayout {
         View[] cards = {tray, roadPill, settingsPanel, categoryList, incidentCard, failCard, recenterPill, voiceSheet, compass, mapSheet};
         float[] radii = {40, 14, 14, 14, 30, 30, 30, 44, 30, mapTune("NAV_MAP_CARD_RADIUS_PT", 44)};
         if (recenterPill instanceof NavIcon) ((NavIcon) recenterPill).setInk(NIGHT_LABEL);
-        for (int i = 0; i < cards.length; i++) if (cards[i] != null) cards[i].setBackground(round(NIGHT_CARD, radii[i], radii[i], radii[i], radii[i]));
+        for (int i = 0; i < cards.length; i++) if (cards[i] != null) cards[i].setBackground(round(cards[i] == tray ? trayGlass() : NIGHT_CARD, radii[i], radii[i], radii[i], radii[i]));
         for (int i = 0; i < ((LinearLayout) buttonColumn).getChildCount(); i++) {
             View b = ((LinearLayout) buttonColumn).getChildAt(i);
             b.setBackground(round(0xFF2C2C2E, 30, 30, 30, 30));
@@ -1841,10 +1881,13 @@ final class IosNavView extends FrameLayout {
 
     void setOnEnd(Runnable r) { onEnd = r; }
 
-    /** Starts the demo guidance from the first step. */
+    /** Starts the demo guidance from the first step; clears any previous trip's reroute placeholders before values. */
     void start() {
         setStepsMode(false);   // the demo is always live-style guidance
         detachSession();
+        metricsBlank = false;
+        for (TextView v : new TextView[]{etaArrival, etaLeft, etaDistance}) blankMetric(v, false);
+        demoLaneStep = -1;
         applyNavMap();
         speedSignView.setVisibility(VISIBLE);
         resetArrival(); setOverviewMode(false);
@@ -1896,9 +1939,12 @@ final class IosNavView extends FrameLayout {
     // LIVE trip (NavSession). The demo clock is off; each session update sets step / distances / time from NavEngine.
     // ---------------------------------------------------------------------------------------------------------------
 
-    /** Shows a live trip (new or still running after the activity was recreated). */
+    /** Shows a live trip (new or reattached); resets placeholder styling before the initial empty values. */
     void startLive(NavSession s, NavMapOverlay ov) {
         detachSession();
+        metricsBlank = false;
+        for (TextView v : new TextView[]{etaArrival, etaLeft, etaDistance}) blankMetric(v, false);
+        lastPhase = null;
         ui.removeCallbacks(tick); routeGen++;
         live = true; running = true; session = s; overlay = ov;
         shownRouteVersion = -1; laneKey = null;
@@ -1943,6 +1989,9 @@ final class IosNavView extends FrameLayout {
     private void onSession(NavSession s) {
         if (s != session) return;
         if (s.isEnded()) { DiagLog.log("iosnav live session ended"); return; }
+        // A failed reroute returns to GUIDING on the same step; deferred swaps use the same phase-aware predicate.
+        boolean phaseChanged = lastPhase != s.phase;
+        lastPhase = s.phase;
         // phase pill: Locating / Getting directions… ; fail card
         String pill = null;
         if (!s.preciseLocation) pill = "Precise Location: Off";
@@ -1988,8 +2037,8 @@ final class IosNavView extends FrameLayout {
         boolean rerouting = s.phase == NavSession.Phase.REROUTING;
         bannerContent.setVisibility(rerouting ? GONE : VISIBLE);
         rerouteRow.setVisibility(rerouting ? VISIBLE : GONE);
-        if (rerouting && thenRow.getVisibility() == VISIBLE) thenRow.setVisibility(GONE);   // compact sign (simrc-0024)
         show();
+        if (phaseChanged) updateThenSign(step);
         updateRerouteNext(rerouting);
         if (s.phase == NavSession.Phase.ARRIVED) {   // after show(), so the step swap cannot overwrite it (B22)
             road.setText("Arrived");   // iOS "Arrived [Driving/Walking Navigation]"
@@ -2020,11 +2069,12 @@ final class IosNavView extends FrameLayout {
      * maneuver is lit, each lane shows its first arrow.
      */
     private void liveLanes() {
-        if (realSteps == null || step >= realSteps.size() || previewStep >= 0 || "arrived".equals(laneKey)) return;
+        // Rerouting cleanup must precede preview/route guards: lanes are a separate banner child.
         if (session != null && session.phase == NavSession.Phase.REROUTING) {   // compact 'Rerouting…' sign has no lanes
             if (!"reroute".equals(laneKey)) { laneKey = "reroute"; lanes.setLanes(null, (boolean[]) null); }
             return;
         }
+        if (realSteps == null || step >= realSteps.size() || previewStep >= 0 || "arrived".equals(laneKey)) return;
         NavRoute.LaneSet use = null;
         for (NavRoute.LaneSet ls : realSteps.get(step).lanes)
             if (metersLeft <= ls.start && metersLeft >= ls.end && !ls.lanes.isEmpty()) { use = ls; break; }
@@ -2163,6 +2213,7 @@ final class IosNavView extends FrameLayout {
             DiagLog.log("iosnav eta " + (blank ? "blank (rerouting)" : "values"));
         }
         if (live && !stepsMode) liveLanes();
+        else if (!live) demoLanes();
         String cur = step == 0 ? (live ? steps.get(0).road : START_ROAD) : steps.get(step - 1).road;
         if (!cur.contentEquals(roadPill.getText())) roadPill.setText(cur);
     }
@@ -2195,8 +2246,10 @@ final class IosNavView extends FrameLayout {
         if (!rerouting) { bannerArrow.setKind(s.arrow); road.setText(s.arrow.equals("start") ? "Start on " + s.road : s.road); }
         // Steps: iOS shows the maneuver sentence ('Turn left onto The Embarcadero', rc1 simrc-0033 MinorLabel)
         if (stepsMode && realSteps != null && idx < realSteps.size() && !realSteps.get(idx).sign.isEmpty()) road.setText(realSteps.get(idx).sign);
-        if (live) laneKey = null;   // live lanes follow the distance window (liveLanes), not the step's first set
-        else lanes.setLanes(s.lanes, s.laneHighlight);
+        if (live) {
+            laneKey = null;   // live lanes follow the distance window, except for an explicitly previewed step
+            if (previewStep >= 0 && !rerouting) lanes.setLanes(s.lanes, s.laneHighlight);
+        } else demoLanes();
         java.util.regex.Matcher m = java.util.regex.Pattern.compile("\\b(?:US|I|CA|SR)-(\\d+)").matcher(s.road);
         if (m.find()) { shield.setText(m.group(1)); shield.setVisibility(VISIBLE); } else shield.setVisibility(GONE);
         signKey = null;
@@ -2309,15 +2362,15 @@ final class IosNavView extends FrameLayout {
         v.setBackground(new android.graphics.drawable.InsetDrawable(round(applyAlpha(0xFF000000, a), 8, 8, 8, 8), ih, iv, ih, iv));
     }
 
-    /** Map dim behind the expanded tray / Voice Controls card (see mapDim). Runs before every draw. */
+    /** Map dim behind visible cards; follows the tray's own fade and clears when the step list hides it. */
     private void updateDim() {
         if (mapDim == null) return;
         float trayF = 0f;
-        if (!arrivedShown && endRow.getVisibility() == VISIBLE && endRow.getHeight() > 0) {
+        if (tray.isShown() && !arrivedShown && endRow.getVisibility() == VISIBLE && endRow.getHeight() > 0) {
             int others = tray.getPaddingTop() + tray.getPaddingBottom();
             for (int i = 0; i < tray.getChildCount(); i++) { View c = tray.getChildAt(i); if (c != endRow && c.getVisibility() != GONE) others += c.getHeight(); }
             float full = Math.max(trayFullH, endRow.getMeasuredHeight());
-            trayF = Math.max(0f, Math.min(1f, (tray.getHeight() - others) / Math.max(1f, full)));
+            trayF = tray.getAlpha() * Math.max(0f, Math.min(1f, (tray.getHeight() - others) / Math.max(1f, full)));
         }
         float voiceF = voiceSheet.getVisibility() == VISIBLE && voiceSheet.getHeight() > 0
                 ? Math.max(0f, Math.min(1f, 1f - voiceSheet.getTranslationY() / voiceSheet.getHeight())) : 0f;
@@ -2407,7 +2460,7 @@ final class IosNavView extends FrameLayout {
      */
     void setGlassMap(NativeMapView map) {
         glassMap = map;
-        getViewTreeObserver().addOnPreDrawListener(() -> { updateDim(); publishGlass(); return true; });
+        getViewTreeObserver().addOnPreDrawListener(() -> { updateBottomLayout(); updateDim(); publishGlass(); return true; });
     }
 
     /** Corner radius (px) of a glass surface: the sign uses the MapsDesign radius, others their background's corner. */
@@ -2455,11 +2508,11 @@ final class IosNavView extends FrameLayout {
     /**
      * Round map buttons (Overview, Audio, Recenter, Compass) are see-through glass with a soft shadow on iOS (user phone
      * screenshot of simrc-0025, 2026-12-05: the map shows through the button). Translucent white circle, live hooks
-     * NAV_BUTTON_GLASS_ALPHA (0.6) and NAV_BUTTON_SHADOW_DP (4). STAND-IN: iOS Liquid Glass blur/refraction is not
-     * reproduced (no backdrop blur behind a View on Android before API 31 RenderEffect on the content itself).
+     * NAV_BUTTON_GLASS_ALPHA (0.7) and NAV_BUTTON_SHADOW_DP (4). GlassBlurPass supplies the blurred map backdrop;
+     * iOS Liquid Glass refraction is not reproduced.
      */
     private GradientDrawable glassButton() {
-        float a = (float) com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("NAV_BUTTON_GLASS_ALPHA", 0.6d);
+        float a = (float) com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("NAV_BUTTON_GLASS_ALPHA", 0.7d);
         return round(applyAlpha(0xFFFFFFFF, a), 30, 30, 30, 30);
     }
     private float glassShadow() { return (float) com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("NAV_BUTTON_SHADOW_DP", 4d) * dp; }
@@ -2475,7 +2528,7 @@ final class IosNavView extends FrameLayout {
         if (stepsMode == on) return;
         stepsMode = on;
         if (on) closeMapSheet("steps");
-        banner.setBackground(round(on ? STEPS_SIGN : SIGN_GLASS, MD_SIGN_RADIUS, MD_SIGN_RADIUS, MD_SIGN_RADIUS, MD_SIGN_RADIUS));
+        banner.setBackground(round(on ? STEPS_SIGN : signGlass(), MD_SIGN_RADIUS, MD_SIGN_RADIUS, MD_SIGN_RADIUS, MD_SIGN_RADIUS));
         stepsDots.setVisibility(on ? VISIBLE : GONE);
         signGrabberView.setVisibility(on ? GONE : VISIBLE);
         trayMetrics.setVisibility(on ? GONE : VISIBLE);
@@ -2684,7 +2737,7 @@ final class IosNavView extends FrameLayout {
     private android.graphics.drawable.Drawable thenBackground(boolean roundBottom) {
         float r = roundBottom ? MD_SIGN_RADIUS : 0;
         return new android.graphics.drawable.LayerDrawable(new android.graphics.drawable.Drawable[]{
-                round(SIGN_GLASS, 0, 0, r, r), round(0x14FFFFFF, 0, 0, r, r)});
+                round(signGlass(), 0, 0, r, r), round(0x14FFFFFF, 0, 0, r, r)});
     }
 
     /**
@@ -2725,7 +2778,7 @@ final class IosNavView extends FrameLayout {
             for (View v : new View[]{tray, roadPill, buttonColumn}) fade(v, false);
             if (!live) fade(speedSignView, false);
             signGrabberView.setVisibility(INVISIBLE);
-            banner.setBackground(round(SIGN_GLASS, MD_SIGN_RADIUS, MD_SIGN_RADIUS, 0, 0));
+            banner.setBackground(round(signGlass(), MD_SIGN_RADIUS, MD_SIGN_RADIUS, 0, 0));
             thenRow.setBackground(thenBackground(false));
             setListHeight(target);                       // laid out once at full height; only the clip edge moves
             listPanel.setVisibility(VISIBLE);
@@ -2749,7 +2802,7 @@ final class IosNavView extends FrameLayout {
                 signTop.setTranslationZ(0f);
                 signGrabberView.setVisibility(VISIBLE);
                 boolean square = thenRow.getVisibility() == VISIBLE;
-                banner.setBackground(round(SIGN_GLASS, MD_SIGN_RADIUS, MD_SIGN_RADIUS, square ? 0 : MD_SIGN_RADIUS, square ? 0 : MD_SIGN_RADIUS));
+                banner.setBackground(round(signGlass(), MD_SIGN_RADIUS, MD_SIGN_RADIUS, square ? 0 : MD_SIGN_RADIUS, square ? 0 : MD_SIGN_RADIUS));
                 fade(tray, true);
                 if (!arrivedShown) {   // at arrival the road pill and buttons stay hidden (showArrival)
                     fade(roadPill, true); fade(buttonColumn, true);
@@ -2776,7 +2829,7 @@ final class IosNavView extends FrameLayout {
             LinearLayout row = new LinearLayout(ctx);
             row.setOrientation(LinearLayout.HORIZONTAL);
             row.setGravity(Gravity.CENTER_VERTICAL);
-            row.setBackground(round(SIGN_GLASS, MD_SIGN_RADIUS, MD_SIGN_RADIUS, MD_SIGN_RADIUS, MD_SIGN_RADIUS));
+            row.setBackground(round(signGlass(), MD_SIGN_RADIUS, MD_SIGN_RADIUS, MD_SIGN_RADIUS, MD_SIGN_RADIUS));
             row.setPadding(px(MD_SIGN_PAD_H), px(16), px(MD_SIGN_PAD_H), px(16));   // vertical STAND-IN (list rows)
             ArrowView a = new ArrowView(ctx, 58f, SIGN_TEXT);
             a.setKind(d.arrow);
@@ -2797,15 +2850,22 @@ final class IosNavView extends FrameLayout {
      * "Then" sign: shown when the step after this one comes soon (STAND-IN rule — iOS shows it when the
      * guidance sign info carries a secondary sign; that rule lives in navd, not extracted). The main sign's
      * bottom corners go square while it is attached.
+     * REROUTING suppresses it immediately, including deferred swaps; phase recovery reevaluates the same step.
      */
     private void updateThenSign(int stepIdx) {
         DemoStep next = stepIdx + 1 < steps.size() ? steps.get(stepIdx + 1) : null;
-        boolean show = !stepsMode && next != null && !next.arrow.equals("reroute") && next.meters <= 300;
+        boolean rerouting = live && session != null && session.phase == NavSession.Phase.REROUTING;
+        boolean show = !rerouting && !stepsMode && next != null && !next.arrow.equals("reroute") && next.meters <= 300;
+        if (rerouting) {
+            thenRow.animate().cancel(); thenRow.setVisibility(GONE);
+            banner.setBackground(round(signGlass(), MD_SIGN_RADIUS, MD_SIGN_RADIUS, listExpanded ? 0 : MD_SIGN_RADIUS, listExpanded ? 0 : MD_SIGN_RADIUS));
+            return;
+        }
         if (show) { thenArrow.setKind(next.arrow); thenText.setText("Then"); }
         boolean was = thenRow.getVisibility() == VISIBLE;
         if (show == was) return;
-        banner.setBackground(show ? round(SIGN_GLASS, MD_SIGN_RADIUS, MD_SIGN_RADIUS, 0, 0)
-                : round(SIGN_GLASS, MD_SIGN_RADIUS, MD_SIGN_RADIUS, MD_SIGN_RADIUS, MD_SIGN_RADIUS));
+        banner.setBackground(show || listExpanded ? round(signGlass(), MD_SIGN_RADIUS, MD_SIGN_RADIUS, 0, 0)
+                : round(signGlass(), MD_SIGN_RADIUS, MD_SIGN_RADIUS, MD_SIGN_RADIUS, MD_SIGN_RADIUS));
         thenRow.animate().cancel();
         if (show) {
             thenRow.setVisibility(VISIBLE); thenRow.setAlpha(0f); thenRow.setScaleX(0.5f); thenRow.setScaleY(0.5f);
@@ -2815,6 +2875,21 @@ final class IosNavView extends FrameLayout {
                     .withEndAction(() -> thenRow.setVisibility(GONE)).start();
         }
         DiagLog.log("iosnav then-sign " + (show ? "show " + next.arrow : "hide"));
+    }
+
+    /** Purpose/Visual: demo lane arrows appear near the turn, or for the explicitly previewed step.
+     * Invocation: applySign and every demo show/tick. Contract: NAV_DEMO_LANES_M defaults to 300 metres;
+     * step/state caching avoids per-tick relayout; live trips retain server distance windows.
+     * Verification: source/javac only; demo/preview taps unexercised. */
+    private void demoLanes() {
+        int idx = previewStep >= 0 ? previewStep : step;
+        DemoStep s = steps.get(idx);
+        boolean show = !s.arrow.equals("reroute") && s.lanes != null && s.lanes.length > 0
+                && (previewStep >= 0 || metersLeft <= mapTune("NAV_DEMO_LANES_M", 300));
+        if (idx == demoLaneStep && show == demoLanesShown) return;
+        demoLaneStep = idx; demoLanesShown = show;
+        lanes.setLanes(show ? s.lanes : null, s.laneHighlight);
+        DiagLog.log("iosnav demo lanes " + (show ? "on" : "off") + " step=" + idx);
     }
 
     /** Metric value change: easeInOut 0.33 s (numericText transition stand-in: quick fade of the new digits). */

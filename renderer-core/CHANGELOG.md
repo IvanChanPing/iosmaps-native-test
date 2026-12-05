@@ -29,6 +29,11 @@
 - When you park before reaching the place, the arrival card says "Parking" and how far it is to walk, e.g. "100 ft to Pier 39".
 - The map dims a little behind the pulled-up bottom card and behind the Voice Controls card; the sign stays bright.
 - New Map button under the speaker button during navigation: switch between Standard and Satellite and turn the 3D map off or on. Your choice is remembered for the next trip.
+- The top sign is now see-through dark glass that takes on the colours of the map under it, and the bottom card and round buttons are lighter glass, like iOS.
+- The map now fills the whole screen, under the status bar and the bottom bar, like iOS.
+- The bottom card now sits lower, closer to the bottom edge like iOS (just above the buttons if your phone shows navigation buttons).
+- Lane arrows in the demo trip now only appear as you get close to the turn, like iOS, instead of the whole time.
+- Fixed: grey boxes left on the bottom card after a reroute, the 'Then' row not coming back after a reroute, lane arrows staying under 'Rerouting…', and the map staying dim after opening the step list.
 
 ## 2026-12-05 Satellite mode (iOS mode 3): Apple style-7 imagery as a fourth mode button
 - User: "We need sat mode". iOS VectorKit 24B156 via REA (claude-review/sat-mode/SPEC_DRAFT.md): createMode case 3 = SatelliteMapEngineMode; its raster layer 9 = RasterRenderLayer type 2 ("Textured" pipeline, no CLUT, no reverse alpha, no time fade); RasterTileResourceDecoder stores 2 bytes/pixel as (rgb555<<1)|1; a 4-byte reply is an empty tile whose parent is kept in a 150-entry LRU; GridLogic satellite background (0.3176,0.3176,0.3176,1) read from the dyld cache.

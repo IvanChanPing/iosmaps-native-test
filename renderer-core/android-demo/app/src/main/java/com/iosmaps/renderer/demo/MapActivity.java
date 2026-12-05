@@ -28,6 +28,7 @@ public final class MapActivity extends Activity {
     private TextView droppedPinText, droppedPinTitle;
     private boolean pendingSteps;            // the trip about to start is an iOS 'Steps' trip (browse, no voice)
     private FrameLayout rootRef;
+    private boolean insetsLogged;
     private LinearLayout recentsCard, recentsRows;   // iOS home 'Recents' (simrc-0056), shown after a place card closes   // title: 'Dropped Pin' or the place name after End Route
     private double[] pendingDest;            // destination waiting for the location permission answer
     private String pendingName;
@@ -37,6 +38,25 @@ public final class MapActivity extends Activity {
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
         DiagLog.init(this);   // DEBUG perf trace upload (Claude 2026-12-01)
+        // Purpose/Visual: full-screen map under transparent bars, with contrasting system icons.
+        // Invocation: activity creation. Contract: native window APIs only; API guards preserve 26-29;
+        // UI insets belong to the separate layer below. Verification: javac/source; device UI unexercised.
+        boolean night = (getResources().getConfiguration().uiMode & android.content.res.Configuration.UI_MODE_NIGHT_MASK)
+                == android.content.res.Configuration.UI_MODE_NIGHT_YES;
+        getWindow().setStatusBarColor(android.graphics.Color.TRANSPARENT);
+        getWindow().setNavigationBarColor(android.graphics.Color.TRANSPARENT);
+        if (android.os.Build.VERSION.SDK_INT >= 29) getWindow().setNavigationBarContrastEnforced(false);
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
+            getWindow().setDecorFitsSystemWindows(false);
+            int lightBars = android.view.WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                    | android.view.WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+            getWindow().getInsetsController().setSystemBarsAppearance(night ? 0 : lightBars, lightBars);
+        } else {
+            int flags = android.view.View.SYSTEM_UI_FLAG_LAYOUT_STABLE | android.view.View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                    | android.view.View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION;
+            if (!night) flags |= android.view.View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | android.view.View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+            getWindow().getDecorView().setSystemUiVisibility(flags);
+        }
         FrameLayout root = new FrameLayout(this);
         map = new NativeMapView(this);
         // Reopen where the user left off (Claude 2026-12-01): saved-instance state first, else the last camera
@@ -57,8 +77,11 @@ public final class MapActivity extends Activity {
             }
         }
         root.addView(map, new FrameLayout.LayoutParams(-1, -1));
+        FrameLayout ui = new FrameLayout(this);
+        ui.setClipToPadding(false);   // map-coordinate overlay and nav tray may draw into system-bar areas
+        root.addView(ui, new FrameLayout.LayoutParams(-1, -1));
         navOverlay = new NavMapOverlay(this, map);   // draws only; touches go through to the map
-        root.addView(navOverlay, new FrameLayout.LayoutParams(-1, -1));
+        ui.addView(navOverlay, new FrameLayout.LayoutParams(-1, -1));
         // Road names belong to NativeGpuRenderer's final GL pass, below these UI controls.
         // The map and its names share one frame; no independently presented Canvas sibling.
         TextView status = new TextView(this);
@@ -67,7 +90,7 @@ public final class MapActivity extends Activity {
         status.setTextColor(0xff17202a);
         status.setBackgroundColor(0xeefafafa);
         status.setPadding(20, 14, 20, 14);
-        root.addView(status, new FrameLayout.LayoutParams(-1, -2, Gravity.TOP));
+        ui.addView(status, new FrameLayout.LayoutParams(-1, -2, Gravity.TOP));
         LinearLayout controls = new LinearLayout(this);
         controls.setOrientation(LinearLayout.VERTICAL);   // palette switch, mode buttons, then zoom/reset
         LinearLayout zoomRow = new LinearLayout(this), modeRow = new LinearLayout(this);
@@ -142,7 +165,7 @@ public final class MapActivity extends Activity {
             (i >= 3 ? modeRow : zoomRow).addView(button, new LinearLayout.LayoutParams(0, -2, 1f));
         }
         showMode(modeButtons, map.mode());
-        root.addView(controls, new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL));
+        ui.addView(controls, new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL));
         // Purpose: open the iOS turn-by-turn screen (IosNavView) over the map (user 2026-12-04: new view behind a button).
         // Invocation: "Nav" button at the end of the bottom zoom row; the red "End" button in the nav tray closes it.
         // Contract: overlay only — map, tiles and camera stay live underneath; normal controls/status hide while open.
@@ -150,7 +173,7 @@ public final class MapActivity extends Activity {
         navView = new IosNavView(this);
         navView.setVisibility(android.view.View.GONE);
         navView.setGlassMap(map);   // frosted glass under the round nav buttons (GlassBlurPass)
-        root.addView(navView, new FrameLayout.LayoutParams(-1, -1));
+        ui.addView(navView, new FrameLayout.LayoutParams(-1, -1));
         Button navButton = new Button(this);
         navButton.setText("Nav");
         navButton.setContentDescription("Open iOS turn-by-turn navigation");
@@ -183,7 +206,7 @@ public final class MapActivity extends Activity {
             else showPlaceCard(IosNavView.DEST_LL[0], IosNavView.DEST_LL[1], IosNavView.DEST);   // demo trip: its destination's card
         });
         controlsRef = controls; statusRef = status;
-        buildTripCards(root);
+        buildTripCards(ui);   // rootRef and every later card/alert insertion now target the safe-area UI layer
         map.setLongPressListener((lat, lng) -> {
             if (navView.isLive() || navView.getVisibility() == android.view.View.VISIBLE) return;   // not while navigating
             DiagLog.log("iosnav dropped pin");
@@ -196,9 +219,26 @@ public final class MapActivity extends Activity {
             IosNavView.fade(droppedPinCard, true);
         });
         zoomRow.addView(navButton, new LinearLayout.LayoutParams(0, -2, 1f));
-        root.setOnApplyWindowInsetsListener((view, insets) -> {
-            view.setPadding(insets.getSystemWindowInsetLeft(), insets.getSystemWindowInsetTop(),
-                    insets.getSystemWindowInsetRight(), insets.getSystemWindowInsetBottom());
+        // Purpose: preserve browse/card safe-area positions while the native map fills the window.
+        // Invocation: every system inset dispatch. Contract: root stays unpadded; all UI stays in original order.
+        // Nav extends through bottom padding and owns button protection; route drawing cancels all padding
+        // because NavMapOverlay consumes map-local pixels. Glass continues to subtract window coordinates.
+        // Visual: map under both bars, controls safe, lower nav tray. Verification: javac/source only.
+        ui.setOnApplyWindowInsetsListener((view, insets) -> {
+            int left = insets.getSystemWindowInsetLeft(), top = insets.getSystemWindowInsetTop();
+            int right = insets.getSystemWindowInsetRight(), bottom = insets.getSystemWindowInsetBottom();
+            view.setPadding(left, top, right, bottom);
+            FrameLayout.LayoutParams navLp = (FrameLayout.LayoutParams) navView.getLayoutParams();
+            if (navLp.bottomMargin != -bottom) { navLp.bottomMargin = -bottom; navView.setLayoutParams(navLp); }
+            int buttons = android.os.Build.VERSION.SDK_INT >= 30
+                    ? insets.getInsets(android.view.WindowInsets.Type.tappableElement()).bottom
+                    : android.os.Build.VERSION.SDK_INT >= 29 ? insets.getTappableElementInsets().bottom : bottom;
+            navView.setNavigationInsets(bottom, buttons > 0 ? bottom : 0);
+            FrameLayout.LayoutParams routeLp = (FrameLayout.LayoutParams) navOverlay.getLayoutParams();
+            if (routeLp.leftMargin != -left || routeLp.topMargin != -top || routeLp.rightMargin != -right || routeLp.bottomMargin != -bottom) {
+                routeLp.setMargins(-left, -top, -right, -bottom); navOverlay.setLayoutParams(routeLp);
+            }
+            if (!insetsLogged) { insetsLogged = true; DiagLog.log("edge-to-edge insets top=" + top + " bottom=" + bottom); }
             return insets;
         });
         setContentView(root);
