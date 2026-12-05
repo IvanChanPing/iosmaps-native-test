@@ -1,5 +1,6 @@
 # Changelog
 
+- 2026-12-05: 3D ground, roads and the bridge frame are no longer washed out and too bright; they now show their real colours like on iPhone.
 - 2026-12-05: When Apple's server refuses one map layer, the other layers keep loading, so the map no longer goes half blank.
 - 2026-12-05: Test builds now record more detail when Apple's map server refuses a request, so we can find out why.
 - 2026-12-05: Zooming in and out no longer fills the map one square at a time; the old view stays until the new one is ready, then it fades in all at once.
