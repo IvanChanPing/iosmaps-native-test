@@ -1,0 +1,189 @@
+package com.iosmaps.renderer.demo;
+
+import android.animation.ValueAnimator;
+import android.content.Context;
+import android.graphics.Canvas;
+import android.graphics.Paint;
+import android.graphics.Path;
+import android.view.View;
+import android.view.animation.LinearInterpolator;
+
+import com.iosmaps.rea.flyover.FlyoverRules;
+
+import java.util.List;
+
+/**
+ * NavMapOverlay — drawn on top of the native map, under the nav screen: the live trip's route line, the car marker and
+ * the destination pin, plus the nav follow camera. Also draws the "dropped pin" before a trip starts.
+ *
+ *  routeLine        — blue line (darker blue edge) along the route ahead; the part already driven is grey.
+ *  carMarker        — white disc with a blue arrow pointing the way the car drives (at the snapped position).
+ *  destinationPin   — red circle with a white centre at the destination; the dropped pin is the same, before a trip.
+ * Follow camera: heading-up, tilted, the car in the lower part of the screen; every new position glides there in one
+ *   second (linear tween, no physics). Touching the map pauses following (the nav screen then shows "Recenter");
+ *   recenter() resumes. overview() fits the whole route and pauses following.
+ * STAND-IN: iOS draws the route/puck in VectorKit with its own styles and nav camera (VKNavCameraController pitch/distance
+ *   from style values not read yet). Colours, widths, zoom, pitch and the car's screen position here are live-tunable
+ *   keys (FlyoverRules): NAV_ROUTE_WIDTH_DP 5.8 + NAV_ROUTE_CASING_DP 1.5, NAV_ROUTE_COLOR 0xFF00A1FE / NAV_ROUTE_CASING_COLOR 0xFF004DE9 (the blue-line
+ *   fill/stroke measured from maps.apple.com, memory reference_apple_directions_route_spec_2026_07_14) ... NAV_FOLLOW_ZOOM_Z 17, NAV_FOLLOW_PITCH_DEG 45,
+ *   NAV_FOLLOW_CAR_Y 0.68, NAV_FOLLOW_GLIDE_MS 1000.
+ * Logging: DiagLog "iosnav overlay ..." on follow / recenter / overview changes. Status: compile-only; phone UNVERIFIED.
+ */
+final class NavMapOverlay extends View {
+    private final NativeMapView map;
+    private final float dp;
+    private final Paint route = new Paint(Paint.ANTI_ALIAS_FLAG), done = new Paint(Paint.ANTI_ALIAS_FLAG),
+            casing = new Paint(Paint.ANTI_ALIAS_FLAG), fill = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final float[] xy = new float[2];
+    private final Path path = new Path();
+    private NavSession session;
+    private double[] droppedPin;          // {lat, lng} before a trip starts
+    private boolean following = true;
+    private Runnable onFollowChanged;
+    private ValueAnimator glide;
+    private double camLat = Double.NaN, camLng, camBearing;   // where the follow camera currently is (deg)
+
+    NavMapOverlay(Context ctx, NativeMapView map) {
+        super(ctx);
+        this.map = map;
+        dp = ctx.getResources().getDisplayMetrics().density;
+        for (Paint p : new Paint[]{route, done, casing}) { p.setStyle(Paint.Style.STROKE); p.setStrokeCap(Paint.Cap.ROUND); p.setStrokeJoin(Paint.Join.ROUND); }
+        map.setCameraListener(this::postInvalidateOnAnimation);
+        map.setUserTouchListener(() -> { if (session != null && following) setFollowing(false, "user touched map"); });
+        setWillNotDraw(false);
+    }
+
+    void setSession(NavSession s) { session = s; following = true; camLat = Double.NaN; invalidate(); }
+    void setDroppedPin(double[] ll) { droppedPin = ll; invalidate(); }
+    boolean isFollowing() { return following; }
+    void setOnFollowChanged(Runnable r) { onFollowChanged = r; }
+
+    /** "Recenter": back to the follow camera. */
+    void recenter() { setFollowing(true, "recenter"); camLat = Double.NaN; update(); }
+
+    /** "Overview": the whole remaining route on screen, north up, flat; following pauses. */
+    void overview() {
+        if (session == null || session.route == null) return;
+        setFollowing(false, "overview");
+        List<double[]> pl = session.route.polyline;
+        double minX = 1e9, maxX = -1e9, minY = 1e9, maxY = -1e9;
+        for (double[] p : pl) {
+            double x = NativeMapView.worldX(p[1]), y = NativeMapView.worldY(p[0]);
+            minX = Math.min(minX, x); maxX = Math.max(maxX, x); minY = Math.min(minY, y); maxY = Math.max(maxY, y);
+        }
+        if (getWidth() <= 0 || maxX <= minX) return;
+        double spanX = (maxX - minX) * 512, spanY = (maxY - minY) * 512;   // px at zoom 1
+        float zoom = (float) Math.min(getWidth() * 0.8 / spanX, getHeight() * 0.55 / spanY);
+        map.setNavCamera(NativeMapView.latOf((minY + maxY) / 2), NativeMapView.lngOf((minX + maxX) / 2), zoom, 0f, 0f, 0.5f);
+    }
+
+    private void setFollowing(boolean f, String why) {
+        if (following == f) return;
+        following = f;
+        if (!f && glide != null) glide.cancel();
+        DiagLog.log("iosnav overlay follow=" + f + " (" + why + ")");
+        if (onFollowChanged != null) onFollowChanged.run();
+    }
+
+    /** Called on every session update: moves the follow camera towards the car and redraws. */
+    void update() {
+        invalidate();
+        NavSession s = session;
+        if (s == null || !following || s.status == null || getWidth() <= 0) return;
+        FlyoverRules r = FlyoverRules.INSTANCE;
+        double toLat = s.status.lat, toLng = s.status.lng, toBearing = s.status.course;
+        float zoom = (float) (Math.pow(2, r.dbl("NAV_FOLLOW_ZOOM_Z", 17d) - 17) * 16 * dp);   // z17 at 256-pt tiles = 16*density
+        float pitch = (float) Math.toRadians(r.dbl("NAV_FOLLOW_PITCH_DEG", 45d));
+        float carY = (float) r.dbl("NAV_FOLLOW_CAR_Y", 0.68d);
+        long ms = (long) r.dbl("NAV_FOLLOW_GLIDE_MS", 1000d);
+        if (Double.isNaN(camLat) || ms <= 0) {
+            camLat = toLat; camLng = toLng; camBearing = toBearing;
+            map.setNavCamera(camLat, camLng, zoom, (float) Math.toRadians(camBearing), pitch, carY);
+            return;
+        }
+        final double fLat = camLat, fLng = camLng, fBear = camBearing, dBear = NavEngine.angleDiff(toBearing, fBear);
+        if (glide != null) glide.cancel();
+        glide = ValueAnimator.ofFloat(0f, 1f);
+        glide.setDuration(ms);
+        glide.setInterpolator(new LinearInterpolator());
+        glide.addUpdateListener(a -> {
+            if (!following) return;
+            float t = (float) a.getAnimatedValue();
+            camLat = fLat + (toLat - fLat) * t; camLng = fLng + (toLng - fLng) * t; camBearing = fBear + dBear * t;
+            map.setNavCamera(camLat, camLng, zoom, (float) Math.toRadians(camBearing), pitch, carY);
+        });
+        glide.start();
+    }
+
+    @Override protected void onDraw(Canvas c) {
+        FlyoverRules r = FlyoverRules.INSTANCE;
+        NavSession s = session;
+        if (s != null && s.route != null && !s.isEnded()) {
+            float w = (float) r.dbl("NAV_ROUTE_WIDTH_DP", 5.8d) * dp;   // Apple web blue line: width 5.8, stroke 1.5 outside
+            casing.setStrokeWidth(w + 2 * (float) r.dbl("NAV_ROUTE_CASING_DP", 1.5d) * dp); casing.setColor((int) r.dbl("NAV_ROUTE_CASING_COLOR", (double) 0xFF004DE9L));   // Apple web blue line stroke
+            route.setStrokeWidth(w); route.setColor((int) r.dbl("NAV_ROUTE_COLOR", (double) 0xFF00A1FEL));   // Apple web blue line fill
+            done.setStrokeWidth(w); done.setColor((int) r.dbl("NAV_ROUTE_DONE_COLOR", (double) 0xFF9AA0A6L));
+            List<double[]> pl = s.route.polyline;
+            int carIdx = 0;
+            if (s.status != null) {
+                double along = s.status.along, acc = 0;
+                for (int i = 1; i < pl.size(); i++) {
+                    acc += NavEngine.hav(pl.get(i - 1)[0], pl.get(i - 1)[1], pl.get(i)[0], pl.get(i)[1]);
+                    if (acc > along) { carIdx = i - 1; break; }
+                    carIdx = i;
+                }
+            }
+            drawLine(c, pl, 0, carIdx + 1, done, null);
+            drawLine(c, pl, carIdx, pl.size(), casing, null);
+            drawLine(c, pl, carIdx, pl.size(), route, s.route);
+            drawPin(c, s.destLat, s.destLng);
+            if (s.status != null) drawCar(c, s.status.lat, s.status.lng, s.status.course);
+        } else if (droppedPin != null) {
+            drawPin(c, droppedPin[0], droppedPin[1]);
+        }
+    }
+
+    /**
+     * Polyline [from, to) as one path. Traffic colouring is NOT drawn yet: VERIFIED (REA GeoServices
+     * -[GEORouteTrafficBuilder _buildTrafficForRoute:toDistance:], -[MNGuidanceManager _trafficColorForRoute:...]) that
+     * trafficColorOffsets are metres along the leg and that colour 4 is what iOS uses when there is no traffic data, but the
+     * meaning of the other codes is not read yet, so the whole line stays blue (traffic param kept for that later step).
+     */
+    private void drawLine(Canvas c, List<double[]> pl, int from, int to, Paint p, NavRoute traffic) {
+        strokeRange(c, pl, from, to, p);
+    }
+
+    private void strokeRange(Canvas c, List<double[]> pl, int from, int to, Paint p) {
+        path.reset();
+        boolean open = false;
+        for (int i = Math.max(0, from); i < Math.min(pl.size(), to); i++) {
+            if (!map.latLngToScreen(pl.get(i)[0], pl.get(i)[1], xy)) { open = false; continue; }
+            if (!open) { path.moveTo(xy[0], xy[1]); open = true; } else path.lineTo(xy[0], xy[1]);
+        }
+        c.drawPath(path, p);
+    }
+
+    private void drawPin(Canvas c, double lat, double lng) {
+        if (!map.latLngToScreen(lat, lng, xy)) return;
+        fill.setStyle(Paint.Style.FILL);
+        fill.setColor(0x40000000); c.drawCircle(xy[0], xy[1] + 2 * dp, 13 * dp, fill);
+        fill.setColor(0xFFFF3B30); c.drawCircle(xy[0], xy[1], 12 * dp, fill);
+        fill.setColor(0xFFFFFFFF); c.drawCircle(xy[0], xy[1], 4.5f * dp, fill);
+    }
+
+    private void drawCar(Canvas c, double lat, double lng, double courseDeg) {
+        if (!map.latLngToScreen(lat, lng, xy)) return;
+        float x = xy[0], y = xy[1];
+        fill.setStyle(Paint.Style.FILL);
+        fill.setColor(0x40000000); c.drawCircle(x, y + 2 * dp, 17 * dp, fill);
+        fill.setColor(0xFFFFFFFF); c.drawCircle(x, y, 16 * dp, fill);
+        // arrow direction on screen = course minus the map's rotation (screen angle of a map direction c is c - bearing,
+        // from the inverse projection in NativeMapView.latLngToScreen); heading-up camera sets bearing = course -> arrow up
+        float screenDeg = (float) (courseDeg - Math.toDegrees(map.bearingRad()));
+        c.save(); c.rotate(screenDeg, x, y);
+        Path a = new Path();
+        a.moveTo(x, y - 10 * dp); a.lineTo(x + 8 * dp, y + 8 * dp); a.lineTo(x, y + 4 * dp); a.lineTo(x - 8 * dp, y + 8 * dp); a.close();
+        fill.setColor(0xFF00A1FE); c.drawPath(a, fill);
+        c.restore();
+    }
+}

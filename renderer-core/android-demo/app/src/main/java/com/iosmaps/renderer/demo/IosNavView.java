@@ -44,7 +44,13 @@ import android.view.animation.PathInterpolator;
  * from DEMO_ORIGIN (Mission St) to DEST_LL (Pier 39) and drives it at the demo speed: sign arrow/road/lanes, ETA,
  * and the spoken lines are iOS's own (per-turn lines with their start/end distance windows). Until the route arrives,
  * or if the fetch fails (no NAV_TTS_TOKEN -> HTTP 401, no network), the built-in DemoStep sequence plays instead;
- * DiagLog "iosnav route ..." says which. There is no GPS: position is simulated along the route.
+ * DiagLog "iosnav route ..." says which. The DEMO has no GPS: position is simulated along the route.
+ * LIVE trip (2026-12-05, startLive): long-press the map -> "Directions" starts a NavSession (GPS + NavEngine, iOS
+ * tracking rules from REA); this screen then shows that trip instead of the demo: real next maneuver, distance, lanes,
+ * time/distance left, "Locating" / "Getting directions…" / "Rerouting…" / "Arrived", the "Directions Not Available"
+ * card with "Try Again", a "Recenter" pill after the map is moved, and Overview fits the route. Speed limit sign hidden
+ * (no real limit available). Night: dark cards when the phone is in dark mode. Text follows the phone's font size
+ * (clamped 0.85x..1.35x so the fixed iOS rows still fit).
  *
  * Every number below is tagged with where it came from. Things NOT extracted from iOS are marked STAND-IN
  * (grep STAND-IN) and are open items, not iOS values.
@@ -224,6 +230,15 @@ final class IosNavView extends FrameLayout {
     static final double[] DEMO_ORIGIN = {37.7826, -122.4070}, DEST_LL = {37.8087, -122.4098};
     private int step; private float metersLeft; private long tripSeconds = 23 * 60; private float tripMeters = 12_400;
     private boolean running;
+    // ---- LIVE trip (NavSession) ----
+    private NavSession session; private NavMapOverlay overlay; private int shownRouteVersion = -1;
+    private final NavSession.Listener sessionListener = this::onSession;
+    private boolean live;                       // a real trip drives the screen (the demo clock is off)
+    private String laneKey = "";                // lane set on the sign right now (live: changes with the distance window)
+    private TextView recenterPill;              // white pill "Recenter" above the tray, shown after the map was moved
+    private LinearLayout failCard;              // white card "Directions Not Available" + reason + "Try Again"
+    private TextView failTitle, failText;
+    static final float MIN_FONT_SCALE = 0.85f, MAX_FONT_SCALE = 1.35f;   // OUR clamp: iOS rows have fixed heights
 
     IosNavView(Context ctx) {
         super(ctx);
@@ -389,6 +404,7 @@ final class IosNavView extends FrameLayout {
                 DiagLog.log("iosnav button " + b[1]);
                 if (b[1].equals("Audio")) cycleVoiceLevel();
                 else if (b[1].equals("Report")) showIncident();
+                else if (b[1].equals("Overview") && live && overlay != null) overlay.overview();   // whole route, following pauses
             });
             if (b[1].equals("Audio")) btn.setOnLongClickListener(v -> { toggleSettings(); return true; });
             if (b[1].equals("Audio")) audio = btn;
@@ -670,7 +686,85 @@ final class IosNavView extends FrameLayout {
         setLp.setMargins(px(24), 0, px(24), 0);
         addView(settingsPanel, setLp);
 
+        // recenterPill — white rounded pill "Recenter" (iOS "[Navigation] Recenter", Maps Localizable) in blue text, left
+        // side just above the tray; appears when the user moves the map during a live trip, tap = follow the car again.
+        // STAND-IN position/size (iOS layout not read).
+        recenterPill = label(ctx, 17, Typeface.create("sans-serif-medium", Typeface.BOLD), 0xFF007AFF);
+        recenterPill.setText("Recenter");
+        recenterPill.setBackground(round(0xFFFFFFFF, 20, 20, 20, 20));
+        recenterPill.setPadding(px(16), px(9), px(16), px(9));
+        recenterPill.setElevation(4 * dp);
+        recenterPill.setVisibility(GONE);
+        recenterPill.setOnClickListener(v -> { if (overlay != null) overlay.recenter(); });
+        FrameLayout.LayoutParams rcLp = new FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.START);
+        rcLp.setMargins(px(17), 0, 0, px(20 + 100 + 30));
+        addView(recenterPill, rcLp);
+        // failCard — white rounded card in the middle: "Directions Not Available" (iOS Maps string) title, the reason in grey,
+        // and two blue actions "Try Again" / "End Route". Shown when a live trip gets no route (no network, HTTP error…).
+        failCard = new LinearLayout(ctx);
+        failCard.setOrientation(LinearLayout.VERTICAL);
+        failCard.setBackground(round(0xFFFFFFFF, 30, 30, 30, 30));
+        failCard.setElevation(12 * dp);
+        failCard.setPadding(px(22), px(22), px(22), px(6));
+        failCard.setVisibility(GONE);
+        failCard.setClickable(true);
+        failTitle = label(ctx, 22, Typeface.create("sans-serif-medium", Typeface.BOLD), LABEL);
+        failTitle.setText("Directions Not Available");
+        failText = label(ctx, 17, Typeface.DEFAULT, SECONDARY_LABEL);
+        failCard.addView(failTitle); failCard.addView(failText);
+        LinearLayout failButtons = new LinearLayout(ctx);
+        failButtons.setOrientation(LinearLayout.HORIZONTAL);
+        for (String bt : new String[]{"Try Again", "End Route"}) {
+            TextView b = label(ctx, 17, Typeface.create("sans-serif-medium", Typeface.NORMAL), bt.equals("End Route") ? SYSTEM_RED : 0xFF007AFF);
+            b.setText(bt);
+            b.setGravity(Gravity.CENTER);
+            b.setOnClickListener(v -> {
+                DiagLog.log("iosnav fail card " + bt);
+                if (bt.equals("Try Again") && session != null) session.retry();
+                else if (onEnd != null) onEnd.run();
+            });
+            failButtons.addView(b, new LinearLayout.LayoutParams(0, px(56), 1f));
+        }
+        failCard.addView(failButtons, new LinearLayout.LayoutParams(-1, -2));
+        FrameLayout.LayoutParams fcLp = new FrameLayout.LayoutParams(-1, -2, Gravity.CENTER);
+        fcLp.setMargins(px(24), 0, px(24), 0);
+        addView(failCard, fcLp);
+
         updateAudioButton();
+        if (isNight()) applyNight();
+    }
+
+    // ---------------- Night appearance (gap list "Automatic night appearance") ----------------
+    // Dark when the phone is in dark mode (Android's day/night signal; iOS switches its own way, not read).
+    // Cards use NavigationMaterialColor dark #1C1C1E (Maps.app Assets.car, VERIFIED earlier); text white / UIKit dark
+    // secondaryLabel (235,235,245 @ 60%); the round buttons' black glyphs turn white. The sign is already dark glass.
+    private static final int NIGHT_CARD = 0xFF1C1C1E, NIGHT_LABEL = 0xFFFFFFFF, NIGHT_SECONDARY = 0x99EBEBF5;
+    private boolean isNight() {
+        return (getResources().getConfiguration().uiMode & android.content.res.Configuration.UI_MODE_NIGHT_MASK)
+                == android.content.res.Configuration.UI_MODE_NIGHT_YES;
+    }
+    private void applyNight() {
+        View[] cards = {tray, roadPill, settingsPanel, categoryList, incidentCard, failCard, recenterPill};
+        float[] radii = {40, 14, 14, 14, 30, 30, 20};
+        for (int i = 0; i < cards.length; i++) if (cards[i] != null) cards[i].setBackground(round(NIGHT_CARD, radii[i], radii[i], radii[i], radii[i]));
+        for (int i = 0; i < ((LinearLayout) buttonColumn).getChildCount(); i++) {
+            View b = ((LinearLayout) buttonColumn).getChildAt(i);
+            b.setBackground(round(0xFF2C2C2E, 30, 30, 30, 30));
+            if (b instanceof NavIcon) ((NavIcon) b).setInk(NIGHT_LABEL);
+        }
+        recolor(this);
+        DiagLog.log("iosnav night appearance on");
+    }
+    private void recolor(View v) {
+        if (v == banner || v == thenRow || v == stepList.getParent()) return;   // dark glass sign keeps its own colours
+        if (v instanceof TextView) {
+            TextView t = (TextView) v; int c = t.getCurrentTextColor();
+            if (c == LABEL) t.setTextColor(NIGHT_LABEL); else if (c == SECONDARY_LABEL) t.setTextColor(NIGHT_SECONDARY);
+        }
+        if (v instanceof android.view.ViewGroup) {
+            android.view.ViewGroup g = (android.view.ViewGroup) v;
+            for (int i = 0; i < g.getChildCount(); i++) recolor(g.getChildAt(i));
+        }
     }
 
     private interface Label { String get(); }
@@ -930,9 +1024,23 @@ final class IosNavView extends FrameLayout {
         if (voiceLevel() != 0) return;   // alerts-only / muted: no turn prompts
         android.media.AudioManager am = (android.media.AudioManager) getContext().getSystemService(Context.AUDIO_SERVICE);
         releaseFocus();
+        // Focus listener (gap list "Audio focus and interruption handling"): a call or another app taking audio focus stops
+        // the prompt; a refused request (e.g. during a phone call) means the prompt is not spoken over it.
         focus = new android.media.AudioFocusRequest.Builder(android.media.AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
-                .setAudioAttributes(NAV_SPEECH).build();
+                .setAudioAttributes(NAV_SPEECH)
+                .setWillPauseWhenDucked(false)
+                .setOnAudioFocusChangeListener(change -> {
+                    if (change == android.media.AudioManager.AUDIOFOCUS_LOSS || change == android.media.AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
+                        DiagLog.log("iosnav audio focus lost (" + change + ") -> prompt stopped");
+                        voice.stop(); releaseFocus();
+                    }
+                }, ui).build();
         int granted = am.requestAudioFocus(focus);
+        if (granted == android.media.AudioManager.AUDIOFOCUS_REQUEST_FAILED) {
+            DiagLog.log("iosnav speak skipped: audio focus refused (call in progress?) \"" + text + "\"");
+            focus = null;
+            return;
+        }
         float vol = Math.min(1f, VOICE_VOLUMES[voiceVolumeChoice()]);
         wakeForPrompt();
         voice.speak(spokenVoice(), text, vol, () -> post(this::releaseFocus));
@@ -1008,8 +1116,14 @@ final class IosNavView extends FrameLayout {
     /** iOS maneuver type -> the arrow outlines we have (11 MapKit shapes; iOS has more, so some share one: STAND-IN). */
     static String arrowFor(String m) {
         m = m.replace("STEP_MANEUVER_TYPE_", "");
-        if (m.startsWith("ARRIVE")) return "arrival";
+        if (m.startsWith("ARRIVE") || m.startsWith("WAYPOINT_STOP")) return "arrival";
         if (m.contains("U_TURN")) return "uturn_rhd0";
+        if (m.equals("RESUME_ROUTE")) return "proceed";
+        // slight turns: the diagonal (merge) outline is closer than a full 90-degree turn (iOS has its own slight shapes,
+        // not extracted). Roundabout / ferry / tunnel / toll types still fall through to straight: STAND-IN, the MapKit
+        // roundabout and ferry arrow builders were not run in the arrow emulator yet.
+        if (m.equals("SLIGHT_LEFT_TURN")) return "merge_left";
+        if (m.equals("SLIGHT_RIGHT_TURN")) return "merge_right";
         if (m.equals("HIGHWAY_OFF_RAMP_LEFT")) return "exit_left";
         if (m.equals("OFF_RAMP") || m.equals("HIGHWAY_OFF_RAMP_RIGHT")) return "exit_right";
         if (m.equals("KEEP_LEFT") || m.equals("CHANGE_HIGHWAY_LEFT")) return "merge_left";
@@ -1089,6 +1203,8 @@ final class IosNavView extends FrameLayout {
 
     /** Starts the demo guidance from the first step. */
     void start() {
+        detachSession();
+        speedSignView.setVisibility(VISIBLE);
         steps = java.util.Arrays.asList(DEMO); realSteps = null; spokenLines.clear();
         step = 0; metersLeft = DEMO[0].meters; tripSeconds = 23 * 60; tripMeters = 12_400;
         endRow.setVisibility(GONE);
@@ -1108,14 +1224,155 @@ final class IosNavView extends FrameLayout {
     }
 
     void stop() {
+        if (live && session != null) session.end("end route tapped");
+        detachSession();
         running = false; ui.removeCallbacks(tick); routeGen++;
         closeSettings("end");   // ending the route also closes an open settings sheet (and its back-button hook)
         voice.stop();
         DiagLog.log("iosnav stop step=" + step);
     }
 
-    /** Called from MapActivity.onDestroy: release the text-to-speech engine. */
-    void release() { stop(); voice.release(); }
+    /**
+     * Called from MapActivity.onDestroy: release the text-to-speech engine. A LIVE trip is NOT ended (it keeps running
+     * in NavService; the next MapActivity re-attaches with startLive).
+     */
+    void release() {
+        detachSession();
+        running = false; ui.removeCallbacks(tick); routeGen++;
+        closeSettings("end");
+        voice.release();
+    }
+
+    // ---------------------------------------------------------------------------------------------------------------
+    // LIVE trip (NavSession). The demo clock is off; each session update sets step / distances / time from NavEngine.
+    // ---------------------------------------------------------------------------------------------------------------
+
+    /** Shows a live trip (new or still running after the activity was recreated). */
+    void startLive(NavSession s, NavMapOverlay ov) {
+        detachSession();
+        ui.removeCallbacks(tick); routeGen++;
+        live = true; running = true; session = s; overlay = ov;
+        shownRouteVersion = -1; laneKey = "";
+        steps = new java.util.ArrayList<>(java.util.Collections.singletonList(new DemoStep("proceed", s.destName, 0, null, -1)));
+        realSteps = null; spokenLines.clear();
+        step = 0; metersLeft = 0; shownStep = -1; spokenStep = -1; previewStep = -1;
+        speedSignView.setVisibility(GONE);   // no real speed limit source (directions reply has none) -> no sign
+        endRow.setVisibility(GONE);
+        ov.setSession(s);
+        ov.setOnFollowChanged(() -> fade(recenterPill, live && !ov.isFollowing()));
+        enterTransition();
+        DiagLog.log("iosnav live start dest=" + s.destName + " phase=" + s.phase);
+        s.addListener(sessionListener);
+    }
+
+    boolean isLive() { return live && session != null && !session.isEnded(); }
+
+    private void detachSession() {
+        if (session != null) session.removeListener(sessionListener);
+        if (overlay != null) { overlay.setSession(null); overlay.setOnFollowChanged(null); }
+        session = null; live = false;
+        recenterPill.setVisibility(GONE); failCard.setVisibility(GONE); startPill.setVisibility(GONE);
+    }
+
+    private void onSession(NavSession s) {
+        if (s != session) return;
+        if (s.isEnded()) { DiagLog.log("iosnav live session ended"); return; }
+        // phase pill: Locating / Getting directions… ; fail card
+        String pill = null;
+        if (!s.preciseLocation) pill = "Precise Location: Off";
+        else if (s.phase == NavSession.Phase.LOCATING) pill = "Locating";
+        else if (s.phase == NavSession.Phase.LOADING) pill = "Getting directions to " + s.destName
+                + (prefs.getBoolean(KEY_AVOID_TOLLS, false) ? " avoiding tolls…" : "…");
+        else if ((s.phase == NavSession.Phase.GUIDING || s.phase == NavSession.Phase.REROUTING)
+                && s.secondsWithoutFix() >= (long) com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("NAV_LOCATING_AFTER_S", 10d))
+            pill = "Locating";   // GPS quiet (tunnel / indoors); STAND-IN delay, iOS's not read
+        if (pill != null) { if (!pill.contentEquals(startPill.getText())) startPill.setText(pill); if (startPill.getVisibility() != VISIBLE) fade(startPill, true); }
+        else if (startPill.getVisibility() == VISIBLE && startPill.getAlpha() == 1f) fade(startPill, false);
+        boolean failed = s.phase == NavSession.Phase.FAILED;
+        if (failed) failText.setText(failReasonText(s.failReason));
+        if (failed != (failCard.getVisibility() == VISIBLE)) fade(failCard, failed);
+        if (s.route == null || s.status == null) { overlay.update(); return; }
+        if (s.routeVersion != shownRouteVersion) {   // new route (first, reroute, refresh): rebuild the step model
+            shownRouteVersion = s.routeVersion;
+            java.util.List<DemoStep> m = new java.util.ArrayList<>();
+            for (NavRoute.Step rs : s.route.steps) m.add(fromReal(rs));
+            steps = m; realSteps = s.route.steps; spokenLines.clear(); shownStep = -1; spokenStep = -1; laneKey = "";
+            voice.prefetch(spokenVoice(), routeLines());
+            if (listExpanded) rebuildStepList();
+        }
+        NavEngine.Status st = s.status;
+        step = Math.max(0, Math.min(steps.size() - 1, st.step));
+        metersLeft = (float) st.toManeuver;
+        tripSeconds = Math.round(st.remainingSec);
+        tripMeters = (float) st.remaining;
+        boolean rerouting = s.phase == NavSession.Phase.REROUTING;
+        bannerContent.setVisibility(rerouting ? GONE : VISIBLE);
+        rerouteRow.setVisibility(rerouting ? VISIBLE : GONE);
+        if (s.phase == NavSession.Phase.ARRIVED) {
+            road.setText("Arrived");   // iOS "Arrived [Driving/Walking Navigation]"
+            bannerArrow.setKind("arrival");
+        }
+        show();
+        overlay.update();
+    }
+
+    private static String failReasonText(String r) {
+        if (r == null) return "";
+        if (r.startsWith("HTTP 401")) return "This build has no route key.";
+        if (r.startsWith("HTTP")) return "The route server answered " + r + ". Try again in a moment.";
+        if (r.contains("Unknown") || r.contains("Connect") || r.contains("Timeout") || r.contains("Socket")) return "There’s a problem with the network. Wait a few moments, and try again.";
+        return r;
+    }
+
+    /**
+     * Live lanes (gap list "Full lane guidance at the right distance"): the step's lane set whose window [end, start]
+     * (metres before the maneuver, from iOS's guidance events) holds the current distance; every lane that can do the
+     * maneuver is lit, each lane shows its first arrow.
+     */
+    private void liveLanes() {
+        if (realSteps == null || step >= realSteps.size() || previewStep >= 0) return;
+        NavRoute.LaneSet use = null;
+        for (NavRoute.LaneSet ls : realSteps.get(step).lanes)
+            if (metersLeft <= ls.start && metersLeft >= ls.end && !ls.lanes.isEmpty()) { use = ls; break; }
+        String key = use == null ? "" : step + ":" + use.start + ":" + use.end;
+        if (key.equals(laneKey)) return;
+        laneKey = key;
+        if (use == null) { lanes.setLanes(null, null); return; }
+        String[] kinds = new String[use.lanes.size()]; boolean[] lit = new boolean[kinds.length];
+        for (int i = 0; i < kinds.length; i++) {
+            NavRoute.Lane l = use.lanes.get(i);
+            kinds[i] = l.arrows.isEmpty() ? "straight" : laneArrow(l.arrows.get(0));
+            lit[i] = l.ok;
+        }
+        lanes.setLanes(kinds, lit);
+        DiagLog.log("iosnav lanes step=" + step + " window=" + use.end + ".." + use.start + " lanes=" + kinds.length);
+    }
+
+    /** {title, text} of the navigation notification for this trip (NavService). */
+    static String[] notificationText(NavSession s, Context ctx) {
+        String dest = "To " + s.destName;
+        switch (s.phase) {
+            case LOCATING: return new String[]{dest, "Locating"};
+            case LOADING: return new String[]{dest, "Getting directions…"};
+            case FAILED: return new String[]{dest, "Directions Not Available"};
+            case ARRIVED: return new String[]{s.destName, "Arrived"};
+            case REROUTING: return new String[]{dest, "Rerouting…"};
+            default: break;
+        }
+        if (s.route == null || s.status == null) return new String[]{dest, ""};
+        NavRoute.Step st = s.route.steps.get(Math.max(0, Math.min(s.route.steps.size() - 1, s.status.step)));
+        String what = !st.sign.isEmpty() ? st.sign : !st.names.isEmpty() ? st.names.get(0) : st.list;
+        SharedPreferences p = ctx.getSharedPreferences("ios-nav-settings", Context.MODE_PRIVATE);
+        String u = p.getString(KEY_DISTANCE_UNITS, "FromLocale");
+        boolean km = u.equals("Metric") || (u.equals("FromLocale") && !java.util.Locale.getDefault().getCountry().matches("US|LR|MM|GB"));
+        double m = s.status.toManeuver;
+        String d = km ? (m < 1000 ? Math.round(m / 10) * 10 + " m" : String.format(java.util.Locale.US, "%.1f km", m / 1000))
+                : (m * 3.28084 < 1000 ? Math.round(m * 3.28084 / 50) * 50 + " ft" : String.format(java.util.Locale.US, "%.1f mi", m / 1609.344));
+        long eta = System.currentTimeMillis() + Math.round(s.status.remainingSec) * 1000L;
+        String time = android.text.format.DateFormat.getTimeFormat(ctx).format(new java.util.Date(eta));
+        String left = km ? String.format(java.util.Locale.US, "%.1f km", s.status.remaining / 1000) : String.format(java.util.Locale.US, "%.1f mi", s.status.remaining / 1609.344);
+        return new String[]{d + " · " + what, "Arrive " + time + " · " + Math.max(1, Math.round(s.status.remainingSec / 60)) + " min · " + left};
+    }
 
     // 100 ms demo clock: ~25 m/s simulated speed, next step when the distance reaches 0.
     private final Runnable tick = new Runnable() {
@@ -1188,10 +1445,15 @@ final class IosNavView extends FrameLayout {
         else if (spokenStep != step) { spokenStep = step; spokeNear = false; speak(farLine(s, metersLeft)); }
         else if (!spokeNear && metersLeft < 60) { spokeNear = true; speak(instruction(s.arrow, s.road)); }
         long eta = System.currentTimeMillis() + tripSeconds * 1000L;
-        setMetric(etaArrival, android.text.format.DateFormat.format("h:mm", eta).toString());
+        boolean h24 = android.text.format.DateFormat.is24HourFormat(getContext());
+        setMetric(etaArrival, android.text.format.DateFormat.format(h24 ? "H:mm" : "h:mm", eta).toString());
         setMetric(etaLeft, String.valueOf(Math.max(1, tripSeconds / 60)));
-        setMetric(etaDistance, String.format(java.util.Locale.US, "%.1f", tripMeters / 1609.344f));
-        String cur = step == 0 ? START_ROAD : steps.get(step - 1).road;
+        boolean km = isMetric();
+        setMetric(etaDistance, String.format(java.util.Locale.US, "%.1f", tripMeters / (km ? 1000f : 1609.344f)));
+        TextView unit = (TextView) ((LinearLayout) etaDistance.getParent()).getChildAt(1);
+        if (!unit.getText().toString().equals(km ? "km" : "mi")) unit.setText(km ? "km" : "mi");
+        if (live) liveLanes();
+        String cur = step == 0 ? (live ? steps.get(0).road : START_ROAD) : steps.get(step - 1).road;
         if (!cur.contentEquals(roadPill.getText())) roadPill.setText(cur);
     }
 
@@ -1216,11 +1478,12 @@ final class IosNavView extends FrameLayout {
     /** Puts step idx's arrow, road, route shield and reroute state on the sign and lights its page dot. */
     private void applySign(int idx) {
         DemoStep s = steps.get(idx);
-        boolean rerouting = s.arrow.equals("reroute");
+        boolean rerouting = s.arrow.equals("reroute") || (live && session != null && session.phase == NavSession.Phase.REROUTING);
         bannerContent.setVisibility(rerouting ? GONE : VISIBLE);
         rerouteRow.setVisibility(rerouting ? VISIBLE : GONE);
         if (!rerouting) { bannerArrow.setKind(s.arrow); road.setText(s.road); }
-        lanes.setLanes(s.lanes, s.laneHighlight);
+        if (live) laneKey = "";   // live lanes follow the distance window (liveLanes), not the step's first set
+        else lanes.setLanes(s.lanes, s.laneHighlight);
         java.util.regex.Matcher m = java.util.regex.Pattern.compile("\\b(?:US|I|CA|SR)-(\\d+)").matcher(s.road);
         if (m.find()) { shield.setText(m.group(1)); shield.setVisibility(VISIBLE); } else shield.setVisibility(GONE);
     }
@@ -1274,7 +1537,10 @@ final class IosNavView extends FrameLayout {
 
     private TextView label(Context ctx, float pt, Typeface tf, int color) {
         TextView v = new TextView(ctx);
-        v.setTextSize(TypedValue.COMPLEX_UNIT_DIP, pt);   // pt -> dp, not scaled by the user's font size
+        // pt -> dp, times the phone's font size setting (gap list "Accessible instruction sizing"), clamped so the fixed
+        // iOS row heights still fit.
+        float fs = Math.max(MIN_FONT_SCALE, Math.min(MAX_FONT_SCALE, ctx.getResources().getConfiguration().fontScale));
+        v.setTextSize(TypedValue.COMPLEX_UNIT_DIP, pt * fs);
         v.setTypeface(tf);
         v.setTextColor(color);
         v.setIncludeFontPadding(false);
@@ -1386,15 +1652,22 @@ final class IosNavView extends FrameLayout {
      */
     private final class LaneStrip extends View {
         private final Paint on = new Paint(Paint.ANTI_ALIAS_FLAG), off = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private String[] laneKinds; private int highlight = -1;
+        private String[] laneKinds; private boolean[] lit;
         LaneStrip(Context c) {
             super(c);
             on.setColor(SIGN_TEXT);
             off.setColor(SIGN_TEXT);
             off.setAlpha(90);   // dimmed lanes (SignStyle dimmed colour on light signs; on the dark glass sign: faded white)
         }
+        /** Demo: one lit lane by index. */
         void setLanes(String[] l, int h) {
-            laneKinds = l; highlight = h;
+            boolean[] on = null;
+            if (l != null) { on = new boolean[l.length]; if (h >= 0 && h < l.length) on[h] = true; }
+            setLanes(l, on);
+        }
+        /** Live: every lane that can do the maneuver is lit (iOS lights all of them). */
+        void setLanes(String[] l, boolean[] on) {
+            laneKinds = l; lit = on;
             setVisibility(l == null ? GONE : VISIBLE);
             requestLayout(); invalidate();
         }
@@ -1411,7 +1684,7 @@ final class IosNavView extends FrameLayout {
                 Path p = arrows.fitCentered(laneKinds[i], 25 * dp, laneW, getHeight());
                 if (p == null) continue;
                 c.save(); c.translate(i * laneW, 0);
-                c.drawPath(p, i == highlight ? on : off);
+                c.drawPath(p, lit != null && i < lit.length && lit[i] ? on : off);
                 c.restore();
             }
             // edge fade: alpha 0 -> 1 across the outer half of the first and last lane (REA start/end 0.5)
@@ -1434,7 +1707,9 @@ final class IosNavView extends FrameLayout {
     private final class NavIcon extends View {
         private final Paint ink = new Paint(Paint.ANTI_ALIAS_FLAG);
         private String kind;
+        private int inkColor = LABEL;
         NavIcon(Context c, String kind) { super(c); this.kind = kind; ink.setColor(LABEL); }
+        void setInk(int color) { inkColor = color; ink.setColor(color); invalidate(); }
         void setKind(String k) { if (!k.equals(kind)) { kind = k; invalidate(); } }
         @Override protected void onDraw(Canvas c) {
             float w = getWidth(), h = getHeight(), u = Math.min(w, h) / 60f;   // 1 unit = 1 pt of the 60 pt button
@@ -1453,8 +1728,8 @@ final class IosNavView extends FrameLayout {
                     Path b = new Path(); b.addRoundRect(17, 18, 43, 37, 5, 5, Path.Direction.CW);
                     b.moveTo(22, 36); b.lineTo(22, 43); b.lineTo(29, 36); b.close();
                     c.drawPath(b, ink);
-                    ink.setColor(0xFFFFFFFF); c.drawRoundRect(28.6f, 21.5f, 31.4f, 30, 1.4f, 1.4f, ink); c.drawCircle(30, 33.2f, 1.6f, ink);
-                    ink.setColor(LABEL);
+                    ink.setColor(inkColor == LABEL ? 0xFFFFFFFF : 0xFF2C2C2E); c.drawRoundRect(28.6f, 21.5f, 31.4f, 30, 1.4f, 1.4f, ink); c.drawCircle(30, 33.2f, 1.6f, ink);
+                    ink.setColor(inkColor);
                     break;
                 }
                 default: {   // audio0 / audio1 / audio2
@@ -1467,8 +1742,8 @@ final class IosNavView extends FrameLayout {
                     } else if (kind.equals("audio1")) {
                         ink.setStyle(Paint.Style.FILL);
                         Path t = new Path(); t.moveTo(38, 23); t.lineTo(45, 37); t.lineTo(31, 37); t.close(); c.drawPath(t, ink);
-                        ink.setColor(0xFFFFFFFF); c.drawRect(37.3f, 27.5f, 38.7f, 32.5f, ink); c.drawCircle(38, 34.6f, 0.9f, ink);
-                        ink.setColor(LABEL);
+                        ink.setColor(inkColor == LABEL ? 0xFFFFFFFF : 0xFF2C2C2E); c.drawRect(37.3f, 27.5f, 38.7f, 32.5f, ink); c.drawCircle(38, 34.6f, 0.9f, ink);
+                        ink.setColor(inkColor);
                     } else {
                         c.drawLine(16, 18, 44, 42, ink);
                     }

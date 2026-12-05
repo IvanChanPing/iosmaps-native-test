@@ -138,6 +138,12 @@ public final class NativeMapView extends GLSurfaceView {
                 performClick();
                 return true;
             }
+            // Long-press = choose a destination (nav 2026-12-05): reports the ground point under the finger.
+            @Override public void onLongPress(MotionEvent event) {
+                if (longPressListener == null || pinchedThisGesture) return;
+                double[] ll = screenToLatLng(event.getX(), event.getY());
+                if (ll != null) longPressListener.onLongPress(ll[0], ll[1]);
+            }
         });
     }
 
@@ -545,6 +551,7 @@ public final class NativeMapView extends GLSurfaceView {
     // Verification: parse/host checks; palette taps, Android gestures and frame timing pending.
     private void publishFrame() { publishFrame(true); }
     private void publishFrame(boolean planFlyover) {
+        if (cameraListener != null) cameraListener.run();   // nav overlay (route line / car) redraws with the map
         if (sceneTiles == null) {
             NativeGpuRenderer.Tile[] scene = new NativeGpuRenderer.Tile[drawable.size()];
             for (int i = 0; i < drawable.size(); i++) {
@@ -616,6 +623,82 @@ public final class NativeMapView extends GLSurfaceView {
         centerY = worldY - ground[1] / unit();
     }
     public float pitch() { return pitch; }
+
+    // ---------------- Navigation hooks (2026-12-05, live turn-by-turn; used by NavMapOverlay / NavSession) ----------------
+    // World = z12 tile units (0..4096) in Web Mercator, the same units as centerX/centerY.
+    interface LongPressListener { void onLongPress(double lat, double lng); }
+    private LongPressListener longPressListener;
+    private Runnable userTouchListener, cameraListener;
+    void setLongPressListener(LongPressListener l) { longPressListener = l; }
+    /** Runs on every finger-down on the map (follow camera pauses; "Recenter" appears). */
+    void setUserTouchListener(Runnable r) { userTouchListener = r; }
+    /** Runs whenever a new camera is published (the overlay redraws in the same frame). */
+    void setCameraListener(Runnable r) { cameraListener = r; }
+
+    static double worldX(double lng) { return (lng + 180.0) / 360.0 * 4096.0; }
+    static double worldY(double lat) {
+        double s = Math.sin(Math.toRadians(Math.max(-85.0511, Math.min(85.0511, lat))));
+        return (0.5 - Math.log((1 + s) / (1 - s)) / (4 * Math.PI)) * 4096.0;
+    }
+    static double lngOf(double wx) { return wx / 4096.0 * 360.0 - 180.0; }
+    static double latOf(double wy) { return Math.toDegrees(Math.atan(Math.sinh(Math.PI * (1 - 2 * wy / 4096.0)))); }
+
+    /** Ground point under a screen pixel -> {lat, lng}. */
+    double[] screenToLatLng(float sx, float sy) {
+        if (getWidth() <= 0) return null;
+        groundOffset(sx, sy, ground);
+        return new double[]{latOf(centerY + ground[1] / unit()), lngOf(centerX + ground[0] / unit())};
+    }
+
+    /**
+     * {lat, lng} -> screen pixel (out[0], out[1]); false when the point is behind the camera/horizon. The exact inverse
+     * of groundOffset: map-aligned offset -> screen-aligned (rotate by bearing) -> perspective (pitch, 30 deg FOV).
+     */
+    boolean latLngToScreen(double lat, double lng, float[] out) {
+        int w = getWidth(), h = getHeight();
+        if (w <= 0 || h <= 0) return false;
+        double dx = worldX(lng) - centerX;
+        if (dx > 2048) dx -= 4096; else if (dx < -2048) dx += 4096;
+        double mx = dx * unit(), myUp = -(worldY(lat) - centerY) * unit();
+        double cb = Math.cos(bearing), sb = Math.sin(bearing);
+        double x = cb * mx - sb * myUp, yUp = sb * mx + cb * myUp;
+        if (pitch == 0f) { out[0] = (float) (x + w / 2.0); out[1] = (float) (-yUp + h / 2.0); return true; }
+        double tanH = Math.tan(Math.toRadians(NativeGpuRenderer.BUILDING_FOV_DEG) / 2), d = (h / 2.0) / tanH;
+        double c = Math.cos(pitch), s = Math.sin(pitch);
+        double den = d + yUp * s;
+        if (den <= 1e-6) return false;
+        double ey = yUp * c / den;
+        double t = c * d / (c - s * ey);
+        double ex = x / t;
+        out[0] = (float) ((ex * h / (tanH * w) + 1) * w / 2.0);
+        out[1] = (float) ((1 - ey / tanH) * h / 2.0);
+        return true;
+    }
+
+    /** Metres per screen pixel at the screen centre (flat map). */
+    double metersPerPixel() {
+        return 40075016.686 * Math.cos(Math.toRadians(latOf(centerY))) / (4096.0 * unit());
+    }
+
+    /**
+     * Puts the camera on (lat, lng) with zoom / bearing (radians, 0 = north up) / pitch (radians), keeping that point at
+     * screen fraction yFrac from the top (0.5 = centre). Stops any gesture animation. Used by the nav follow camera.
+     */
+    void setNavCamera(double lat, double lng, float newZoom, float bearingRad, float pitchRad, float yFrac) {
+        stopMotion();
+        zoom = clampZoom(newZoom);
+        bearing = (float) Math.IEEEremainder(bearingRad, 2 * Math.PI);
+        setPitchInternal(pitchRad);
+        centerX = worldX(lng); centerY = worldY(lat);
+        if (getHeight() > 0 && yFrac != 0.5f) {
+            // shift the centre so the point lands at yFrac: ground offset of that screen point, then move the centre back
+            groundOffset(getWidth() / 2f, getHeight() * yFrac, ground);
+            centerX -= ground[0] / unit(); centerY -= ground[1] / unit();
+        }
+        refreshVisible();
+    }
+    float zoomValue() { return zoom; }
+    float bearingRad() { return bearing; }
     private void setPitchInternal(float radians) {
         pitch = Float.isFinite(radians) ? Math.max(0f, Math.min(MAX_PITCH, radians)) : 0f;
     }
@@ -685,7 +768,10 @@ public final class NativeMapView extends GLSurfaceView {
 
     private boolean pinchedThisGesture;
     @Override public boolean onTouchEvent(MotionEvent event) {
-        if (event.getActionMasked() == MotionEvent.ACTION_DOWN) pinchedThisGesture = false;
+        if (event.getActionMasked() == MotionEvent.ACTION_DOWN) {
+            pinchedThisGesture = false;
+            if (userTouchListener != null) userTouchListener.run();   // nav follow camera pauses when the user moves the map
+        }
         trackPinch(event);
         scales.onTouchEvent(event);
         gestures.onTouchEvent(event);

@@ -16,8 +16,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 /**
- * NavRoute — real turn-by-turn route data for the iOS nav screen (IosNavView). NOT CONNECTED YET:
- * nothing calls this class; IosNavView still plays its DEMO route (user 2026-12-04: "put in, to be connected later").
+ * NavRoute — real turn-by-turn route data for the iOS nav screen (IosNavView, live trips run by NavSession).
  *
  * Source: the same route data iOS Maps uses. The box relay (navroute-relay.service,
  * POST https://204-168-163-118.sslip.io/navroute/v1/directions, code /mnt/HC_Volume_105518598/agent-work/navroute)
@@ -100,6 +99,11 @@ final class NavRoute {
     final List<Step> steps = new ArrayList<>();
     final List<Spoken> spoken = new ArrayList<>();
     final List<Integer> trafficColors = new ArrayList<>(), trafficColorOffsets = new ArrayList<>();
+    /** The server's arrival rules for this leg (iOS _MNArrivalUpdaterState); null when it sent none. */
+    NavEngine.Arrival arrival;
+
+    /** Request options (2026-12-05): iOS driving preferences + the car's course for a fetch from where it is (-1 none). */
+    static final class Options { boolean avoidTolls, avoidHighways; double course = -1; }
 
     interface Callback {
         void onRoutes(List<NavRoute> routes);   // first = main route; called on the worker thread
@@ -110,6 +114,11 @@ final class NavRoute {
 
     /** Fetches routes from (lat,lng) to (lat,lng); mode = drive | walk | cycle | transit. Runs off the main thread. */
     static void fetch(double fromLat, double fromLng, double toLat, double toLng, String mode, Callback cb) {
+        fetch(fromLat, fromLng, toLat, toLng, mode, new Options(), cb);
+    }
+
+    /** Same, with Avoid Tolls / Avoid Highways and the car's course (relay passes them to iOS's request). */
+    static void fetch(double fromLat, double fromLng, double toLat, double toLng, String mode, Options opt, Callback cb) {
         POOL.execute(() -> {
             HttpURLConnection c = null;
             long t0 = System.currentTimeMillis();
@@ -118,6 +127,9 @@ final class NavRoute {
                         .put("from", new JSONArray().put(fromLat).put(fromLng))
                         .put("to", new JSONArray().put(toLat).put(toLng))
                         .put("mode", mode);
+                if (opt.avoidTolls) body.put("avoidTolls", true);
+                if (opt.avoidHighways) body.put("avoidHighways", true);
+                if (opt.course >= 0 && opt.course < 360) body.put("course", opt.course);
                 c = (HttpURLConnection) new URL(RELAY_URL).openConnection();
                 c.setConnectTimeout(10_000); c.setReadTimeout(30_000);
                 c.setRequestMethod("POST"); c.setDoOutput(true);
@@ -136,7 +148,8 @@ final class NavRoute {
                     while ((n = in.read(b)) > 0) buf.write(b, 0, n);
                 }
                 List<NavRoute> routes = parse(new JSONObject(buf.toString("UTF-8")));
-                DiagLog.log("iosnav route ok routes=" + routes.size() + " ms=" + (System.currentTimeMillis() - t0)
+                DiagLog.log("iosnav route ok tolls=" + opt.avoidTolls + " hw=" + opt.avoidHighways + " course=" + (opt.course >= 0)
+                        + " routes=" + routes.size() + " ms=" + (System.currentTimeMillis() - t0)
                         + (routes.isEmpty() ? "" : " steps=" + routes.get(0).steps.size() + " pts=" + routes.get(0).polyline.size()));
                 cb.onRoutes(routes);
             } catch (Exception e) {
@@ -171,6 +184,26 @@ final class NavRoute {
             ints(r.optJSONArray("elevationCm"), n.elevationCm);
             ints(r.optJSONArray("trafficColors"), n.trafficColors);
             ints(r.optJSONArray("trafficColorOffsets"), n.trafficColorOffsets);
+            JSONObject arv = r.optJSONObject("arrival");
+            if (arv != null) {
+                NavEngine.Arrival a = new NavEngine.Arrival();
+                a.endOfRouteDistance = arv.isNull("endOfRouteDistance") ? -1 : arv.optDouble("endOfRouteDistance", -1);
+                a.gateDistance = arv.isNull("gateDistance") ? -1 : arv.optDouble("gateDistance", -1);
+                JSONArray ps = arv.optJSONArray("points");
+                for (int k = 0; ps != null && k < ps.length(); k++) {
+                    JSONObject p = ps.optJSONObject(k);
+                    if (p != null && p.has("lat") && p.has("lng")) a.points.add(new double[]{p.optDouble("lat"), p.optDouble("lng"), p.optDouble("radius", 0)});
+                }
+                JSONArray gs = arv.optJSONArray("regions");
+                for (int k = 0; gs != null && k < gs.length(); k++) {
+                    JSONObject g = gs.optJSONObject(k);
+                    if (g == null || !g.has("southLat")) continue;
+                    String act = g.optString("action", "");
+                    double action = act.endsWith("ISSUE_ARRIVAL") ? 2 : act.endsWith("ISSUE_ARRIVAL_OFF_ROUTE") ? 3 : 0;
+                    a.boxes.add(new double[]{g.optDouble("southLat"), g.optDouble("westLng"), g.optDouble("northLat"), g.optDouble("eastLng"), action});
+                }
+                n.arrival = a;
+            }
             JSONArray sp = r.optJSONArray("spoken");
             for (int k = 0; sp != null && k < sp.length(); k++) {
                 JSONObject o = sp.optJSONObject(k);

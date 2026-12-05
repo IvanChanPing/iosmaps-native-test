@@ -4,6 +4,13 @@
     <!-- DEBUG perf trace upload picks a validated internet network (DiagLog, Claude 2026-12-01). -->
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- Live turn-by-turn (NavSession / NavService, 2026-12-05): GPS, the location foreground service that keeps guidance
+         running in the background, and its navigation notification (Android 13+ asks for it). -->
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- Purpose: require the retained renderer's GLES3 contract at installation.
          Invocation: package compatibility check; no new permission or package ID.
          Verification: XML parsed; Android packaging/device acceptance pending. -->
@@ -19,5 +26,6 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <service android:name=".NavService" android:exported="false" android:foregroundServiceType="location" />
     </application>
 </manifest>

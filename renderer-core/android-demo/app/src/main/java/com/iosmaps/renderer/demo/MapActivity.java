@@ -21,6 +21,14 @@ public final class MapActivity extends Activity {
     private TileStore tiles;
     private NativeMapView map;
     private IosNavView navView;   // iOS turn-by-turn overlay, opened by the "Nav" button
+    // Live trips (2026-12-05): long-press the map -> droppedPinCard -> "Directions" -> NavSession + NavService.
+    private NavMapOverlay navOverlay;        // route line / car / pins over the map, follow camera
+    private LinearLayout droppedPinCard, resumeBanner;
+    private TextView droppedPinText;
+    private double[] pendingDest;            // destination waiting for the location permission answer
+    private String pendingName;
+    private LinearLayout controlsRef; private TextView statusRef;
+    private static final int REQ_LOCATION = 41;
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
@@ -41,6 +49,8 @@ public final class MapActivity extends Activity {
             }
         }
         root.addView(map, new FrameLayout.LayoutParams(-1, -1));
+        navOverlay = new NavMapOverlay(this, map);   // draws only; touches go through to the map
+        root.addView(navOverlay, new FrameLayout.LayoutParams(-1, -1));
         // Road names belong to NativeGpuRenderer's final GL pass, below these UI controls.
         // The map and its names share one frame; no independently presented Canvas sibling.
         TextView status = new TextView(this);
@@ -143,10 +153,22 @@ public final class MapActivity extends Activity {
             navView.start();
         });
         navView.setOnEnd(() -> {
-            navView.stop();
+            navView.stop();   // a live trip ends here too (NavSession.end -> NavService stops)
+            navOverlay.setDroppedPin(null);
             IosNavView.fade(navView, false);
             IosNavView.fade(controls, true);
             IosNavView.fade(status, true);
+        });
+        controlsRef = controls; statusRef = status;
+        buildTripCards(root);
+        map.setLongPressListener((lat, lng) -> {
+            if (navView.isLive() || navView.getVisibility() == android.view.View.VISIBLE) return;   // not while navigating
+            DiagLog.log("iosnav dropped pin");
+            navOverlay.setDroppedPin(new double[]{lat, lng});
+            pendingDest = new double[]{lat, lng}; pendingName = "Dropped Pin";
+            droppedPinText.setText(String.format(java.util.Locale.US, "%.5f, %.5f", lat, lng));
+            if (resumeBanner.getVisibility() == android.view.View.VISIBLE) IosNavView.fade(resumeBanner, false);
+            IosNavView.fade(droppedPinCard, true);
         });
         zoomRow.addView(navButton, new LinearLayout.LayoutParams(0, -2, 1f));
         root.setOnApplyWindowInsetsListener((view, insets) -> {
@@ -162,6 +184,110 @@ public final class MapActivity extends Activity {
             map.refreshVisible();
         });
         map.setTileStore(tiles);
+        // A live trip still running (activity recreated: rotation, back from the notification) -> show it again.
+        NavSession running = NavSession.current();
+        if (running != null && !running.isEnded()) attachLive(running);
+        else {
+            Object[] saved = NavSession.savedTrip(this);   // the app process ended during a trip -> offer to resume
+            if (saved != null) showResume((Double) saved[0], (Double) saved[1], (String) saved[2]);
+        }
+    }
+
+    // droppedPinCard — white rounded card at the bottom: "Dropped Pin" (bold), the coordinates in grey, a blue capsule
+    // "Directions" and a round grey "✕". resumeBanner — same card style at the top: "Resume Route to <name>" (iOS
+    // "[Navigation Top Banner View] Resume Route to %@") + "✕"; tap = start that trip again.
+    private void buildTripCards(FrameLayout root) {
+        float d = getResources().getDisplayMetrics().density;
+        droppedPinCard = card(d);
+        LinearLayout text = new LinearLayout(this); text.setOrientation(LinearLayout.VERTICAL);
+        TextView title = new TextView(this); title.setText("Dropped Pin"); title.setTextSize(20); title.setTypeface(null, android.graphics.Typeface.BOLD); title.setTextColor(0xFF000000);
+        droppedPinText = new TextView(this); droppedPinText.setTextSize(15); droppedPinText.setTextColor(0x993C3C43);
+        text.addView(title); text.addView(droppedPinText);
+        droppedPinCard.addView(text, new LinearLayout.LayoutParams(0, -2, 1f));
+        TextView go = new TextView(this); go.setText("Directions"); go.setTextSize(17); go.setTypeface(null, android.graphics.Typeface.BOLD);
+        go.setTextColor(0xFFFFFFFF); go.setGravity(Gravity.CENTER); go.setPadding((int) (18 * d), (int) (10 * d), (int) (18 * d), (int) (10 * d));
+        android.graphics.drawable.GradientDrawable gb = new android.graphics.drawable.GradientDrawable(); gb.setColor(0xFF007AFF); gb.setCornerRadius(22 * d); go.setBackground(gb);
+        go.setOnClickListener(v -> { DiagLog.log("iosnav directions tapped"); requestTrip(pendingDest, pendingName); });
+        droppedPinCard.addView(go);
+        droppedPinCard.addView(closeX(d, () -> { IosNavView.fade(droppedPinCard, false); navOverlay.setDroppedPin(null); }));
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM);
+        lp.setMargins((int) (12 * d), 0, (int) (12 * d), (int) (170 * d));
+        root.addView(droppedPinCard, root.indexOfChild(navView), lp);
+        resumeBanner = card(d);
+        TextView rt = new TextView(this); rt.setTextSize(17); rt.setTextColor(0xFF007AFF); rt.setTypeface(null, android.graphics.Typeface.BOLD);
+        resumeBanner.addView(rt, new LinearLayout.LayoutParams(0, -2, 1f));
+        resumeBanner.addView(closeX(d, () -> { IosNavView.fade(resumeBanner, false); NavSession.clearSavedTrip(this); }));
+        FrameLayout.LayoutParams rl = new FrameLayout.LayoutParams(-1, -2, Gravity.TOP);
+        rl.setMargins((int) (12 * d), (int) (60 * d), (int) (12 * d), 0);
+        root.addView(resumeBanner, root.indexOfChild(navView), rl);
+    }
+
+    private LinearLayout card(float d) {
+        LinearLayout c = new LinearLayout(this);
+        c.setOrientation(LinearLayout.HORIZONTAL); c.setGravity(Gravity.CENTER_VERTICAL);
+        android.graphics.drawable.GradientDrawable g = new android.graphics.drawable.GradientDrawable(); g.setColor(0xFFFFFFFF); g.setCornerRadius(20 * d);
+        c.setBackground(g); c.setElevation(8 * d); c.setPadding((int) (16 * d), (int) (12 * d), (int) (12 * d), (int) (12 * d));
+        c.setVisibility(android.view.View.GONE); c.setClickable(true);
+        return c;
+    }
+
+    private TextView closeX(float d, Runnable onTap) {
+        TextView x = new TextView(this); x.setText("✕"); x.setTextSize(14); x.setTextColor(0xFF8E8E93); x.setGravity(Gravity.CENTER);
+        android.graphics.drawable.GradientDrawable g = new android.graphics.drawable.GradientDrawable(); g.setColor(0xFFE5E5EA); g.setCornerRadius(15 * d); x.setBackground(g);
+        x.setContentDescription("Close");
+        x.setOnClickListener(v -> onTap.run());
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams((int) (30 * d), (int) (30 * d)); lp.leftMargin = (int) (10 * d);
+        x.setLayoutParams(lp);
+        return x;
+    }
+
+    private void showResume(double lat, double lng, String name) {
+        TextView t = (TextView) resumeBanner.getChildAt(0);
+        t.setText("Resume Route to " + name);
+        t.setOnClickListener(v -> { IosNavView.fade(resumeBanner, false); requestTrip(new double[]{lat, lng}, name); });
+        IosNavView.fade(resumeBanner, true);
+        DiagLog.log("iosnav resume banner shown");
+    }
+
+    // Location permission first (precise for turn-by-turn; Android 13+ also asks to post the navigation notification).
+    private void requestTrip(double[] dest, String name) {
+        if (dest == null) return;
+        pendingDest = dest; pendingName = name;
+        boolean fine = checkSelfPermission(android.Manifest.permission.ACCESS_FINE_LOCATION) == android.content.pm.PackageManager.PERMISSION_GRANTED;
+        boolean coarse = checkSelfPermission(android.Manifest.permission.ACCESS_COARSE_LOCATION) == android.content.pm.PackageManager.PERMISSION_GRANTED;
+        if (fine || coarse) { beginTrip(); return; }
+        java.util.List<String> ask = new java.util.ArrayList<>(java.util.Arrays.asList(
+                android.Manifest.permission.ACCESS_FINE_LOCATION, android.Manifest.permission.ACCESS_COARSE_LOCATION));
+        if (android.os.Build.VERSION.SDK_INT >= 33) ask.add(android.Manifest.permission.POST_NOTIFICATIONS);
+        DiagLog.log("iosnav asking location permission");
+        requestPermissions(ask.toArray(new String[0]), REQ_LOCATION);
+    }
+
+    @Override public void onRequestPermissionsResult(int code, String[] perms, int[] results) {
+        super.onRequestPermissionsResult(code, perms, results);
+        if (code != REQ_LOCATION) return;
+        boolean any = false;
+        for (int i = 0; i < perms.length; i++)
+            if (results[i] == android.content.pm.PackageManager.PERMISSION_GRANTED
+                    && (perms[i].equals(android.Manifest.permission.ACCESS_FINE_LOCATION) || perms[i].equals(android.Manifest.permission.ACCESS_COARSE_LOCATION))) any = true;
+        DiagLog.log("iosnav location permission granted=" + any);
+        if (any) beginTrip();
+        else statusRef.setText("Turn on Location Services to allow this app to determine your location.");   // iOS LocationServiceAlert_Title wording
+    }
+
+    private void beginTrip() {
+        if (pendingDest == null) return;
+        IosNavView.fade(droppedPinCard, false);
+        if (resumeBanner.getVisibility() == android.view.View.VISIBLE) IosNavView.fade(resumeBanner, false);
+        NavSession s = NavSession.start(this, pendingDest[0], pendingDest[1], pendingName);
+        attachLive(s);
+    }
+
+    private void attachLive(NavSession s) {
+        IosNavView.fade(controlsRef, false);
+        IosNavView.fade(statusRef, false);
+        navOverlay.setDroppedPin(null);
+        navView.startLive(s, navOverlay);
     }
 
     // Purpose: name the active appearance branch for sighted users and accessibility services.
