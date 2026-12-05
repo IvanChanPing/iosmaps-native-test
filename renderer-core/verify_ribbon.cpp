@@ -49,7 +49,9 @@ int main(int argc,char** argv) {
             for(unsigned c=0;c<6;c++,vertex++) {
                 float v[6];std::memcpy(v,mesh.vertices.data()+vertex*24,24);unsigned a=anchors[c];
                 require(v[0]==m.lines[s][a*2] && v[1]==m.lines[s][a*2+1] && v[2]==m.line_z[s][a],"Source XYZ/topology");
-                require(v[5]==0 && std::abs(v[3]*v[3]+v[4]*v[4]-1)<1e-5f,"Unit side, no disk");
+                // Native half decode is close to unit length and may retain Z;
+                // requiring exact unit XY would reject the specified encoding.
+                require(std::abs(v[3]*v[3]+v[4]*v[4]+v[5]*v[5]-1)<.01f,"Native half-decoded expansion normal");
                 require(mesh.uv[vertex*2]==sides[c],"U side order");
             }
         }
@@ -68,6 +70,8 @@ int main(int argc,char** argv) {
         require(iosmaps::ribbonVScale(0,f(28),w,h)==1,"Zero width scale");
     }
     require(strips==24 && points==122,"24 distinct strips /122 points /zero missing");
+    const auto cardinal=iosmaps::ribbonNormal(1,0);
+    require(cardinal[0]==1 && cardinal[1]==0 && cardinal[2]==0,"Native encoded cardinal normal");
     std::vector<std::uint8_t> image[3];for(auto& i:image)i.resize(2048*2048*4);
     const float clip[]={0,0,1,1},zero[]={0,0,0,0};
     for(int pass=0;pass<3;pass++) {

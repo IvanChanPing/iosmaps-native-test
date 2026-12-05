@@ -49,6 +49,9 @@ object FlyoverRules {
             "TESTAPP_SHADOW_FADE_START" to 1.5, "TESTAPP_SHADOW_FADE_SPAN" to 0.5,
             "TESTAPP_TREE_SHADOW_CAST" to 0.0,
             "TESTAPP_GROUND_UPLOAD_MS" to 4.0,
+            // Android residency/retry policy, not an asserted iOS numeric default.
+            "TESTAPP_GROUND_CPU_MB" to 32.0, "TESTAPP_GROUND_CPU_ENTRIES" to 512.0,
+            "TESTAPP_GROUND_RETRY_MS" to 30000.0, "TESTAPP_GROUND_RETRY_ATTEMPTS" to 3.0,
             // Native RibbonStyle: negative width/metric select material/tile values.
             "TESTAPP_RIBBON_WIDTH_M" to -1.0, "TESTAPP_RIBBON_DEFAULT_WIDTH_M" to 0.2,
             "TESTAPP_RIBBON_UNITS_PER_METRE" to -1.0, "TESTAPP_RIBBON_V_SCALE" to 1.0,
@@ -138,7 +141,57 @@ object FlyoverRules {
         }
         val tune = HashMap<String, Double>()
         o.optJSONObject("tune")?.let { j -> for (k in j.keys()) { val v = j.getDouble(k); require(v.isFinite()) { "bad tune.$k" }; tune[k] = v } }
+        validateShading(tune)
         return Rules(ver, markers, versions("pinVersion"), versions("fallbackVersion"), source, tune)
+    }
+
+    /** Purpose: reject an entire invalid optional-shading snapshot before publication.
+     * Invocation: parse, before apply/cache writes. Contract: existing refresh logging
+     * reports rejection once and current keeps the prior valid Rules. Check float
+     * representability as JNI consumes floats; negative automatic overrides are -1.
+     * Verification: host invalid-setting tests; no GL-thread parsing or retry loop. */
+    fun validateShading(tune: Map<String, Double>) {
+        fun range(key: String, lo: Double, hi: Double, open: Boolean = false, automatic: Boolean = false) {
+            val v = tune[key] ?: return
+            require(v.isFinite() && v.toFloat().isFinite() &&
+                (automatic && v == -1.0 || (if (open) v > lo && v.toFloat() > lo.toFloat() else v >= lo) && v <= hi)) { "bad tune.$key" }
+        }
+        for ((key, value) in tune) if (key.startsWith("TESTAPP_"))
+            require(value.toFloat().isFinite()) { "bad tune.$key float overflow" }
+        for (key in listOf("SSAO_SCALE", "DEPTH_SCALE", "SHADOW_SCALE", "SHADOW_MODE_SCALE"))
+            range("TESTAPP_$key", 0.0, 1.0, open = true)
+        for (key in listOf("SHADOW_FADE_SPAN", "SSAO_BLURRINESS", "SSAO_DEPTH_BLURRINESS",
+            "SSAO_RECONSTRUCTION_SCALE", "SSAO_NOISE_EPSILON", "STYLE_RENDER_SCALE", "STYLE_REFERENCE_WIDTH",
+            "GROUND_UPLOAD_MS")) range("TESTAPP_$key", 0.0, Float.MAX_VALUE.toDouble(), open = true)
+        for (key in listOf("SSAO_METRES_PER_PIXEL", "RIBBON_UNITS_PER_METRE"))
+            range("TESTAPP_$key", 0.0, Float.MAX_VALUE.toDouble(), open = true, automatic = true)
+        range("TESTAPP_SSAO_BLUR_SIZE", 0.0, 32.0)
+        range("TESTAPP_GROUND_CPU_MB", 0.0, 192.0, open = true)
+        range("TESTAPP_GROUND_CPU_ENTRIES", 1.0, 65536.0)
+        range("TESTAPP_GROUND_RETRY_MS", 0.0, 3600000.0, open = true)
+        range("TESTAPP_GROUND_RETRY_ATTEMPTS", 1.0, 100.0)
+        tune["TESTAPP_SSAO_BLUR_SIZE"]?.let { require(it == kotlin.math.floor(it)) { "bad tune.TESTAPP_SSAO_BLUR_SIZE integer" } }
+        for (key in listOf("SHADOW_INTENSITY", "SSAO_INTENSITY", "SSAO_TOP_DOWN", "AO_INTENSITY"))
+            range("TESTAPP_$key", 0.0, 1.0, automatic = true)
+        for (key in listOf("SSAO_RADIUS", "AO_RADIUS", "AO_U", "AO_C", "RIBBON_WIDTH_M"))
+            range("TESTAPP_$key", 0.0, Float.MAX_VALUE.toDouble(), automatic = true)
+        range("TESTAPP_AO_Q", 0.0, 26.0, automatic = true)
+        for (key in listOf("SURFACE_STEEPNESS_FACTOR", "AO_MIN_INTENSITY", "SSAO_MIN_INTENSITY", "SSAO_MAX_INTENSITY"))
+            range("TESTAPP_$key", 0.0, 1.0)
+        for (key in listOf("SSAO_BIAS", "SSAO_DEPTH_THRESHOLD", "SSAO_FALLOFF", "SSAO_MAX_DISTANCE",
+            "SSAO_PITCH_SCALE", "SSAO_RADIUS_SCALE", "SSAO_DISTANCE_SCALE", "SSAO_GAIN", "SSAO_DIAGONAL_SCALE",
+            "AO_MIN_RADIUS", "RIBBON_DEFAULT_WIDTH_M", "RIBBON_V_SCALE", "RIBBON_EPSILON_SQ",
+            "LIGHT_ATTENUATION_SPAN", "LIGHT_ATTENUATION_SCALE", "SHADOW_FADE_START"))
+            range("TESTAPP_$key", 0.0, Float.MAX_VALUE.toDouble())
+        range("TESTAPP_SHADOW_EXPONENT", -Float.MAX_VALUE.toDouble(), 0.0)
+        range("TESTAPP_FOG_RANGE_K", 1.0, 600.0, open = true)
+        for (key in listOf("LIGHT_ALTITUDE", "LIGHT_ALTITUDE_LOW")) range("TESTAPP_$key", -90.0, 90.0)
+        for (key in listOf("LIGHT_AZIMUTH", "LIGHT_AZIMUTH_LOW")) range("TESTAPP_$key", -360.0, 360.0)
+        for (key in listOf("LIGHT_COLOUR", "AMBIENT_COLOUR")) range("TESTAPP_$key", 0.0, 16777215.0)
+        for (key in listOf("SSAO_TINT", "SKY_TOP", "SKY_BOTTOM")) range("TESTAPP_$key", 0.0, 16777215.0, automatic = true)
+        val minimum = tune["TESTAPP_SURFACE_STEEPNESS_MIN"] ?: 0.05
+        val maximum = tune["TESTAPP_SURFACE_STEEPNESS_MAX"] ?: 0.3
+        require(minimum in 0.0..1.0 && maximum in minimum..1.0) { "bad surface steepness interval" }
     }
 
     private fun hex(s: String): ByteArray {

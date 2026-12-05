@@ -3,6 +3,7 @@
 #include <array>
 #include <cmath>
 #include <random>
+#include <cstring>
 
 namespace iosmaps {
 // Purpose: reproduce StandardPassList+0x128, not substitute a noise image.
@@ -30,6 +31,16 @@ struct DaVinciSsaoSettings {
     float diagonalScale=.7070000171661377f,noiseEpsilon=.000010013580322265625f;
     bool blur=true, highCount=true, depthAware=false;
     int blurSize=1;
+    // Purpose: effect-local validation before allocations or shader arithmetic.
+    // Invocation: native and JNI entry points. Contract: invalid live snapshots
+    // disable this effect, never the map. Verification: invalid-setting host test.
+    bool valid() const {
+        for(float v : {intensity,radius,scale,depthScale,bias,threshold,falloff,maxDistance,maxIntensity,
+                sigma,depthSigma,minIntensity,metresPerPixel,reconstructionScale,distanceScale,gain,diagonalScale,noiseEpsilon})
+            if(!std::isfinite(v))return false;
+        return scale>0 && scale<=1 && depthScale>0 && depthScale<=1 && sigma>0 && depthSigma>0
+            && blurSize>=0 && blurSize<=32 && metresPerPixel>0 && reconstructionScale>0 && noiseEpsilon>0;
+    }
 };
 // Purpose: own exactly the five default SSAO attachments/passes. Invocation:
 // TileGpuRenderer depth collection -> beginDepth -> existing casters -> finish.
@@ -44,6 +55,7 @@ public:
     DaVinciSsaoSettings settings;
     int depthWidth=0,depthHeight=0,width=0,height=0;
     std::string unavailable;
+    bool floatLinear() const { return floatLinear_; }
     GLuint result() const { return texture_[settings.blur?4:2]; }
     static int size(int value,float scale) { return std::max(1,static_cast<int>(value*scale)); }
     void beginDepth(int w,int h) {
@@ -78,6 +90,7 @@ public:
         glUniform4f(loc("uBlur"),settings.blurSize,settings.sigma,settings.depthSigma,settings.depthAware?1:0);
         glUniform4f(loc("uNative"),settings.reconstructionScale,settings.distanceScale,settings.gain,settings.diagonalScale);
         glUniform1f(loc("uNoiseEpsilon"),settings.noiseEpsilon);
+        glUniform1i(loc("uManualDepth"),floatLinear_?0:1);
         glActiveTexture(GL_TEXTURE4);glBindTexture(GL_TEXTURE_2D,noise_);glUniform1i(loc("uNoise"),4);
         glUniform1i(loc("uInput"),3);glUniform1i(loc("uDepth"),5);
         glViewport(0,0,width,height);
@@ -103,9 +116,10 @@ public:
             glDeleteTextures(5,texture_.data());
         }
         program_=vao_=fbo_=depth_=noise_=0;texture_.fill(0);
-        width=height=depthWidth=depthHeight=0;unavailable.clear();
+        width=height=depthWidth=depthHeight=0;unavailable.clear();floatLinear_=false;
     }
 private:
+    bool floatLinear_=false;
     GLuint program_=0,vao_=0,fbo_=0,depth_=0,noise_=0;
     std::array<GLuint,5> texture_{};
     GLint loc(const char* name) { return glGetUniformLocation(program_,name); }
@@ -136,8 +150,8 @@ void main(){vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);vUV=p;gl_Position=vec4
 )";
         const char* fragment=R"(#version 300 es
 precision highp float;
-uniform sampler2D uInput,uDepth,uNoise;
-uniform int uPass,uHigh;
+uniform highp sampler2D uInput,uDepth,uNoise;
+uniform int uPass,uHigh,uManualDepth;
 uniform vec2 uSize,uNoiseScale,uFrustum;
 uniform vec4 uKernel,uBlur;
 uniform vec4 uNative;
@@ -151,7 +165,19 @@ vec3 h3(vec3 x){return vec3(h2(x.xy),h(x.z));}
 float hd(vec3 a,vec3 b){vec3 p=h3(a*b);return h(h(p.x+p.y)+p.z);}
 vec3 hn(vec3 x){float d=h(sqrt(hd(x,x)));return d>0.0?h3(x/d):vec3(0);}
 vec3 hc(vec3 a,vec3 b){return h3(h3(a.yzx*b.zxy)-h3(a.zxy*b.yzx));}
-float depth(vec2 uv){return texture(uDepth,vec2(uv.x,1.0-uv.y)).r;}
+// Float renderability does not imply float-linear support. Match CLAMP_TO_EDGE
+// bilinear sampling explicitly when the R32F sampler must remain NEAREST.
+float depth(vec2 uv){
+    vec2 q=vec2(uv.x,1.0-uv.y);
+    if(uManualDepth==0)return texture(uDepth,q).r;
+    ivec2 size=textureSize(uDepth,0);vec2 p=q*vec2(size)-.5;
+    ivec2 i=ivec2(floor(p));vec2 f=fract(p);
+    float a=texelFetch(uDepth,clamp(i,ivec2(0),size-1),0).r;
+    float b=texelFetch(uDepth,clamp(i+ivec2(1,0),ivec2(0),size-1),0).r;
+    float c=texelFetch(uDepth,clamp(i+ivec2(0,1),ivec2(0),size-1),0).r;
+    float d=texelFetch(uDepth,clamp(i+ivec2(1,1),ivec2(0),size-1),0).r;
+    return mix(mix(a,b,f.x),mix(c,d,f.x),f.y);
+}
 vec3 pos(vec2 uv){return h3(h(h(depth(uv))*h(uNative.x))*h3(vec3(uv,uFrustum.y)+vec3(-.5,-.5,uFrustum.x)));}
 float tap(vec2 uv,vec3 p,vec3 n){
     vec3 v=h3(pos(uv)-p);float len=length(v);float d=h(len*uNative.y);
@@ -210,14 +236,22 @@ void main(){
         if(!ok)throw std::runtime_error("SSAO program link failed");
         glGenVertexArrays(1,&vao_);glGenFramebuffers(1,&fbo_);glGenRenderbuffers(1,&depth_);
         glGenTextures(5,texture_.data());glActiveTexture(GL_TEXTURE0);
-        for(GLuint texture:texture_){glBindTexture(GL_TEXTURE_2D,texture);parameters(GL_CLAMP_TO_EDGE);}
+        // Purpose/invocation: capability-qualified filtering at context creation.
+        // Contract: R16F stays linear; R32F falls back to explicit highp bilinear.
+        // Verification: missing-extension host path uses the production shader.
+        GLint extensions=0;glGetIntegerv(GL_NUM_EXTENSIONS,&extensions);
+        for(GLint i=0;i<extensions;i++) {
+            const auto* name=reinterpret_cast<const char*>(glGetStringi(GL_EXTENSIONS,i));
+            if(name && std::strcmp(name,"GL_OES_texture_float_linear")==0)floatLinear_=true;
+        }
+        for(int i=0;i<5;i++){glBindTexture(GL_TEXTURE_2D,texture_[i]);parameters(GL_CLAMP_TO_EDGE,i<2 && !floatLinear_?GL_NEAREST:GL_LINEAR);}
         glGenTextures(1,&noise_);glBindTexture(GL_TEXTURE_2D,noise_);
         auto bytes=daVinciNoise();glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA8,16,16,0,GL_RGBA,GL_UNSIGNED_BYTE,bytes.data());
         parameters(GL_REPEAT);
     }
-    static void parameters(GLint wrap) {
-        glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
+    static void parameters(GLint wrap,GLint filter=GL_LINEAR) {
+        glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,filter);
+        glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,filter);
         glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,wrap);glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,wrap);
     }
 };

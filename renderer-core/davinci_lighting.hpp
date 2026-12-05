@@ -22,6 +22,7 @@ struct DaVinciLighting {
     bool enabled = true, aoEnabled = true;
     bool fogEnabled = false;
     float fogRangeK = 1.0309277772903442f;
+    float worldMetresPerPixel=1;
     std::array<float,3> skyTop{}, skyBottom{};
 };
 // Purpose: native flat-plane ground/far-clip boundary and forward-depth fog range.
@@ -63,22 +64,30 @@ inline constexpr unsigned char sky20Grey[] = {
 // Invocation: 3D vertex programs only. Contract: world units are flat screen pixels;
 // GLES bottom-origin texture coordinates replace Metal's top-origin Y flip on BOTH
 // sides. Orthographic projected Z is kept in [0,1], with no receiver depth bias.
-// Verification: host GLES pass; native half rounding is not reproduced by highp.
+// Verification: host GLES pass and explicit half boundaries. Camera distance and
+// fade styles convert back to native Mercator metres before binary16 rounding.
 inline constexpr const char* daVinciShadowVertex = R"(
 uniform mat4 uShadowMatrix;
 uniform vec2 uWorldScale;
 uniform vec3 uShadowEye;
 uniform highp int uShadowPass;
 uniform highp float uCameraFar;
+uniform highp float uShadowMetric;
 out highp vec3 vShadow;
+out highp vec2 vShadowUV;
 out highp float vCameraDistance;
 out highp float vLinearDepth;
 vec4 shadowPosition(vec4 world, vec4 cameraClip) {
+    // Producer specialization: no receiver coordinates, distance or lighting.
+    vLinearDepth = cameraClip.w/uCameraFar;
+    if(uShadowPass==2){vShadow=vec3(0);vShadowUV=vec2(0);vCameraDistance=0.0;return cameraClip;}
     vec3 p = vec3(world.xy*uWorldScale,world.z);
     vShadow = (uShadowMatrix*vec4(p,1.0)).xyz;
-    vCameraDistance = length(p-uShadowEye);
-    vLinearDepth = cameraClip.w/uCameraFar;
-    return uShadowPass == 1 ? vec4(vShadow.xy,2.0*vShadow.z-1.0,1.0) : cameraClip;
+    if(uShadowPass==1){vShadowUV=vec2(0);vCameraDistance=0.0;return vec4(vShadow.xy,2.0*vShadow.z-1.0,1.0);}
+    vec2 nativeUV=unpackHalf2x16(packHalf2x16(vec2(vShadow.x*.5+.5,1.0-(vShadow.y*.5+.5))));
+    vShadowUV=vec2(nativeUV.x,1.0-nativeUV.y);
+    vCameraDistance = unpackHalf2x16(packHalf2x16(vec2(length(p-uShadowEye)*uShadowMetric,0))).x;
+    return cameraClip;
 }
 )";
 inline constexpr const char* daVinciShadowFragment = R"(
@@ -87,14 +96,17 @@ uniform vec4 uShadowStyle;
 uniform float uShadowExponent;
 uniform highp int uShadowPass;
 in highp vec3 vShadow;
+in highp vec2 vShadowUV;
 in highp float vCameraDistance;
 in highp float vLinearDepth;
 float shadowFactor() {
     if (uShadowStyle.x <= 0.0) return 1.0;
-    vec2 uv = vShadow.xy*0.5+0.5;
+    vec2 uv = vShadowUV;
     if (any(lessThan(uv,vec2(0.0))) || any(greaterThan(uv,vec2(1.0)))) return 1.0;
-    float e = clamp(exp(uShadowExponent*(vShadow.z-texture(uShadowTexture,uv).r)),0.0,1.0);
-    float f = clamp((vCameraDistance-uShadowStyle.z)/uShadowStyle.w,0.0,1.0);
+    float depth=unpackHalf2x16(packHalf2x16(vec2(vShadow.z,0))).x;
+    float exponent=unpackHalf2x16(packHalf2x16(vec2(uShadowExponent,0))).x;
+    float e = clamp(exp(exponent*(depth-texture(uShadowTexture,uv).r)),0.0,1.0);
+    float f = uShadowStyle.w>0.0?clamp((vCameraDistance-uShadowStyle.z)/uShadowStyle.w,0.0,1.0):0.0;
     return clamp(mix(1.0,e,uShadowStyle.x)+f*(1.0-uShadowStyle.x),0.0,1.0);
 }
 )";
@@ -111,6 +123,7 @@ uniform highp samplerCube uAmbientCube;
 out highp vec3 vDirect, vIndirect;
 vec3 daVinciVertex(vec3 normal) {
     vec3 n = dot(normal,normal) > 0.0 ? normalize(normal) : vec3(0.0,0.0,1.0);
+    if(uLightingEnabled==0){vDirect=vec3(0);vIndirect=vec3(0);return n;}
     vec3 rotated = vec3(uSunRotation.x*n.x-uSunRotation.y*n.y,
                         uSunRotation.y*n.x+uSunRotation.x*n.y,n.z);
     vDirect = uLightColour * clamp(dot(uLightDirection,n),0.0,1.0);

@@ -524,6 +524,7 @@ public final class NativeTileClient {
                 // disk cache for good. Failed children now only lose their own quarter, and the tile is not disk-cached.
                 java.io.ByteArrayOutputStream joined = new java.io.ByteArrayOutputStream();
                 java.io.ByteArrayOutputStream joinedTerrain = new java.io.ByteArrayOutputStream();
+                java.util.ArrayList<NativeMapGeometry.BuildingMaterial> bindings=new java.util.ArrayList<>();
                 // iOS 3D landmarks (Claude 2026-12-04, user: "CN Tower missing", Statue of Liberty): each s73 child's tag-147
                 // single renderables (DVas models, inline transforms) are drawn like trees (decodeTrees reads ch147 too).
                 java.util.List<NativeMapGeometry.TreeInstances> landmarkParts = new java.util.ArrayList<>();
@@ -548,6 +549,17 @@ public final class NativeTileClient {
                     try {
                         byte[][] part = decodeBuildings(new byte[][] { parts[i] }, java.util.Arrays.copyOfRange(placement, 3 * i, 3 * i + 3));
                         if (part != null) {
+                            // Preserve per-child binding indices when composing the
+                            // parent; material IDs alone cannot distinguish attrs.
+                            NativeMapGeometry.BuildingMaterial[] childBindings=NativeMapGeometry.readBuildingBindings(
+                                    new java.io.DataInputStream(new java.io.ByteArrayInputStream(part[2])));
+                            java.nio.ByteBuffer terrainBytes=java.nio.ByteBuffer.wrap(part[1]).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+                            for(int p=20;p<part[1].length;p+=32) {
+                                long index=terrainBytes.getLong(p);
+                                if(index<0 || index>=childBindings.length)throw new IOException("Building binding index");
+                                terrainBytes.putLong(p,index+bindings.size());
+                            }
+                            java.util.Collections.addAll(bindings,childBindings);
                             joined.write(part[0], 0, part[0].length);
                             joinedTerrain.write(part[1], 0, part[1].length);
                         }
@@ -583,6 +595,7 @@ public final class NativeTileClient {
                 byte[] mesh = joined.toByteArray();
                 tile = tile.withBuildings(mesh.length == 0 ? null : mesh);
                 tile.terrainBuildings = joinedTerrain.toByteArray(); // worker-owned, before publication; slabs stay flat-fallback only
+                tile.buildingBindings=bindings.toArray(new NativeMapGeometry.BuildingMaterial[0]);
                 trace.append(" buildings=").append(mesh.length / 12).append("v");
                 decodeNanos += System.nanoTime() - t;
             }

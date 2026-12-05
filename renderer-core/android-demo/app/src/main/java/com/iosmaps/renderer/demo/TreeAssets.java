@@ -57,12 +57,15 @@ final class TreeAssets {
 
     private final SecureRandom random = new SecureRandom();
     private final String sid;
-    private final ExecutorService worker = Executors.newSingleThreadExecutor(r -> {
+    private final java.util.concurrent.ScheduledExecutorService worker = Executors.newSingleThreadScheduledExecutor(r -> {
         Thread t = new Thread(r, "tree-assets"); t.setDaemon(true); return t;
     });
     private final ConcurrentHashMap<String, Entry> entries = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, ColourEntry> materialColours = new ConcurrentHashMap<>();
-    private final ConcurrentHashMap<String, GroundEntry> groundMaterials = new ConcurrentHashMap<>();
+    private final java.util.LinkedHashMap<String, GroundEntry> groundMaterials = new java.util.LinkedHashMap<>(16,.75f,true);
+    private final java.util.HashMap<String, java.lang.ref.WeakReference<GroundImage>> groundImages = new java.util.HashMap<>();
+    private final AtomicLong imageIds = new AtomicLong();
+    private boolean groundCapacityReported;
     private final java.util.Set<Long> materialSourceMissing = ConcurrentHashMap.newKeySet();
     private volatile String token, version59, version60;
     private volatile File dir;
@@ -95,8 +98,11 @@ final class TreeAssets {
         final int width, height;
         final float ssaoIntensity; // native key35, independent of global SSAO strength
         final Float lineWidth; // selected key10; absent uses the live native 0.2m default
-        GroundMaterial(float[] factor, byte[] pixels, int width, int height, float ssaoIntensity, Float lineWidth) {
-            this.factor=factor; this.pixels=pixels; this.width=width; this.height=height;
+        final GroundImage image;
+        final long imageId;
+        GroundMaterial(float[] factor, GroundImage image, float ssaoIntensity, Float lineWidth) {
+            this.factor=factor; this.image=image;this.pixels=image==null?null:image.pixels;
+            this.width=image==null?0:image.width;this.height=image==null?0:image.height;this.imageId=image==null?0:image.id;
             this.ssaoIntensity=ssaoIntensity;
             this.lineWidth=lineWidth;
         }
@@ -105,41 +111,110 @@ final class TreeAssets {
         volatile GroundMaterial[] ready;
         volatile boolean queued;
         volatile long failedAt;
+        volatile String error;
+        int pins, attempts;
+    }
+    private static final class GroundImage {
+        final long id;final byte[] pixels;final int width,height;
+        GroundImage(long id,byte[] pixels,int width,int height){this.id=id;this.pixels=pixels;this.width=width;this.height=height;}
+    }
+    /** Purpose: retain one immutable version/feature/client binding per cached tile.
+     * Invocation: prepare acquires; eviction/context loss releases. Contract: ready
+     * lookups index the integer zoom row without maps, keys or allocations. Pins
+     * protect active entries; decoded payload and entry count have live hard budgets.
+     * Verification: host binding/cache tests, no network/GL on this lookup path. */
+    static final class MaterialHandle {
+        final long id;final String version,key;final java.util.Map<Integer,Integer> attrs;final boolean ribbon;
+        final GroundEntry entry;
+        MaterialHandle(long id,String version,String key,java.util.Map<Integer,Integer> attrs,boolean ribbon,GroundEntry entry){
+            this.id=id;this.version=version;this.key=key;this.attrs=attrs;this.ribbon=ribbon;this.entry=entry;
+        }
+    }
+    MaterialHandle bindMaterial(long id,java.util.Map<Integer,Integer> attrs,boolean ribbon) {
+        String version=version60;if(version==null || token==null || id==0)return null;
+        java.util.Map<Integer,Integer> selected=java.util.Collections.unmodifiableMap(new java.util.TreeMap<>(attrs));
+        String key=version+":"+Long.toUnsignedString(id)+":"+selected+":"+ribbon;
+        synchronized(groundMaterials) {
+            GroundEntry e=groundMaterials.get(key);
+            if(e==null){
+                trimGround(null);
+                int limit=(int)com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_GROUND_CPU_ENTRIES",512);
+                if(groundMaterials.size()>=limit) {
+                    if(!groundCapacityReported){groundCapacityReported=true;DiagLog.log("nativeGroundMaterial pending: pinned entry budget exhausted");}
+                    return null;
+                }
+                groundCapacityReported=false;e=new GroundEntry();groundMaterials.put(key,e);
+            }
+            e.pins++;return new MaterialHandle(id,version,key,selected,ribbon,e);
+        }
+    }
+    void releaseMaterial(MaterialHandle handle) {
+        if(handle==null)return;
+        synchronized(groundMaterials){if(handle.entry.pins>0)handle.entry.pins--;trimGround(null);}
+        Runnable again=renderAgain;if(again!=null)again.run();
+    }
+    private long groundBudget() {return (long)(com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_GROUND_CPU_MB",32)*(1L<<20));}
+    private long groundBytes(GroundMaterial[] extra) {
+        java.util.Set<GroundImage> images=java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+        long bytes=0;
+        for(GroundEntry e:groundMaterials.values())if(e.ready!=null) {
+            bytes+=e.ready.length*16L;for(GroundMaterial m:e.ready)if(m.image!=null)images.add(m.image);
+        }
+        if(extra!=null){bytes+=extra.length*16L;for(GroundMaterial m:extra)if(m!=null && m.image!=null)images.add(m.image);}
+        for(GroundImage image:images)bytes+=image.pixels.length;return bytes;
+    }
+    // Called under the entry lock; active bindings are never evicted. A publication
+    // that cannot fit after idle eviction fails visibly instead of exceeding budget.
+    private boolean trimGround(GroundMaterial[] extra) {
+        long budget=groundBudget();int limit=(int)com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_GROUND_CPU_ENTRIES",512);
+        java.util.Iterator<GroundEntry> it=groundMaterials.values().iterator();
+        while((groundBytes(extra)>budget || groundMaterials.size()>=limit) && it.hasNext()) {
+            GroundEntry e=it.next();if(e.pins==0 && !e.queued)it.remove();
+        }
+        return groundBytes(extra)<=budget && groundMaterials.size()<=limit;
     }
     /** Purpose: reuse signed versioned fetch and typed DvMt resolution for every ground binding.
      * Invocation: GL lookup only schedules work; one asset worker decodes 27 integer ranges.
      * Contract: key includes every feature attribute; repeated selected image bytes share one
      * decoded RGBA array. Failures use existing automatic DiagLog delivery and retry window.
      * Visual: native factors/images replace STYL fills. Verification: material host corpus. */
-    GroundMaterial material(long id, float zoom, java.util.Map<Integer,Integer> attrs) {
-        return material(id, zoom, attrs, false);
-    }
     // Ribbon selection uses client0=3 and a distinct cache key; ground/building
     // selectors and cached results remain unchanged. The same worker owns decode.
-    GroundMaterial material(long id, float zoom, java.util.Map<Integer,Integer> attrs, boolean ribbon) {
-        String version=version60;
-        if(version==null || token==null || id==0)return null;
-        java.util.Map<Integer,Integer> selected=new java.util.TreeMap<>(attrs);
-        String key=version+":"+Long.toUnsignedString(id)+":"+selected+":"+ribbon;
-        GroundEntry e=groundMaterials.computeIfAbsent(key,k->new GroundEntry());
+    GroundMaterial material(MaterialHandle handle,float zoom) {
+        if(handle==null)return null;
+        long id=handle.id;String version=handle.version;java.util.Map<Integer,Integer> selected=handle.attrs;boolean ribbon=handle.ribbon;
+        GroundEntry e=handle.entry;
         GroundMaterial[] ready=e.ready;
         if(ready!=null)return ready[Math.max(0,Math.min(26,(int)Math.floor(zoom)))];
-        if(e.queued || e.failedAt!=0 && System.nanoTime()-e.failedAt<RETRY_NS)return null;
+        long retry=(long)(com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_GROUND_RETRY_MS",30000)*1_000_000);
+        int attempts=(int)com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_GROUND_RETRY_ATTEMPTS",3);
+        if(e.queued || e.attempts>=attempts || e.failedAt!=0 && System.nanoTime()-e.failedAt<retry)return null;
         e.queued=true;
+        e.attempts++;
         worker.execute(()->{
             try {
                 byte[] source=fetch("material",id,version,60);
                 GroundMaterial[] resolved=new GroundMaterial[27];
-                java.util.ArrayList<byte[]> encoded=new java.util.ArrayList<>();
-                java.util.ArrayList<GroundMaterial> decoded=new java.util.ArrayList<>();
                 for(int z=0;z<resolved.length;z++) {
                     DaVinciMaterial m=DaVinciMaterial.decode(source,z,selected,ribbon?3:0);
-                    GroundMaterial image=null;
+                    GroundImage image=null;
                     if(m.texture!=null) {
-                        for(int i=0;i<encoded.size();i++)if(java.util.Arrays.equals(encoded.get(i),m.texture)){image=decoded.get(i);break;}
+                        String imageKey=version+":"+Base64.getEncoder().encodeToString(MessageDigest.getInstance("SHA-256").digest(m.texture));
+                        java.lang.ref.WeakReference<GroundImage> cached=groundImages.get(imageKey);
+                        if(cached!=null)image=cached.get();
                         if(image==null) {
                             android.graphics.BitmapFactory.Options options=new android.graphics.BitmapFactory.Options();
                             options.inScaled=false;options.inPremultiplied=false;
+                            options.inJustDecodeBounds=true;
+                            android.graphics.BitmapFactory.decodeByteArray(m.texture,0,m.texture.length,options);
+                            if(options.outWidth<=0 || options.outHeight<=0 || (long)options.outWidth*options.outHeight*4>groundBudget())
+                                throw new IOException("Ground image exceeds CPU payload budget");
+                            synchronized(groundMaterials) {
+                                trimGround(resolved);
+                                if(groundBytes(resolved)+(long)options.outWidth*options.outHeight*4>groundBudget())
+                                    throw new IOException("Ground image preparation exceeds remaining CPU payload budget");
+                            }
+                            options.inJustDecodeBounds=false;
                             android.graphics.Bitmap bitmap=android.graphics.BitmapFactory.decodeByteArray(m.texture,0,m.texture.length,options);
                             if(bitmap==null)throw new IOException("Unsupported ground texture format "+m.textureFormat);
                             try {
@@ -147,17 +222,24 @@ final class TreeAssets {
                                 int[] argb=new int[Math.multiplyExact(w,h)];bitmap.getPixels(argb,0,w,0,0,w,h);
                                 byte[] rgba=new byte[Math.multiplyExact(argb.length,4)];
                                 for(int p=0;p<argb.length;p++){int c=argb[p];rgba[p*4]=(byte)(c>>16);rgba[p*4+1]=(byte)(c>>8);rgba[p*4+2]=(byte)c;rgba[p*4+3]=(byte)(c>>>24);}
-                                image=new GroundMaterial(m.factor,rgba,w,h,m.ssaoIntensity,m.lineWidth);encoded.add(m.texture);decoded.add(image);
+                                image=new GroundImage(imageIds.incrementAndGet(),rgba,w,h);
+                                groundImages.values().removeIf(ref->ref.get()==null);
+                                groundImages.put(imageKey,new java.lang.ref.WeakReference<>(image));
                             } finally {bitmap.recycle();}
                         }
                     }
-                    resolved[z]=new GroundMaterial(m.factor,image==null?null:image.pixels,image==null?0:image.width,image==null?0:image.height,m.ssaoIntensity,m.lineWidth);
+                    resolved[z]=new GroundMaterial(m.factor,image,m.ssaoIntensity,m.lineWidth);
                 }
-                e.ready=resolved;e.failedAt=0;
+                synchronized(groundMaterials) {
+                    if(!trimGround(resolved))throw new IOException("Pinned ground materials exhaust CPU payload budget");
+                    e.ready=resolved;e.failedAt=0;e.error=null;
+                }
                 DiagLog.log("nativeGroundMaterial id="+Long.toUnsignedString(id)+" resolved attrs="+selected);
                 Runnable again=renderAgain;if(again!=null)again.run();
-            } catch(IOException|RuntimeException error) {
-                e.failedAt=System.nanoTime();DiagLog.log("nativeGroundMaterial id="+Long.toUnsignedString(id)+" failed="+error);
+            } catch(IOException|RuntimeException|GeneralSecurityException error) {
+                e.failedAt=System.nanoTime();e.error=error.toString();
+                DiagLog.log("nativeGroundMaterial id="+Long.toUnsignedString(id)+" attempt="+e.attempts+" terminal="+(e.attempts>=attempts)+" failed="+error);
+                if(e.attempts<attempts)worker.schedule(()->{Runnable again=renderAgain;if(again!=null)again.run();},retry,java.util.concurrent.TimeUnit.NANOSECONDS);
             } finally {e.queued=false;}
         });
         return null;
@@ -225,6 +307,7 @@ final class TreeAssets {
     /** Called by NativeTileClient after each manifest refresh; null versions mean the tileset is absent. */
     void setSource(String manifestToken, String style59, String style60) {
         token = manifestToken; version59 = style59; version60 = style60;
+        Runnable again=renderAgain;if(again!=null)again.run();
     }
     boolean available() { return token != null && version59 != null && version60 != null; }
 

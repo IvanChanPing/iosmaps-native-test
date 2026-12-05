@@ -62,10 +62,23 @@ public final class NativeMapGeometry {
      *  uploaded to the GPU as is and drawn by NativeGpuRenderer's building pass. Empty when the tile has none. */
     final byte[] buildings;
     // Purpose: preserve absolute section Z without touching MAP footprints.
-    // Invocation: tile worker/JNI and cache format 18. Contract: 32-byte vertices,
-    // legacy12, Z4, AO base4, native material ID8, normal4; immutable after publication.
+    // Invocation: tile worker/JNI and cache format 21. Contract: 32-byte vertices,
+    // legacy12, Z4, AO base4, material binding index8, normal4; immutable after publication.
     // Verification: host mesh/cache checks; Android pixels not yet tested.
     byte[] terrainBuildings = new byte[0];
+    // Purpose/invocation: chapter-142 feature bindings, published with terrain bytes.
+    // Contract: terrain ID slots index this immutable table, including duplicate IDs
+    // with different attrs; cache21 and metadata copies preserve it. Host roundtrip tested.
+    static final class BuildingMaterial {
+        final long id;final Map<Integer,Integer> attrs;
+        BuildingMaterial(long id,Map<Integer,Integer> attrs){this.id=id;this.attrs=java.util.Collections.unmodifiableMap(attrs);}
+    }
+    BuildingMaterial[] buildingBindings=new BuildingMaterial[0];
+    static BuildingMaterial[] readBuildingBindings(DataInputStream in) throws IOException {
+        BuildingMaterial[] values=new BuildingMaterial[count(in)];
+        for(int i=0;i<values.length;i++)values[i]=new BuildingMaterial(in.readLong(),readAttrs(in,255));
+        return values;
+    }
     /** iOS 3D trees (Claude 2026-12-04, NXYP/9): instances placed by the style-58 tag-100 point cloud. Set only by the
      *  worker before publication (like sourceVersion); EMPTY when the tile has none or came from an older stream. */
     TreeInstances trees = TreeInstances.EMPTY;
@@ -261,7 +274,7 @@ public final class NativeMapGeometry {
         return copy;
     }
     private NativeMapGeometry keepTrees(NativeMapGeometry next, TreeInstances value, DetailedSurface[] detailed) {
-        next.trees = value; next.detailed = detailed; next.terrainBuildings = terrainBuildings; return next;
+        next.trees = value; next.detailed = detailed; next.terrainBuildings = terrainBuildings; next.buildingBindings=buildingBindings; return next;
     }
 
     /** Purpose: iOS 3D tree instances of one tile (Claude 2026-12-04).
@@ -423,6 +436,7 @@ public final class NativeMapGeometry {
         crosswalks = source.crosswalks; surfaces = source.surfaces; lanes = source.lanes;
         buildings = source.buildings;
         terrainBuildings = source.terrainBuildings;
+        buildingBindings=source.buildingBindings;
         trees = source.trees;
         detailed = source.detailed;
         sourceVersion = source.sourceVersion;
@@ -848,7 +862,7 @@ public final class NativeMapGeometry {
     // Appearance group style/attrs are serialized explicitly: composed base-label groups may not be drawn roads.
     // Readback interns groups within a tile; no per-label 24-row appearance array is allocated.
     // Verification: source/reader order and real NXYP/7 labels checked; Android presentation remains separate.
-    static final int CACHE_FORMAT = 20;   // 20 (2026-12-05): grouped source ribbon XYZ; rejects round-cap/per-strip 3D caches. MAP paths unchanged.
+    static final int CACHE_FORMAT = 21;   // 21 (2026-12-05): feature-qualified building bindings beside terrain vertices. MAP paths unchanged.
     // 11: drops tiles saved without buildings after a failed building child (2026-12-04)
     // was 10:  // 10: merge of road-label polyline/anchor (main 9) + source building-number points (numbers 9)
     void writeCache(java.io.DataOutputStream out) throws IOException {
@@ -889,6 +903,8 @@ public final class NativeMapGeometry {
         trees.writeCache(out);
         DetailedSurface.writeCache(out, detailed);
         out.writeInt(terrainBuildings.length); out.write(terrainBuildings);
+        out.writeInt(buildingBindings.length);
+        for(BuildingMaterial binding:buildingBindings){out.writeLong(binding.id);writeAttrs(out,binding.attrs);}
     }
     static NativeMapGeometry readCache(java.io.DataInputStream in, IosRoadStyles styles) throws IOException {
         if (in.readInt() != 0x4e4d4731 || in.readInt() != CACHE_FORMAT) throw new IOException("Old decoded-tile cache");
@@ -966,6 +982,7 @@ public final class NativeMapGeometry {
         int terrainBytes = in.readInt();
         if (terrainBytes < 0 || terrainBytes > (64 << 20) || terrainBytes % 96 != 0) throw new IOException("Bad terrain building mesh");
         byte[] terrainBuildings = new byte[terrainBytes]; in.readFully(terrainBuildings);
+        BuildingMaterial[] bindings=readBuildingBindings(in);
         if (in.read() != -1) throw new IOException("Trailing decoded-tile data");
         NativeMapGeometry g = new NativeMapGeometry(new TilePath(), new TilePath(), new float[0], water,
                 polygons, roads, labels, places, unmatched,
@@ -974,6 +991,7 @@ public final class NativeMapGeometry {
         g.trees = trees;
         g.detailed = detailed;
         g.terrainBuildings = terrainBuildings;
+        g.buildingBindings=bindings;
         g.gpuPrepared = true;
         return g;
     }
@@ -1011,6 +1029,7 @@ public final class NativeMapGeometry {
     // Bytes held by the prepared vertex arrays (TileStore sizes its LRU by this; Claude 2026-12-01).
     long byteSize() {
         long total = water.byteSize() + pointPath.byteSize() + buildings.length + terrainBuildings.length + trees.byteSize();   // footprints are transient (see requestFootprints)
+        for(BuildingMaterial binding:buildingBindings)total+=8L+binding.attrs.size()*8L;
         for (PolygonGroup group : polygons) total += group.path.byteSize();
         java.util.IdentityHashMap<RoadLabelGroup, Boolean> appearanceGroups = new java.util.IdentityHashMap<>();
         for (RoadGroup group : roads) {

@@ -21,6 +21,17 @@ struct DaVinciRibbon {
     std::vector<float> vStarts;
 };
 inline float ribbonHalf(float value) { return static_cast<float>(static_cast<_Float16>(value)); }
+// Purpose: native stereographic half2 expansion-normal encode/decode.
+// Invocation: both sides of each source ribbon point. Contract: half-rounded
+// intermediate arithmetic retains the small decoded Z; no topology change.
+// Verification: exact normal host oracle and real ribbon GPU probe.
+inline std::array<float,3> ribbonNormal(float x,float y) {
+    float a=ribbonHalf(ribbonHalf(3.5546875f*ribbonHalf(.5f+.2812623083591461f*x))-1.77734375f);
+    float b=ribbonHalf(ribbonHalf(3.5546875f*ribbonHalf(.5f+.2812623083591461f*y))-1.77734375f);
+    float dot=ribbonHalf(ribbonHalf(a*a)+ribbonHalf(b*b));
+    float q=ribbonHalf(2.f/ribbonHalf(dot+1.f));
+    return {ribbonHalf(q*a),ribbonHalf(q*b),ribbonHalf(q-1.f)};
+}
 inline DaVinciRibbon daVinciRibbon(const std::vector<std::uint8_t>& input, float epsilon = 1e-10f) {
     if (!std::isfinite(epsilon) || epsilon < 0) throw std::invalid_argument("Invalid ribbon epsilon");
     DaVinciRibbon out;
@@ -47,8 +58,9 @@ inline DaVinciRibbon daVinciRibbon(const std::vector<std::uint8_t>& input, float
                 const float horizontal=tx*tx+ty*ty;
                 if (horizontal>epsilon) { const float lengthXY=std::sqrt(horizontal);nx=-ty/lengthXY;ny=tx/lengthXY; }
             }
-            pairs[2*i]={p[0],p[1],p[2],nx,ny,0};
-            pairs[2*i+1]={p[0],p[1],p[2],-nx,-ny,0};
+            const auto left=ribbonNormal(nx,ny),right=ribbonNormal(-nx,-ny);
+            pairs[2*i]={p[0],p[1],p[2],left[0],left[1],left[2]};
+            pairs[2*i+1]={p[0],p[1],p[2],right[0],right[1],right[2]};
             uv[2*i]={0,ribbonHalf(distance)};uv[2*i+1]={1,ribbonHalf(distance)};
             if(i+1<count) {
                 float dx=next[0]-p[0],dy=next[1]-p[1],dz=next[2]-p[2];

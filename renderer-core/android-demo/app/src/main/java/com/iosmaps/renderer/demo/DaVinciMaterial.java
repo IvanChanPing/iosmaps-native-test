@@ -42,7 +42,7 @@ final class DaVinciMaterial {
             int[] parent = new int[count];
             List<Map<Integer, Object>> records = new ArrayList<>(count);
             Map<Integer, Integer> selectors = new HashMap<>(attributes);
-            selectors.put(0, client); selectors.put(1, 0); selectors.put(69, 1); selectors.put(81, 1);
+            selectors.putIfAbsent(0, client); selectors.putIfAbsent(1, 0); selectors.putIfAbsent(69, 1); selectors.putIfAbsent(81, 1);
             int selected = -1, specificity = -1;
             for (int i = 0; i < count; i++) {
                 int link = version >= 19 ? in.getShort() & 65535 : 0;

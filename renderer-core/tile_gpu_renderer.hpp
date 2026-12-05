@@ -150,7 +150,7 @@ void main() {
         if (it == items_.end()) throw std::invalid_argument("Unknown tile resource");
         if (it->second->vao) glDeleteVertexArrays(1, &it->second->vao);
         dropTreeTexture(*it->second);
-        if(it->second->surfaceTex)glDeleteTextures(1,&it->second->surfaceTex);
+        dropSurfaceTexture(*it->second);
         it->second->buffer.release(); it->second->indices.release(); items_.erase(it);
     }
 
@@ -284,27 +284,51 @@ void main() {
     }
     // lift = screen-pixels-per-metre / camera distance in pixels (k = height * lift, clamped to 0.9).
     const std::vector<std::uint64_t>& buildingMaterials(std::uint64_t id) const { return items_.at(id)->materials; }
-    void setDaVinciLighting(const DaVinciLighting& value) { lighting_ = value; }
+    void setDaVinciLighting(const DaVinciLighting& value) {
+        // Purpose: composed live values can overflow after JSON parsing. Invocation:
+        // 3D uniforms. Contract: disable only invalid optional lighting/AO/fog for
+        // this context; ownership/array shape errors remain JNI contract failures.
+        // Verification: invalid-value host continuation and valid-default GPU probes.
+        lighting_=value;
+        bool badLight=false;
+        for(float f:{value.azimuth,value.altitude,value.lowAltitudeStart,value.lowAltitudeSpan,
+                value.lowAltitudeScale,value.worldMetresPerPixel})badLight|=!std::isfinite(f);
+        for(float f:value.direct)badLight|=!std::isfinite(f);
+        for(float f:value.ambient)badLight|=!std::isfinite(f);
+        if(badLight && !lightingUnavailable_){lightingUnavailable_=true;materialReport_="lighting disabled: nonfinite composed setting";}
+        if((!std::isfinite(value.aoRadius) || !std::isfinite(value.aoIntensity)) && !aoUnavailable_){
+            aoUnavailable_=true;materialReport_="ground AO disabled: nonfinite composed setting";
+        }
+        bool badFog=!std::isfinite(value.fogRangeK) || value.fogRangeK<=1 || value.fogRangeK>=600;
+        for(float f:value.skyTop)badFog|=!std::isfinite(f);
+        for(float f:value.skyBottom)badFog|=!std::isfinite(f);
+        if(badFog && !fogUnavailable_){fogUnavailable_=true;materialReport_="fog disabled: invalid composed setting";}
+        if(lightingUnavailable_)lighting_.enabled=false;
+        if(aoUnavailable_)lighting_.aoEnabled=false;
+        if(fogUnavailable_)lighting_.fogEnabled=false;
+    }
     // Purpose: collect the same visible 3D geometry for linear CAMERA depth.
-    // Invocation: before shadows/receivers. Contract: shared draw closures retain
+    // Invocation: before shadows/receivers. Contract: shared typed submissions retain
     // clipping/expansion/height; pass2 selects -viewZ/far, never light projection.
     // Disabled intensity performs no allocation or collection. Optional target
     // refusal is returned once for DiagLog; main framebuffer is always restored.
     // Verification: production GLES host pass, no Android/UI parity assertion.
     bool beginSsao(const DaVinciSsaoSettings& settings,const std::array<float,3>& tint) {
         ssao_.settings=settings;ssaoTint_=tint;ssaoActive_=false;
+        if (ssao_.unavailable.empty() && !settings.valid())
+            ssao_.unavailable=ssaoReport_="Invalid SSAO setting; context effect disabled";
         if(!ssao_.unavailable.empty() || !lighting_.enabled || settings.intensity<=settings.minIntensity)return false;
-        shadowCalls_.clear();shadowPoints_.clear();collectingShadows_=true;return true;
+        shadowCalls_.clear();shadowPoints_.clear();collectingDepth_=true;collectingShadows_=true;return true;
     }
     std::string finishSsao() {
         collectingShadows_=false;
-        if(shadowCalls_.empty())return {};
-        GLint framebuffer=0,viewport[4];glGetIntegerv(GL_FRAMEBUFFER_BINDING,&framebuffer);glGetIntegerv(GL_VIEWPORT,viewport);
+        if(shadowCalls_.empty()){std::string report;report.swap(ssaoReport_);return report;}
+        EffectState saved(*this);
         std::string report;
         try {
             glDisable(GL_BLEND);glDisable(GL_SCISSOR_TEST);setStencil(false);setMask(true);
             ssao_.beginDepth(width_,height_);castingDepth_=true;
-            for(auto& draw:shadowCalls_)draw();
+            replaySubmissions();
             endBuildings();castingDepth_=false;
             ssao_.finish(nearPlane_*ssao_.settings.metresPerPixel,farPlane_*ssao_.settings.metresPerPixel);
             check("DaVinci SSAO passes");ssaoActive_=true;
@@ -312,11 +336,10 @@ void main() {
             // Cleanup cannot throw before the saved main target is restored.
             castingDepth_=false;buildingsOn_=treesOn_=false;glDisable(GL_DEPTH_TEST);
             while(glGetError()!=GL_NO_ERROR){}
+            ssao_.release(true);
             ssao_.unavailable=report=error.what();ssaoActive_=false;
         }
         shadowCalls_.clear();shadowPoints_.clear();
-        glBindFramebuffer(GL_FRAMEBUFFER,framebuffer);glViewport(viewport[0],viewport[1],viewport[2],viewport[3]);
-        glEnable(GL_BLEND);glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);glUseProgram(program_);glActiveTexture(GL_TEXTURE0);
         return report;
     }
     // Purpose: collect the current visible 3D submissions, then render exactly one
@@ -327,11 +350,20 @@ void main() {
     // Visual: primary-light shadows on buildings and ground. Verification: host GLES.
     bool beginShadows(float intensity, float scale, float modeScale, float exponent,
                       float fadeStart, float fadeSpan) {
+        // Purpose: reject optional live configuration locally, including JNI callers.
+        // Contract: one report per context; no invalid sizing conversion or map shutdown.
+        // Verification: verify_effect_failures draws the real map after invalid input.
+        if (shadowUnavailable_.empty() && (!std::isfinite(intensity) || !std::isfinite(scale)
+                || !std::isfinite(modeScale) || !std::isfinite(exponent) || !std::isfinite(fadeStart)
+                || !std::isfinite(fadeSpan) || scale<=0 || scale>1 || modeScale<=0 || modeScale>1 || fadeSpan<=0))
+            shadowUnavailable_=shadowReport_="Invalid shadow setting; context effect disabled";
+        if (!shadowUnavailable_.empty()) { shadowIntensity_=0;collectingShadows_=false;return false; }
         shadowIntensity_ = lighting_.enabled ? std::clamp(intensity,0.f,1.f) : 0;
         shadowCalls_.clear(); shadowPoints_.clear();
         shadowSize_ = daVinciShadowSize(width_,height_,scale,modeScale);
         shadowExponent_ = exponent; shadowFadeStart_ = fadeStart; shadowFadeSpan_ = fadeSpan;
         collectingShadows_ = shadowIntensity_ > 0;
+        collectingDepth_=false;
         return collectingShadows_;
     }
     void finishShadows() {
@@ -366,27 +398,23 @@ void main() {
         shadowMatrix_[12]=-(hi[0]+lo[0])/(hi[0]-lo[0]);
         shadowMatrix_[13]=-(hi[1]+lo[1])/(hi[1]-lo[1]);
         shadowMatrix_[14]=hi[2]/(hi[2]-lo[2]);
-        GLint framebuffer=0, viewport[4]; glGetIntegerv(GL_FRAMEBUFFER_BINDING,&framebuffer); glGetIntegerv(GL_VIEWPORT,viewport);
-        try { ensureShadowTarget(); }
-        catch (const std::exception& refused) {
-            while (glGetError() != GL_NO_ERROR) {}
-            glBindFramebuffer(GL_FRAMEBUFFER,framebuffer);
-            shadowUnavailable_ = shadowReport_ = refused.what();
-            shadowIntensity_ = 0; shadowCalls_.clear(); shadowPoints_.clear(); return;
-        }
+        EffectState saved(*this);
+        try {
+        ensureShadowTarget();
         glBindFramebuffer(GL_FRAMEBUFFER,shadowFbo_); glViewport(0,0,shadowSize_,shadowSize_);
         setStencil(false); setMask(true); glDisable(GL_BLEND); glDisable(GL_SCISSOR_TEST);
         glDepthMask(GL_TRUE); glClearDepthf(1); glClearColor(1,1,1,1); glClear(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT);
         castingShadow_=true;
-        try { for (auto& draw : shadowCalls_) draw(); endBuildings(); }
-        catch (...) {
-            castingShadow_=false; glBindFramebuffer(GL_FRAMEBUFFER,framebuffer); glViewport(viewport[0],viewport[1],viewport[2],viewport[3]);
-            glEnable(GL_BLEND); throw;
+        replaySubmissions();
+        endBuildings();
+        check("DaVinci shadow pass");
+        } catch (const std::exception& refused) {
+            while (glGetError() != GL_NO_ERROR) {}
+            releaseShadowTarget();
+            shadowUnavailable_ = shadowReport_ = refused.what();
+            shadowIntensity_ = 0;
         }
         castingShadow_=false; shadowCalls_.clear(); shadowPoints_.clear();
-        glBindFramebuffer(GL_FRAMEBUFFER,framebuffer); glViewport(viewport[0],viewport[1],viewport[2],viewport[3]);
-        glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);
-        glUseProgram(program_); check("DaVinci shadow pass");
     }
     // Purpose: resolve native albedo per retained material run without re-uploading
     // geometry. Contract: explicit presence is separate from RGBA, including zero;
@@ -400,8 +428,8 @@ void main() {
         Item& item = *it->second;
         if (item.count == 0) return;
         if (collectingShadows_) {
-            shadowBounds(item,tx,ty,unit,item.absolute ? unit : lift*distance_/10.f);
-            shadowCalls_.push_back([=,this] { drawBuildings(id,tx,ty,unit,lift); }); return;
+            if(!collectingDepth_)shadowBounds(item,tx,ty,unit,item.absolute ? unit : lift*distance_/10.f);
+            shadowCalls_.push_back({0,id,0,tx,ty,unit,lift,0,false,{}}); return;
         }
         uploadedBytes += item.buffer.upload();
         if (!buildingsOn_) {
@@ -465,7 +493,10 @@ void main() {
             for (int k = 0; k < 3; ++k) {
                 auto* dst = packed.data() + (t * 3 + k) * 44;
                 std::memcpy(dst, v[k], 24); std::memcpy(dst + 24, n, 12);
-                if (!uv.empty()) std::memcpy(dst+36,uv.data()+(t*3+k)*2,8);
+                if (!uv.empty()) {
+                    const float halfUV[]={ribbonHalf(uv[(t*3+k)*2]),ribbonHalf(uv[(t*3+k)*2+1])};
+                    std::memcpy(dst+36,halfUV,8); // native half2 storage before interpolation
+                }
             }
         }
         auto item = std::make_unique<Item>(false);
@@ -490,9 +521,12 @@ void main() {
                      float elevation,float epsilon,bool textured) {
         Item& item=*items_.at(id);
         if(!item.ribbon)throw std::invalid_argument("Not a ribbon resource");
+        if(ribbonUnavailable_)return;
+        bool invalid=width<0 || unitsPerMetre<=0 || epsilon<0 || !std::isfinite(width*unitsPerMetre)
+            || !std::isfinite(elevation*unitsPerMetre);
         for(float f : {width,unitsPerMetre,vScale,elevation,epsilon})
-            if(!std::isfinite(f))throw std::invalid_argument("Nonfinite ribbon style");
-        if(width<0 || unitsPerMetre<=0 || epsilon<0)throw std::invalid_argument("Invalid ribbon style");
+            invalid|=!std::isfinite(f);
+        if(invalid){ribbonUnavailable_=true;materialReport_="ribbons disabled: invalid live style";return;}
         if(item.ribbonEpsilon!=epsilon) {
             auto mesh=daVinciRibbon(item.ribbonSource,epsilon);
             const auto replacement=addDetailed(std::move(mesh.vertices),mesh.uv);
@@ -505,22 +539,51 @@ void main() {
     }
 
     // Purpose: upload worker-decoded native texture once when a material changes.
-    // Invocation: Java GL upload budget. Contract: RGBA bytes use repeat UVs and
+    // Invocation: Java GL upload budget. Contract: shared RGBA images use repeat UVs and
     // multiply float factor RGBA. No filesystem/image decode on this thread.
     // Visual: actual diffuse image. Verification: native PNG and host GLES probes.
-    void surfaceMaterial(std::uint64_t id,const float* factor,const std::vector<std::uint8_t>& pixels,int w,int h,float ssao=1) {
+    std::size_t materialTextureBytes() const { return materialTextureBytes_; }
+    bool hasSurfaceTexture(std::uint64_t key) const { return sharedSurfaceTextures_.count(key)!=0; }
+    std::string takeMaterialReport() { std::string report;report.swap(materialReport_);return report; }
+    void surfaceMaterial(std::uint64_t id,const float* factor,const std::vector<std::uint8_t>& pixels,int w,int h,float ssao=1,std::uint64_t key=0) {
         Item& item=*items_.at(id);
         item.ssao=ssao;
         item.textureWidth=w;item.textureHeight=h;
         std::copy_n(factor,4,item.factor.begin()); item.hasMaterial=true;
-        if(item.surfaceTex){glDeleteTextures(1,&item.surfaceTex);item.surfaceTex=0;}
-        if(pixels.empty())return;
+        // Purpose: share actual image identity across bindings/zoom rows and account
+        // residency once. Invocation: prepare under the Java GPU budget. Contract:
+        // key is worker-interned; host callers hash actual bytes. Uniform-only updates
+        // send no pixels. Last reference releases bytes. A GL refusal disables only
+        // material textures for this context and preserves factor-only map drawing.
+        // Verification: shared-image/refcount and forced-refusal host probes.
+        if(!key && !pixels.empty()) {
+            key=1469598103934665603ull;
+            for(auto b:pixels)key=(key^b)*1099511628211ull;
+            key=(key^std::uint64_t(w))*1099511628211ull;key=(key^std::uint64_t(h))*1099511628211ull;
+        }
+        if(item.surfaceKey==key)return;
+        dropSurfaceTexture(item);
+        if(!key || materialTexturesUnavailable_)return;
+        auto found=sharedSurfaceTextures_.find(key);
+        if(found!=sharedSurfaceTextures_.end()) {
+            item.surfaceKey=key;item.surfaceTex=found->second.name;++found->second.references;return;
+        }
         if(w<=0 || h<=0 || pixels.size()!=std::size_t(w)*h*4)throw std::invalid_argument("Ground texture dimensions");
-        glGenTextures(1,&item.surfaceTex);glActiveTexture(GL_TEXTURE0);glBindTexture(GL_TEXTURE_2D,item.surfaceTex);
-        glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA8,w,h,0,GL_RGBA,GL_UNSIGNED_BYTE,pixels.data());
-        glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR);glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_REPEAT);glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_REPEAT);
-        uploadedBytes+=pixels.size();check("Native ground texture upload");
+        EffectState saved(*this);GLuint texture=0;
+        try {
+            glGenTextures(1,&texture);glActiveTexture(GL_TEXTURE0);glBindTexture(GL_TEXTURE_2D,texture);
+            glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA8,w,h,0,GL_RGBA,GL_UNSIGNED_BYTE,pixels.data());
+            glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR);glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_REPEAT);glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_REPEAT);
+            check("Native ground texture upload");
+            sharedSurfaceTextures_.emplace(key,SurfaceTexture{texture,1,pixels.size()});
+            item.surfaceKey=key;item.surfaceTex=texture;materialTextureBytes_+=pixels.size();uploadedBytes+=pixels.size();
+        } catch(const std::exception& error) {
+            if(texture)glDeleteTextures(1,&texture);
+            while(glGetError()!=GL_NO_ERROR){}
+            materialTexturesUnavailable_=true;materialReport_=error.what();
+            for(auto& entry:items_)dropSurfaceTexture(*entry.second);
+        }
     }
 
     // Purpose: project source surfaces with the common camera, clipping by source tile.
@@ -536,10 +599,11 @@ void main() {
         if (it == items_.end() || !it->second->surface) throw std::invalid_argument("Missing detailed resource");
         Item& item = *it->second;
         if(item.ribbon)radius=item.ribbonRadius;
+        if(item.ribbon && ribbonUnavailable_)return;
         if (collectingShadows_) {
-            shadowBounds(item,tx,ty,unit,unit,radius);
+            if(!collectingDepth_)shadowBounds(item,tx,ty,unit,unit,radius);
             const std::array<float,4> bounds{clip[0],clip[1],clip[2],clip[3]};
-            shadowCalls_.push_back([=,this] { const float zero[4]={}; drawDetailed(id,tx,ty,unit,bounds.data(),radius,0xffffffff,zero,zero); }); return;
+            shadowCalls_.push_back({1,id,0,tx,ty,unit,0,radius,false,bounds}); return;
         }
         uploadedBytes += item.buffer.upload();
         setStencil(false); setMask(true); glDisable(GL_SCISSOR_TEST); glDisable(GL_CULL_FACE);
@@ -607,18 +671,25 @@ void main() {
             throw std::invalid_argument("Missing tree resource");
         Item& mi = *m->second; Item& ii = *in->second;
         if (collectingShadows_) {
+            if(!collectingDepth_) {
             const auto& data=ii.buffer.data(); const unsigned stride=ii.absolute?28:24;
             const auto box=itemBounds(mi);
+            auto& corners=ii.treeShadowPoints[(mesh<<1)|(terrain?1:0)];
+            if(corners.empty()) {
             for(std::size_t off=0;off<data.size();off+=stride) {
                 float v[7]={}; std::memcpy(v,data.data()+off,stride);
+                const float cosine=std::cos(v[2]),sine=std::sin(v[2]);
                 for(int c=0;c<8;++c) {
                     float x=box[(c&1)?3:0]*v[3], y=box[(c&2)?4:1]*v[4], z=box[(c&4)?5:2]*v[5];
-                    float px=v[0]+std::cos(v[2])*x-std::sin(v[2])*y;
-                    float py=v[1]+std::sin(v[2])*x+std::cos(v[2])*y;
-                    shadowPoints_.push_back({tx-width_*.5f+px*unit,height_*.5f-ty+py*unit,(z+(terrain?v[6]:0))*unit});
+                    float px=v[0]+cosine*x-sine*y;
+                    float py=v[1]+sine*x+cosine*y;
+                    corners.push_back({px,py,z+(terrain?v[6]:0)});
                 }
             }
-            shadowCalls_.push_back([=,this] { drawTrees(mesh,instances,tx,ty,unit,lift,false,terrain); }); return;
+            }
+            for(const auto& p:corners)shadowPoints_.push_back({tx-width_*.5f+p[0]*unit,height_*.5f-ty+p[1]*unit,p[2]*unit});
+            }
+            shadowCalls_.push_back({2,mesh,instances,tx,ty,unit,lift,0,terrain,{}}); return;
         }
         uploadedBytes += mi.buffer.upload(); uploadedBytes += ii.buffer.upload();
         if (!buildingsOn_) {
@@ -789,7 +860,6 @@ void main() {
         if (current && coverVao_) glDeleteVertexArrays(1, &coverVao_);
         coverVao_ = coverVaoBuffer_ = 0;
         for (auto& pair : items_) {
-            if(current && pair.second->surfaceTex)glDeleteTextures(1,&pair.second->surfaceTex);
             if (current && pair.second->vao) glDeleteVertexArrays(1, &pair.second->vao);
             pair.second->vao = 0;
             pair.second->tex = 0;   // tree atlases are owned by sharedTreeTextures_ (deleted below)
@@ -797,6 +867,8 @@ void main() {
             else { pair.second->buffer.contextLost(); pair.second->indices.contextLost(); }
         }
         items_.clear();
+        if(current)for(auto& entry:sharedSurfaceTextures_)glDeleteTextures(1,&entry.second.name);
+        sharedSurfaceTextures_.clear();materialTextureBytes_=0;materialTexturesUnavailable_=false;materialReport_.clear();
         if (current) { releaseLayer(); if (compositeProgram_) glDeleteProgram(compositeProgram_); }
         layerFbo_ = layerTex_ = layerDepth_ = compositeProgram_ = 0; layerWidth_ = layerHeight_ = 0;
         if (flyover_) { flyover_->release(current); flyover_.reset(); }
@@ -824,10 +896,52 @@ void main() {
     std::size_t directDraws = 0, stencilDraws = 0;   // per frame, reset in begin (perf trace)
 
 private:
+    // Purpose: transactional optional passes, including allocation and replay failure.
+    // Invocation: SSAO/shadow entry, before the first GL mutation. Contract: restore
+    // every touched binding/enable/value and matching CPU state on all exits; no
+    // destructor exceptions. Texture units 0..5 are the effects' complete contract.
+    // Verification: fault-injected host EGL state and subsequent real map draws.
+    struct EffectState {
+        TileGpuRenderer& r;
+        GLint draw,read,viewport[4],program,active,vao,array,renderbuffer,depthFunc;
+        GLint srcRGB,dstRGB,srcAlpha,dstAlpha,tex[6],cube[6];
+        GLboolean depth,blend,stencil,scissor,cull,depthMask,colourMask[4];
+        GLfloat clear[4],clearDepth;
+        bool buildings,trees,stencilCache,maskCache;int coverCache;
+        explicit EffectState(TileGpuRenderer& owner):r(owner),buildings(r.buildingsOn_),trees(r.treesOn_),
+                stencilCache(r.stencilOn_),maskCache(r.maskOn_),coverCache(r.coverShadow_) {
+            glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING,&draw);glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING,&read);
+            glGetIntegerv(GL_VIEWPORT,viewport);glGetIntegerv(GL_CURRENT_PROGRAM,&program);
+            glGetIntegerv(GL_ACTIVE_TEXTURE,&active);glGetIntegerv(GL_VERTEX_ARRAY_BINDING,&vao);
+            glGetIntegerv(GL_ARRAY_BUFFER_BINDING,&array);glGetIntegerv(GL_RENDERBUFFER_BINDING,&renderbuffer);
+            glGetIntegerv(GL_DEPTH_FUNC,&depthFunc);glGetBooleanv(GL_DEPTH_WRITEMASK,&depthMask);
+            glGetBooleanv(GL_COLOR_WRITEMASK,colourMask);glGetFloatv(GL_COLOR_CLEAR_VALUE,clear);glGetFloatv(GL_DEPTH_CLEAR_VALUE,&clearDepth);
+            glGetIntegerv(GL_BLEND_SRC_RGB,&srcRGB);glGetIntegerv(GL_BLEND_DST_RGB,&dstRGB);
+            glGetIntegerv(GL_BLEND_SRC_ALPHA,&srcAlpha);glGetIntegerv(GL_BLEND_DST_ALPHA,&dstAlpha);
+            depth=glIsEnabled(GL_DEPTH_TEST);blend=glIsEnabled(GL_BLEND);stencil=glIsEnabled(GL_STENCIL_TEST);
+            scissor=glIsEnabled(GL_SCISSOR_TEST);cull=glIsEnabled(GL_CULL_FACE);
+            for(int i=0;i<6;i++){glActiveTexture(GL_TEXTURE0+i);glGetIntegerv(GL_TEXTURE_BINDING_2D,tex+i);glGetIntegerv(GL_TEXTURE_BINDING_CUBE_MAP,cube+i);}
+            glActiveTexture(active);
+        }
+        ~EffectState() {
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER,draw);glBindFramebuffer(GL_READ_FRAMEBUFFER,read);
+            glViewport(viewport[0],viewport[1],viewport[2],viewport[3]);glUseProgram(program);
+            glBindVertexArray(vao);glBindBuffer(GL_ARRAY_BUFFER,array);glBindRenderbuffer(GL_RENDERBUFFER,renderbuffer);
+            glDepthFunc(depthFunc);glDepthMask(depthMask);glColorMask(colourMask[0],colourMask[1],colourMask[2],colourMask[3]);
+            glClearColor(clear[0],clear[1],clear[2],clear[3]);glClearDepthf(clearDepth);
+            glBlendFuncSeparate(srcRGB,dstRGB,srcAlpha,dstAlpha);
+            auto enable=[](GLenum cap,GLboolean value){if(value)glEnable(cap);else glDisable(cap);};
+            enable(GL_DEPTH_TEST,depth);enable(GL_BLEND,blend);enable(GL_STENCIL_TEST,stencil);enable(GL_SCISSOR_TEST,scissor);enable(GL_CULL_FACE,cull);
+            for(int i=0;i<6;i++){glActiveTexture(GL_TEXTURE0+i);glBindTexture(GL_TEXTURE_2D,glIsTexture(tex[i])?tex[i]:0);glBindTexture(GL_TEXTURE_CUBE_MAP,glIsTexture(cube[i])?cube[i]:0);}
+            glActiveTexture(active);
+            r.buildingsOn_=buildings;r.treesOn_=trees;r.stencilOn_=stencilCache;r.maskOn_=maskCache;r.coverShadow_=coverCache;
+        }
+    };
     DaVinciSsao ssao_;
+    std::string ssaoReport_;
     bool ssaoActive_=false,castingDepth_=false;
     std::array<float,3> ssaoTint_{};
-    bool collectingShadows_=false, castingShadow_=false;
+    bool collectingShadows_=false, collectingDepth_=false, castingShadow_=false;
     float shadowIntensity_=0, shadowExponent_=-50, shadowFadeStart_=1.5f, shadowFadeSpan_=.5f;
     float shadowMatrix_[16]={};
     int shadowSize_=1, shadowAllocated_=0;
@@ -835,9 +949,43 @@ private:
 public:
     // Returns the shadow-disable reason once (empty otherwise) for the Java diagnostics log.
     std::string takeShadowReport() { std::string r; r.swap(shadowReport_); return r; }
+    // Purpose: include Java-driven optional preparation/receiver sequences in the
+    // same state transaction as native effects. Invocation: GL-thread JNI wrapper.
+    // Contract: balanced scopes; programming-contract exceptions remain exceptions.
+    // Verification: host failure probe and JNI/Java syntax, no per-surface snapshot.
+    void saveOptionalState() { optionalStates_.emplace_back(new EffectState(*this)); }
+    void restoreOptionalState(bool failed) {
+        if(optionalStates_.empty())throw std::invalid_argument("Unbalanced optional GL scope");
+        if(failed) {
+            while(glGetError()!=GL_NO_ERROR){}
+            collectingShadows_=castingShadow_=castingDepth_=false;
+            shadowCalls_.clear();shadowPoints_.clear();
+        }
+        optionalStates_.pop_back();
+    }
 private:
+    std::vector<std::unique_ptr<EffectState>> optionalStates_;
     GLuint shadowFbo_=0, shadowTex_=0, shadowDepth_=0;
-    std::vector<std::function<void()>> shadowCalls_;
+    void releaseShadowTarget() {
+        if(shadowFbo_)glDeleteFramebuffers(1,&shadowFbo_);
+        if(shadowTex_)glDeleteTextures(1,&shadowTex_);
+        if(shadowDepth_)glDeleteRenderbuffers(1,&shadowDepth_);
+        shadowFbo_=shadowTex_=shadowDepth_=0;shadowAllocated_=0;
+    }
+    // Purpose: retained typed submissions, without per-pass closure allocation.
+    // Invocation: depth/light collectors. Contract: IDs stay pinned for this frame;
+    // SSAO never gathers light-fit bounds; tree local corners are cached per mesh.
+    // Verification: existing five-pass and shadow real-geometry host probes.
+    struct Submission { int kind;std::uint64_t id,instances;float tx,ty,unit,lift,radius;bool terrain;std::array<float,4> clip; };
+    std::vector<Submission> shadowCalls_;
+    void replaySubmissions() {
+        const float zero[4]={};
+        for(const auto& s:shadowCalls_) {
+            if(s.kind==0)drawBuildings(s.id,s.tx,s.ty,s.unit,s.lift);
+            else if(s.kind==1)drawDetailed(s.id,s.tx,s.ty,s.unit,s.clip.data(),s.radius,0xffffffff,zero,zero);
+            else drawTrees(s.id,s.instances,s.tx,s.ty,s.unit,s.lift,false,s.terrain);
+        }
+    }
     std::vector<std::array<float,3>> shadowPoints_;
     // Purpose: one float projected-depth attachment, no blur or secondary shadow pass.
     // Invocation: finishShadows on size change. Contract: GL-thread/context ownership;
@@ -868,12 +1016,16 @@ private:
         glUniform3f(glGetUniformLocation(program,"uShadowEye"),std::sin(bearing_)*ey,std::cos(bearing_)*ey,distance_*std::cos(pitch_));
         glUniform1i(glGetUniformLocation(program,"uShadowPass"),castingDepth_?2:castingShadow_?1:0);
         glUniform1f(glGetUniformLocation(program,"uCameraFar"),farPlane_);
-        glUniform4f(glGetUniformLocation(program,"uShadowStyle"),castingShadow_?0:shadowIntensity_,1,shadowFadeStart_*distance_,std::max(shadowFadeSpan_*distance_,1e-6f));
+        glUniform1f(glGetUniformLocation(program,"uShadowMetric"),lighting_.worldMetresPerPixel);
+        glUniform4f(glGetUniformLocation(program,"uShadowStyle"),castingShadow_?0:ribbonHalf(shadowIntensity_),1,
+                    ribbonHalf(shadowFadeStart_*distance_*lighting_.worldMetresPerPixel),
+                    ribbonHalf(shadowFadeSpan_*distance_*lighting_.worldMetresPerPixel));
         glUniform1f(glGetUniformLocation(program,"uShadowExponent"),shadowExponent_);
         glActiveTexture(GL_TEXTURE2); glBindTexture(GL_TEXTURE_2D,castingShadow_?0:shadowTex_);
         glUniform1i(glGetUniformLocation(program,"uShadowTexture"),2); glActiveTexture(GL_TEXTURE0);
     }
     DaVinciLighting lighting_;
+    bool lightingUnavailable_=false,aoUnavailable_=false,fogUnavailable_=false,ribbonUnavailable_=false;
     GLuint ambientCube_ = 0;
     // Purpose: share the six actual 8x8 sky20Grey faces between both 3D programs.
     // Invocation: GL draw, once per context for upload, then uniforms only.
@@ -881,6 +1033,13 @@ private:
     // Lifetime: release with context; MAP program and vertex bytes untouched.
     // Verification: six manifest SHA-1 matches and host GLES rendering.
     void applyDaVinciLighting(GLuint program) {
+        // Sampler types remain active at link time even in the depth branch;
+        // initialize disjoint units before skipping receiver work on a fresh context.
+        glUniform1i(glGetUniformLocation(program,"uAmbientCube"),1);
+        glUniform1i(glGetUniformLocation(program,"uSSAO"),3);
+        if(castingDepth_ || castingShadow_)return; // producer shaders do no receiver lighting/texture work
+        glUniform1i(glGetUniformLocation(program,"uLightingEnabled"),lighting_.enabled?1:0);
+        if(!lighting_.enabled){glUniform3f(glGetUniformLocation(program,"uFog"),0,0,height_);return;}
         if (!ambientCube_) {
             glGenTextures(1, &ambientCube_);
             glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_CUBE_MAP, ambientCube_);
@@ -905,8 +1064,8 @@ private:
                     lighting_.direct[1]*attenuation,lighting_.direct[2]*attenuation);
         glUniform3fv(glGetUniformLocation(program,"uAmbientColour"),1,lighting_.ambient.data());
         glUniform2f(glGetUniformLocation(program,"uSunRotation"),std::cos(az),std::sin(az));
-        glUniform2f(glGetUniformLocation(program,"uGroundAO"),lighting_.aoRadius,
-                    lighting_.aoEnabled ? lighting_.aoIntensity : 0.f);
+        glUniform2f(glGetUniformLocation(program,"uGroundAO"),ribbonHalf(lighting_.aoRadius),
+                    lighting_.aoEnabled ? ribbonHalf(lighting_.aoIntensity) : 0.f);
         glUniform1i(glGetUniformLocation(program,"uLightingEnabled"),lighting_.enabled ? 1 : 0);
         glUniform1i(glGetUniformLocation(program,"uSSAOEnabled"),ssaoActive_ && !castingShadow_ && !castingDepth_?1:0);
         glUniform2f(glGetUniformLocation(program,"uRenderSize"),width_,height_);
@@ -983,7 +1142,9 @@ private:
         int textureWidth=0,textureHeight=0;
         std::vector<std::uint64_t> materials;
         std::array<float,6> bounds{}; bool boundsReady=false;
+        std::unordered_map<std::uint64_t,std::vector<std::array<float,3>>> treeShadowPoints;
         GLuint surfaceTex=0; bool hasMaterial=false;
+        std::uint64_t surfaceKey=0;
         std::array<float,4> factor{1,1,1,1};
         float ssao=1;
         std::vector<std::array<unsigned, 3>> batches; // first vertex, count, material palette index
@@ -1017,7 +1178,7 @@ private:
         // shader; default0 and every non-ribbon retain their exact prior bounds.
         const float elevation=item.ribbon?item.ribbonElevation:0;
         for(int c=0;c<8;++c)shadowPoints_.push_back({tx-width_*.5f+(b[(c&1)?3:0]+((c&1)?radius:-radius))*unit,
-            height_*.5f-ty+(b[(c&2)?4:1]+((c&2)?radius:-radius))*unit,(b[(c&4)?5:2]+elevation)*zScale});
+            height_*.5f-ty+(b[(c&2)?4:1]+((c&2)?radius:-radius))*unit,(b[(c&4)?5:2]+elevation+(item.ribbon?((c&4)?radius:-radius):0))*zScale});
     }
     // Per-mesh VAO (Claude 2026-12-01, perf): the vertex layout (3 attribute enables + 3 attribute pointers + 2 buffer
     // binds) used to be re-specified on EVERY draw (~170 draws/frame). Now it is recorded once per mesh and each draw
@@ -1062,6 +1223,18 @@ private:
     // One GL texture per distinct atlas (2026-12-04): the 3 LOD meshes of a model share the same atlas bytes, so they
     // share one upload (was up to 3 copies). Reference-counted; released with the last mesh or on context release.
     std::unordered_map<std::uint64_t, std::pair<GLuint, int>> sharedTreeTextures_;
+    struct SurfaceTexture { GLuint name; unsigned references; std::size_t bytes; };
+    std::unordered_map<std::uint64_t,SurfaceTexture> sharedSurfaceTextures_;
+    std::size_t materialTextureBytes_=0;
+    bool materialTexturesUnavailable_=false;
+    std::string materialReport_;
+    void dropSurfaceTexture(Item& item) {
+        auto it=sharedSurfaceTextures_.find(item.surfaceKey);
+        if(it!=sharedSurfaceTextures_.end() && --it->second.references==0) {
+            materialTextureBytes_-=it->second.bytes;glDeleteTextures(1,&it->second.name);sharedSurfaceTextures_.erase(it);
+        }
+        item.surfaceTex=0;item.surfaceKey=0;
+    }
     void dropTreeTexture(Item& item) {
         if (!item.tex) return;
         auto it = sharedTreeTextures_.find(item.texKey);
@@ -1131,9 +1304,11 @@ void main() {
     vec2 tile = iXY + vec2(c * q.x - s * q.y, s * q.x + c * q.y);
     vec2 ndc = tile * uTransform.xy + uTransform.zw;
     float k = uTerrain != 0 ? (iZ + aPos.z * iYawScale.w) * uLift : min(aPos.z * iYawScale.w * uLift, 0.9);
-    vec3 n = normalize(vec3(c * aNormal.x - s * aNormal.y, s * aNormal.x + c * aNormal.y, aNormal.z));
-    float light = 0.62 + 0.38 * max(dot(n, normalize(vec3(-0.35, 0.45, 0.82))), 0.0);   // ours
-    vColour = aColour.rgb * light;
+    if(uShadowPass==0) {
+        vec3 n = normalize(vec3(c * aNormal.x - s * aNormal.y, s * aNormal.x + c * aNormal.y, aNormal.z));
+        float light = 0.62 + 0.38 * max(dot(n, normalize(vec3(-0.35, 0.45, 0.82))), 0.0);   // ours
+        vColour = aColour.rgb * light;
+    } else vColour=vec3(0);
     vUV = aUV; vTex = aNormal.w;
     vec4 world=vec4(ndc,k*uDist,1.0);
     gl_Position = shadowPosition(world,uMVP*world);
@@ -1200,9 +1375,9 @@ out highp vec2 vUV;
 )") + daVinciShadowVertex + daVinciVertexShader + R"(
 void main() {
     vTile = aPosition.xy + aExpansion.xy * uRadius;
-    vExpansion = aExpansion; vNormal = daVinciVertex(aNormal);
+    vExpansion = aExpansion; vNormal = uShadowPass==0?daVinciVertex(aNormal):vec3(0,0,1);
     vUV = uRibbon!=0 ? vec2(aUV.x,aUV.y*uRibbonVScale) : aUV;
-    vec4 world=vec4(vTile*uTransform.xy+uTransform.zw,(aPosition.z+(uRibbon!=0?uRibbonElevation:0.0))*uUnit,1.0);
+    vec4 world=vec4(vTile*uTransform.xy+uTransform.zw,(aPosition.z+(uRibbon!=0?uRibbonElevation+aExpansion.z*uRadius:0.0))*uUnit,1.0);
     gl_Position = shadowPosition(world,uMVP*world);
 })";
         const std::string fragment = std::string(R"(#version 300 es
@@ -1220,7 +1395,7 @@ out vec4 colour;
 )" ) + daVinciShadowFragment + daVinciShader + R"(
 void main() {
     if (vTile.x < uClip.x || vTile.y < uClip.y || vTile.x >= uClip.z || vTile.y >= uClip.w) discard;
-    if (vExpansion.z > 0.5 && dot(vExpansion.xy,vExpansion.xy) > 1.0) discard;
+    if (uRibbon==0 && vExpansion.z > 0.5 && dot(vExpansion.xy,vExpansion.xy) > 1.0) discard;
     if(uShadowPass!=0){colour=vec4(uShadowPass==2?vLinearDepth:vShadow.z);return;}
     float light = 1.0;
     if (uSteep.z > uSteep.y) {
@@ -1282,7 +1457,7 @@ void main() {
     vec2 ndc = (aPosition / 16384.0) * uTransform.xy + uTransform.zw;
     float k = uAbsolute != 0 ? aHeight * uLift : min(aHeight * uLift, 0.9);
     vColour = aColour.rgb;
-    vNormal = daVinciVertex(aNormal); vGroundDistance = aHeight-aBase;
+    vNormal = uShadowPass==0?daVinciVertex(aNormal):vec3(0,0,1); vGroundDistance = aHeight-aBase;
     vec4 world=vec4(ndc,k*uDist,1.0);
     gl_Position = shadowPosition(world,uMVP*world);
 })";

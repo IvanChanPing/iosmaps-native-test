@@ -28,6 +28,15 @@ int main(int argc,char** argv) {
     auto topo=iosmaps::building_topology(raw.data(),raw.size());
     require(topo.materialIds==std::vector<std::uint64_t>{1225542048598196492ull,1225542048598202226ull},"Native material table");
     require(topo.buildingMaterials.size()==topo.rgb.size()/3,"Building material count");
+    for(const auto& binding:topo.materialBindings)
+        require(binding.attributes.at(5)==19 && binding.attributes.at(100)==5,"Actual chapter material attrs retained");
+    std::vector<std::uint8_t> boundMap,boundTerrain;
+    std::vector<iosmaps::BuildingMaterialBinding> bindings;
+    iosmaps::building_mesh_bound(tile,{},boundMap,&boundTerrain,&bindings);
+    for(std::size_t p=20;p<boundTerrain.size();p+=32) {
+        std::uint64_t index;std::memcpy(&index,boundTerrain.data()+p,8);
+        require(index<bindings.size() && bindings[index].attributes.at(5)==19,"Bound geometry table index");
+    }
     std::vector<std::uint8_t> old,map,terrain;
     iosmaps::baseline_building_mesh(tile,{},old,nullptr);
     iosmaps::building_mesh(tile,{},map,&terrain);

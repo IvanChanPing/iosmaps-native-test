@@ -45,11 +45,18 @@ int main(int argc,char** argv) {
     }
     int changed=0;for(std::size_t p=0;p<images[0].size();p+=4)if(std::memcmp(&images[0][p],&images[1][p],3))changed++;
     require(changed>0,"Actual texture must change mapped pixels");
+    require(r.materialTextureBytes()==pixels.size(),"Shared image charged once across 14 bindings");
     r.beginLayer(512,512);r.begin(512,512);
+    for(auto id:ids)r.surfaceMaterial(id,factor,pixels,w,h);
+    require(r.uploadedBytes==0,"Unchanged image uniform update must not reupload");
     require(r.beginShadows(.4f,.25f,2.f/3,-50,1.5f,.5f),"Ground shadow collection");
     for(auto id:ids)r.drawDetailed(id,0,512,512,clip,0,0xffffffff,zero,zero);
     r.finishShadows();
     for(auto id:ids)r.drawDetailed(id,0,512,512,clip,0,0xffffffff,zero,zero);
-    require(glGetError()==GL_NO_ERROR,"Textured ground caster/receiver state");r.endLayer();r.release(true);
+    require(glGetError()==GL_NO_ERROR,"Textured ground caster/receiver state");r.endLayer();
+    for(std::size_t i=0;i<ids.size();i++) {
+        r.remove(ids[i]);require(r.materialTextureBytes()==(i+1==ids.size()?0:pixels.size()),"Last image reference releases budget");
+    }
+    r.release(true);
     std::cout<<"PASS native texture changedPixels="<<changed<<" NXYP="<<wire.size()<<'\n';
 }

@@ -413,7 +413,13 @@ BuildingTopology building_topology(const std::uint8_t* raw, std::size_t size) {
         for (unsigned k = 0; k < 8; ++k) id |= std::uint64_t(raw[materialAt++]) << (8 * k);
         const unsigned attributes = raw[materialAt++];
         materialNeed(attributes * 6);
-        materialAt += attributes * 6;
+        BuildingMaterialBinding binding;binding.id=id;
+        for(unsigned a=0;a<attributes;a++) {
+            const auto key=std::uint32_t(raw[materialAt])|(std::uint32_t(raw[materialAt+1])<<8);
+            const auto value=le32(raw+materialAt+2);materialAt+=6;
+            binding.attributes[key]=value;
+        }
+        t.materialBindings.push_back(std::move(binding));
         t.materialIds.push_back(id);
     }
     if (materialAt != size) throw DecodeError("bldg material table trailing bytes");
@@ -529,6 +535,11 @@ void put(std::vector<std::uint8_t>& out, const V2& p, float h, const std::uint8_
 
 void building_mesh(const std::vector<std::uint8_t>& tile, const MeshPlacement& placement, std::vector<std::uint8_t>& out,
                    std::vector<std::uint8_t>* terrain) {
+    building_mesh_bound(tile,placement,out,terrain,nullptr);
+}
+void building_mesh_bound(const std::vector<std::uint8_t>& tile,const MeshPlacement& placement,
+                         std::vector<std::uint8_t>& out,std::vector<std::uint8_t>* terrain,
+                         std::vector<BuildingMaterialBinding>* bindings) {
     if (tile.size() < 8) throw DecodeError("bldg tile header");
     const unsigned count = tile[6] | (tile[7] << 8);
     const std::uint8_t* chapter = nullptr; std::size_t chapterSize = 0;
@@ -543,6 +554,8 @@ void building_mesh(const std::vector<std::uint8_t>& tile, const MeshPlacement& p
     if (chapter == nullptr) return;
     const auto raw = inflate_chapter(chapter, chapterSize);
     const BuildingTopology t = building_topology(raw.data(), raw.size());
+    const std::uint64_t bindingBase=bindings?bindings->size():0;
+    if(bindings)bindings->insert(bindings->end(),t.materialBindings.begin(),t.materialBindings.end());
     const double xyScale = 1.0 / double(std::uint64_t{1} << (t.xyScaleBits - 1));
     const double metresPerRaw = double(t.zMax - t.zMin) / double(std::uint64_t{1} << (t.zScaleBits - 1));
     // Purpose: one shared absolute datum for roofs and each ring vertex, not a
@@ -561,7 +574,7 @@ void building_mesh(const std::vector<std::uint8_t>& tile, const MeshPlacement& p
     auto need = [&](std::size_t words) { if (words > s.size() - i) throw DecodeError("bldg stream truncated"); };
     while (i < s.size()) {
         need(6);
-        const std::uint32_t parts = s[i]; i += 6;
+        const std::uint32_t parts = s[i], materialIndex=s[i+4]; i += 6;
         const std::uint8_t* rgb = t.rgb.size() >= (building + 1) * 3 ? &t.rgb[building * 3] : grey;
         if (rgb[0] == 0 && rgb[1] == 0 && rgb[2] == 1) rgb = grey;
         ++building;
@@ -602,7 +615,7 @@ void building_mesh(const std::vector<std::uint8_t>& tile, const MeshPlacement& p
                     std::memcpy(terrain->data() + at, &z, 4);
                     const float elevation = absolute(base);
                     std::memcpy(terrain->data() + at + 4, &elevation, 4);
-                    const auto material = t.buildingMaterials[building - 1];
+                    const auto material = bindings?bindingBase+materialIndex:t.buildingMaterials[building - 1];
                     std::memcpy(terrain->data() + at + 8, &material, 8);
                     const float components[] = {normal.x, normal.y, normal.z};
                     for (int k = 0; k < 3; ++k)
