@@ -11,6 +11,11 @@
 - Starting navigation now switches a flat map to 3D with buildings and glides the camera into the tilted driving view (instead of jumping); ending the route puts your map mode back.
 - While the step list is open, the bottom card, road name, speed sign and round buttons hide underneath it; closing the list slides it back up, and only then do they come back.
 - The Add Stop list can now be closed: tap outside it, use Back, or tap the X.
+- The first sign now reads "Start on <road>" with a start symbol and no distance, like iOS.
+- When you move the map, a compass appears at the top left; it turns with the map, and tapping it turns the map north up.
+- The next street you turn onto is shown on a white label at the turn on the map.
+- When you arrive the map flattens to a top-down view, and if the destination is off the road a walking line with a walker badge leads to it.
+- Ending the route shows the destination's card on the map, with Directions to go there again.
 
 ## 2026-12-05 Satellite mode (iOS mode 3): Apple style-7 imagery as a fourth mode button
 - User: "We need sat mode". iOS VectorKit 24B156 via REA (claude-review/sat-mode/SPEC_DRAFT.md): createMode case 3 = SatelliteMapEngineMode; its raster layer 9 = RasterRenderLayer type 2 ("Textured" pipeline, no CLUT, no reverse alpha, no time fade); RasterTileResourceDecoder stores 2 bytes/pixel as (rgb555<<1)|1; a 4-byte reply is an empty tile whose parent is kept in a 150-entry LRU; GridLogic satellite background (0.3176,0.3176,0.3176,1) read from the dyld cache.

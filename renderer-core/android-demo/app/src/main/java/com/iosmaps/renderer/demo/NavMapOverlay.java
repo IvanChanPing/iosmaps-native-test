@@ -40,6 +40,7 @@ final class NavMapOverlay extends View {
     private double[] droppedPin;          // {lat, lng} before a trip starts
     private boolean following = true;
     private Runnable onFollowChanged;
+    private Runnable onCamera;            // compass redraw on every camera move
     private ValueAnimator glide;
     private boolean entering; private double eLat, eLng, eBear;   // nav entry glide running + its newest target (enterGlide)
     private double camLat = Double.NaN, camLng, camBearing;   // where the follow camera currently is (deg)
@@ -61,6 +62,23 @@ final class NavMapOverlay extends View {
     void setDroppedPin(double[] ll) { droppedPin = ll; invalidate(); }
     boolean isFollowing() { return following; }
     void setOnFollowChanged(Runnable r) { onFollowChanged = r; }
+    void setOnCamera(Runnable r) { onCamera = r; }
+    double bearingDeg() { return Math.toDegrees(map.bearingRad()); }
+
+    /** Compass tap: turn the map north up around the screen centre, 0.25 s ease-in-out (iOS curve/duration STAND-IN). */
+    void northUp() {
+        if (glide != null) glide.cancel();
+        entering = false;
+        if (following) setFollowing(false, "compass");
+        final double lat = map.centerLat(), lng = map.centerLng(), b0 = Math.toDegrees(map.bearingRad()), db = NavEngine.angleDiff(0, b0);
+        final float zoom = map.zoomValue(), pitch = map.pitch();
+        glide = ValueAnimator.ofFloat(0f, 1f);
+        glide.setDuration(250);
+        glide.setInterpolator(IosNavView.IOS_EASE_IN_OUT);
+        glide.addUpdateListener(a -> map.setNavCamera(lat, lng, zoom,
+                (float) Math.toRadians(b0 + db * (float) a.getAnimatedValue()), pitch, 0.5f));
+        glide.start();
+    }
 
     /** "Recenter": back to the follow camera. */
     void recenter() { setFollowing(true, "recenter"); camLat = Double.NaN; update(); }
@@ -98,7 +116,8 @@ final class NavMapOverlay extends View {
         FlyoverRules r = FlyoverRules.INSTANCE;
         double toLat = s.status.lat, toLng = s.status.lng, toBearing = s.status.course;
         float zoom = (float) (Math.pow(2, r.dbl("NAV_FOLLOW_ZOOM_Z", 17d) - 17) * 16 * dp);   // z17 at 256-pt tiles = 16*density
-        float pitch = (float) Math.toRadians(r.dbl("NAV_FOLLOW_PITCH_DEG", 45d));
+        // arrival: iOS goes flat top-down (simrc-0096); hook NAV_ARRIVAL_PITCH_DEG 0
+        float pitch = (float) Math.toRadians(s.phase == NavSession.Phase.ARRIVED ? r.dbl("NAV_ARRIVAL_PITCH_DEG", 0d) : r.dbl("NAV_FOLLOW_PITCH_DEG", 45d));
         float carY = (float) r.dbl("NAV_FOLLOW_CAR_Y", 0.68d);
         long ms = (long) r.dbl("NAV_FOLLOW_GLIDE_MS", 1000d);
         if (entering) { eLat = toLat; eLng = toLng; eBear = toBearing; return; }   // entry glide steers to the newest fix
@@ -110,6 +129,7 @@ final class NavMapOverlay extends View {
             return;
         }
         final double fLat = camLat, fLng = camLng, fBear = camBearing, dBear = NavEngine.angleDiff(toBearing, fBear);
+        final float fPitch = map.pitch();   // tilt changes (arrival flattens) glide too
         if (glide != null) glide.cancel();
         glide = ValueAnimator.ofFloat(0f, 1f);
         glide.setDuration(ms);
@@ -118,7 +138,7 @@ final class NavMapOverlay extends View {
             if (!following) return;
             float t = (float) a.getAnimatedValue();
             camLat = fLat + (toLat - fLat) * t; camLng = fLng + (toLng - fLng) * t; camBearing = fBear + dBear * t;
-            map.setNavCamera(camLat, camLng, zoom, (float) Math.toRadians(camBearing), pitch, carY);
+            map.setNavCamera(camLat, camLng, zoom, (float) Math.toRadians(camBearing), fPitch + (pitch - fPitch) * t, carY);
         });
         glide.start();
     }
@@ -158,6 +178,7 @@ final class NavMapOverlay extends View {
     }
 
     @Override protected void onDraw(Canvas c) {
+        if (onCamera != null) onCamera.run();
         FlyoverRules r = FlyoverRules.INSTANCE;
         NavSession s = session;
         if (s != null && s.route != null && !s.isEnded()) {
@@ -178,6 +199,8 @@ final class NavMapOverlay extends View {
             drawLine(c, pl, 0, carIdx + 1, done, null);
             drawLine(c, pl, carIdx, pl.size(), casing, null);
             drawLine(c, pl, carIdx, pl.size(), route, s.route);
+            drawWalk(c, pl.get(pl.size() - 1), s.destLat, s.destLng);
+            if (s.status != null && s.phase != NavSession.Phase.ARRIVED) drawRoadCallout(c, s);
             drawPin(c, s.destLat, s.destLng);
             if (s.status != null) drawCar(c, s.status.lat, s.status.lng, s.status.course);
         } else if (droppedPin != null) {
@@ -203,6 +226,57 @@ final class NavMapOverlay extends View {
             if (!open) { path.moveTo(xy[0], xy[1]); open = true; } else path.lineTo(xy[0], xy[1]);
         }
         c.drawPath(path, p);
+    }
+
+    /**
+     * Walking leg (iOS arrival simrc-0096): when the drive ends away from the destination, a blue line from the route's end
+     * to the place and a round walker badge (white, orange ring) where you leave the car. Line painted like the route;
+     * badge size/colours by eye (STAND-IN). Skipped when the route ends within NAV_WALK_MIN_M (10 m) of the destination.
+     */
+    private void drawWalk(Canvas c, double[] end, double dLat, double dLng) {
+        if (NavEngine.hav(end[0], end[1], dLat, dLng) < FlyoverRules.INSTANCE.dbl("NAV_WALK_MIN_M", 10d)) return;
+        List<double[]> leg = java.util.Arrays.asList(end, new double[]{dLat, dLng});
+        strokeRange(c, leg, 0, 2, casing);
+        strokeRange(c, leg, 0, 2, route);
+        if (!map.latLngToScreen(end[0], end[1], xy)) return;
+        float x = xy[0], y = xy[1], rr = 11 * dp;
+        fill.setStyle(Paint.Style.FILL); fill.setColor(0xFFFFFFFF); c.drawCircle(x, y, rr, fill);
+        fill.setStyle(Paint.Style.STROKE); fill.setStrokeWidth(2 * dp); fill.setColor(0xFFFF9F0A); c.drawCircle(x, y, rr, fill);
+        fill.setColor(0xFF000000); fill.setStrokeWidth(1.6f * dp); fill.setStrokeCap(Paint.Cap.ROUND);
+        c.drawLine(x, y - 3 * dp, x - 1 * dp, y + 2.5f * dp, fill);                     // body
+        c.drawLine(x - 1 * dp, y + 2.5f * dp, x - 3.5f * dp, y + 7 * dp, fill);         // back leg
+        c.drawLine(x - 1 * dp, y + 2.5f * dp, x + 2.5f * dp, y + 7 * dp, fill);         // front leg
+        c.drawLine(x - 0.5f * dp, y - 1.5f * dp, x + 3 * dp, y + 1 * dp, fill);         // arms
+        c.drawLine(x - 0.5f * dp, y - 1.5f * dp, x - 3 * dp, y + 0.5f * dp, fill);
+        fill.setStyle(Paint.Style.FILL); c.drawCircle(x + 0.5f * dp, y - 5.5f * dp, 1.7f * dp, fill);   // head
+    }
+
+    private final Paint calloutText = new Paint(Paint.ANTI_ALIAS_FLAG);
+    /**
+     * Road-name callout at the next turn (iOS SF drive 2026-12-05: white street callouts at the turn, e.g. "Green St"):
+     * the road the car turns onto, on a white rounded label just above the maneuver point (polyline[step.endIndex]).
+     * Blue text like the road pill. STAND-IN look (iOS draws these in VectorKit; size/colours by eye).
+     * Hook NAV_ROAD_CALLOUT (1 = on, 0 = off).
+     */
+    private void drawRoadCallout(Canvas c, NavSession s) {
+        if (FlyoverRules.INSTANCE.dbl("NAV_ROAD_CALLOUT", 1d) <= 0) return;
+        List<NavRoute.Step> steps = s.route.steps;
+        int i = s.status.step;
+        if (i < 0 || i >= steps.size()) return;
+        NavRoute.Step st = steps.get(i);
+        if (st.endIndex < 0 || st.endIndex >= s.route.polyline.size() || st.names.isEmpty()
+                || st.maneuver.contains("ARRIVE") || st.maneuver.contains("START_ROUTE")) return;
+        double[] p = s.route.polyline.get(st.endIndex);
+        if (!map.latLngToScreen(p[0], p[1], xy)) return;
+        String name = st.names.get(0);
+        calloutText.setTextSize(15 * dp); calloutText.setColor(0xFF007AFF);
+        calloutText.setTypeface(android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL));
+        float tw = calloutText.measureText(name), padX = 10 * dp, h = 28 * dp, cr = 9 * dp;
+        float l = xy[0] - tw / 2 - padX, b = xy[1] - 8 * dp, t = b - h;
+        fill.setStyle(Paint.Style.FILL);
+        fill.setColor(0x33000000); c.drawRoundRect(l, t + 1.5f * dp, l + tw + 2 * padX, b + 1.5f * dp, cr, cr, fill);
+        fill.setColor(0xFFFFFFFF); c.drawRoundRect(l, t, l + tw + 2 * padX, b, cr, cr, fill);
+        c.drawText(name, l + padX, (t + b) / 2 - (calloutText.descent() + calloutText.ascent()) / 2, calloutText);
     }
 
     private void drawPin(Canvas c, double lat, double lng) {

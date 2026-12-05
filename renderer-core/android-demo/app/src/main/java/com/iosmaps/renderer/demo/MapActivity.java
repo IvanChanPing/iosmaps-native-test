@@ -25,7 +25,7 @@ public final class MapActivity extends Activity {
     // Live trips (2026-12-05): long-press the map -> droppedPinCard -> "Directions" -> NavSession + NavService.
     private NavMapOverlay navOverlay;        // route line / car / pins over the map, follow camera
     private LinearLayout droppedPinCard, resumeBanner;
-    private TextView droppedPinText;
+    private TextView droppedPinText, droppedPinTitle;   // title: 'Dropped Pin' or the place name after End Route
     private double[] pendingDest;            // destination waiting for the location permission answer
     private String pendingName;
     private LinearLayout controlsRef; private TextView statusRef;
@@ -159,12 +159,14 @@ public final class MapActivity extends Activity {
             navView.start();
         });
         navView.setOnEnd(() -> {
+            NavSession ended = NavSession.current();   // the destination, read before the trip ends
             navView.stop();   // a live trip ends here too (NavSession.end -> NavService stops)
             leaveNavMap();
             navOverlay.setDroppedPin(null);
             IosNavView.fade(navView, false);
             IosNavView.fade(controls, true);
             IosNavView.fade(status, true);
+            if (ended != null) showPlaceCard(ended.destLat, ended.destLng, ended.destName);
         });
         controlsRef = controls; statusRef = status;
         buildTripCards(root);
@@ -173,6 +175,7 @@ public final class MapActivity extends Activity {
             DiagLog.log("iosnav dropped pin");
             navOverlay.setDroppedPin(new double[]{lat, lng});
             pendingDest = new double[]{lat, lng}; pendingName = "Dropped Pin";
+            droppedPinTitle.setText("Dropped Pin");
             droppedPinText.setText(String.format(java.util.Locale.US, "%.5f, %.5f", lat, lng));
             if (resumeBanner.getVisibility() == android.view.View.VISIBLE) IosNavView.fade(resumeBanner, false);
             IosNavView.fade(droppedPinCard, true);
@@ -209,6 +212,7 @@ public final class MapActivity extends Activity {
         LinearLayout text = new LinearLayout(this); text.setOrientation(LinearLayout.VERTICAL);
         TextView title = new TextView(this); title.setText("Dropped Pin"); title.setTextSize(20); title.setTypeface(null, android.graphics.Typeface.BOLD); title.setTextColor(0xFF000000);
         droppedPinText = new TextView(this); droppedPinText.setTextSize(15); droppedPinText.setTextColor(0x993C3C43);
+        droppedPinTitle = title;
         text.addView(title); text.addView(droppedPinText);
         droppedPinCard.addView(text, new LinearLayout.LayoutParams(0, -2, 1f));
         TextView go = new TextView(this); go.setText("Directions"); go.setTextSize(17); go.setTypeface(null, android.graphics.Typeface.BOLD);
@@ -227,6 +231,20 @@ public final class MapActivity extends Activity {
         FrameLayout.LayoutParams rl = new FrameLayout.LayoutParams(-1, -2, Gravity.TOP);
         rl.setMargins((int) (12 * d), (int) (60 * d), (int) (12 * d), 0);
         root.addView(resumeBanner, root.indexOfChild(navView), rl);
+    }
+
+    /**
+     * iOS End Route -> the destination's place card (VERIFIED simrc-0042..0072, journal 15:54Z). Same card as the dropped
+     * pin, titled with the place name, pin on the map; "Directions" starts a new trip there. STAND-IN: iOS's full place
+     * card (photos, hours, actions) is not built — this app has no place data.
+     */
+    private void showPlaceCard(double lat, double lng, String name) {
+        pendingDest = new double[]{lat, lng}; pendingName = name;
+        navOverlay.setDroppedPin(pendingDest);
+        droppedPinTitle.setText(name);
+        droppedPinText.setText(String.format(java.util.Locale.US, "%.5f, %.5f", lat, lng));
+        IosNavView.fade(droppedPinCard, true);
+        DiagLog.log("iosnav end -> place card " + name);
     }
 
     private LinearLayout card(float d) {

@@ -237,6 +237,7 @@ final class IosNavView extends FrameLayout {
     private final NavSession.Listener sessionListener = this::onSession;
     private boolean live;                       // a real trip drives the screen (the demo clock is off)
     private String laneKey;                     // lane set on the sign right now (live; null = unknown -> always redraw)
+    private CompassView compass;               // round compass (iOS 'CompassView'), shown while the map is not following
     private View recenterPill;                  // round 'Recenter' button (iOS RecenterButton), shown after the map was moved
     private LinearLayout failCard;              // white card "Directions Not Available" + reason + "Try Again"
     private TextView failTitle, failText;
@@ -486,6 +487,7 @@ final class IosNavView extends FrameLayout {
             FrameLayout.LayoutParams c = (FrameLayout.LayoutParams) column.getLayoutParams();
             a.topMargin = bt + px(12); c.topMargin = bt + px(10 - 10);
             speedView.setLayoutParams(a); column.setLayoutParams(c);
+            if (compass != null) { FrameLayout.LayoutParams k = (FrameLayout.LayoutParams) compass.getLayoutParams(); k.topMargin = bt + px(12); compass.setLayoutParams(k); }
         });
 
         // ---------------- etaTray: bottom glass pill (iOS screenshot, user 2026-12-04) ----------------
@@ -796,6 +798,19 @@ final class IosNavView extends FrameLayout {
         FrameLayout.LayoutParams rcLp = new FrameLayout.LayoutParams(px(60), px(60), Gravity.BOTTOM | Gravity.START);
         rcLp.setMargins(px(16), 0, 0, px(143.3f));
         addView(recenterPill, rcLp);
+        // compass — round 60 pt button at the left under the sign (iOS 'CompassView', simrc-0025 frame x 16, y 224, value
+        // "Heading: N degrees"): tick ring with a red north mark that turns with the map and the heading's letter in the
+        // middle. iOS shows it once the map is no longer following the car (moved by hand, overview); tap = north up.
+        // STAND-IN artwork (MKCompassButton drawing not extracted; ring/letter drawn by eye from simrc-0025).
+        compass = new CompassView(ctx);
+        compass.setContentDescription("Compass");
+        compass.setBackground(round(0xFFFFFFFF, 30, 30, 30, 30));
+        compass.setElevation(2 * dp);
+        compass.setVisibility(GONE);
+        compass.setOnClickListener(v -> { DiagLog.log("iosnav compass tapped -> north up"); if (overlay != null) overlay.northUp(); });
+        FrameLayout.LayoutParams cpLp = new FrameLayout.LayoutParams(px(60), px(60), Gravity.TOP | Gravity.START);
+        cpLp.setMargins(px(16), px(8 + 24 + 58 + 14 + 5 + 10 + 12), 0, 0);
+        addView(compass, cpLp);
         // failCard — white rounded card in the middle: "Directions Not Available" (iOS Maps string) title, the reason in grey,
         // and two blue actions "Try Again" / "End Route". Shown when a live trip gets no route (no network, HTTP error…).
         failCard = new LinearLayout(ctx);
@@ -1121,7 +1136,7 @@ final class IosNavView extends FrameLayout {
                 == android.content.res.Configuration.UI_MODE_NIGHT_YES;
     }
     private void applyNight() {
-        View[] cards = {tray, roadPill, settingsPanel, categoryList, incidentCard, failCard, recenterPill, voiceSheet};
+        View[] cards = {tray, roadPill, settingsPanel, categoryList, incidentCard, failCard, recenterPill, voiceSheet, compass};
         float[] radii = {40, 14, 14, 14, 30, 30, 30, 44};
         if (recenterPill instanceof NavIcon) ((NavIcon) recenterPill).setInk(NIGHT_LABEL);
         for (int i = 0; i < cards.length; i++) if (cards[i] != null) cards[i].setBackground(round(NIGHT_CARD, radii[i], radii[i], radii[i], radii[i]));
@@ -1488,7 +1503,7 @@ final class IosNavView extends FrameLayout {
         if (m.equals("KEEP_RIGHT") || m.equals("CHANGE_HIGHWAY_RIGHT") || m.equals("ON_RAMP")) return "merge_right";
         if (m.contains("LEFT")) return "left";
         if (m.contains("RIGHT")) return "right";
-        if (m.startsWith("START_ROUTE") || m.equals("LEAVE_ORIGIN")) return "proceed";
+        if (m.startsWith("START_ROUTE") || m.equals("LEAVE_ORIGIN")) return "start";   // 'Start on <road>' sign (GO capture ~1.0 s)
         return "straight";
     }
 
@@ -1553,6 +1568,7 @@ final class IosNavView extends FrameLayout {
             case "exit_left": return "Take the exit on the left, " + road;
             case "uturn_rhd0": case "uturn_side1": return "Make a U-turn";
             case "arrival": return "Arriving at your destination";
+            case "start": return "Start on " + road;
             default: return "Continue on " + road;
         }
     }
@@ -1634,7 +1650,10 @@ final class IosNavView extends FrameLayout {
             if (ov.isFollowing()) setOverviewMode(false);
             boolean want = live && !ov.isFollowing() && !overviewMode;
             if (want != (recenterPill.getVisibility() == VISIBLE)) fade(recenterPill, want);
+            boolean wantCompass = live && !ov.isFollowing();   // simrc-0025: compass also in overview mode
+            if (wantCompass != (compass.getVisibility() == VISIBLE)) fade(compass, wantCompass);
         });
+        ov.setOnCamera(compass::invalidate);   // the ring turns with every camera move
         enterTransition();
         DiagLog.log("iosnav live start dest=" + s.destName + " phase=" + s.phase);
         s.addListener(sessionListener);
@@ -1644,9 +1663,9 @@ final class IosNavView extends FrameLayout {
 
     private void detachSession() {
         if (session != null) session.removeListener(sessionListener);
-        if (overlay != null) { overlay.setSession(null); overlay.setOnFollowChanged(null); }
+        if (overlay != null) { overlay.setSession(null); overlay.setOnFollowChanged(null); overlay.setOnCamera(null); }
         session = null; live = false;
-        recenterPill.setVisibility(GONE); failCard.setVisibility(GONE); startPill.setVisibility(GONE);
+        recenterPill.setVisibility(GONE); compass.setVisibility(GONE); failCard.setVisibility(GONE); startPill.setVisibility(GONE);
     }
 
     private void onSession(NavSession s) {
@@ -1817,6 +1836,9 @@ final class IosNavView extends FrameLayout {
                 bannerContent.animate().alpha(1f).setDuration(IOS_ANIM_MS / 2).setInterpolator(IOS_EASE_IN_OUT).start();
             }).start();
         }
+        // 'Start on <road>' (GO capture ~1.0 s): one line with the start glyph, no distance
+        boolean startSign = steps.get(previewStep >= 0 ? previewStep : step).arrow.equals("start");
+        if (distance.getVisibility() != (startSign ? GONE : VISIBLE)) distance.setVisibility(startSign ? GONE : VISIBLE);
         distance.setText(formatDistance(previewStep >= 0 ? steps.get(previewStep).meters : metersLeft));
         if (realSteps != null && !live) speakRealLines();   // iOS's own per-turn lines (live trips: NavPrompter speaks them)
         else if (step == 3 && !incidentShown) { incidentShown = true; showIncident(); }   // demo: one incident alert per run
@@ -1862,7 +1884,7 @@ final class IosNavView extends FrameLayout {
         bannerContent.setVisibility(rerouting ? GONE : VISIBLE);
         rerouteRow.setVisibility(rerouting ? VISIBLE : GONE);
         updateRerouteNext(rerouting);
-        if (!rerouting) { bannerArrow.setKind(s.arrow); road.setText(s.road); }
+        if (!rerouting) { bannerArrow.setKind(s.arrow); road.setText(s.arrow.equals("start") ? "Start on " + s.road : s.road); }
         if (live) laneKey = null;   // live lanes follow the distance window (liveLanes), not the step's first set
         else lanes.setLanes(s.lanes, s.laneHighlight);
         java.util.regex.Matcher m = java.util.regex.Pattern.compile("\\b(?:US|I|CA|SR)-(\\d+)").matcher(s.road);
@@ -2061,11 +2083,27 @@ final class IosNavView extends FrameLayout {
         ArrowView(Context c, float refPt, int color) { super(c); this.refPt = refPt; paint.setColor(color); }
         void setKind(String k) { if (!k.equals(kind)) { kind = k; cached = null; invalidate(); } }
         @Override protected void onDraw(Canvas c) {
+            if (kind.equals("start")) { drawStart(c); return; }
             if (cached == null || cw != getWidth() || ch != getHeight()) {
                 cw = getWidth(); ch = getHeight();
                 cached = arrows.fitCentered(kind, refPt * dp, cw, ch);
             }
             if (cached != null) c.drawPath(cached, paint);
+        }
+        /**
+         * 'Start on …' glyph (GO capture ~1.0 s): a ring with a dot (the start point) and an arrow rising from it.
+         * STAND-IN shape drawn by eye (iOS's start artwork not extracted).
+         */
+        private void drawStart(Canvas c) {
+            float s = Math.min(getWidth(), getHeight()) * 0.9f, cx = getWidth() / 2f, top = (getHeight() - s) / 2f;
+            float r = s * 0.17f, cy = top + s - r - s * 0.04f;
+            paint.setStyle(Paint.Style.STROKE); paint.setStrokeWidth(s * 0.07f);
+            c.drawCircle(cx, cy, r, paint);
+            paint.setStyle(Paint.Style.FILL);
+            c.drawCircle(cx, cy, r * 0.42f, paint);
+            c.drawRect(cx - s * 0.045f, top + s * 0.3f, cx + s * 0.045f, cy - r - s * 0.06f, paint);
+            Path h = new Path(); h.moveTo(cx, top); h.lineTo(cx + s * 0.22f, top + s * 0.32f); h.lineTo(cx - s * 0.22f, top + s * 0.32f); h.close();
+            c.drawPath(h, paint);
         }
     }
 
@@ -2196,6 +2234,38 @@ final class IosNavView extends FrameLayout {
                 }
             }
             c.restore();
+        }
+    }
+
+    /**
+     * compass — tick ring that turns with the map (north = red mark), the letter of the direction at the top of the screen
+     * in the middle (simrc-0025 shows "W"). 8 letters N/NE/E/…: STAND-IN (iOS letter set not read). Bearing from the map.
+     */
+    private final class CompassView extends View {
+        private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final String[] dirs = {"N", "NE", "E", "SE", "S", "SW", "W", "NW"};
+        CompassView(Context c) { super(c); p.setTextAlign(Paint.Align.CENTER); p.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL)); }
+        @Override protected void onDraw(Canvas c) {
+            float w = getWidth(), h = getHeight(), cx = w / 2, cy = h / 2, r = Math.min(w, h) / 2 - 6 * dp;
+            double b = overlay != null ? overlay.bearingDeg() : 0;   // map direction at the top of the screen, degrees
+            int ink = isNight() ? NIGHT_LABEL : LABEL;
+            c.save(); c.rotate((float) -b, cx, cy);   // screen angle of north = -bearing (NavMapOverlay.drawCar)
+            p.setStyle(Paint.Style.STROKE); p.setStrokeCap(Paint.Cap.ROUND);
+            for (int i = 1; i < 12; i++) {
+                boolean major = i % 3 == 0;
+                p.setColor(major ? ink : applyAlpha(ink, 0.45f)); p.setStrokeWidth((major ? 2f : 1.4f) * dp);
+                double a = Math.toRadians(i * 30);
+                float r0 = r - (major ? 5 : 3.5f) * dp;
+                c.drawLine(cx + (float) Math.sin(a) * r0, cy - (float) Math.cos(a) * r0, cx + (float) Math.sin(a) * r, cy - (float) Math.cos(a) * r, p);
+            }
+            p.setStyle(Paint.Style.FILL); p.setColor(0xFFFF3B30);
+            Path n = new Path(); n.moveTo(cx, cy - r - 1 * dp); n.lineTo(cx + 3.5f * dp, cy - r + 5 * dp); n.lineTo(cx - 3.5f * dp, cy - r + 5 * dp); n.close();
+            c.drawPath(n, p);
+            c.restore();
+            String d = dirs[(int) Math.round((((b % 360) + 360) % 360) / 45.0) % 8];
+            p.setColor(ink); p.setTextSize((d.length() > 1 ? 15 : 20) * dp);
+            c.drawText(d, cx, cy - (p.descent() + p.ascent()) / 2, p);
+            setContentDescription("Compass, heading " + Math.round((((b % 360) + 360) % 360)) + " degrees");
         }
     }
 
