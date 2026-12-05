@@ -384,9 +384,7 @@ final class IosNavView extends FrameLayout {
         thenRow.setOrientation(LinearLayout.HORIZONTAL);
         thenRow.setGravity(Gravity.CENTER_VERTICAL);
         thenRow.setPadding(px(MD_THEN_PAD_H), px(MD_THEN_PAD_TOP), px(MD_THEN_PAD_H), px(MD_THEN_PAD_BOTTOM));
-        android.graphics.drawable.LayerDrawable thenBg = new android.graphics.drawable.LayerDrawable(new android.graphics.drawable.Drawable[]{
-                round(SIGN_GLASS, 0, 0, MD_SIGN_RADIUS, MD_SIGN_RADIUS), round(0x14FFFFFF, 0, 0, MD_SIGN_RADIUS, MD_SIGN_RADIUS)});   // quinary on dark
-        thenRow.setBackground(thenBg);
+        thenRow.setBackground(thenBackground(true));   // quinary on dark; bottom square while the step list is open
         thenRow.setElevation(6 * dp);
         thenArrow = new ArrowView(ctx, MD_THEN_ARROW, SIGN_TEXT);
         thenArrow.setAlpha(MD_THEN_ALPHA);
@@ -2014,6 +2012,27 @@ final class IosNavView extends FrameLayout {
 
     private static int applyAlpha(int color, float a) { return (Math.round(Color.alpha(color) * a) << 24) | (color & 0xFFFFFF); }
 
+    /** "Then" row background: glass + quinary layer; bottom corners round, or square when the step list hangs below it. */
+    private android.graphics.drawable.Drawable thenBackground(boolean roundBottom) {
+        float r = roundBottom ? MD_SIGN_RADIUS : 0;
+        return new android.graphics.drawable.LayerDrawable(new android.graphics.drawable.Drawable[]{
+                round(SIGN_GLASS, 0, 0, r, r), round(0x14FFFFFF, 0, 0, r, r)});
+    }
+
+    /**
+     * Step-list reveal (user 2026-12-05: "make it smoother", "keep the bottom corners round"; iOS simrc-0048 = one
+     * continuous rounded panel). While the list opens/closes the whole sign is clipped to ONE rounded rect whose bottom
+     * edge is listReveal px from its top: the list is laid out once at full height and only the clip edge moves (no
+     * per-frame relayout of the scroll list), so the bottom corners stay round at every frame. -1 = no clip.
+     */
+    private int listReveal = -1;
+    private final android.view.ViewOutlineProvider revealOutline = new android.view.ViewOutlineProvider() {
+        @Override public void getOutline(View v, android.graphics.Outline o) {
+            int h = listReveal < 0 ? v.getHeight() : Math.min(v.getHeight(), listReveal);
+            o.setRoundRect(0, 0, v.getWidth(), Math.max(1, h), MD_SIGN_RADIUS * dp);
+        }
+    };
+
     /** Tap on the sign: expand/collapse the MapsDesign ManeuverList (every step as its own rounded sign). */
     private void toggleStepList() {
         listExpanded = !listExpanded;
@@ -2025,31 +2044,40 @@ final class IosNavView extends FrameLayout {
             int h = getHeight() - signTop.getTop() - banner.getHeight() - (thenRow.getVisibility() == VISIBLE ? thenRow.getHeight() : 0) - px(51);
             target = Math.max(px(120), h);
         }
-        int cur = listPanel.getVisibility() == VISIBLE ? listPanel.getHeight() : 0;
         if (listAnim != null) listAnim.cancel();
+        final int base = banner.getHeight() + (thenRow.getVisibility() == VISIBLE ? thenRow.getHeight() : 0);
+        int from = listReveal >= 0 ? listReveal : (listPanel.getVisibility() == VISIBLE ? base + listPanel.getHeight() : base);
         // Open: the sign is lifted above tray / road pill / buttons / speed sign (translationZ), which fade out UNDER the
         // growing panel. Close: the panel slides back up (height -> 0) on the same MapsDesign curve; only after that do
         // they fade back in. (User phone 2026-12-05: the panel vanished instead of sliding up — a ChangeBounds transition
         // does not animate a view that goes GONE — and the controls, higher in elevation, faded in OVER it.)
         signTop.setTranslationZ(px(12));
+        if (!signTop.getClipToOutline()) { signTop.setOutlineProvider(revealOutline); signTop.setClipToOutline(true); }
         if (open) {
             for (View v : new View[]{tray, roadPill, buttonColumn}) fade(v, false);
             if (!live) fade(speedSignView, false);
             signGrabberView.setVisibility(INVISIBLE);
             banner.setBackground(round(SIGN_GLASS, MD_SIGN_RADIUS, MD_SIGN_RADIUS, 0, 0));
-            setListHeight(cur);
+            thenRow.setBackground(thenBackground(false));
+            setListHeight(target);                       // laid out once at full height; only the clip edge moves
             listPanel.setVisibility(VISIBLE);
+            ((android.widget.ScrollView) listPanel.getChildAt(0)).scrollTo(0, 0);   // list starts at its first row
+            listReveal = from; signTop.invalidateOutline();
         }
-        listAnim = android.animation.ValueAnimator.ofInt(cur, target);
+        listAnim = android.animation.ValueAnimator.ofInt(from, open ? base + target : base);
         listAnim.setDuration(MD_SIGN_MS);
         listAnim.setInterpolator(MD_SIGN_CURVE);
-        listAnim.addUpdateListener(an -> setListHeight((Integer) an.getAnimatedValue()));
+        listAnim.addUpdateListener(an -> { listReveal = (Integer) an.getAnimatedValue(); signTop.invalidateOutline(); });
         listAnim.addListener(new android.animation.AnimatorListenerAdapter() {
             private boolean cancelled;
             @Override public void onAnimationCancel(android.animation.Animator an) { cancelled = true; }
             @Override public void onAnimationEnd(android.animation.Animator an) {
                 if (cancelled || open) return;
                 listPanel.setVisibility(GONE);
+                listReveal = -1;
+                signTop.setClipToOutline(false);
+                signTop.setOutlineProvider(android.view.ViewOutlineProvider.BACKGROUND);
+                thenRow.setBackground(thenBackground(true));
                 signTop.setTranslationZ(0f);
                 signGrabberView.setVisibility(VISIBLE);
                 boolean square = thenRow.getVisibility() == VISIBLE;
