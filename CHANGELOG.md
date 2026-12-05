@@ -35,3 +35,5 @@
 - Main-latest release notes now include new CHANGELOG.md entries and the commit list since the previous main-latest build.
 
 - Publishes the main-latest build as the repository's latest release instead of a prerelease.
+
+- 2026-12-05 16:53 Reduce repeated local tile loading by remembering actual tile sizes, bounding prefetch admission and retaining visible coverage during cache trimming; host policy/source checks passed, phone validation pending.

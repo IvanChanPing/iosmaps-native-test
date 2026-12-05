@@ -76,6 +76,7 @@ public final class TileStore {
     private long diagnosticWindow, diagnosticReloads, diagnosticSamples;
     /** UI thread: running average decoded tile size for not-yet-loaded keys in the pump budget. */
     private long typicalTileBytes = 3L << 20;
+    private final TileAdmission admission = new TileAdmission();
     private final java.util.Set<TileKey> inFlight = new java.util.HashSet<>();
     /** Read by workers: keys the camera still wants (replaced, never mutated, on each update). */
     private volatile java.util.Set<TileKey> wantedSnapshot = java.util.Collections.emptySet();
@@ -181,6 +182,7 @@ public final class TileStore {
         if (!keys.equals(wanted)) lastWantedChange = SystemClock.uptimeMillis();
         wanted = new ArrayList<>(keys);
         wantedSnapshot = java.util.Collections.unmodifiableSet(new java.util.HashSet<>(keys));
+        admission.retain(wantedSnapshot);
         visibleWanted = new ArrayList<>(visible);
         visibleSnapshot = java.util.Collections.unmodifiableSet(new java.util.HashSet<>(visible));
         failures.keySet().retainAll(wantedSnapshot);
@@ -208,6 +210,43 @@ public final class TileStore {
         int target = (int) Math.max(8L << 20, base - outside);
         if (target != cache.maxSize()) cache.resize(target);
     }
+    /** Purpose: reserve visible-first decoded bytes without changing LRU recency while planning.
+     * Invocation: pump and completed base/name publication, on the UI thread.
+     * Contract: known sizes survive eviction while wanted; pending keys reserve their measured
+     * size or the existing average. A completion overrides its old resident in this snapshot before
+     * weighing replacements. Planning reads one resident snapshot, never disk or workers.
+     * Verification: TileAdmissionHostTest covers the recorded variable-size churn and pressure cases. */
+    private java.util.Set<TileKey> admittedKeys(TileKey completing, NativeMapGeometry result) {
+        Map<TileKey, NativeMapGeometry> resident = new HashMap<>(pinned);
+        resident.putAll(cache.snapshot());
+        if (result != null) resident.put(completing, result);
+        return admission.plan(wanted, visibleSnapshot, cache.maxSize(), typicalTileBytes, key -> {
+            NativeMapGeometry geometry = resident.get(key);
+            return geometry == null ? 0 : geometry.byteSize();
+        });
+    }
+
+    /** Purpose: prevent completed speculative work from evicting current coverage or starting a reload loop.
+     * Invocation: matching base results and visible name enrichment, on the UI thread.
+     * Contract: learn actual bytes before rechecking current demand/budget; reject obsolete or over-budget
+     * prefetch without publishing a scene. Visible and already selected fallback results are pinned before
+     * LruCache.put can trim them, including a visible tile larger than the current pressure budget.
+     * Visual: keep available map coverage while replacement buffers prepare; no fade/style changes.
+     * Verification: admission host checks and Java parsing; actual phone blanking remains untested. */
+    private boolean publish(TileKey key, NativeMapGeometry result) {
+        if (!wantedSnapshot.contains(key)) return false;
+        admission.remember(key, result.byteSize());
+        if (!visibleSnapshot.contains(key) && (memoryPressure > 0 || !admittedKeys(key, result).contains(key))) return false;
+        if (visibleSnapshot.contains(key) || pinned.containsKey(key)) pinned.put(key, result);
+        cache.put(key, result);
+        dataGeneration++;
+        return true;
+    }
+
+    /** Purpose: load the admitted visible-first working set without repeatedly estimating evicted tiles.
+     * Invocation: camera changes, completion callbacks and existing retry deadlines, on the UI thread.
+     * Contract: preserve worker/backoff/idle limits; completed prefetch must pass publish's actual-size gate.
+     * Verification: measured-size admission host cases and source parsing; device runtime remains pending. */
     private void pump() {
         if (closed) return;
         fitMemoryBudget();
@@ -230,10 +269,8 @@ public final class TileStore {
         main.removeCallbacks(retry);
         long now = TileRetryPolicy.now();
         long wait = Long.MAX_VALUE;
-        // Byte budget in priority order (phone log 2026-12-04: 33-47 wanted z14 tiles of 1-4.4 MB in a 64 MB cache
-        // evicted wanted and even visible tiles; 1154 reloads in 38 s). Visible tiles always load; a prefetch tile
-        // loads only if it and every higher-priority wanted tile fit, so prefetch never evicts what is wanted.
-        long budgetUsed = 0;
+        // Reserve the same measured working set before IO and again before completion publication.
+        java.util.Set<TileKey> admitted = admittedKeys(null, null);
         long idleMs = (long) com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_PREFETCH_IDLE_MS", 400d);
         long sinceChange = SystemClock.uptimeMillis() - lastWantedChange;
         boolean visiblePending = false;
@@ -247,9 +284,8 @@ public final class TileStore {
                 if (!visiblePending) wait = Math.min(wait, idleMs - sinceChange);
                 break;
             }
+            if (!admitted.contains(key)) { prefetchHeld++; continue; }
             NativeMapGeometry resident = get(key);
-            budgetUsed += resident != null ? resident.byteSize() : typicalTileBytes;
-            if (budgetUsed > cache.maxSize() && !visibleSnapshot.contains(key)) continue;
             String expected = source.versionKey();
             if (resident != null && (expected == null || expected.equals(resident.sourceVersion))) continue;
             if (inFlight.contains(key)) { if (isVisible) visiblePending = true; continue; }
@@ -307,14 +343,13 @@ public final class TileStore {
                             // Keep old-revision stand-ins until their own replacements arrive.
                             // pump checks sourceVersion before treating residency as load-complete.
                             revision = result.sourceVersion;
+                            admission.clear();
                             placeFailures.clear();
                         }
-                        cache.put(key, result);
                         typicalTileBytes = (typicalTileBytes * 7 + result.byteSize()) / 8;
-                        pinned.remove(key);
-                        dataGeneration++;
                         failures.remove(key);
-                        listener.changed(visibleWanted.contains(key) ? "Native map · drag to pan, pinch to zoom" : null);
+                        if (publish(key, result))
+                            listener.changed(visibleWanted.contains(key) ? "Native map · drag to pan, pinch to zoom" : null);
                     } else if (result == null && !skipped && wantedSnapshot.contains(key)) {
                         failures.put(key, new TileRetryPolicy(failures.get(key), TileRetryPolicy.now(), retryAfter));
                         if (visibleWanted.contains(key)) listener.changed("Tile unavailable: " + failure);
@@ -333,7 +368,8 @@ public final class TileStore {
      * Contract: one active name job, no queued stale jobs. Worker creates immutable metadata copies;
      * completion must match the captured resident tile, source revision and current visible interest.
      * Geometry remains pinned/drawable on failure. New metadata invalidates coverage identity but
-     * preserves prepared paths and GPU IDs. Disk persistence belongs only to the base stage.
+     * preserves prepared paths and GPU IDs. Shared publication pins visible metadata before LRU trimming.
+     * Disk persistence belongs only to the base stage.
      * Verification: peer-reviewed cache/renderer ownership; device click-path remains pending. */
     private void pumpPlaces() {
         if (closed) return;
@@ -364,9 +400,7 @@ public final class TileStore {
                     if (visibleSnapshot.contains(key) && get(key) == base) {
                         String current = source.versionKey();
                         if (result != null && (current == null || current.equals(result.sourceVersion))) {
-                            cache.put(key, result);
-                            pinned.remove(key);
-                            dataGeneration++;
+                            publish(key, result);
                             if (result.placeSourcesComplete) placeFailures.remove(key);
                             else placeFailures.put(key, new TileRetryPolicy(placeFailures.get(key), TileRetryPolicy.now(), 0));
                             listener.changed(null);
@@ -391,6 +425,7 @@ public final class TileStore {
         source.close(); worker.shutdownNow(); placeWorker.shutdownNow();
         cache.evictAll(); pinned.clear(); wanted.clear(); failures.clear(); placeFailures.clear();
         diagnosticEvicted.clear();
+        admission.clear();
         visibleWanted.clear();
         sceneKeys.clear(); scene = java.util.Collections.emptyList(); sceneGeneration = -1;
     }
