@@ -44,11 +44,9 @@ import java.util.concurrent.Executors;
 final class NavVoice {
     static final String RELAY_URL = "https://204-168-163-118.sslip.io/navtts/v1/speak";
     /** Voices offered in the "Spoken Voice" setting (samples: trackers/static/gemini-voices/<Voice>.mp3). */
-    static final String[] CHOICES = {"Kore", "Zephyr", "Puck", "Charon", "Fenrir", "Leda", "Orus", "Aoede", "Callirrhoe",
-            "Autonoe", "Enceladus", "Iapetus", "Umbriel", "Algieba", "Despina", "Erinome", "Algenib", "Rasalgethi", "Laomedeia",
-            "Achernar", "Alnilam", "Schedar", "Gacrux", "Pulcherrima", "Achird", "Zubenelgenubi", "Vindemiatrix", "Sadachbia",
-            "Sadaltager", "Sulafat", "Google", "Google (best online)"};   // all 30 Gemini prebuilt voices (Gemini TTS docs),
-            // then the phone's Google voice (best installed, offline preferred) and the best Google voice that streams online
+    // User's shortlist (2026-12-05): Achernar (default) / Kore / Aoede / Leda, then the phone's Google voice (best
+    // installed, offline preferred) and the best Google voice that streams online.
+    static final String[] CHOICES = {"Achernar", "Kore", "Aoede", "Leda", "Google", "Google (best online)"};
     static final String GOOGLE = "Google", GOOGLE_ONLINE = "Google (best online)";
 
     interface Done { void run(); }

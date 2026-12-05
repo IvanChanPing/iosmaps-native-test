@@ -593,23 +593,26 @@ final class IosNavView extends FrameLayout {
                 () -> prefs.edit().putBoolean(KEY_AVOID_HIGHWAYS, !prefs.getBoolean(KEY_AVOID_HIGHWAYS, false)).apply());
         addSettingRow(ctx, "Ignore Live Traffic", () -> prefs.getBoolean(KEY_IGNORE_LIVE_TRAFFIC, false) ? "On" : "Off",
                 () -> prefs.edit().putBoolean(KEY_IGNORE_LIVE_TRAFFIC, !prefs.getBoolean(KEY_IGNORE_LIVE_TRAFFIC, false)).apply());
-        addSettingRow(ctx, "Distances", () -> unitsLabel(prefs.getString(KEY_DISTANCE_UNITS, "FromLocale")),
-                () -> {
-                    String u = prefs.getString(KEY_DISTANCE_UNITS, "FromLocale");
-                    prefs.edit().putString(KEY_DISTANCE_UNITS, u.equals("FromLocale") ? "Metric" : u.equals("Metric") ? "Imperial" : "FromLocale").apply();
-                    show();
-                });
-        addSettingRow(ctx, "Voice", () -> VOICE_LEVEL_NAMES[voiceLevel()], this::cycleVoiceLevel);
-        addSettingRow(ctx, "Spoken Voice", () -> spokenVoice().equals(NavVoice.GOOGLE) ? "Google (phone)"
-                        : spokenVoice().equals(NavVoice.GOOGLE_ONLINE) ? NavVoice.GOOGLE_ONLINE
-                        : "Gemini · " + spokenVoice() + (NavVoice.hasRelay() ? "" : " (no token: Google plays)"),
-                () -> {
-                    java.util.List<String> c = java.util.Arrays.asList(NavVoice.CHOICES);
-                    prefs.edit().putString(KEY_SPOKEN_VOICE, NavVoice.CHOICES[(c.indexOf(spokenVoice()) + 1) % c.size()]).apply();
+        // Multi-option settings open a drop-down (user 2026-12-05) instead of cycling one value per tap.
+        final String[] units = {"FromLocale", "Metric", "Imperial"};
+        addChoiceRow(ctx, "Distances", new String[]{unitsLabel(units[0]), unitsLabel(units[1]), unitsLabel(units[2])},
+                () -> Math.max(0, java.util.Arrays.asList(units).indexOf(prefs.getString(KEY_DISTANCE_UNITS, "FromLocale"))),
+                i -> { prefs.edit().putString(KEY_DISTANCE_UNITS, units[i]).apply(); show(); });
+        addChoiceRow(ctx, "Voice", VOICE_LEVEL_NAMES, this::voiceLevel, this::setVoiceLevel);
+        String[] voiceNames = new String[NavVoice.CHOICES.length];
+        for (int i = 0; i < voiceNames.length; i++) {
+            String c = NavVoice.CHOICES[i];
+            voiceNames[i] = c.equals(NavVoice.GOOGLE) ? "Google (phone)" : c.equals(NavVoice.GOOGLE_ONLINE) ? c
+                    : c + (NavVoice.hasRelay() ? "" : " (no token: Google plays)");
+        }
+        addChoiceRow(ctx, "Spoken Voice", voiceNames,
+                () -> java.util.Arrays.asList(NavVoice.CHOICES).indexOf(spokenVoice()),
+                i -> {
+                    prefs.edit().putString(KEY_SPOKEN_VOICE, NavVoice.CHOICES[i]).apply();
                     if (running) voice.prefetch(spokenVoice(), routeLines());
                 });
-        addSettingRow(ctx, "Voice Volume", () -> VOICE_VOLUME_NAMES[voiceVolumeChoice()],
-                () -> prefs.edit().putInt(KEY_VOICE_VOLUME, (voiceVolumeChoice() + 1) % 3).apply());
+        addChoiceRow(ctx, "Voice Volume", VOICE_VOLUME_NAMES, this::voiceVolumeChoice,
+                i -> prefs.edit().putInt(KEY_VOICE_VOLUME, i).apply());
         addSettingRow(ctx, "Directions Wake Device", () -> prefs.getBoolean(KEY_WAKE_DEVICE, true) ? "On" : "Off",
                 () -> prefs.edit().putBoolean(KEY_WAKE_DEVICE, !prefs.getBoolean(KEY_WAKE_DEVICE, true)).apply());
         addSettingRow(ctx, "Directions on Radio", () -> prefs.getBoolean(KEY_DIRECTIONS_ON_RADIO, false) ? "On" : "Off",
@@ -640,6 +643,38 @@ final class IosNavView extends FrameLayout {
         settingsPanel.addView(row);
     }
 
+    private interface Choice { int get(); }
+    private interface Pick { void set(int index); }
+
+    // settingChoiceRow — same look as settingRow (name left, blue current value right); tapping the row opens a
+    // drop-down menu (PopupMenu) anchored under the blue value, listing every option with a check mark on the
+    // current one. Picking an item applies it and updates the blue value.
+    private void addChoiceRow(Context ctx, String name, String[] options, Choice current, Pick pick) {
+        LinearLayout row = new LinearLayout(ctx);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setPadding(0, px(10), 0, px(10));
+        TextView n = label(ctx, 17, Typeface.DEFAULT, LABEL);
+        n.setText(name);
+        TextView v = label(ctx, 17, Typeface.DEFAULT, 0xFF007AFF);   // UIKit systemBlue
+        v.setText(options[current.get()]);
+        row.addView(n, new LinearLayout.LayoutParams(0, -2, 1f));
+        row.addView(v);
+        row.setOnClickListener(x -> {
+            android.widget.PopupMenu menu = new android.widget.PopupMenu(ctx, v, Gravity.END);
+            for (int i = 0; i < options.length; i++) menu.getMenu().add(0, i, i, options[i]);
+            menu.getMenu().setGroupCheckable(0, true, true);
+            menu.getMenu().getItem(current.get()).setChecked(true);
+            menu.setOnMenuItemClickListener(item -> {
+                pick.set(item.getItemId());
+                v.setText(options[current.get()]);
+                DiagLog.log("iosnav setting " + name + "=" + options[current.get()]);
+                return true;
+            });
+            menu.show();
+        });
+        settingsPanel.addView(row);
+    }
+
     private static String unitsLabel(String u) { return u.equals("Metric") ? "Kilometres" : u.equals("Imperial") ? "Miles" : "Region default"; }
 
     private void toggleSettings() {
@@ -656,8 +691,11 @@ final class IosNavView extends FrameLayout {
     private int voiceLevel() { return Math.max(0, Math.min(2, prefs.getInt(KEY_VOICE_LEVEL, 0))); }
 
     // Audio button cycles iOS's three NavAudioType levels: all -> alerts only -> muted.
-    private void cycleVoiceLevel() {
-        prefs.edit().putInt(KEY_VOICE_LEVEL, (voiceLevel() + 1) % 3).apply();
+    private void cycleVoiceLevel() { setVoiceLevel((voiceLevel() + 1) % 3); }
+
+    // Sets the guidance level (audio button cycle and the "Voice" drop-down both land here).
+    private void setVoiceLevel(int level) {
+        prefs.edit().putInt(KEY_VOICE_LEVEL, level).apply();
         updateAudioButton();
         if (voiceLevel() != 0) voice.stop();
         DiagLog.log("iosnav voice level=" + VOICE_LEVEL_NAMES[voiceLevel()]);
