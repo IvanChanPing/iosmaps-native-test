@@ -235,9 +235,24 @@ final class IosNavView extends FrameLayout {
     private final NavSession.Listener sessionListener = this::onSession;
     private boolean live;                       // a real trip drives the screen (the demo clock is off)
     private String laneKey;                     // lane set on the sign right now (live; null = unknown -> always redraw)
-    private TextView recenterPill;              // white pill "Recenter" above the tray, shown after the map was moved
+    private View recenterPill;                  // round 'Recenter' button (iOS RecenterButton), shown after the map was moved
     private LinearLayout failCard;              // white card "Directions Not Available" + reason + "Try Again"
     private TextView failTitle, failText;
+    // ---- screens matched to the iOS 26.1 Simulator capture (run 47536093234, screenshots simrc-NNNN + a11y frames in pt) ----
+    private NavIcon overviewButton;             // iOS 'OverviewButton': route glyph <-> 'Turn-by-Turn Mode' glyph
+    private boolean overviewMode;
+    private LinearLayout voiceSheet;            // iOS 'Voice Controls' card
+    private View voiceScrim;
+    private boolean voiceOpen;
+    private Object voiceBackCb;                 // OnBackInvokedCallback while the Voice Controls card is open (API 33+)
+    private final java.util.List<View> voiceSegs = new java.util.ArrayList<>();
+    private final java.util.List<TextView> voiceSegLabels = new java.util.ArrayList<>();
+    private final java.util.List<View[]> volumeRows = new java.util.ArrayList<>();   // {round icon, check mark}
+    private TextView trayDestName;              // destination row of the expanded tray
+    private LinearLayout trayMetrics, arrivalBox; private TextView arrivalTitle, arrivalSub; private View trayGrabber;
+    private boolean arrivedShown;
+    private LinearLayout rerouteNext; private ArrowView rerouteNextArrow; private TextView rerouteNextText;
+    private View signGrabberView; private LinearLayout listPanel;
     static final float MIN_FONT_SCALE = 0.85f, MAX_FONT_SCALE = 1.35f;   // OUR clamp: iOS rows have fixed heights
 
     IosNavView(Context ctx) {
@@ -307,6 +322,25 @@ final class IosNavView extends FrameLayout {
         rerouteRow.addView(rr, rrLp);
         rerouteRow.setVisibility(GONE);
         banner.addView(rerouteRow, new LinearLayout.LayoutParams(-1, px(58)));
+        // rerouteNext — under 'Rerouting…' iOS keeps the old next maneuver in a lighter full-width band: arrow + short
+        // instruction in grey ('Turn left', simrc-0042). Arrow column and text start line up with the normal sign.
+        // STAND-IN: band tint, text size and the band height (~53 pt) measured by eye from the screenshot.
+        rerouteNext = new LinearLayout(ctx);
+        rerouteNext.setOrientation(LinearLayout.HORIZONTAL);
+        rerouteNext.setGravity(Gravity.CENTER_VERTICAL);
+        rerouteNext.setBackgroundColor(0x14FFFFFF);
+        rerouteNext.setPadding(px(MD_SIGN_PAD_H), 0, px(MD_SIGN_PAD_H), 0);
+        rerouteNextArrow = new ArrowView(ctx, 40f, 0xFFB4B4B8);
+        rerouteNext.addView(rerouteNextArrow, new LinearLayout.LayoutParams(px(48), px(40)));
+        rerouteNextText = label(ctx, 24, Typeface.create("sans-serif-medium", Typeface.NORMAL), 0xFFB4B4B8);
+        rerouteNextText.setMaxLines(1);
+        LinearLayout.LayoutParams rnLp = new LinearLayout.LayoutParams(0, -2, 1f);
+        rnLp.leftMargin = px(MD_SIGN_SPACING);
+        rerouteNext.addView(rerouteNextText, rnLp);
+        rerouteNext.setVisibility(GONE);
+        LinearLayout.LayoutParams rnBandLp = new LinearLayout.LayoutParams(-1, px(53));
+        rnBandLp.leftMargin = -px(MD_SIGN_PAD_H); rnBandLp.rightMargin = -px(MD_SIGN_PAD_H); rnBandLp.topMargin = px(14);
+        banner.addView(rerouteNext, rnBandLp);
         // signGrabber — small grey capsule (36 x 5) centred at the bottom of the sign, as in the iOS screenshot; pulling the
         // sign down (or tapping it) opens the step list. Swiping left/right still previews other steps for 5 s.
         // laneGuidance — row of lane arrows inside the sign (REA: NavSignLaneGuidanceView lane width 60 pt, 51 when
@@ -323,12 +357,13 @@ final class IosNavView extends FrameLayout {
         sgLp.gravity = Gravity.CENTER_HORIZONTAL;
         sgLp.topMargin = px(14);
         banner.addView(signGrabber, sgLp);
+        signGrabberView = signGrabber;
         banner.setPadding(px(MD_SIGN_PAD_H), px(MD_SIGN_PAD_TOP), px(MD_SIGN_PAD_H), px(10));
         GestureDetector swipe = new GestureDetector(ctx, new GestureDetector.SimpleOnGestureListener() {
             @Override public boolean onDown(MotionEvent e) { return true; }
             @Override public boolean onSingleTapUp(MotionEvent e) { toggleStepList(); return true; }
             @Override public boolean onFling(MotionEvent a, MotionEvent b, float vx, float vy) {
-                if (Math.abs(vx) < Math.abs(vy)) { if (vy > 0 && !listExpanded) toggleStepList(); return true; }
+                if (Math.abs(vx) < Math.abs(vy)) { if ((vy > 0) != listExpanded) toggleStepList(); return true; }   // down opens, up folds
                 int from = previewStep >= 0 ? previewStep : step;
                 previewSign(Math.max(0, Math.min(steps.size() - 1, from + (vx < 0 ? 1 : -1))));
                 return true;
@@ -363,8 +398,29 @@ final class IosNavView extends FrameLayout {
         stepList = new LinearLayout(ctx);
         stepList.setOrientation(LinearLayout.VERTICAL);
         listScroll.addView(stepList);
-        listScroll.setVisibility(GONE);
-        signStack.addView(listScroll, new LinearLayout.LayoutParams(-1, px(360)));   // STAND-IN list height
+        // listPanel — expanded step list (sign pulled down, simrc-0048): the sign grows to almost the full screen (its bottom
+        // edge 51 pt above the screen bottom) with a grey up-chevron at the bottom that folds it back (tap or swipe up);
+        // the sign's grabber hides while it is open. Height is set in toggleStepList from the real screen size.
+        listPanel = new LinearLayout(ctx);
+        listPanel.setOrientation(LinearLayout.VERTICAL);
+        listPanel.setBackground(round(SIGN_GLASS, 0, 0, MD_SIGN_RADIUS, MD_SIGN_RADIUS));
+        listPanel.setElevation(6 * dp);
+        listPanel.setPadding(px(MD_SIGN_PAD_H), 0, px(MD_SIGN_PAD_H), 0);
+        listPanel.addView(listScroll, new LinearLayout.LayoutParams(-1, 0, 1f));
+        View chevron = new View(ctx) {
+            private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+            @Override protected void onDraw(Canvas c) {
+                p.setColor(0xFF828386); p.setStyle(Paint.Style.STROKE); p.setStrokeWidth(4 * dp); p.setStrokeCap(Paint.Cap.ROUND);
+                float w = getWidth(), h = getHeight(), cw = 26 * dp, ch = 5 * dp;   // chevron 52 x 10 pt (by eye, simrc-0048)
+                Path v = new Path(); v.moveTo(w / 2 - cw, h / 2 + ch); v.lineTo(w / 2, h / 2 - ch); v.lineTo(w / 2 + cw, h / 2 + ch);
+                c.drawPath(v, p);
+            }
+        };
+        chevron.setContentDescription("Collapse route steps");
+        chevron.setOnClickListener(v -> { if (listExpanded) toggleStepList(); });
+        listPanel.addView(chevron, new LinearLayout.LayoutParams(-1, px(62)));
+        listPanel.setVisibility(GONE);
+        signStack.addView(listPanel, new LinearLayout.LayoutParams(-1, px(360)));
         FrameLayout.LayoutParams stackLp = new FrameLayout.LayoutParams(-1, -2, Gravity.TOP);
         stackLp.setMargins(px(8), px(8), px(8), 0);   // STAND-IN: sign container insets not extracted
         addView(signStack, stackLp);
@@ -393,7 +449,8 @@ final class IosNavView extends FrameLayout {
         LinearLayout column = new LinearLayout(ctx);
         column.setOrientation(LinearLayout.VERTICAL);
         column.setGravity(Gravity.CENTER_HORIZONTAL);
-        String[][] buttons = {{"route", "Overview"}, {"audio0", "Audio"}, {"report", "Report"}};
+        // iOS 26.1 Simulator: only two buttons, 'OverviewButton' (x 326, y 168) and 'AudioControlButton' (10 pt below).
+        String[][] buttons = {{"route", "Overview Mode"}, {"audio0", "Audio Control"}};
         NavIcon audio = null;
         for (String[] b : buttons) {
             NavIcon btn = new NavIcon(ctx, b[0]);
@@ -402,12 +459,11 @@ final class IosNavView extends FrameLayout {
             btn.setElevation(2 * dp);
             btn.setOnClickListener(v -> {
                 DiagLog.log("iosnav button " + b[1]);
-                if (b[1].equals("Audio")) cycleVoiceLevel();
-                else if (b[1].equals("Report")) showIncident();
-                else if (b[1].equals("Overview") && live && overlay != null) overlay.overview();   // whole route, following pauses
+                if (b[1].equals("Audio Control")) toggleVoiceSheet();   // iOS: opens the Voice Controls card (simrc-0030/0070)
+                else toggleOverview();                                  // Overview Mode <-> Turn-by-Turn Mode (simrc-0024/0027)
             });
-            if (b[1].equals("Audio")) btn.setOnLongClickListener(v -> { toggleSettings(); return true; });
-            if (b[1].equals("Audio")) audio = btn;
+            if (b[1].equals("Audio Control")) btn.setOnLongClickListener(v -> { toggleSettings(); return true; });
+            if (b[1].equals("Audio Control")) audio = btn; else overviewButton = btn;
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(px(60), px(60));
             lp.topMargin = px(10);
             column.addView(btn, lp);
@@ -445,6 +501,7 @@ final class IosNavView extends FrameLayout {
         LinearLayout header = new LinearLayout(ctx);
         header.setOrientation(LinearLayout.VERTICAL);
         View grabber = new View(ctx);   // trayGrabber — 36 x 5 grey capsule centred at the top
+        trayGrabber = grabber;
         grabber.setBackground(round(0x4D3C3C43, 2.5f, 2.5f, 2.5f, 2.5f));
         LinearLayout.LayoutParams gLp = new LinearLayout.LayoutParams(px(36), px(5));
         gLp.gravity = Gravity.CENTER_HORIZONTAL;
@@ -458,35 +515,49 @@ final class IosNavView extends FrameLayout {
         etaDistance = trayValue(ctx, metrics, "mi");
         metrics.setPadding(px(MD_TRAY_PAD_H), 0, px(MD_TRAY_PAD_H), 0);   // NavigationTray.Metrics horizontal padding 16
         header.addView(metrics, new LinearLayout.LayoutParams(-1, px(80)));   // NavigationTray.Metrics frame height 80
+        trayMetrics = metrics;
+        // arrivalBox — tray at arrival (simrc-0096): bold title + grey '<distance> to <destination>' centred, End Route right
+        // under it (no expanding), and the sign / buttons / speed sign / road pill gone. iOS titled it 'Parking' because the
+        // drive ended at a parking lot; we have no parking data, so the title is 'Arrived' (STAND-IN title rule).
+        arrivalBox = new LinearLayout(ctx);
+        arrivalBox.setOrientation(LinearLayout.VERTICAL);
+        arrivalBox.setGravity(Gravity.CENTER_HORIZONTAL);
+        arrivalBox.setPadding(0, px(16), 0, px(4));
+        arrivalTitle = label(ctx, 26, Typeface.DEFAULT_BOLD, LABEL);
+        arrivalSub = label(ctx, 20, Typeface.DEFAULT, SECONDARY_LABEL);
+        arrivalBox.addView(arrivalTitle); arrivalBox.addView(arrivalSub);
+        arrivalBox.setVisibility(GONE);
+        header.addView(arrivalBox, new LinearLayout.LayoutParams(-1, -2));
         tray.addView(header, new LinearLayout.LayoutParams(-1, -2));
         endRow = new LinearLayout(ctx);
         endRow.setOrientation(LinearLayout.VERTICAL);
-        endRow.setPadding(px(16), 0, px(16), px(10));   // NavTrayMetrics defaultHorizontalPadding 16; tray footer 10
-        // trayActionRows — expanded ETA card rows (NavTrayActionCell): 70 pt tall, 46x46 round icon background
-        // (corner 23, tertiarySystemFill), title Body 17 pt (STAND-IN: text style constant not resolved).
-        String[][] actions = {{"＋", "Add Stop"}, {"⇪", "Share ETA"}, {"⚠", "Report an Incident"}, {"⚙", "Voice & Settings"}};
-        for (String[] a : actions) {
-            LinearLayout row = new LinearLayout(ctx);
-            row.setOrientation(LinearLayout.HORIZONTAL);
-            row.setGravity(Gravity.CENTER_VERTICAL);
-            TextView icon = label(ctx, 20, Typeface.DEFAULT, 0xFF007AFF);
-            icon.setText(a[0]);
-            icon.setGravity(Gravity.CENTER);
-            icon.setBackground(round(TERTIARY_FILL, 23, 23, 23, 23));
-            row.addView(icon, new LinearLayout.LayoutParams(px(46), px(46)));
-            TextView t = label(ctx, 17, Typeface.DEFAULT, LABEL);
-            t.setText(a[1]);
-            LinearLayout.LayoutParams tLp = new LinearLayout.LayoutParams(0, -2, 1f);
-            tLp.leftMargin = px(16);
-            row.addView(t, tLp);
-            row.setOnClickListener(v -> {
-                DiagLog.log("iosnav tray action " + a[1]);
-                if (a[1].equals("Add Stop")) fade(categoryList, categoryList.getVisibility() != VISIBLE);
-                else if (a[1].equals("Report an Incident")) showIncident();
-                else if (a[1].equals("Voice & Settings")) toggleSettings();   // visible way into settingsPanel (user 2026-12-05)
-            });
-            endRow.addView(row, new LinearLayout.LayoutParams(-1, px(70)));
-        }
+        // trayRows — expanded nav tray as in the iOS 26.1 Simulator (simrc-0042 + a11y 'NavigationCell' frames): rows start
+        // 23.4 pt from the screen edge (tray margin 17 + 6.4) and are 65.3 pt tall; a destination row in its own rounded
+        // group, then one group with 'Add Stop' (blue +) and 'Voice Controls' (grey speaker) split by an inset hairline;
+        // groups 10.6 pt apart, End Route 19.6 pt below. STAND-IN: group fill and radius by eye; destination icon is a
+        // generic star (iOS shows the place's category artwork, not available here).
+        endRow.setPadding(px(6.4f), px(6), px(6.4f), px(10));
+        LinearLayout destGroup = trayGroup(ctx);
+        TextView destIcon = label(ctx, 20, Typeface.DEFAULT_BOLD, 0xFFFFFFFF);
+        destIcon.setText("★"); destIcon.setGravity(Gravity.CENTER);
+        destIcon.setBackground(round(0xFF6E6FD8, 19, 19, 19, 19));
+        trayDestName = trayRow(ctx, destGroup, destIcon, DEST, () -> DiagLog.log("iosnav tray destination row"));
+        endRow.addView(destGroup, new LinearLayout.LayoutParams(-1, -2));
+        LinearLayout actGroup = trayGroup(ctx);
+        TextView plus = label(ctx, 34, Typeface.create("sans-serif-light", Typeface.NORMAL), 0xFF007AFF);
+        plus.setText("+"); plus.setGravity(Gravity.CENTER);
+        trayRow(ctx, actGroup, plus, "Add Stop", () -> fade(categoryList, categoryList.getVisibility() != VISIBLE));
+        View hair = new View(ctx);
+        hair.setBackgroundColor(0x26000000);
+        LinearLayout.LayoutParams hairLp = new LinearLayout.LayoutParams(-1, Math.max(1, Math.round(0.5f * dp)));
+        hairLp.leftMargin = px(64.3f); hairLp.rightMargin = px(15);
+        actGroup.addView(hair, hairLp);
+        NavIcon spk = new NavIcon(ctx, "audio0");
+        spk.setInk(0xFF8E8E93);
+        trayRow(ctx, actGroup, spk, "Voice Controls", this::openVoiceSheet);
+        LinearLayout.LayoutParams agLp = new LinearLayout.LayoutParams(-1, -2);
+        agLp.topMargin = px(10.6f);
+        endRow.addView(actGroup, agLp);
         // endRouteButton — full-width red capsule "End Route" (white bold), systemRed; REA NavTrayMetrics endButtonHeight 60,
         // Title2 Bold, top padding 20.
         TextView end = label(ctx, 22, Typeface.create("sans-serif", Typeface.BOLD), 0xFFFFFFFF);
@@ -495,11 +566,12 @@ final class IosNavView extends FrameLayout {
         end.setBackground(round(SYSTEM_RED, 30, 30, 30, 30));
         end.setOnClickListener(v -> { DiagLog.log("iosnav end tapped"); if (onEnd != null) onEnd.run(); });
         LinearLayout.LayoutParams endLp = new LinearLayout.LayoutParams(-1, px(60));
-        endLp.topMargin = px(20);
+        endLp.topMargin = px(19.6f);
         endRow.addView(end, endLp);
         endRow.setVisibility(GONE);
         tray.addView(endRow);
         header.setOnClickListener(v -> {
+            if (arrivedShown) return;   // arrival tray has no expanded state
             boolean open = endRow.getVisibility() != VISIBLE;
             // etaTray open/close: card height change uses the CardAnimation default curve (IOS_CARD_MS / IOS_CARD_CURVE);
             // NavTrayHeaderView -_updateLayout fades header parts between alpha 0.3 and 1 as it expands.
@@ -686,18 +758,18 @@ final class IosNavView extends FrameLayout {
         setLp.setMargins(px(24), 0, px(24), 0);
         addView(settingsPanel, setLp);
 
-        // recenterPill — white rounded pill "Recenter" (iOS "[Navigation] Recenter", Maps Localizable) in blue text, left
-        // side just above the tray; appears when the user moves the map during a live trip, tap = follow the car again.
-        // STAND-IN position/size (iOS layout not read).
-        recenterPill = label(ctx, 17, Typeface.create("sans-serif-medium", Typeface.BOLD), 0xFF007AFF);
-        recenterPill.setText("Recenter");
-        recenterPill.setBackground(round(0xFFFFFFFF, 20, 20, 20, 20));
-        recenterPill.setPadding(px(16), px(9), px(16), px(9));
-        recenterPill.setElevation(4 * dp);
-        recenterPill.setVisibility(GONE);
-        recenterPill.setOnClickListener(v -> { if (overlay != null) overlay.recenter(); });
-        FrameLayout.LayoutParams rcLp = new FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.START);
-        rcLp.setMargins(px(17), 0, 0, px(20 + 100 + 30));
+        // recenterPill — round 60 pt 'Recenter' button (iOS RecenterButton, simrc-0045 frame x 16, y 670.7 on a 874 pt
+        // screen -> 143.3 pt above the bottom), shown when the map was moved during a live trip; tap = follow the car again.
+        // STAND-IN glyph (navigation arrow; SF Symbols are not on Android).
+        NavIcon rc = new NavIcon(ctx, "recenter");
+        rc.setContentDescription("Recenter");
+        rc.setBackground(round(0xFFFFFFFF, 30, 30, 30, 30));
+        rc.setElevation(2 * dp);
+        rc.setVisibility(GONE);
+        rc.setOnClickListener(v -> { if (overlay != null) overlay.recenter(); });
+        recenterPill = rc;
+        FrameLayout.LayoutParams rcLp = new FrameLayout.LayoutParams(px(60), px(60), Gravity.BOTTOM | Gravity.START);
+        rcLp.setMargins(px(16), 0, 0, px(143.3f));
         addView(recenterPill, rcLp);
         // failCard — white rounded card in the middle: "Directions Not Available" (iOS Maps string) title, the reason in grey,
         // and two blue actions "Try Again" / "End Route". Shown when a live trip gets no route (no network, HTTP error…).
@@ -730,8 +802,280 @@ final class IosNavView extends FrameLayout {
         fcLp.setMargins(px(24), 0, px(24), 0);
         addView(failCard, fcLp);
 
+        // ---------------- voiceSheet: iOS 'Voice Controls' card (iOS 26.1 Simulator simrc-0070 + its a11y tree) ----------------
+        // Card 8 pt from the screen sides and bottom; title 'Voice Controls' + 'Close' (42.2 pt, x 336.4); three segments
+        // 'Muted' / 'Alerts Only' / 'Unmuted' (113.6 x 76.8 pt, 3.5 pt apart, first at x 27.2) in a grey capsule, the chosen
+        // one a white capsule, captions under them; 'Volume' header; grouped rows 'Louder' / 'Normal' / 'Softer' (355.3 x
+        // 65.3 pt from x 23.4) with a round waveform icon (blue when chosen) and a blue check. Opens from the speaker button
+        // and the tray's 'Voice Controls' row. Closes by itself after a few seconds with no input (Simulator: open at seq 70,
+        // still open at 71, gone by 72; exact delay not read -> live hook NAV_VOICE_SHEET_AUTOCLOSE_S, default 4 s STAND-IN).
+        // STAND-IN: card radius, title/caption sizes and fills measured by eye; slide-up uses the tray card curve.
+        // NOT iOS: the small 'More Settings' line at the bottom keeps our settings panel reachable (user asked for a
+        // visible way in, 2026-12-05).
+        voiceScrim = new View(ctx);
+        voiceScrim.setVisibility(GONE);
+        voiceScrim.setOnClickListener(v -> closeVoiceSheet("scrim"));
+        addView(voiceScrim, new FrameLayout.LayoutParams(-1, -1));
+        voiceSheet = new LinearLayout(ctx);
+        voiceSheet.setOrientation(LinearLayout.VERTICAL);
+        voiceSheet.setBackground(round(GLASS_STANDIN, 44, 44, 44, 44));
+        voiceSheet.setElevation(12 * dp);
+        voiceSheet.setPadding(px(15.4f), px(22), px(15.4f), px(14));
+        voiceSheet.setClickable(true);
+        voiceSheet.setVisibility(GONE);
+        LinearLayout vHead = new LinearLayout(ctx);
+        vHead.setOrientation(LinearLayout.HORIZONTAL);
+        vHead.setGravity(Gravity.CENTER_VERTICAL);
+        TextView vTitle = label(ctx, 30, Typeface.DEFAULT_BOLD, LABEL);
+        vTitle.setText("Voice Controls");
+        LinearLayout.LayoutParams vtLp = new LinearLayout.LayoutParams(0, -2, 1f);
+        vtLp.leftMargin = px(12);
+        vHead.addView(vTitle, vtLp);
+        TextView vClose = label(ctx, 24, Typeface.DEFAULT, LABEL);
+        vClose.setText("✕");
+        vClose.setGravity(Gravity.CENTER);
+        vClose.setContentDescription("Close");
+        vClose.setOnClickListener(v -> closeVoiceSheet("x"));
+        vHead.addView(vClose, new LinearLayout.LayoutParams(px(42.2f), px(42.2f)));
+        voiceSheet.addView(vHead, new LinearLayout.LayoutParams(-1, -2));
+        LinearLayout segs = new LinearLayout(ctx);
+        segs.setOrientation(LinearLayout.HORIZONTAL);
+        segs.setBackground(round(0x14000000, 42, 42, 42, 42));
+        segs.setPadding(px(3.8f), px(3.8f), px(3.8f), px(3.8f));
+        LinearLayout caps = new LinearLayout(ctx);
+        caps.setOrientation(LinearLayout.HORIZONTAL);
+        String[][] segDefs = {{"audio2", "Muted"}, {"audio1", "Alerts Only"}, {"audio0", "Unmuted"}};
+        for (int i = 0; i < segDefs.length; i++) {
+            final int lv = VOICE_SEG_LEVEL[i];
+            FrameLayout cell = new FrameLayout(ctx);
+            cell.addView(new NavIcon(ctx, segDefs[i][0]), new FrameLayout.LayoutParams(-1, -1));
+            cell.setContentDescription(segDefs[i][1]);
+            cell.setOnClickListener(v -> { setVoiceLevel(lv); refreshVoiceSheet(); bumpVoiceSheet(); });
+            LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(0, px(76.8f), 1f);
+            if (i > 0) cLp.leftMargin = px(3.5f);
+            segs.addView(cell, cLp);
+            voiceSegs.add(cell);
+            TextView cap = label(ctx, 17, Typeface.create("sans-serif-medium", Typeface.NORMAL), SECONDARY_LABEL);
+            cap.setText(segDefs[i][1]);
+            cap.setGravity(Gravity.CENTER_HORIZONTAL);
+            caps.addView(cap, new LinearLayout.LayoutParams(0, -2, 1f));
+            voiceSegLabels.add(cap);
+        }
+        LinearLayout.LayoutParams segLp = new LinearLayout.LayoutParams(-1, -2);
+        segLp.topMargin = px(15.4f);
+        voiceSheet.addView(segs, segLp);
+        LinearLayout.LayoutParams capLp = new LinearLayout.LayoutParams(-1, -2);
+        capLp.topMargin = px(10);
+        voiceSheet.addView(caps, capLp);
+        TextView volHead = label(ctx, 20, Typeface.DEFAULT_BOLD, LABEL);
+        volHead.setText("Volume");
+        LinearLayout.LayoutParams vhLp = new LinearLayout.LayoutParams(-2, -2);
+        vhLp.leftMargin = px(4); vhLp.topMargin = px(28); vhLp.bottomMargin = px(12);
+        voiceSheet.addView(volHead, vhLp);
+        LinearLayout volGroup = trayGroup(ctx);
+        String[][] volDefs = {{"wave2", "Louder"}, {"wave1", "Normal"}, {"wave0", "Softer"}};
+        for (int i = 0; i < volDefs.length; i++) {
+            final int choice = VOLUME_ROW_CHOICE[i];
+            if (i > 0) {
+                View h = new View(ctx);
+                h.setBackgroundColor(0x26000000);
+                LinearLayout.LayoutParams hLp = new LinearLayout.LayoutParams(-1, Math.max(1, Math.round(0.5f * dp)));
+                hLp.leftMargin = px(64.3f); hLp.rightMargin = px(15);
+                volGroup.addView(h, hLp);
+            }
+            NavIcon wave = new NavIcon(ctx, volDefs[i][0]);
+            TextView check = label(ctx, 22, Typeface.DEFAULT_BOLD, 0xFF007AFF);
+            check.setText("✓");
+            trayRow(ctx, volGroup, wave, volDefs[i][1], () -> {
+                prefs.edit().putInt(KEY_VOICE_VOLUME, choice).apply();
+                DiagLog.log("iosnav voice volume=" + VOICE_VOLUME_NAMES[choice]);
+                refreshVoiceSheet(); bumpVoiceSheet();
+            });
+            LinearLayout row = (LinearLayout) volGroup.getChildAt(volGroup.getChildCount() - 1);
+            LinearLayout.LayoutParams ckLp = new LinearLayout.LayoutParams(-2, -2);
+            ckLp.rightMargin = px(20);
+            row.addView(check, ckLp);
+            volumeRows.add(new View[]{wave, check});
+        }
+        voiceSheet.addView(volGroup, new LinearLayout.LayoutParams(-1, -2));
+        TextView more = label(ctx, 15, Typeface.DEFAULT, 0xFF007AFF);
+        more.setText("More Settings");
+        more.setGravity(Gravity.CENTER);
+        more.setOnClickListener(v -> { closeVoiceSheet("more"); openSettings(); });
+        LinearLayout.LayoutParams moreLp = new LinearLayout.LayoutParams(-1, px(40));
+        moreLp.topMargin = px(8);
+        voiceSheet.addView(more, moreLp);
+        FrameLayout.LayoutParams vsLp = new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM);
+        vsLp.setMargins(px(8), 0, px(8), px(8));
+        addView(voiceSheet, vsLp);
+
         updateAudioButton();
         if (isNight()) applyNight();
+    }
+
+    // Voice Controls segment order -> guidance level (0 all, 1 alerts only, 2 muted) and volume row order -> volume choice.
+    private static final int[] VOICE_SEG_LEVEL = {2, 1, 0};
+    private static final int[] VOLUME_ROW_CHOICE = {2, 1, 0};
+
+    /** Rounded grouped-list background used by the expanded tray and the Voice Controls card. STAND-IN fill/radius. */
+    private LinearLayout trayGroup(Context ctx) {
+        LinearLayout g = new LinearLayout(ctx);
+        g.setOrientation(LinearLayout.VERTICAL);
+        g.setBackground(round(0x0F000000, 32.6f, 32.6f, 32.6f, 32.6f));
+        return g;
+    }
+
+    /**
+     * One iOS 'NavigationCell' row (65.3 pt): 38 pt round icon 12.6 pt in, title 20 pt 13.7 pt after it (positions from the
+     * Simulator screenshots simrc-0042 / simrc-0070). Adds it to group and returns the title.
+     */
+    private TextView trayRow(Context ctx, LinearLayout group, View icon, String title, Runnable onTap) {
+        LinearLayout row = new LinearLayout(ctx);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(px(12.6f), 0, 0, 0);
+        row.addView(icon, new LinearLayout.LayoutParams(px(38), px(38)));
+        TextView t = label(ctx, 20, Typeface.DEFAULT, LABEL);
+        t.setText(title);
+        t.setMaxLines(1);
+        LinearLayout.LayoutParams tLp = new LinearLayout.LayoutParams(0, -2, 1f);
+        tLp.leftMargin = px(13.7f);
+        row.addView(t, tLp);
+        row.setOnClickListener(v -> { DiagLog.log("iosnav row " + title); onTap.run(); });
+        group.addView(row, new LinearLayout.LayoutParams(-1, px(65.3f)));
+        return t;
+    }
+
+    private final Runnable voiceAutoClose = () -> closeVoiceSheet("auto");
+
+    private void toggleVoiceSheet() { if (voiceOpen) closeVoiceSheet("toggle"); else openVoiceSheet(); }
+
+    /** Slides the Voice Controls card up from the bottom (tray card curve) and starts its auto-close timer. */
+    private void openVoiceSheet() {
+        if (voiceOpen) return;
+        voiceOpen = true;
+        refreshVoiceSheet();
+        voiceScrim.setVisibility(VISIBLE);
+        voiceSheet.animate().cancel();
+        voiceSheet.setTranslationY(getHeight());
+        voiceSheet.setVisibility(VISIBLE);
+        voiceSheet.animate().translationY(0).setDuration(IOS_CARD_MS).setInterpolator(IOS_CARD_CURVE).start();
+        bumpVoiceSheet();
+        if (android.os.Build.VERSION.SDK_INT >= 33 && voiceBackCb == null && getContext() instanceof android.app.Activity) {
+            android.window.OnBackInvokedCallback cb = () -> closeVoiceSheet("back");
+            ((android.app.Activity) getContext()).getOnBackInvokedDispatcher()
+                    .registerOnBackInvokedCallback(android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, cb);
+            voiceBackCb = cb;
+        }
+        DiagLog.log("iosnav voice controls open level=" + VOICE_LEVEL_NAMES[voiceLevel()] + " volume=" + VOICE_VOLUME_NAMES[voiceVolumeChoice()]);
+    }
+
+    /** reason: x | scrim | toggle | auto | back | more | end. */
+    private void closeVoiceSheet(String reason) {
+        if (!voiceOpen) return;
+        voiceOpen = false;
+        ui.removeCallbacks(voiceAutoClose);
+        voiceScrim.setVisibility(GONE);
+        voiceSheet.animate().cancel();
+        voiceSheet.animate().translationY(voiceSheet.getHeight() + px(8)).setDuration(IOS_CARD_MS).setInterpolator(IOS_CARD_CURVE)
+                .withEndAction(() -> { if (!voiceOpen) voiceSheet.setVisibility(GONE); }).start();
+        if (android.os.Build.VERSION.SDK_INT >= 33 && voiceBackCb != null && getContext() instanceof android.app.Activity) {
+            ((android.app.Activity) getContext()).getOnBackInvokedDispatcher()
+                    .unregisterOnBackInvokedCallback((android.window.OnBackInvokedCallback) voiceBackCb);
+            voiceBackCb = null;
+        }
+        DiagLog.log("iosnav voice controls close reason=" + reason);
+    }
+
+    /** (Re)starts the auto-close timer; any tap in the card counts as input. 0 or less = never auto-close. */
+    private void bumpVoiceSheet() {
+        ui.removeCallbacks(voiceAutoClose);
+        long ms = Math.round(1000 * com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("NAV_VOICE_SHEET_AUTOCLOSE_S", 4d));
+        if (ms > 0) ui.postDelayed(voiceAutoClose, ms);
+    }
+
+    /** Chosen segment = white capsule, black glyph and caption; chosen volume row = blue icon + check. */
+    private void refreshVoiceSheet() {
+        int label = isNight() ? NIGHT_LABEL : LABEL, secondary = isNight() ? NIGHT_SECONDARY : SECONDARY_LABEL;
+        for (int i = 0; i < voiceSegs.size(); i++) {
+            boolean on = VOICE_SEG_LEVEL[i] == voiceLevel();
+            View cell = voiceSegs.get(i);
+            cell.setBackground(on ? round(isNight() ? 0xFF3A3A3C : 0xFFFFFFFF, 38.4f, 38.4f, 38.4f, 38.4f) : null);
+            ((NavIcon) ((FrameLayout) cell).getChildAt(0)).setInk(on ? label : 0xFF8E8E93);
+            voiceSegLabels.get(i).setTextColor(on ? label : secondary);
+        }
+        for (int i = 0; i < volumeRows.size(); i++) {
+            boolean on = VOLUME_ROW_CHOICE[i] == voiceVolumeChoice();
+            NavIcon icon = (NavIcon) volumeRows.get(i)[0];
+            icon.setBackground(round(on ? 0xFF007AFF : 0x14000000, 19, 19, 19, 19));
+            icon.setInk(on ? 0xFFFFFFFF : 0xFF8E8E93);
+            volumeRows.get(i)[1].setVisibility(on ? VISIBLE : INVISIBLE);
+        }
+    }
+
+    /** 'Overview Mode' <-> 'Turn-by-Turn Mode' (iOS: same button, glyph and label swap; simrc-0024 -> simrc-0027). */
+    private void toggleOverview() {
+        setOverviewMode(!overviewMode);
+        if (live && overlay != null) { if (overviewMode) overlay.overview(); else overlay.recenter(); }
+        DiagLog.log("iosnav " + (overviewMode ? "overview mode" : "turn-by-turn mode") + (live ? "" : " (demo: no map camera)"));
+    }
+
+    private void setOverviewMode(boolean on) {
+        overviewMode = on;
+        if (overviewButton == null) return;
+        overviewButton.setKind(on ? "tbt" : "route");
+        overviewButton.setContentDescription(on ? "Turn-by-Turn Mode" : "Overview Mode");
+    }
+
+    /**
+     * Arrival (simrc-0096): sign, buttons, speed sign and road pill go away; the tray shows the title and
+     * '<distance> to <destination>' with End Route under it. sub = the grey line.
+     */
+    private void showArrival(String sub) {
+        if (!sub.contentEquals(arrivalSub.getText())) arrivalSub.setText(sub);
+        if (arrivedShown) return;
+        arrivedShown = true;
+        arrivalTitle.setText("Arrived");
+        if (listExpanded) toggleStepList();
+        ChangeBounds grow = new ChangeBounds();
+        grow.setDuration(IOS_CARD_MS);
+        grow.setInterpolator(IOS_CARD_CURVE);
+        TransitionManager.beginDelayedTransition(IosNavView.this, grow);
+        trayGrabber.setVisibility(GONE); trayMetrics.setVisibility(GONE); arrivalBox.setVisibility(VISIBLE);
+        for (int i = 0; i < endRow.getChildCount() - 1; i++) endRow.getChildAt(i).setVisibility(GONE);   // End Route only
+        endRow.setVisibility(VISIBLE);
+        fade(signTop, false); fade(buttonColumn, false); fade(roadPill, false);
+        if (speedSignView.getVisibility() == VISIBLE) fade(speedSignView, false);
+        DiagLog.log("iosnav arrival tray \"" + sub + "\"");
+    }
+
+    /** Undo showArrival (new trip / restart). */
+    private void resetArrival() {
+        arrivedShown = false;
+        trayGrabber.setVisibility(VISIBLE); trayMetrics.setVisibility(VISIBLE); arrivalBox.setVisibility(GONE);
+        for (int i = 0; i < endRow.getChildCount(); i++) endRow.getChildAt(i).setVisibility(VISIBLE);
+        for (View v : new View[]{signTop, buttonColumn, roadPill}) { v.animate().cancel(); v.setAlpha(1f); v.setVisibility(VISIBLE); }
+    }
+
+    /** Short maneuver words for the band under 'Rerouting…' (iOS 'Turn left'; the other wordings are STAND-IN). */
+    private static String shortManeuver(String arrow) {
+        switch (arrow) {
+            case "right": return "Turn right";
+            case "left": return "Turn left";
+            case "merge_right": return "Keep right";
+            case "merge_left": return "Keep left";
+            case "exit_right": return "Exit right";
+            case "exit_left": return "Exit left";
+            case "uturn_rhd0": case "uturn_side1": return "Make a U-turn";
+            default: return "Continue";
+        }
+    }
+
+    private void updateRerouteNext(boolean rerouting) {
+        DemoStep s = steps.get(Math.max(0, Math.min(steps.size() - 1, step)));
+        boolean show = rerouting && !s.arrow.equals("reroute") && !s.arrow.equals("arrival");
+        if (show) { rerouteNextArrow.setKind(s.arrow); rerouteNextText.setText(shortManeuver(s.arrow)); }
+        rerouteNext.setVisibility(show ? VISIBLE : GONE);
     }
 
     // ---------------- Night appearance (gap list "Automatic night appearance") ----------------
@@ -744,8 +1088,9 @@ final class IosNavView extends FrameLayout {
                 == android.content.res.Configuration.UI_MODE_NIGHT_YES;
     }
     private void applyNight() {
-        View[] cards = {tray, roadPill, settingsPanel, categoryList, incidentCard, failCard, recenterPill};
-        float[] radii = {40, 14, 14, 14, 30, 30, 20};
+        View[] cards = {tray, roadPill, settingsPanel, categoryList, incidentCard, failCard, recenterPill, voiceSheet};
+        float[] radii = {40, 14, 14, 14, 30, 30, 30, 44};
+        if (recenterPill instanceof NavIcon) ((NavIcon) recenterPill).setInk(NIGHT_LABEL);
         for (int i = 0; i < cards.length; i++) if (cards[i] != null) cards[i].setBackground(round(NIGHT_CARD, radii[i], radii[i], radii[i], radii[i]));
         for (int i = 0; i < ((LinearLayout) buttonColumn).getChildCount(); i++) {
             View b = ((LinearLayout) buttonColumn).getChildAt(i);
@@ -756,7 +1101,7 @@ final class IosNavView extends FrameLayout {
         DiagLog.log("iosnav night appearance on");
     }
     private void recolor(View v) {
-        if (v == banner || v == thenRow || v == stepList.getParent()) return;   // dark glass sign keeps its own colours
+        if (v == banner || v == thenRow || v == listPanel) return;   // dark glass sign keeps its own colours
         if (v instanceof TextView) {
             TextView t = (TextView) v; int c = t.getCurrentTextColor();
             if (c == LABEL) t.setTextColor(NIGHT_LABEL); else if (c == SECONDARY_LABEL) t.setTextColor(NIGHT_SECONDARY);
@@ -842,6 +1187,7 @@ final class IosNavView extends FrameLayout {
 
     /** Back button: closes the sheet and returns true; returns false when it was not open (normal back then runs). */
     boolean closeSettingsForBack() {
+        if (voiceOpen) { closeVoiceSheet("back"); return true; }
         if (!settingsOpen) return false;
         closeSettings("back");
         return true;
@@ -858,6 +1204,7 @@ final class IosNavView extends FrameLayout {
         try {
             switch (e.getActionMasked()) {
                 case MotionEvent.ACTION_DOWN:
+                    if (arrivedShown) return false;
                     dragStartY = e.getRawY();
                     trayDragging = false;
                     if (dragVel != null) dragVel.recycle();
@@ -970,9 +1317,6 @@ final class IosNavView extends FrameLayout {
     }
 
     private int voiceLevel() { return Math.max(0, Math.min(2, prefs.getInt(KEY_VOICE_LEVEL, 0))); }
-
-    // Audio button cycles iOS's three NavAudioType levels: all -> alerts only -> muted.
-    private void cycleVoiceLevel() { setVoiceLevel((voiceLevel() + 1) % 3); }
 
     // Sets the guidance level (audio button cycle and the "Voice" drop-down both land here).
     private void setVoiceLevel(int level) {
@@ -1185,7 +1529,8 @@ final class IosNavView extends FrameLayout {
     void start() {
         detachSession();
         speedSignView.setVisibility(VISIBLE);
-        ((LinearLayout) buttonColumn).getChildAt(2).setVisibility(VISIBLE);   // Report (demo sample incident)
+        resetArrival(); setOverviewMode(false);
+        trayDestName.setText(DEST);
         steps = java.util.Arrays.asList(DEMO); realSteps = null; spokenLines.clear();
         step = 0; metersLeft = DEMO[0].meters; tripSeconds = 23 * 60; tripMeters = 12_400;
         endRow.setVisibility(GONE);
@@ -1209,6 +1554,7 @@ final class IosNavView extends FrameLayout {
         detachSession();
         running = false; ui.removeCallbacks(tick); routeGen++;
         closeSettings("end");   // ending the route also closes an open settings sheet (and its back-button hook)
+        closeVoiceSheet("end");
         voice.stop();
         DiagLog.log("iosnav stop step=" + step);
     }
@@ -1221,6 +1567,7 @@ final class IosNavView extends FrameLayout {
         detachSession();
         running = false; ui.removeCallbacks(tick); routeGen++;
         closeSettings("end");
+        closeVoiceSheet("end");
         voice.release();
     }
 
@@ -1238,15 +1585,21 @@ final class IosNavView extends FrameLayout {
         realSteps = null; spokenLines.clear();
         step = 0; metersLeft = 0; shownStep = -1; spokenStep = -1; previewStep = -1;
         speedSignView.setVisibility(GONE);   // no real speed limit source (directions reply has none) -> no sign
-        // Report hidden in live trips: it only has the demo's sample incident and no real report submission (review B13).
-        ((LinearLayout) buttonColumn).getChildAt(2).setVisibility(GONE);
+        resetArrival(); setOverviewMode(false);
+        trayDestName.setText(s.destName);
         endRow.setVisibility(GONE);
         // clear what an earlier trip / the demo left on the sign and tray (review B21)
         road.setText(""); distance.setText(""); lanes.setLanes(null, (boolean[]) null); thenRow.setVisibility(GONE);
         bannerArrow.setKind("proceed"); setMetric(etaArrival, "–"); setMetric(etaLeft, "–"); setMetric(etaDistance, "–");
         ui.removeCallbacks(endPreview);
         ov.setSession(s);
-        ov.setOnFollowChanged(() -> fade(recenterPill, live && !ov.isFollowing()));
+        // Back to following (Recenter / Turn-by-Turn Mode) ends overview; the Recenter button is not shown in overview mode
+        // (simrc-0027 has none) — only after the map was moved by hand.
+        ov.setOnFollowChanged(() -> {
+            if (ov.isFollowing()) setOverviewMode(false);
+            boolean want = live && !ov.isFollowing() && !overviewMode;
+            if (want != (recenterPill.getVisibility() == VISIBLE)) fade(recenterPill, want);
+        });
         enterTransition();
         DiagLog.log("iosnav live start dest=" + s.destName + " phase=" + s.phase);
         s.addListener(sessionListener);
@@ -1296,9 +1649,11 @@ final class IosNavView extends FrameLayout {
         bannerContent.setVisibility(rerouting ? GONE : VISIBLE);
         rerouteRow.setVisibility(rerouting ? VISIBLE : GONE);
         show();
+        updateRerouteNext(rerouting);
         if (s.phase == NavSession.Phase.ARRIVED) {   // after show(), so the step swap cannot overwrite it (B22)
             road.setText("Arrived");   // iOS "Arrived [Driving/Walking Navigation]"
             bannerArrow.setKind("arrival"); lanes.setLanes(null, (boolean[]) null); laneKey = "arrived";
+            showArrival(formatDistance((float) st.remaining) + " to " + s.destName);
         }
         overlay.update();
     }
@@ -1471,6 +1826,7 @@ final class IosNavView extends FrameLayout {
         boolean rerouting = s.arrow.equals("reroute") || (live && session != null && session.phase == NavSession.Phase.REROUTING);
         bannerContent.setVisibility(rerouting ? GONE : VISIBLE);
         rerouteRow.setVisibility(rerouting ? VISIBLE : GONE);
+        updateRerouteNext(rerouting);
         if (!rerouting) { bannerArrow.setKind(s.arrow); road.setText(s.road); }
         if (live) laneKey = null;   // live lanes follow the distance window (liveLanes), not the step's first set
         else lanes.setLanes(s.lanes, s.laneHighlight);
@@ -1551,13 +1907,20 @@ final class IosNavView extends FrameLayout {
     /** Tap on the sign: expand/collapse the MapsDesign ManeuverList (every step as its own rounded sign). */
     private void toggleStepList() {
         listExpanded = !listExpanded;
-        View scroll = (View) stepList.getParent();
-        if (listExpanded) rebuildStepList();
+        if (listExpanded) {
+            rebuildStepList();
+            // panel bottom 51 pt above the screen bottom (simrc-0048: panel ends at y 823 of 874 pt)
+            int h = getHeight() - signTop.getTop() - banner.getHeight() - (thenRow.getVisibility() == VISIBLE ? thenRow.getHeight() : 0) - px(51);
+            listPanel.getLayoutParams().height = Math.max(px(120), h);
+        }
         ChangeBounds cb = new ChangeBounds();
         cb.setDuration(MD_SIGN_MS);
         cb.setInterpolator(MD_SIGN_CURVE);
         TransitionManager.beginDelayedTransition(IosNavView.this, cb);
-        scroll.setVisibility(listExpanded ? VISIBLE : GONE);
+        listPanel.setVisibility(listExpanded ? VISIBLE : GONE);
+        signGrabberView.setVisibility(listExpanded ? INVISIBLE : VISIBLE);
+        boolean square = listExpanded || thenRow.getVisibility() == VISIBLE;
+        banner.setBackground(round(SIGN_GLASS, MD_SIGN_RADIUS, MD_SIGN_RADIUS, square ? 0 : MD_SIGN_RADIUS, square ? 0 : MD_SIGN_RADIUS));
         DiagLog.log(listExpanded ? "iosnav [ManeuverList] Expand route steps" : "iosnav [ManeuverList] Collapse route steps");
     }
 
@@ -1720,6 +2083,26 @@ final class IosNavView extends FrameLayout {
                     c.drawPath(b, ink);
                     ink.setColor(inkColor == LABEL ? 0xFFFFFFFF : 0xFF2C2C2E); c.drawRoundRect(28.6f, 21.5f, 31.4f, 30, 1.4f, 1.4f, ink); c.drawCircle(30, 33.2f, 1.6f, ink);
                     ink.setColor(inkColor);
+                    break;
+                }
+                case "tbt": {   // 'Turn-by-Turn Mode' (simrc-0027): short bar above a filled navigation arrowhead. STAND-IN glyph.
+                    ink.setStyle(Paint.Style.STROKE); ink.setStrokeWidth(2.6f);
+                    c.drawLine(30, 14, 30, 21, ink);
+                    ink.setStyle(Paint.Style.FILL);
+                    Path a = new Path(); a.moveTo(30, 24); a.lineTo(40, 46); a.lineTo(30, 40); a.lineTo(20, 46); a.close();
+                    c.drawPath(a, ink);
+                    break;
+                }
+                case "recenter": {   // 'Recenter': filled navigation arrow pointing up-right. STAND-IN glyph.
+                    Path a = new Path(); a.moveTo(42, 17); a.lineTo(33, 43); a.lineTo(29, 31); a.lineTo(17, 27); a.close();
+                    c.drawPath(a, ink);
+                    break;
+                }
+                case "wave0": case "wave1": case "wave2": {   // volume rows Softer / Normal / Louder: waveform bars (simrc-0070)
+                    ink.setStyle(Paint.Style.STROKE); ink.setStrokeWidth(2.6f);
+                    float sc = kind.equals("wave0") ? 0.45f : kind.equals("wave1") ? 0.72f : 1f;
+                    float[] hs = {6, 12, 20, 14, 20, 12, 6};
+                    for (int i = 0; i < hs.length; i++) { float x = 20.4f + i * 3.2f, hh = hs[i] * sc; c.drawLine(x, 30 - hh / 2, x, 30 + hh / 2, ink); }
                     break;
                 }
                 default: {   // audio0 / audio1 / audio2
