@@ -845,7 +845,13 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
                 mesh = addTreeMesh(owner, bytes, TreeAssets.INSTANCE.atlas(key));
                 treeMeshes.put(meshKey, mesh);
             }
-            drawTrees(owner, mesh, item.treeInstanceIds[i], tx, ty, unit, (float) (unit / distance), textured, terrain);
+            // Landmarks (unique DVas models, e.g. One WTC) are lit brighter than trees: iPhone One WTC measured ~1.34x
+            // our old tree light (median rgb 156,176,197 vs 116,132,147, 2026-12-05). Generic tree models are 0x11080000xxxxxxxx.
+            boolean landmark = (t.groupAsset[i] >>> 32) != 0x11080000L;
+            com.iosmaps.rea.flyover.FlyoverRules rules = com.iosmaps.rea.flyover.FlyoverRules.INSTANCE;
+            float ambient = (float) rules.dbl(landmark ? "TESTAPP_LANDMARK_AMBIENT" : "TESTAPP_TREE_AMBIENT", landmark ? 0.83 : 0.62);
+            float sun = (float) rules.dbl(landmark ? "TESTAPP_LANDMARK_SUN" : "TESTAPP_TREE_SUN", landmark ? 0.51 : 0.38);
+            drawTrees(owner, mesh, item.treeInstanceIds[i], tx, ty, unit, (float) (unit / distance), textured, terrain, ambient, sun);
             treeGroupsDrawn++; treeLodDraws[lod]++; treeInstancesDrawn += t.groupBytes[i].length / 28;
         }
     }
@@ -1029,7 +1035,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
     private static native void endBuildings(long owner);
     private static native long addTreeMesh(long owner, byte[] vertices, byte[] atlas);
     private static native long addTreeInstances(long owner, byte[] instances);
-    private static native void drawTrees(long owner, long mesh, long instances, float tx, float ty, float unit, float lift, boolean textured, boolean terrain);
+    private static native void drawTrees(long owner, long mesh, long instances, float tx, float ty, float unit, float lift, boolean textured, boolean terrain, float ambient, float sun);
     private static native long[] bench(int bytes);
     private static native void setPitch(long owner, float radians);
     private static native void setBearing(long owner, float radians);

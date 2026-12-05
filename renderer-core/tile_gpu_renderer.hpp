@@ -416,7 +416,9 @@ void main() {
         item->buffer.replace(std::move(instances));
         const auto id = ++next_; items_.emplace(id, std::move(item)); return id;
     }
-    void drawTrees(std::uint64_t mesh, std::uint64_t instances, float tx, float ty, float unit, float lift, bool textured, bool terrain = false) {
+    // ambient/sun: model light (trees 0.62/0.38; landmarks brighter, iPhone-measured 2026-12-05, live keys in NativeGpuRenderer).
+    void drawTrees(std::uint64_t mesh, std::uint64_t instances, float tx, float ty, float unit, float lift, bool textured, bool terrain = false,
+                   float ambient = 0.62f, float sun = 0.38f) {
         auto m = items_.find(mesh), in = items_.find(instances);
         if (m == items_.end() || !m->second->tree || in == items_.end() || !in->second->treeInstances)
             throw std::invalid_argument("Missing tree resource");
@@ -433,6 +435,7 @@ void main() {
         }
         glUniform4f(treeTransform_, 2 * unit / width_, 2 * unit / height_, 2 * tx / width_ - 1, 1 - 2 * ty / height_);
         glUniform1f(treeLift_, lift);
+        glUniform2f(glGetUniformLocation(treeProgram_, "uModelLight"), ambient, sun);
         glUniform1i(treeTerrain_, terrain && ii.absolute ? (lighting_.groundRelative ? 1 : 2) : 0);
         const bool sample = textured && treeTexture(mi);
         glUniform1f(treeUseTex_, sample ? 1.f : 0.f);
@@ -808,6 +811,7 @@ layout(location=4) in vec4 iYawScale; // yaw radians, sx, sy, sz (tile units)
 layout(location=5) in vec2 aUV;       // atlas uv (TreeAssets.atlas)
 layout(location=6) in float iZ;       // source absolute base, tile units
 uniform int uTerrain;
+uniform vec2 uModelLight;   // ambient, sun (was fixed 0.62 / 0.38)
 uniform vec4 uTransform;
 uniform float uLift;   // tile-unit height -> k (= unit px / camera distance)
 uniform mat4 uMVP;
@@ -823,7 +827,7 @@ void main() {
     float base = uTerrain == 2 ? iZ : 0.0;   // 1 = stand on the flat map, 2 = absolute source base
     float k = uTerrain != 0 ? (base + aPos.z * iYawScale.w) * uLift : min(aPos.z * iYawScale.w * uLift, 0.9);
     vec3 n = normalize(vec3(c * aNormal.x - s * aNormal.y, s * aNormal.x + c * aNormal.y, aNormal.z));
-    float light = 0.62 + 0.38 * max(dot(n, normalize(vec3(-0.35, 0.45, 0.82))), 0.0);   // ours
+    float light = uModelLight.x + uModelLight.y * max(dot(n, normalize(vec3(-0.35, 0.45, 0.82))), 0.0);   // ours
     vColour = aColour.rgb * light;
     vUV = aUV; vTex = aNormal.w;
     gl_Position = uMVP * vec4(ndc, k * uDist, 1.0);

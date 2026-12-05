@@ -224,8 +224,9 @@ Java_com_iosmaps_renderer_demo_NativeGpuRenderer_addTreeInstances(JNIEnv* env, j
 }
 extern "C" JNIEXPORT void JNICALL
 Java_com_iosmaps_renderer_demo_NativeGpuRenderer_drawTrees(JNIEnv* env, jclass, jlong handle, jlong mesh, jlong instances,
-        jfloat tx, jfloat ty, jfloat unit, jfloat lift, jboolean textured, jboolean terrain) {
-    try { owner(handle).drawTrees(static_cast<std::uint64_t>(mesh), static_cast<std::uint64_t>(instances), tx, ty, unit, lift, textured == JNI_TRUE, terrain == JNI_TRUE); }
+        jfloat tx, jfloat ty, jfloat unit, jfloat lift, jboolean textured, jboolean terrain, jfloat ambient, jfloat sun) {
+    try { owner(handle).drawTrees(static_cast<std::uint64_t>(mesh), static_cast<std::uint64_t>(instances), tx, ty, unit, lift, textured == JNI_TRUE, terrain == JNI_TRUE,
+                                  std::clamp(static_cast<float>(ambient), 0.f, 2.f), std::clamp(static_cast<float>(sun), 0.f, 2.f)); }
     catch (const std::exception& error) { fail(env, error); }
 }
 extern "C" JNIEXPORT void JNICALL

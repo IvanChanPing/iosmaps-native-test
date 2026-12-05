@@ -1,5 +1,6 @@
 # Changelog
 
+- 2026-12-05: 3D landmarks like One World Trade Center are now brighter, matching the iPhone. Trees and plain buildings are unchanged.
 - 2026-12-05: 3D buildings, trees and bridges now stand on the map instead of floating above it. Bridges and ramps still rise above the street around them.
 - 2026-12-05: Less memory use while moving around in 3D, to stop the slowdowns and crashes when zoomed out.
 - 2026-12-05: 3D buildings now match the iPhone's brightness: roofs show slightly lighter than walls and are never pure white. Roads and ground are unchanged.
