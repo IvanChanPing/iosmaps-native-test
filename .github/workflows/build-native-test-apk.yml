@@ -125,17 +125,15 @@ jobs:
             RANGE="$GITHUB_SHA~1..$GITHUB_SHA"
           fi
           {
-            echo "Automatic build of main at \`${GITHUB_SHA::7}\` (run $GITHUB_RUN_NUMBER). Logging OFF. Not phone-tested by CI."
-            echo
-            echo "## Changelog (since previous main-latest)"
+            # User 2026-12-05: notes must be friendly, plain words for the user, not developer wording.
+            echo "## What's new"
             git diff "$RANGE" -- renderer-core/CHANGELOG.md CHANGELOG.md | grep '^+' | grep -v '^+++' | sed 's/^+//' > "$RUNNER_TEMP/added.md" || true
-            if [ -s "$RUNNER_TEMP/added.md" ]; then cat "$RUNNER_TEMP/added.md"; else echo "_No CHANGELOG.md entries in this range._"; fi
+            if [ -s "$RUNNER_TEMP/added.md" ]; then sed 's/^- [0-9-]*: /- /' "$RUNNER_TEMP/added.md"; else echo "- Small behind-the-scenes changes."; fi
             echo
-            echo "## Commits"
-            git log --no-merges --format='- %h %s' "$RANGE"
+            echo "Download **iosmaps-native-test-debug.apk** below to install it."
           } | head -c 120000 > "$RUNNER_TEMP/notes.md"
           gh release delete main-latest --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes || true
           gh release create main-latest iosmaps-native-test-debug.apk iosmaps-native-test-debug.apk.sha256 \
             --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest \
-            --title "Latest main build (${GITHUB_SHA::7})" --notes-file "$RUNNER_TEMP/notes.md"
+            --title "Latest test app" --notes-file "$RUNNER_TEMP/notes.md"
           echo "Published main-latest: https://github.com/$GITHUB_REPOSITORY/releases/download/main-latest/iosmaps-native-test-debug.apk" >> "$GITHUB_STEP_SUMMARY"

@@ -54,7 +54,7 @@ final class MapRoadLabels {
     private final LinkedHashMap<String, float[]> letterCuts = new LinkedHashMap<String, float[]>(64, 0.75f, true) {
         @Override protected boolean removeEldestEntry(Map.Entry<String, float[]> eldest) { return size() > 4096; }
     };
-    private int diagPlaced, diagBent, diagOffPath, diagCulled, diagNumbersMax, diagNumbersShownMax;
+    private int diagPlaced, diagBent, diagOffPath, diagCulled, diagNumbersMax, diagNumbersShownMax, diagNumbersTooBigMax;
     // GL-thread time split of the label pass (roadLabelDiag v=2): word-image upload, staged display layout, exits.
     private long diagUploadNs, diagEntriesNs, diagExitsNs, diagOcclusionNs; private int diagUploads;
     private long diagWindow;
@@ -264,11 +264,13 @@ final class MapRoadLabels {
             diagCulled = Math.max(diagCulled, staged.culled);
             diagNumbersMax = Math.max(diagNumbersMax, staged.numbersSeen);
             diagNumbersShownMax = Math.max(diagNumbersShownMax, staged.numbersShown);
+            diagNumbersTooBigMax = Math.max(diagNumbersTooBigMax, staged.numbersTooBig);
         }
         if (rasterStarted - diagWindow >= 1_000_000_000L) {
             if (diagWindow != 0) DiagLog.log("roadLabelDiag v=2 placedFrames=" + diagPlaced + " bentMax=" + diagBent
                     + " offPathMax=" + diagOffPath + " bendShort=" + bendShort + " bendLong=" + bendLong
                     + " culledOffscreenMax=" + diagCulled + " numbersMax=" + diagNumbersMax + " numbersOnScreenMax=" + diagNumbersShownMax
+                    + " numbersTooBigMax=" + diagNumbersTooBigMax
                     + " stages=" + stager.diagStages
                     + " stageMsMax=" + String.format(java.util.Locale.ROOT, "%.1f", stager.diagStageNanosMax / 1e6)
                     + " staged=" + (staged == null ? 0 : staged.entries.size()) + " hidden=" + hiddenEntries.size()
@@ -284,7 +286,7 @@ final class MapRoadLabels {
                     + " footprintDiskHits=" + FootprintDiskCache.diagHits + " footprintDiskMisses=" + FootprintDiskCache.diagMisses
                     + " footprintDiskMsMax=" + String.format(java.util.Locale.ROOT, "%.1f", FootprintDiskCache.diagReadNanosMax / 1e6)
                     + " heapMB=" + (Runtime.getRuntime().totalMemory() - Runtime.getRuntime().freeMemory()) / (1 << 20));
-            diagWindow = rasterStarted; diagPlaced = diagBent = diagOffPath = diagCulled = diagNumbersMax = diagNumbersShownMax = 0;
+            diagWindow = rasterStarted; diagPlaced = diagBent = diagOffPath = diagCulled = diagNumbersMax = diagNumbersShownMax = diagNumbersTooBigMax = 0;
             stager.diagStages = 0; stager.diagStageNanosMax = 0;
             diagUploadNs = diagEntriesNs = diagExitsNs = diagOcclusionNs = 0; diagUploads = 0;
             gl.diagProjected = 0; gl.diagPlaces = 0;

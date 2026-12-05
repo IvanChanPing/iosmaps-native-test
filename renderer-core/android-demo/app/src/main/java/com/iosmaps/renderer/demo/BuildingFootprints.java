@@ -80,6 +80,72 @@ final class BuildingFootprints {
         return result;
     }
 
+    /** Purpose: how much room each building number has inside its building (user 2026-12-05: numbers must not
+     * appear until they fit). For each label: 0 if its point is on no roof, else the distance (tile units) from
+     * the point to the nearest building wall edge, capped at one grid cell (1/64 tile).
+     * Invocation: NativeMapGeometry.withExtraPlaces on the place worker, before the tile is published.
+     * Contract: same mesh reading as fromMesh (roof = flag byte 0, wall = triangle with two XY positions); labels
+     * use the same XY-up tile units. Roofs and wall edges are bucketed in a 64x64 grid, so a tile with thousands
+     * of numbers costs one pass over the mesh plus a 3x3-cell look per label. Empty mesh: every room is 0. */
+    static void assignNumberRoom(byte[] mesh, NativeMapGeometry.PlaceLabel[] labels) {
+        final int n = 64; final float cell = 1f / n;
+        if (mesh == null || mesh.length < 36 || mesh.length % 36 != 0) { for (NativeMapGeometry.PlaceLabel p : labels) p.room = 0f; return; }
+        ByteBuffer in = ByteBuffer.wrap(mesh).order(ByteOrder.LITTLE_ENDIAN);
+        java.util.ArrayList<java.util.ArrayList<float[]>> roofs = new java.util.ArrayList<>(n * n), walls = new java.util.ArrayList<>(n * n);
+        for (int i = 0; i < n * n; i++) { roofs.add(null); walls.add(null); }
+        for (int at = 0; at < mesh.length; at += 36) {
+            int a = point(in, at), b = point(in, at + 12), c = point(in, at + 24);
+            float[] shape;
+            java.util.ArrayList<java.util.ArrayList<float[]>> grid;
+            if ((mesh[at + 6] & 255) == 0) {
+                if (a == b || b == c || c == a) continue;
+                shape = new float[] {x(a), y(a), x(b), y(b), x(c), y(c)}; grid = roofs;
+            } else {
+                int other = b != a ? b : c;
+                if (other == a) continue;
+                shape = new float[] {x(a), y(a), x(other), y(other)}; grid = walls;
+            }
+            float minX = shape[0], maxX = shape[0], minY = shape[1], maxY = shape[1];
+            for (int k = 2; k < shape.length; k += 2) {
+                minX = Math.min(minX, shape[k]); maxX = Math.max(maxX, shape[k]);
+                minY = Math.min(minY, shape[k + 1]); maxY = Math.max(maxY, shape[k + 1]);
+            }
+            int x0 = cellOf(minX, n), x1 = cellOf(maxX, n), y0 = cellOf(minY, n), y1 = cellOf(maxY, n);
+            for (int gy = y0; gy <= y1; gy++) for (int gx = x0; gx <= x1; gx++) {
+                java.util.ArrayList<float[]> list = grid.get(gy * n + gx);
+                if (list == null) { list = new java.util.ArrayList<>(4); grid.set(gy * n + gx, list); }
+                list.add(shape);
+            }
+        }
+        for (NativeMapGeometry.PlaceLabel p : labels) {
+            int cx = cellOf(p.x, n), cy = cellOf(p.y, n);
+            boolean onRoof = false;
+            java.util.ArrayList<float[]> here = roofs.get(cy * n + cx);
+            if (here != null) for (float[] t : here) if (inside(p.x, p.y, t)) { onRoof = true; break; }
+            if (!onRoof) { p.room = 0f; continue; }
+            float best = cell;
+            for (int gy = Math.max(0, cy - 1); gy <= Math.min(n - 1, cy + 1); gy++)
+                for (int gx = Math.max(0, cx - 1); gx <= Math.min(n - 1, cx + 1); gx++) {
+                    java.util.ArrayList<float[]> list = walls.get(gy * n + gx);
+                    if (list != null) for (float[] e : list) best = Math.min(best, segmentDistance(p.x, p.y, e));
+                }
+            p.room = best;
+        }
+    }
+    private static int cellOf(float v, int n) { return Math.max(0, Math.min(n - 1, (int) Math.floor(v * n))); }
+    private static boolean inside(float px, float py, float[] t) {
+        float d1 = (px - t[2]) * (t[1] - t[3]) - (t[0] - t[2]) * (py - t[3]);
+        float d2 = (px - t[4]) * (t[3] - t[5]) - (t[2] - t[4]) * (py - t[5]);
+        float d3 = (px - t[0]) * (t[5] - t[1]) - (t[4] - t[0]) * (py - t[1]);
+        boolean neg = d1 < 0 || d2 < 0 || d3 < 0, pos = d1 > 0 || d2 > 0 || d3 > 0;
+        return !(neg && pos);
+    }
+    private static float segmentDistance(float px, float py, float[] e) {
+        float dx = e[2] - e[0], dy = e[3] - e[1], len = dx * dx + dy * dy;
+        float t = len == 0 ? 0 : Math.max(0f, Math.min(1f, ((px - e[0]) * dx + (py - e[1]) * dy) / len));
+        return (float) Math.hypot(px - (e[0] + t * dx), py - (e[1] + t * dy));
+    }
+
     private static void putFlat(ByteBuffer out, int point) { put(out, x(point), y(point), 0, 0, 0); }
     // Same byte layout as TilePath.putPacked: XY float32, offsets as signed normalized bytes, disk flag, pad.
     private static void put(ByteBuffer out, float x, float y, float dx, float dy, float disk) {

@@ -81,6 +81,7 @@ final class LabelStager {
         final ArrayList<Entry> entries;
         final HashSet<String> wanted;
         final int culled, bent, offPath, numbersSeen, numbersShown;
+        int numbersTooBig;   // building numbers held back because they do not fit their building yet
         final long nanos;
         Staged(ArrayList<Entry> entries, HashSet<String> wanted, int culled, int bent, int offPath,
                int numbersSeen, int numbersShown, long nanos) {
@@ -199,6 +200,11 @@ final class LabelStager {
         float labelZoom = Math.max(0f, Math.round(zoom * 100f) * 0.01f);
         float[] anchor = projector.anchor;
         ArrayList<PlaceCandidate> placeCandidates = new ArrayList<>();
+        com.iosmaps.rea.flyover.FlyoverRules rules = com.iosmaps.rea.flyover.FlyoverRules.INSTANCE;
+        boolean numberFit = rules.dbl("TESTAPP_NUMBER_FIT", 1d) > 0d;
+        float numberFitPad = (float) rules.dbl("TESTAPP_NUMBER_FIT_PAD_PX", 2d);
+        float[] roomAnchor = new float[2];
+        int numbersTooBig = 0;
         for (NativeGpuRenderer.Tile tile : in.tiles)
             for (NativeMapGeometry.PlaceLabel place : tile.geometry.places)
                 if (place.type != 190 && place.minZoom <= labelZoom && labelZoom < place.maxZoom())
@@ -231,6 +237,14 @@ final class LabelStager {
             float l = anchor[0] - boxWidth / 2 - 3, t = anchor[1] - boxHeight / 2 - 3;
             float r = anchor[0] + boxWidth / 2 + 3, b = anchor[1] + boxHeight / 2 + 3;
             if (r < 0 || l > in.width || b < 0 || t > in.height) continue;
+            // A building number shows only once its text fits inside its building (user 2026-12-05): the text box's
+            // half diagonal plus a small margin must be within the anchor's distance to the nearest wall, measured on
+            // screen at this zoom. Live keys TESTAPP_NUMBER_FIT (1 on, 0 off) and TESTAPP_NUMBER_FIT_PAD_PX (2).
+            if (place.type == 190 && place.room >= 0f && numberFit) {
+                if (place.room == 0f || !projector.project(tile, place.x + place.room, place.y, roomAnchor)) { numbersTooBig++; continue; }
+                float roomPx = (float) Math.hypot(roomAnchor[0] - anchor[0], roomAnchor[1] - anchor[1]);
+                if (Math.hypot(boxWidth / 2, boxHeight / 2) + numberFitPad > roomPx) { numbersTooBig++; continue; }
+            }
             if (occupied.intersects(l, t, r, b)) continue;
             if (in.hidden.contains(key)) continue;   // last seen behind 3D geometry: takes no space (as before)
             occupied.insert(l, t, r, b);             // pending word keeps its space too (iOS collides on layout)
@@ -281,8 +295,10 @@ final class LabelStager {
                 entries.add(new Entry(true, tile.geometry, label, null, key, label.text, look, labelScale, cut));
             }
         }
-        return new Staged(entries, wanted, culled, bent, offPath, numbersSeen, visibleNumbers.size(),
+        Staged result = new Staged(entries, wanted, culled, bent, offPath, numbersSeen, visibleNumbers.size(),
                 System.nanoTime() - started);
+        result.numbersTooBig = numbersTooBig;
+        return result;
     }
 
     // Per-letter advances of the exact word raster, merged so zero-width code units stay with their base letter.

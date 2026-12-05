@@ -247,6 +247,10 @@ public final class NativeMapGeometry {
         IosLabelAppearance.Profile cachedLook; String cachedKey;
         // GL-thread-only collision size for measuredLook (MapRoadLabels place pass).
         IosLabelAppearance.Profile measuredLook; float measuredWidth, measuredSize;
+        // Building numbers only (user 2026-12-05: "numbers should not appear until they fit in"): free space around
+        // the anchor inside its building, tile units = distance to the nearest building wall; 0 = not on a building;
+        // -1 = no limit (labels this check does not apply to). Set once on the place worker before publication.
+        float room = -1f;
         PlaceLabel(String text, float x, float y, int type, int rank, int minZoom) {
             this.text = text; this.x = x; this.y = y;
             this.type = type; this.rank = rank; this.minZoom = minZoom;
@@ -464,6 +468,7 @@ public final class NativeMapGeometry {
     // the source tile has one point per address, so no duplicates exist to merge. Empty input returns this.
     NativeMapGeometry withExtraPlaces(PlaceLabel[] extra) {
         if (extra == null || extra.length == 0) return this;
+        BuildingFootprints.assignNumberRoom(buildings, extra);
         PlaceLabel[] joined = java.util.Arrays.copyOf(places, places.length + extra.length);
         System.arraycopy(extra, 0, joined, places.length, extra.length);
         return new NativeMapGeometry(this, joined);
