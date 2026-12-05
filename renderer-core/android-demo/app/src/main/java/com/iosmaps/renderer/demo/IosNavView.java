@@ -190,7 +190,9 @@ final class IosNavView extends FrameLayout {
     private View settingsScrim;             // dimmed layer behind the open sheet
     private boolean settingsOpen;
     private Object settingsBackCb;          // android.window.OnBackInvokedCallback while the sheet is open (API 33+)
-    private float dragStartY; private android.view.VelocityTracker dragVel;
+    // etaTray drag state (dragTray): finger start, velocity, whether this touch became a drag, rows height at start/full.
+    private float dragStartY; private android.view.VelocityTracker dragVel; private boolean trayDragging;
+    private int trayStartH, trayFullH; private android.animation.ValueAnimator trayAnim;
     private final SharedPreferences prefs;
     private final NavVoice voice; private int spokenStep = -1; private boolean spokeNear;
     private int shownStep = -1;
@@ -494,6 +496,7 @@ final class IosNavView extends FrameLayout {
             if (open) endRow.animate().alpha(1f).setDuration(IOS_CARD_MS).setInterpolator(IOS_CARD_CURVE).start();
             DiagLog.log("iosnav tray " + (open ? "expanded" : "collapsed"));
         });
+        header.setOnTouchListener(this::dragTray);   // drag the grabber/ETA row up or down; a plain tap still toggles
         FrameLayout.LayoutParams trayLp = new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM);
         trayLp.setMargins(px(17), 0, px(17), px(20));
         addView(tray, trayLp);
@@ -586,11 +589,10 @@ final class IosNavView extends FrameLayout {
         // Settings names/values from Maps.app: DrivePreferences (avoid tolls / highways), MapsSettings DistanceUnits
         // (FromLocale | Metric | Imperial), AudioPreferences guidance level (all / alerts only / muted).
         // STAND-IN: this panel's layout/look is not iOS's settings screen (RoutePlanningPreferences UI not extracted).
-        // Since 2026-12-05 (user: "make the menu closable and the sheet draggable") it is a bottom sheet: it slides up
-        // over a dimmed scrim and closes by the X, the back button, a tap on the scrim, or dragging it down.
-        // settingsScrim — translucent black layer over the whole nav screen while the sheet is open; tap it to close.
+        // Closable (user 2026-12-05): the round X in its title row, the back button, or a tap anywhere outside it.
+        // settingsScrim — invisible full-screen layer behind the open card that catches a tap outside it to close.
         settingsScrim = new View(ctx);
-        settingsScrim.setBackgroundColor(0x66000000);
+        settingsScrim.setBackgroundColor(0x00000000);
         settingsScrim.setVisibility(GONE);
         settingsScrim.setOnClickListener(v -> closeSettings("scrim"));
         addView(settingsScrim, new FrameLayout.LayoutParams(-1, -1));
@@ -598,20 +600,13 @@ final class IosNavView extends FrameLayout {
         settingsPanel.setOrientation(LinearLayout.VERTICAL);
         settingsPanel.setBackground(round(0xFFFFFFFF, 14, 14, 14, 14));
         settingsPanel.setElevation(10 * dp);
-        settingsPanel.setPadding(px(16), px(6), px(16), px(16));
+        settingsPanel.setPadding(px(16), px(16), px(16), px(16));
         settingsPanel.setVisibility(GONE);
-        settingsPanel.setClickable(true);   // taps on the sheet itself must not fall through to the scrim
-        // sheetHeader — top of the sheet: sheetGrabber (small grey pill, centred) above a title row with
-        // "Voice & Settings" on the left and sheetCloseButton on the right. Dragging the header moves the sheet.
+        settingsPanel.setClickable(true);   // taps on the card itself must not fall through to the scrim
+        // sheetHeader — title row at the top of the card: "Voice & Settings" on the left, sheetCloseButton on the right.
         LinearLayout sheetHeader = new LinearLayout(ctx);
         sheetHeader.setOrientation(LinearLayout.VERTICAL);
         sheetHeader.setPadding(0, 0, 0, px(6));
-        View sheetGrabber = new View(ctx);
-        sheetGrabber.setBackground(round(0xFFC7C7CC, 2.5f, 2.5f, 2.5f, 2.5f));
-        LinearLayout.LayoutParams grabLp = new LinearLayout.LayoutParams(px(36), px(5));
-        grabLp.gravity = Gravity.CENTER_HORIZONTAL;
-        grabLp.bottomMargin = px(10);
-        sheetHeader.addView(sheetGrabber, grabLp);
         LinearLayout titleRow = new LinearLayout(ctx);
         titleRow.setOrientation(LinearLayout.HORIZONTAL);
         titleRow.setGravity(Gravity.CENTER_VERTICAL);
@@ -627,7 +622,6 @@ final class IosNavView extends FrameLayout {
         sheetCloseButton.setOnClickListener(v -> closeSettings("x"));
         titleRow.addView(sheetCloseButton, new LinearLayout.LayoutParams(px(30), px(30)));
         sheetHeader.addView(titleRow);
-        sheetHeader.setOnTouchListener(this::dragSettings);
         settingsPanel.addView(sheetHeader);
         // settingsScroll — holds the setting rows; capped at 60% of the screen height and scrolls past that.
         android.widget.ScrollView settingsScroll = new android.widget.ScrollView(ctx) {
@@ -672,8 +666,8 @@ final class IosNavView extends FrameLayout {
                 () -> prefs.edit().putBoolean(KEY_DIRECTIONS_ON_RADIO, !prefs.getBoolean(KEY_DIRECTIONS_ON_RADIO, false)).apply());
         addSettingRow(ctx, "Directions Pause Spoken Audio", () -> prefs.getBoolean(KEY_PAUSE_SPOKEN_AUDIO, true) ? "On" : "Off",
                 () -> prefs.edit().putBoolean(KEY_PAUSE_SPOKEN_AUDIO, !prefs.getBoolean(KEY_PAUSE_SPOKEN_AUDIO, true)).apply());
-        FrameLayout.LayoutParams setLp = new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM);
-        setLp.setMargins(px(8), 0, px(8), px(8));
+        FrameLayout.LayoutParams setLp = new FrameLayout.LayoutParams(-1, -2, Gravity.CENTER);
+        setLp.setMargins(px(24), 0, px(24), 0);
         addView(settingsPanel, setLp);
 
         updateAudioButton();
@@ -732,29 +726,22 @@ final class IosNavView extends FrameLayout {
 
     private void toggleSettings() { if (settingsOpen) closeSettings("toggle"); else openSettings(); }
 
-    // Slides the sheet up from below the screen and fades the scrim in (0.25 s ease-in-out, like the other nav controls).
+    // Fades the card (and the invisible tap-outside layer) in, 0.25 s ease-in-out like the other nav controls.
     private void openSettings() {
         if (settingsOpen) return;
         settingsOpen = true;
-        fade(settingsScrim, true);
-        settingsPanel.animate().cancel();
-        settingsPanel.setAlpha(1f);
-        settingsPanel.setTranslationY(getResources().getDisplayMetrics().heightPixels);
-        settingsPanel.setVisibility(VISIBLE);
-        settingsPanel.animate().translationY(0f).setDuration(IOS_ANIM_MS).setInterpolator(IOS_EASE_IN_OUT).start();
+        settingsScrim.setVisibility(VISIBLE);
+        fade(settingsPanel, true);
         registerSettingsBack();
         DiagLog.log("iosnav settings open");
     }
 
-    // Slides the sheet down off the screen and fades the scrim out. reason: x | back | scrim | drag | toggle | end.
+    // Fades the card out. reason: x | back | scrim | toggle | end.
     private void closeSettings(String reason) {
         if (!settingsOpen) return;
         settingsOpen = false;
-        fade(settingsScrim, false);
-        settingsPanel.animate().cancel();
-        float off = settingsPanel.getHeight() + px(8);
-        settingsPanel.animate().translationY(off).setDuration(IOS_ANIM_MS).setInterpolator(IOS_EASE_IN_OUT)
-                .withEndAction(() -> { if (!settingsOpen) { settingsPanel.setVisibility(GONE); settingsPanel.setTranslationY(0f); } }).start();
+        settingsScrim.setVisibility(GONE);
+        fade(settingsPanel, false);
         unregisterSettingsBack();
         DiagLog.log("iosnav settings close reason=" + reason);
     }
@@ -766,33 +753,41 @@ final class IosNavView extends FrameLayout {
         return true;
     }
 
-    // Drag on the sheet header: the sheet follows the finger downward; letting go past a third of its height or with a
-    // fast downward flick closes it, otherwise it eases back up. Velocity is tracked in screen coordinates because the
-    // header itself moves with the sheet.
-    private boolean dragSettings(View v, MotionEvent e) {
-        float h = Math.max(1f, settingsPanel.getHeight());
+    // etaTray drag (user 2026-12-05: "this menu is a button, not draggable"): dragging the tray's top area (grabber +
+    // arrival/min/mi row) up reveals the action rows and End Route under the finger, dragging down hides them. On release
+    // it settles open or closed by direction of a fast flick, otherwise by whether more than half is showing, using the
+    // tray's CardAnimation curve (IOS_CARD_MS / IOS_CARD_CURVE). A touch that never moves past the touch slop is a tap and
+    // runs the existing tap-to-toggle. Velocity is tracked in screen coordinates because the header moves with the card.
+    private boolean dragTray(View v, MotionEvent e) {
         MotionEvent screen = MotionEvent.obtain(e);
         screen.setLocation(e.getRawX(), e.getRawY());
         try {
             switch (e.getActionMasked()) {
                 case MotionEvent.ACTION_DOWN:
                     dragStartY = e.getRawY();
-                    settingsPanel.animate().cancel();
-                    settingsScrim.animate().cancel();
+                    trayDragging = false;
                     if (dragVel != null) dragVel.recycle();
                     dragVel = android.view.VelocityTracker.obtain();
                     dragVel.addMovement(screen);
                     return true;
                 case MotionEvent.ACTION_MOVE: {
                     if (dragVel != null) dragVel.addMovement(screen);
-                    float dy = Math.max(0f, e.getRawY() - dragStartY);
-                    settingsPanel.setTranslationY(dy);
-                    settingsScrim.setAlpha(1f - Math.min(1f, dy / h));
+                    float dy = e.getRawY() - dragStartY;
+                    if (!trayDragging && Math.abs(dy) > android.view.ViewConfiguration.get(getContext()).getScaledTouchSlop()) {
+                        trayDragging = true;
+                        if (trayAnim != null) trayAnim.cancel();
+                        endRow.animate().cancel();
+                        endRow.setAlpha(1f);
+                        trayFullH = trayRowsFullHeight();
+                        trayStartH = endRow.getVisibility() == VISIBLE ? endRow.getHeight() : 0;
+                        setTrayRowsHeight(trayStartH);
+                        endRow.setVisibility(VISIBLE);
+                    }
+                    if (trayDragging) setTrayRowsHeight(Math.round(Math.max(0f, Math.min(trayFullH, trayStartH - dy))));
                     return true;
                 }
                 case MotionEvent.ACTION_UP:
                 case MotionEvent.ACTION_CANCEL: {
-                    float dy = Math.max(0f, e.getRawY() - dragStartY);
                     float vy = 0f;
                     if (dragVel != null) {
                         dragVel.addMovement(screen);
@@ -801,11 +796,15 @@ final class IosNavView extends FrameLayout {
                         dragVel.recycle();
                         dragVel = null;
                     }
-                    if (dy > h / 3f || vy > 1200 * dp) closeSettings("drag");
-                    else {
-                        settingsPanel.animate().translationY(0f).setDuration(IOS_ANIM_MS).setInterpolator(IOS_EASE_IN_OUT).start();
-                        settingsScrim.animate().alpha(1f).setDuration(IOS_ANIM_MS).setInterpolator(IOS_EASE_IN_OUT).start();
+                    if (!trayDragging) {
+                        if (e.getActionMasked() == MotionEvent.ACTION_UP) v.performClick();   // plain tap: existing toggle
+                        return true;
                     }
+                    trayDragging = false;
+                    int h = endRow.getLayoutParams().height;
+                    boolean open = vy < -800 * dp || (vy <= 800 * dp && h > trayFullH / 2);
+                    settleTray(open);
+                    DiagLog.log("iosnav tray drag -> " + (open ? "expanded" : "collapsed") + " vy=" + Math.round(vy));
                     return true;
                 }
                 default:
@@ -814,6 +813,43 @@ final class IosNavView extends FrameLayout {
         } finally {
             screen.recycle();
         }
+    }
+
+    // Full height of the tray rows (actions + End Route) at the tray's current width.
+    private int trayRowsFullHeight() {
+        int w = tray.getWidth() - tray.getPaddingLeft() - tray.getPaddingRight();
+        endRow.measure(View.MeasureSpec.makeMeasureSpec(Math.max(1, w), View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+        return endRow.getMeasuredHeight();
+    }
+
+    // Shows only the top h pixels of the tray rows (the rest is clipped), so the card grows/shrinks under the finger.
+    private void setTrayRowsHeight(int h) {
+        android.view.ViewGroup.LayoutParams lp = endRow.getLayoutParams();
+        lp.height = h;
+        endRow.setLayoutParams(lp);
+    }
+
+    // Eases the tray rows from their current height to fully open or fully closed, then restores wrap-content
+    // (open) or GONE (closed) so the existing tap-to-toggle keeps working.
+    private void settleTray(boolean open) {
+        int from = endRow.getLayoutParams().height;
+        int to = open ? trayFullH : 0;
+        if (trayAnim != null) trayAnim.cancel();
+        trayAnim = android.animation.ValueAnimator.ofInt(from, to);
+        trayAnim.setDuration(IOS_CARD_MS);
+        trayAnim.setInterpolator(IOS_CARD_CURVE);
+        trayAnim.addUpdateListener(a -> setTrayRowsHeight((Integer) a.getAnimatedValue()));
+        trayAnim.addListener(new android.animation.AnimatorListenerAdapter() {
+            private boolean cancelled;
+            @Override public void onAnimationCancel(android.animation.Animator a) { cancelled = true; }
+            @Override public void onAnimationEnd(android.animation.Animator a) {
+                if (cancelled) return;
+                if (!open) endRow.setVisibility(GONE);
+                setTrayRowsHeight(android.view.ViewGroup.LayoutParams.WRAP_CONTENT);
+            }
+        });
+        trayAnim.start();
     }
 
     // Android 13+ back gestures go to an OnBackInvokedCallback while the sheet is open; older back presses reach
