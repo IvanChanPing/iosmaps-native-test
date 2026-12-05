@@ -37,4 +37,7 @@ dependencies {
     // and the LZMA height index (xz-java) used by com.iosmaps.rea.flyover.AppleFlyoverSource / R3dCodec.
     implementation("com.squareup.okhttp3:okhttp:5.5.1")
     implementation("org.tukaani:xz:1.10")
+    // Test probe (2026-12-05): asks whether the on-phone Gemini voice (ML Kit GenAI TTS, alpha) is available. Small library;
+    // the voice model itself lives in Google's Speech Recognition & Synthesis app, not in this APK.
+    implementation("com.google.mlkit:genai-text-to-speech:1.0.0-alpha1")
 }

@@ -600,7 +600,8 @@ final class IosNavView extends FrameLayout {
                     show();
                 });
         addSettingRow(ctx, "Voice", () -> VOICE_LEVEL_NAMES[voiceLevel()], this::cycleVoiceLevel);
-        addSettingRow(ctx, "Spoken Voice", () -> spokenVoice().equals("Google") ? "Google (phone)"
+        addSettingRow(ctx, "Spoken Voice", () -> spokenVoice().equals(NavVoice.GOOGLE) ? "Google (phone)"
+                        : spokenVoice().equals(NavVoice.GOOGLE_ONLINE) ? NavVoice.GOOGLE_ONLINE
                         : "Gemini · " + spokenVoice() + (NavVoice.hasRelay() ? "" : " (no token: Google plays)"),
                 () -> {
                     java.util.List<String> c = java.util.Arrays.asList(NavVoice.CHOICES);

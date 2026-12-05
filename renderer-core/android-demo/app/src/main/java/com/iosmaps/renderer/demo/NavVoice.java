@@ -47,7 +47,9 @@ final class NavVoice {
     static final String[] CHOICES = {"Kore", "Zephyr", "Puck", "Charon", "Fenrir", "Leda", "Orus", "Aoede", "Callirrhoe",
             "Autonoe", "Enceladus", "Iapetus", "Umbriel", "Algieba", "Despina", "Erinome", "Algenib", "Rasalgethi", "Laomedeia",
             "Achernar", "Alnilam", "Schedar", "Gacrux", "Pulcherrima", "Achird", "Zubenelgenubi", "Vindemiatrix", "Sadachbia",
-            "Sadaltager", "Sulafat", "Google"};   // all 30 Gemini prebuilt voices (Gemini TTS docs), then the phone's Google voice
+            "Sadaltager", "Sulafat", "Google", "Google (best online)"};   // all 30 Gemini prebuilt voices (Gemini TTS docs),
+            // then the phone's Google voice (best installed, offline preferred) and the best Google voice that streams online
+    static final String GOOGLE = "Google", GOOGLE_ONLINE = "Google (best online)";
 
     interface Done { void run(); }
 
@@ -59,6 +61,7 @@ final class NavVoice {
     private final Set<String> inFlight = ConcurrentHashMap.newKeySet();
     private final File dir;
     private TextToSpeech tts; private boolean ttsReady;
+    private volatile Voice bestOffline, bestOnline;   // "Google" / "Google (best online)"; null = engine default
     private MediaPlayer player;
     private Done onDone;
 
@@ -73,8 +76,14 @@ final class NavVoice {
             if (ttsReady) {
                 tts.setLanguage(Locale.US);
                 tts.setAudioAttributes(attrs);
-                Voice best = bestGoogleVoice(tts.getVoices());
+                Set<Voice> all = tts.getVoices();
+                Voice best = bestGoogleVoice(all);
+                bestOffline = best;
+                bestOnline = bestOnlineVoice(all);
                 if (best != null) tts.setVoice(best);
+                DiagLog.log("iosnav voice google online pick=" + (bestOnline == null ? "none (falls back to offline pick)"
+                        : bestOnline.getName() + " quality=" + bestOnline.getQuality() + " latency=" + bestOnline.getLatency()));
+                logVoiceInventory(tts.getDefaultEngine(), all);
                 tts.setOnUtteranceProgressListener(new android.speech.tts.UtteranceProgressListener() {
                     @Override public void onStart(String id) { }
                     @Override public void onDone(String id) { finished(); }
@@ -85,6 +94,100 @@ final class NavVoice {
             } else DiagLog.log("iosnav voice google init failed status=" + status);
         });
         DiagLog.log("iosnav voice relayToken=" + (hasRelay() ? "present" : "absent (Google voice only)"));
+        probeOnPhoneGeminiVoice();
+    }
+
+    /**
+     * "Google (best online)": US English voices that need the network (Google streams them), highest quality first,
+     * lowest latency among equal quality. Null when the engine lists none.
+     */
+    private static Voice bestOnlineVoice(Set<Voice> voices) {
+        if (voices == null) return null;
+        Voice best = null;
+        for (Voice v : voices) {
+            Locale l = v.getLocale();
+            if (!"en".equals(l.getLanguage()) || !"US".equals(l.getCountry()) || !v.isNetworkConnectionRequired()) continue;
+            if (best == null || v.getQuality() > best.getQuality()
+                    || (v.getQuality() == best.getQuality() && v.getLatency() < best.getLatency())) best = v;
+        }
+        return best;
+    }
+
+    /**
+     * Test-build inventory (user request 2026-12-05): one DiagLog line per voice the phone's TTS engine offers, with its
+     * quality (Voice.QUALITY_* 100..500), latency (Voice.LATENCY_* 100..500), whether it needs internet and whether it is
+     * installed. Uploaded through DiagLog (diagnostics builds) so the list is read on the box, never relayed by the user.
+     */
+    private static void logVoiceInventory(String engine, Set<Voice> voices) {
+        if (voices == null) { DiagLog.log("iosnav voice-inv engine=" + engine + " voices=null"); return; }
+        java.util.List<Voice> sorted = new java.util.ArrayList<>(voices);
+        sorted.sort((a, b) -> a.getName().compareTo(b.getName()));
+        DiagLog.log("iosnav voice-inv engine=" + engine + " total=" + sorted.size());
+        for (Voice v : sorted) {
+            java.util.Set<String> f = v.getFeatures();
+            DiagLog.log("iosnav voice-inv " + v.getName() + " locale=" + v.getLocale().toLanguageTag() + " quality=" + v.getQuality()
+                    + " latency=" + v.getLatency() + " network=" + v.isNetworkConnectionRequired()
+                    + " installed=" + (f == null || !f.contains(TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED)));
+        }
+        DiagLog.log("iosnav voice-inv end");
+    }
+
+    /**
+     * Asks the phone whether the on-phone Gemini voice (ML Kit GenAI Text-to-Speech, com.google.mlkit:genai-text-to-speech
+     * 1.0.0-alpha1, served by the Speech Recognition & Synthesis app) is available, per voice: AVAILABLE / DOWNLOADABLE /
+     * DOWNLOADING / UNAVAILABLE (FeatureStatus 3/1/2/0). Logs only — nothing is downloaded or spoken.
+     * getSupportedVoices and checkStatus are Kotlin suspend functions (javap: last parameter kotlin.coroutines.Continuation),
+     * so Java calls them through {@link #await}. Runs on its own thread; every failure is logged, not swallowed.
+     */
+    private static void probeOnPhoneGeminiVoice() {
+        new Thread(() -> {
+            com.google.mlkit.genai.texttospeech.SpeechSynthesizer client = null;
+            try {
+                client = com.google.mlkit.genai.texttospeech.SpeechSynthesis.getClient(
+                        com.google.mlkit.genai.texttospeech.SpeechSynthesizerOptions.builder(Locale.US).build());
+                final com.google.mlkit.genai.texttospeech.SpeechSynthesizer c = client;
+                Object vs = await(k -> c.getSupportedVoices(Locale.US, k));
+                if (!(vs instanceof java.util.List)) { DiagLog.log("iosnav gemini-tts voices failed: " + vs); return; }
+                java.util.List<?> list = (java.util.List<?>) vs;
+                DiagLog.log("iosnav gemini-tts voices=" + list.size());
+                for (Object o : list) {
+                    com.google.mlkit.genai.texttospeech.VoiceInfo v = (com.google.mlkit.genai.texttospeech.VoiceInfo) o;
+                    Object st = await(k -> c.checkStatus(v, k));
+                    String s = st instanceof Integer ? statusName((Integer) st) : "failed: " + st;
+                    DiagLog.log("iosnav gemini-tts " + v.getName() + " " + v.getGender() + " " + v.getLocale().toLanguageTag() + " status=" + s);
+                }
+            } catch (Throwable t) {
+                DiagLog.log("iosnav gemini-tts probe error " + t.getClass().getName() + ": " + t.getMessage());
+            } finally {
+                if (client != null) try { client.close(); } catch (Throwable ignored) { }
+            }
+        }, "gemini-tts-probe").start();
+    }
+
+    private static String statusName(int s) {
+        switch (s) {
+            case 3: return "AVAILABLE";
+            case 1: return "DOWNLOADABLE";
+            case 2: return "DOWNLOADING";
+            case 0: return "UNAVAILABLE";
+            default: return "UNKNOWN(" + s + ")";
+        }
+    }
+
+    interface SuspendCall { Object call(kotlin.coroutines.Continuation<Object> k); }
+
+    /**
+     * Calls a Kotlin suspend function from Java: returns its value when it completes at once, otherwise waits (max 30 s)
+     * for resumeWith. A failure arrives as kotlin.Result.Failure, whose toString() names the exception; callers log it.
+     */
+    private static Object await(SuspendCall f) throws Exception {
+        java.util.concurrent.CompletableFuture<Object> done = new java.util.concurrent.CompletableFuture<>();
+        Object r = f.call(new kotlin.coroutines.Continuation<Object>() {
+            @Override public kotlin.coroutines.CoroutineContext getContext() { return kotlin.coroutines.EmptyCoroutineContext.INSTANCE; }
+            @Override public void resumeWith(Object result) { done.complete(result); }
+        });
+        if (r != kotlin.coroutines.intrinsics.IntrinsicsKt.getCOROUTINE_SUSPENDED()) return r;
+        return done.get(30, java.util.concurrent.TimeUnit.SECONDS);
     }
 
     static boolean hasRelay() { return !BuildConfig.NAV_TTS_TOKEN.isEmpty(); }
@@ -142,8 +245,10 @@ final class NavVoice {
         if (!ttsReady) { DiagLog.log("iosnav voice google not ready, line skipped"); finished(); return; }
         android.os.Bundle p = new android.os.Bundle();
         p.putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, volume);
+        Voice want = GOOGLE_ONLINE.equals(voice) && bestOnline != null ? bestOnline : bestOffline;
+        if (want != null && !want.equals(tts.getVoice())) tts.setVoice(want);
         tts.speak(text, TextToSpeech.QUEUE_FLUSH, p, "iosnav");
-        DiagLog.log("iosnav voice engine=google \"" + text + "\"");
+        DiagLog.log("iosnav voice engine=google voice=" + (want == null ? "default" : want.getName()) + " \"" + text + "\"");
     }
 
     void stop() {
@@ -163,7 +268,7 @@ final class NavVoice {
         if (d != null) d.run();
     }
 
-    private static boolean isGemini(String voice) { return !"Google".equals(voice); }
+    private static boolean isGemini(String voice) { return !GOOGLE.equals(voice) && !GOOGLE_ONLINE.equals(voice); }
 
     private File file(String voice, String text) {
         try {
