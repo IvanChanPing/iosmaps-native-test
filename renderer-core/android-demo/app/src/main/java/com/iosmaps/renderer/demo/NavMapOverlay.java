@@ -53,7 +53,10 @@ final class NavMapOverlay extends View {
         setWillNotDraw(false);
     }
 
-    void setSession(NavSession s) { session = s; following = true; camLat = Double.NaN; invalidate(); }
+    void setSession(NavSession s) {
+        if (glide != null) glide.cancel();   // an old trip's camera glide must not keep moving the map (review B30)
+        session = s; following = true; camLat = Double.NaN; invalidate();
+    }
     void setDroppedPin(double[] ll) { droppedPin = ll; invalidate(); }
     boolean isFollowing() { return following; }
     void setOnFollowChanged(Runnable r) { onFollowChanged = r; }
@@ -71,8 +74,9 @@ final class NavMapOverlay extends View {
             double x = NativeMapView.worldX(p[1]), y = NativeMapView.worldY(p[0]);
             minX = Math.min(minX, x); maxX = Math.max(maxX, x); minY = Math.min(minY, y); maxY = Math.max(maxY, y);
         }
-        if (getWidth() <= 0 || maxX <= minX) return;
-        double spanX = (maxX - minX) * 512, spanY = (maxY - minY) * 512;   // px at zoom 1
+        if (getWidth() <= 0) return;
+        // a straight north-south (or east-west) route has zero width (review B29): give each axis a minimum span
+        double spanX = Math.max(maxX - minX, 1e-4) * 512, spanY = Math.max(maxY - minY, 1e-4) * 512;   // px at zoom 1
         float zoom = (float) Math.min(getWidth() * 0.8 / spanX, getHeight() * 0.55 / spanY);
         map.setNavCamera(NativeMapView.latOf((minY + maxY) / 2), NativeMapView.lngOf((minX + maxX) / 2), zoom, 0f, 0f, 0.5f);
     }

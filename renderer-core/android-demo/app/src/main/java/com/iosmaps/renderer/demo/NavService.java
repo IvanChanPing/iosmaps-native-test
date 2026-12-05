@@ -34,7 +34,19 @@ public final class NavService extends Service implements NavSession.Listener {
     static final String CHANNEL = "navigation";
     static final int NOTIFICATION_ID = 4711;
     private LocationManager lm;
-    private final LocationListener gps = this::onGps;
+    // All four callbacks overridden: below Android 11 the provider callbacks are abstract (review B01).
+    private final LocationListener gps = new LocationListener() {
+        @Override public void onLocationChanged(Location l) { onGps(l); }
+        @Override public void onProviderEnabled(String p) { DiagLog.log("iosnav service provider " + p + " on"); }
+        @Override public void onProviderDisabled(String p) {
+            DiagLog.log("iosnav service provider " + p + " off");
+            NavSession s = NavSession.current();
+            if (s != null) s.serviceFailed("Location Services Is Off");
+        }
+        @Override public void onStatusChanged(String p, int status, android.os.Bundle extras) { }
+    };
+    private static boolean running;
+    static boolean isRunning() { return running; }
     private NavSession session;
     private String lastText = "";
     private long lastPost;
@@ -63,6 +75,8 @@ public final class NavService extends Service implements NavSession.Listener {
             else startForeground(NOTIFICATION_ID, n);
         } catch (RuntimeException e) {   // e.g. location permission missing -> Android refuses a location foreground service
             DiagLog.log("iosnav service startForeground failed " + e.getClass().getSimpleName() + ": " + e.getMessage());
+            NavSession s = NavSession.current();
+            if (s != null) s.serviceFailed("Navigation could not start in the background (" + e.getClass().getSimpleName() + ").");
             stopSelf();
             return START_NOT_STICKY;
         }
@@ -72,6 +86,7 @@ public final class NavService extends Service implements NavSession.Listener {
             stopSelf();
             return START_NOT_STICKY;
         }
+        running = true;
         session.addListener(this);
         startGps();
         DiagLog.log("iosnav service started");
@@ -82,11 +97,14 @@ public final class NavService extends Service implements NavSession.Listener {
         boolean fine = checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED;
         boolean coarse = checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED;
         if (session != null) session.setPrecise(fine);
-        if (!fine && !coarse) { DiagLog.log("iosnav service no location permission"); return; }
+        if (!fine && !coarse) { DiagLog.log("iosnav service no location permission"); session.serviceFailed("Location permission is off"); return; }
         lm = getSystemService(LocationManager.class);
         String provider = fine ? LocationManager.GPS_PROVIDER : LocationManager.NETWORK_PROVIDER;
         try {
-            if (!lm.isProviderEnabled(provider)) DiagLog.log("iosnav service provider " + provider + " is OFF (Location Services off?)");
+            if (!lm.isProviderEnabled(provider)) {
+                DiagLog.log("iosnav service provider " + provider + " is OFF (Location Services off?)");
+                session.serviceFailed("Location Services Is Off");
+            }
             lm.requestLocationUpdates(provider, 1000L, 0f, gps, Looper.getMainLooper());
             Location last = lm.getLastKnownLocation(provider);
             // a recent last fix (< 30 s) starts the route request at once instead of waiting for the first new fix
@@ -127,6 +145,7 @@ public final class NavService extends Service implements NavSession.Listener {
     }
 
     @Override public void onDestroy() {
+        running = false;
         if (lm != null) lm.removeUpdates(gps);
         if (session != null) session.removeListener(this);
         DiagLog.log("iosnav service destroyed");

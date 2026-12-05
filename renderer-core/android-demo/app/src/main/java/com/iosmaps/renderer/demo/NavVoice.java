@@ -50,6 +50,8 @@ final class NavVoice {
     static final String GOOGLE = "Google", GOOGLE_ONLINE = "Google (best online)";
 
     interface Done { void run(); }
+    /** Reports whether a prompt actually started playing (false = audio focus refused, e.g. during a call). */
+    interface Started { void started(boolean ok); }
 
     private final Context ctx;
     private final AudioAttributes attrs;
@@ -68,6 +70,13 @@ final class NavVoice {
     private final java.util.ArrayDeque<Object[]> pending = new java.util.ArrayDeque<>();
     private final android.os.Handler main = new android.os.Handler(android.os.Looper.getMainLooper());
     private boolean ttsSpeaking;
+    // Audio focus per prompt (Codex review B08/B26): taken when a prompt really starts playing, given back when it ends or
+    // is stopped; a call / another app taking focus stops the prompt. utteranceId is unique per prompt so a late callback
+    // from an earlier prompt cannot finish a newer one (B27).
+    private android.media.AudioFocusRequest focus;
+    private String utteranceId = "";
+    private int utteranceSeq;
+    private Started onStarted;
     private volatile boolean ttsFailed;   // engine init failed: never wait for it
 
     NavVoice(Context ctx, AudioAttributes attrs) {
@@ -91,8 +100,9 @@ final class NavVoice {
                 logVoiceInventory(tts.getDefaultEngine(), all);
                 tts.setOnUtteranceProgressListener(new android.speech.tts.UtteranceProgressListener() {
                     @Override public void onStart(String id) { }
-                    @Override public void onDone(String id) { main.post(NavVoice.this::finished); }
-                    @Override public void onError(String id) { main.post(NavVoice.this::finished); DiagLog.log("iosnav voice google error id=" + id); }
+                    @Override public void onDone(String id) { main.post(() -> { if (id.equals(utteranceId)) finished(); }); }
+                    @Override public void onError(String id) { main.post(() -> { if (id.equals(utteranceId)) finished(); }); DiagLog.log("iosnav voice google error id=" + id); }
+                    @Override public void onStop(String id, boolean interrupted) { main.post(() -> { if (id.equals(utteranceId)) finished(); }); }
                 });
                 main.post(this::playNext);   // prompts that came before the engine was ready
                 DiagLog.log("iosnav voice google ready voice=" + (best == null ? "default" : best.getName()
@@ -224,50 +234,108 @@ final class NavVoice {
     }
 
     /** Speaks one line; calls done when playback ends (either engine). Volume 0..1. */
-    void speak(String voice, String text, float volume, Done done) {
+    void speak(String voice, String text, float volume, Done done) { speak(voice, text, volume, done, null); }
+
+    /** Same, and reports whether it really started (focus granted, engine accepted it). */
+    void speak(String voice, String text, float volume, Done done, Started started) {
         if (busy() || (!ttsReady && !ttsFailed && tts != null && !(isGemini(voice) && hasRelay() && file(voice, text).exists()))) {
-            if (pending.size() >= 4) { Object[] dropped = pending.pollFirst(); DiagLog.log("iosnav voice queue full, dropped \"" + dropped[1] + "\""); }
-            pending.addLast(new Object[]{voice, text, volume, done});
+            if (pending.size() >= 4) {
+                Object[] dropped = pending.pollFirst();
+                DiagLog.log("iosnav voice queue full, dropped \"" + dropped[1] + "\"");
+                if (dropped[4] != null) ((Started) dropped[4]).started(false);
+            }
+            pending.addLast(new Object[]{voice, text, volume, done, started});
             DiagLog.log("iosnav voice queued (" + (busy() ? "speaking" : "engine starting") + ") n=" + pending.size() + " \"" + text + "\"");
             return;
         }
-        onDone = done;
+        if (!takeFocus()) {
+            DiagLog.log("iosnav voice skipped: audio focus refused (call in progress?) \"" + text + "\"");
+            if (started != null) started.started(false);
+            if (done != null) done.run();
+            playNext();
+            return;
+        }
+        onDone = done; onStarted = started;
         File f = file(voice, text);
         if (isGemini(voice) && hasRelay() && f.exists()) {
+            MediaPlayer mp = new MediaPlayer();
             try {
-                MediaPlayer mp = new MediaPlayer();
                 mp.setAudioAttributes(attrs);
                 mp.setDataSource(f.getAbsolutePath());
-                mp.prepare();   // local file of ~200 KB: fast
                 mp.setVolume(volume, volume);
-                mp.setOnCompletionListener(p -> finished());
-                mp.setOnErrorListener((p, w, e) -> { DiagLog.log("iosnav voice gemini play error " + w + "/" + e); finished(); return true; });
-                mp.start();
+                mp.setOnCompletionListener(p -> { if (p == player) finished(); });
+                mp.setOnErrorListener((p, w, e) -> { DiagLog.log("iosnav voice gemini play error " + w + "/" + e); if (p == player) finished(); return true; });
+                mp.setOnPreparedListener(p -> { if (p == player) { p.start(); reportStarted(true); } });
                 player = mp;
+                mp.prepareAsync();   // off the main thread (review B28)
                 DiagLog.log("iosnav voice engine=gemini voice=" + voice + " \"" + text + "\"");
                 return;
             } catch (Exception e) {
+                if (player == mp) player = null;
+                mp.release();
                 DiagLog.log("iosnav voice gemini play failed " + e.getClass().getSimpleName() + " -> google");
             }
         } else if (isGemini(voice)) {
             DiagLog.log("iosnav voice gemini not ready (" + (hasRelay() ? "not fetched yet" : "no token") + ") -> google");
             if (hasRelay()) fetch(voice, text);   // ready for the next time this line is spoken
         }
-        if (!ttsReady) { DiagLog.log("iosnav voice google not ready, line skipped"); finished(); return; }
+        if (!ttsReady) { DiagLog.log("iosnav voice google not ready, line skipped"); reportStarted(false); finished(); return; }
         android.os.Bundle p = new android.os.Bundle();
         p.putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, volume);
         Voice want = GOOGLE_ONLINE.equals(voice) && bestOnline != null ? bestOnline : bestOffline;
         if (want != null && !want.equals(tts.getVoice())) tts.setVoice(want);
         ttsSpeaking = true;
-        tts.speak(text, TextToSpeech.QUEUE_FLUSH, p, "iosnav");
+        utteranceId = "iosnav-" + (++utteranceSeq);
+        if (tts.speak(text, TextToSpeech.QUEUE_FLUSH, p, utteranceId) == TextToSpeech.ERROR) {   // review B07: never wait forever
+            DiagLog.log("iosnav voice google refused the line");
+            reportStarted(false); finished(); return;
+        }
+        reportStarted(true);
         DiagLog.log("iosnav voice engine=google voice=" + (want == null ? "default" : want.getName()) + " \"" + text + "\"");
     }
 
     void stop() {
         pending.clear();
-        ttsSpeaking = false;
-        if (player != null) { try { player.stop(); } catch (IllegalStateException ignored) { } player.release(); player = null; }
+        stopCurrent();
+    }
+
+    /** Drops prompts still waiting (a new route / step makes them stale); the one playing finishes. */
+    void clearPending() {
+        for (Object[] n : pending) if (n[4] != null) ((Started) n[4]).started(false);
+        if (!pending.isEmpty()) DiagLog.log("iosnav voice dropped " + pending.size() + " stale queued prompt(s)");
+        pending.clear();
+    }
+
+    private void stopCurrent() {
+        ttsSpeaking = false; utteranceId = ""; onDone = null; onStarted = null;
+        if (player != null) { MediaPlayer mp = player; player = null; try { mp.stop(); } catch (IllegalStateException ignored) { } mp.release(); }
         if (tts != null) tts.stop();
+        releaseFocus();
+    }
+
+    private void reportStarted(boolean ok) { Started s = onStarted; onStarted = null; if (s != null) s.started(ok); }
+
+    private boolean takeFocus() {
+        android.media.AudioManager am = (android.media.AudioManager) ctx.getSystemService(Context.AUDIO_SERVICE);
+        if (am == null) return true;
+        releaseFocus();
+        focus = new android.media.AudioFocusRequest.Builder(android.media.AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+                .setAudioAttributes(attrs)
+                .setOnAudioFocusChangeListener(change -> {
+                    if (change == android.media.AudioManager.AUDIOFOCUS_LOSS || change == android.media.AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
+                        DiagLog.log("iosnav voice audio focus lost (" + change + ") -> prompt stopped");
+                        stopCurrent(); playNext();
+                    }
+                }, main).build();
+        if (am.requestAudioFocus(focus) == android.media.AudioManager.AUDIOFOCUS_REQUEST_FAILED) { focus = null; return false; }
+        return true;
+    }
+
+    private void releaseFocus() {
+        if (focus == null) return;
+        android.media.AudioManager am = (android.media.AudioManager) ctx.getSystemService(Context.AUDIO_SERVICE);
+        if (am != null) am.abandonAudioFocusRequest(focus);
+        focus = null;
     }
 
     private boolean busy() { return player != null || ttsSpeaking; }
@@ -275,7 +343,7 @@ final class NavVoice {
     private void playNext() {
         if (busy() || pending.isEmpty()) return;
         Object[] n = pending.pollFirst();
-        speak((String) n[0], (String) n[1], (Float) n[2], (Done) n[3]);
+        speak((String) n[0], (String) n[1], (Float) n[2], (Done) n[3], (Started) n[4]);
     }
 
     void release() {
@@ -286,7 +354,9 @@ final class NavVoice {
 
     private void finished() {
         if (player != null) { player.release(); player = null; }
-        ttsSpeaking = false;
+        ttsSpeaking = false; utteranceId = "";
+        reportStarted(false);   // ended before it was reported as started (prepare error)
+        releaseFocus();
         Done d = onDone; onDone = null;
         if (d != null) d.run();
         playNext();

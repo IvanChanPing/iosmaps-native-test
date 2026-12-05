@@ -61,6 +61,7 @@ final class NavSession {
     private int requestGen;
     private long lastRefreshMs;
     private boolean ended;
+    private NavPrompter prompter;         // speaks the turn lines (lives with the trip, not with the screen)
 
     private NavSession(Context ctx, double lat, double lng, String name) {
         app = ctx.getApplicationContext();
@@ -72,6 +73,7 @@ final class NavSession {
     static NavSession start(Context ctx, double lat, double lng, String name) {
         if (current != null) current.end("replaced");
         current = new NavSession(ctx, lat, lng, name);
+        current.prompter = new NavPrompter(ctx);
         ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
                 .putLong("lat", Double.doubleToLongBits(lat)).putLong("lng", Double.doubleToLongBits(lng))
                 .putString("name", name).apply();
@@ -100,6 +102,7 @@ final class NavSession {
         clearSavedTrip(app);
         if (current == this) current = null;
         NavService.stop(app);
+        if (prompter != null) prompter.release();
         DiagLog.log("iosnav session end why=" + why);
         for (Listener l : new ArrayList<>(listeners)) l.onSession(this);
         listeners.clear();
@@ -110,20 +113,29 @@ final class NavSession {
     void retry() {
         if (ended) return;
         DiagLog.log("iosnav session retry");
-        if (lastFix == null) { setPhase(Phase.LOCATING); return; }
+        if (!preciseLocation) { fail(false, "precise"); return; }
+        if (lastFix == null || !NavService.isRunning()) {   // GPS / service failed earlier: start it again
+            setPhase(Phase.LOCATING);
+            NavService.start(app);
+            return;
+        }
         requestRoute(lastFix, false);
     }
 
     /** GPS fix from NavService (main thread). */
     void onLocation(Location l) {
-        if (ended) return;
+        if (ended || !preciseLocation) return;   // no turn-by-turn on approximate location (iOS needs precise location)
+        // fix time = when the fix was taken (elapsed-realtime age), not when it was delivered (review B03)
+        long ageMs = (android.os.SystemClock.elapsedRealtimeNanos() - l.getElapsedRealtimeNanos()) / 1_000_000L;
+        if (ageMs > 10_000) { DiagLog.log("iosnav session stale fix ignored ageMs=" + ageMs); return; }
         NavEngine.Fix f = new NavEngine.Fix(l.getLatitude(), l.getLongitude(),
                 l.hasAccuracy() ? l.getAccuracy() : -1,
                 l.hasBearing() ? l.getBearing() : -1,
                 l.hasBearingAccuracy() ? l.getBearingAccuracyDegrees() : -1,
                 l.hasSpeed() ? l.getSpeed() : -1,
-                System.currentTimeMillis());
+                System.currentTimeMillis() - Math.max(0, ageMs));
         lastFix = f; lastFixMs = f.timeMs;
+        if (phase == Phase.FAILED) return;   // waiting for Try Again
         if (phase == Phase.LOCATING) { requestRoute(f, false); return; }
         if (engine == null) { notifyListeners(); return; }
         NavEngine.Status s = engine.onFix(f);
@@ -135,7 +147,15 @@ final class NavSession {
         if (preciseLocation == precise) return;
         preciseLocation = precise;
         DiagLog.log("iosnav session precise=" + precise);
-        notifyListeners();
+        if (!precise) fail(false, "precise"); else notifyListeners();
+    }
+
+    /** NavService could not run GPS (foreground start refused, Location Services off, no permission). */
+    void serviceFailed(String reason) {
+        if (ended) return;
+        DiagLog.log("iosnav session service failed: " + reason);
+        failReason = reason; requestGen++;
+        setPhase(Phase.FAILED);
     }
 
     private void apply(NavEngine.Status s, NavEngine.Fix f) {
@@ -190,7 +210,7 @@ final class NavSession {
                         fail(reroute, "no route in the reply");
                         return;
                     }
-                    install(routes, reroute ? "reroute" : "route");
+                    if (!install(routes, reroute ? "reroute" : "route")) { fail(reroute, "no route in the reply"); return; }
                     lastRefreshMs = System.currentTimeMillis();
                     setPhase(Phase.GUIDING);
                     if (lastFix != null) apply(engine.onFix(lastFix), null);
@@ -220,7 +240,7 @@ final class NavSession {
                     NavRoute fresh = routes.get(0);
                     boolean same = sameWay(fresh, route, status.step);
                     DiagLog.log("iosnav session refresh same=" + same + " sec=" + fresh.expectedTimeSec + " (was " + Math.round(status.remainingSec) + ")");
-                    if (same) { install(routes, "refresh"); if (lastFix != null) apply(engine.onFix(lastFix), null); }
+                    if (same && install(routes, "refresh") && lastFix != null) apply(engine.onFix(lastFix), null);
                 });
             }
             @Override public void onError(String reason) { DiagLog.log("iosnav session refresh failed " + reason); }
@@ -237,9 +257,11 @@ final class NavSession {
     }
     private static String key(NavRoute.Step s) { return s.maneuver + "|" + (s.names.isEmpty() ? "" : s.names.get(0)); }
 
-    private void install(List<NavRoute> routes, String why) {
+    /** Installs routes[0]; false (nothing changed) when it has no steps or no line to follow (review B15). */
+    private boolean install(List<NavRoute> routes, String why) {
         NavRoute r = routes.get(0);
         int n = r.steps.size();
+        if (n == 0 || r.polyline.size() < 2) { DiagLog.log("iosnav session install " + why + " rejected: empty route"); return false; }
         int[] ends = new int[n]; double[] dist = new double[n]; int[] secs = new int[n];
         for (int i = 0; i < n; i++) { NavRoute.Step s = r.steps.get(i); ends[i] = s.endIndex; dist[i] = s.distanceMeters; secs[i] = s.expectedTimeSec; }
         double originSuppress = com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("NAV_REROUTE_ORIGIN_SUPPRESS_M", 0d);
@@ -249,6 +271,7 @@ final class NavSession {
         routeVersion++;
         DiagLog.log("iosnav session install " + why + " name=" + r.name + " steps=" + n + " m=" + Math.round(r.distanceMeters)
                 + " s=" + r.expectedTimeSec + " arrival=" + (r.arrival != null) + " alternates=" + alternates.size());
+        return true;
     }
 
     private void setPhase(Phase p) {
@@ -258,6 +281,7 @@ final class NavSession {
     }
 
     private void notifyListeners() {
+        if (prompter != null && !ended) prompter.onSession(this);
         for (Listener l : new ArrayList<>(listeners)) l.onSession(this);
     }
 }

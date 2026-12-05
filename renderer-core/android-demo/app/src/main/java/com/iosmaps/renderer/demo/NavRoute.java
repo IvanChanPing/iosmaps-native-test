@@ -131,7 +131,7 @@ final class NavRoute {
                 if (opt.avoidHighways) body.put("avoidHighways", true);
                 if (opt.course >= 0 && opt.course < 360) body.put("course", opt.course);
                 c = (HttpURLConnection) new URL(RELAY_URL).openConnection();
-                c.setConnectTimeout(10_000); c.setReadTimeout(30_000);
+                c.setConnectTimeout(10_000); c.setReadTimeout(45_000);   // relay itself answers within ~32 s (review B33)
                 c.setRequestMethod("POST"); c.setDoOutput(true);
                 c.setRequestProperty("Content-Type", "application/json");
                 c.setRequestProperty("X-Nav-Token", BuildConfig.NAV_TTS_TOKEN);

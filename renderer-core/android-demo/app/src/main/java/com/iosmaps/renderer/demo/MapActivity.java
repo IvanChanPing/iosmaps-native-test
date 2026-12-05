@@ -28,7 +28,7 @@ public final class MapActivity extends Activity {
     private double[] pendingDest;            // destination waiting for the location permission answer
     private String pendingName;
     private LinearLayout controlsRef; private TextView statusRef;
-    private static final int REQ_LOCATION = 41;
+    private static final int REQ_LOCATION = 41, REQ_NOTIFICATIONS = 42;
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
@@ -38,6 +38,10 @@ public final class MapActivity extends Activity {
         // Reopen where the user left off (Claude 2026-12-01): saved-instance state first, else the last camera
         // stored on pause (Apple Maps / Google Maps reopen at the last place).
         if (state != null) map.restoreCamera(state);
+        if (state != null && state.containsKey("nav.pendingLat")) {   // destination waiting for a permission answer (review B24)
+            pendingDest = new double[]{state.getDouble("nav.pendingLat"), state.getDouble("nav.pendingLng")};
+            pendingName = state.getString("nav.pendingName", "Dropped Pin");
+        }
         else {
             android.content.SharedPreferences p = getSharedPreferences("camera", MODE_PRIVATE);
             if (p.contains("x")) {
@@ -255,7 +259,17 @@ public final class MapActivity extends Activity {
         pendingDest = dest; pendingName = name;
         boolean fine = checkSelfPermission(android.Manifest.permission.ACCESS_FINE_LOCATION) == android.content.pm.PackageManager.PERMISSION_GRANTED;
         boolean coarse = checkSelfPermission(android.Manifest.permission.ACCESS_COARSE_LOCATION) == android.content.pm.PackageManager.PERMISSION_GRANTED;
-        if (fine || coarse) { beginTrip(); return; }
+        if (fine || coarse) {
+            // Android 13+: the navigation notification needs its own permission; ask even when location was already
+            // allowed, without holding the trip back (review B23)
+            if (android.os.Build.VERSION.SDK_INT >= 33 && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)
+                    != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                DiagLog.log("iosnav asking notification permission");
+                requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS}, REQ_NOTIFICATIONS);
+            }
+            beginTrip();
+            return;
+        }
         java.util.List<String> ask = new java.util.ArrayList<>(java.util.Arrays.asList(
                 android.Manifest.permission.ACCESS_FINE_LOCATION, android.Manifest.permission.ACCESS_COARSE_LOCATION));
         if (android.os.Build.VERSION.SDK_INT >= 33) ask.add(android.Manifest.permission.POST_NOTIFICATIONS);
@@ -265,6 +279,11 @@ public final class MapActivity extends Activity {
 
     @Override public void onRequestPermissionsResult(int code, String[] perms, int[] results) {
         super.onRequestPermissionsResult(code, perms, results);
+        if (code == REQ_NOTIFICATIONS) {
+            boolean ok = results.length > 0 && results[0] == android.content.pm.PackageManager.PERMISSION_GRANTED;
+            DiagLog.log("iosnav notification permission granted=" + ok + (ok ? "" : " (no turn card in the notification shade / lock screen)"));
+            return;
+        }
         if (code != REQ_LOCATION) return;
         boolean any = false;
         for (int i = 0; i < perms.length; i++)
@@ -342,6 +361,10 @@ public final class MapActivity extends Activity {
 
     @Override protected void onSaveInstanceState(Bundle state) {
         map.saveCamera(state);
+        if (pendingDest != null) {
+            state.putDouble("nav.pendingLat", pendingDest[0]); state.putDouble("nav.pendingLng", pendingDest[1]);
+            state.putString("nav.pendingName", pendingName);
+        }
         super.onSaveInstanceState(state);
     }
     // Back closes the nav "Voice & Settings" sheet first when it is open (older back path; on Android 13+ IosNavView

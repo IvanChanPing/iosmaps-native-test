@@ -234,7 +234,7 @@ final class IosNavView extends FrameLayout {
     private NavSession session; private NavMapOverlay overlay; private int shownRouteVersion = -1;
     private final NavSession.Listener sessionListener = this::onSession;
     private boolean live;                       // a real trip drives the screen (the demo clock is off)
-    private String laneKey = "";                // lane set on the sign right now (live: changes with the distance window)
+    private String laneKey;                     // lane set on the sign right now (live; null = unknown -> always redraw)
     private TextView recenterPill;              // white pill "Recenter" above the tray, shown after the map was moved
     private LinearLayout failCard;              // white card "Directions Not Available" + reason + "Try Again"
     private TextView failTitle, failText;
@@ -1004,16 +1004,9 @@ final class IosNavView extends FrameLayout {
     // Prompts play as navigation guidance speech. Focus is transient + may-duck; with Pause Spoken Audio on,
     // apps that play speech and opted in (setWillPauseWhenDucked) pause instead of ducking. Exact parity with
     // iOS's AVAudioSession handling is UNVERIFIED.
-    private static final android.media.AudioAttributes NAV_SPEECH = new android.media.AudioAttributes.Builder()
+    static final android.media.AudioAttributes NAV_SPEECH = new android.media.AudioAttributes.Builder()
             .setUsage(android.media.AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE)
             .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SPEECH).build();
-    private android.media.AudioFocusRequest focus;
-
-    private void releaseFocus() {
-        if (focus == null) return;
-        ((android.media.AudioManager) getContext().getSystemService(Context.AUDIO_SERVICE)).abandonAudioFocusRequest(focus);
-        focus = null;
-    }
 
     private String spokenVoice() {
         String v = prefs.getString(KEY_SPOKEN_VOICE, NavVoice.CHOICES[0]);
@@ -1022,29 +1015,11 @@ final class IosNavView extends FrameLayout {
 
     private void speak(String text) {
         if (voiceLevel() != 0) return;   // alerts-only / muted: no turn prompts
-        android.media.AudioManager am = (android.media.AudioManager) getContext().getSystemService(Context.AUDIO_SERVICE);
-        releaseFocus();
-        // Focus listener (gap list "Audio focus and interruption handling"): a call or another app taking audio focus stops
-        // the prompt; a refused request (e.g. during a phone call) means the prompt is not spoken over it.
-        focus = new android.media.AudioFocusRequest.Builder(android.media.AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
-                .setAudioAttributes(NAV_SPEECH)
-                .setWillPauseWhenDucked(false)
-                .setOnAudioFocusChangeListener(change -> {
-                    if (change == android.media.AudioManager.AUDIOFOCUS_LOSS || change == android.media.AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
-                        DiagLog.log("iosnav audio focus lost (" + change + ") -> prompt stopped");
-                        voice.stop(); releaseFocus();
-                    }
-                }, ui).build();
-        int granted = am.requestAudioFocus(focus);
-        if (granted == android.media.AudioManager.AUDIOFOCUS_REQUEST_FAILED) {
-            DiagLog.log("iosnav speak skipped: audio focus refused (call in progress?) \"" + text + "\"");
-            focus = null;
-            return;
-        }
+        // Audio focus is taken by NavVoice when the prompt really starts (and given back when it ends).
         float vol = Math.min(1f, VOICE_VOLUMES[voiceVolumeChoice()]);
         wakeForPrompt();
-        voice.speak(spokenVoice(), text, vol, () -> post(this::releaseFocus));
-        DiagLog.log("iosnav speak vol=" + VOICE_VOLUME_NAMES[voiceVolumeChoice()] + "(" + vol + ") focus=" + granted
+        voice.speak(spokenVoice(), text, vol, null);
+        DiagLog.log("iosnav speak vol=" + VOICE_VOLUME_NAMES[voiceVolumeChoice()] + "(" + vol + ")"
                 + " pauseSpoken=" + prefs.getBoolean(KEY_PAUSE_SPOKEN_AUDIO, true) + " \"" + text + "\"");
     }
 
@@ -1089,14 +1064,17 @@ final class IosNavView extends FrameLayout {
      * with "{distance}" filled in. The distance words are a STAND-IN: iOS's spoken distance formatter (rounding,
      * "a quarter mile" style phrases) has not been read from iOS yet.
      */
-    private String lineText(NavRoute.Line ln) {
+    private String lineText(NavRoute.Line ln) { return lineTextFor(ln, isMetric()); }
+
+    /** Same, usable without a view (NavPrompter speaks live trips from the service side). */
+    static String lineTextFor(NavRoute.Line ln, boolean metric) {
         String t = ln.forVoice(0, false);
-        return ln.distanceMeters >= 0 ? t.replace("{distance}", spokenDistance(ln.distanceMeters)) : t.replace("{distance}", "a moment");
+        return ln.distanceMeters >= 0 ? t.replace("{distance}", spokenDistance(ln.distanceMeters, metric)) : t.replace("{distance}", "a moment");
     }
 
     /** STAND-IN spoken distance: "500 feet", "0.3 miles", "1 mile", "12 miles" / "200 metres", "1.5 kilometres". */
-    private String spokenDistance(float meters) {
-        if (isMetric()) {
+    static String spokenDistance(float meters, boolean metric) {
+        if (metric) {
             if (meters < 1000) return Math.max(50, Math.round(meters / 50f) * 50) + " metres";
             float km = meters / 1000f;
             return km >= 10 ? Math.round(km) + " kilometres" : String.format(java.util.Locale.US, "%.1f kilometres", km);
@@ -1108,7 +1086,9 @@ final class IosNavView extends FrameLayout {
         return v.equals("1.0") ? "1 mile" : v + " miles";
     }
 
-    private boolean isMetric() {
+    private boolean isMetric() { return isMetric(prefs); }
+
+    static boolean isMetric(SharedPreferences prefs) {
         String u = prefs.getString(KEY_DISTANCE_UNITS, "FromLocale");
         return u.equals("Metric") || (u.equals("FromLocale") && !java.util.Locale.getDefault().getCountry().matches("US|LR|MM|GB"));
     }
@@ -1205,6 +1185,7 @@ final class IosNavView extends FrameLayout {
     void start() {
         detachSession();
         speedSignView.setVisibility(VISIBLE);
+        ((LinearLayout) buttonColumn).getChildAt(2).setVisibility(VISIBLE);   // Report (demo sample incident)
         steps = java.util.Arrays.asList(DEMO); realSteps = null; spokenLines.clear();
         step = 0; metersLeft = DEMO[0].meters; tripSeconds = 23 * 60; tripMeters = 12_400;
         endRow.setVisibility(GONE);
@@ -1252,12 +1233,18 @@ final class IosNavView extends FrameLayout {
         detachSession();
         ui.removeCallbacks(tick); routeGen++;
         live = true; running = true; session = s; overlay = ov;
-        shownRouteVersion = -1; laneKey = "";
+        shownRouteVersion = -1; laneKey = null;
         steps = new java.util.ArrayList<>(java.util.Collections.singletonList(new DemoStep("proceed", s.destName, 0, null, -1)));
         realSteps = null; spokenLines.clear();
         step = 0; metersLeft = 0; shownStep = -1; spokenStep = -1; previewStep = -1;
         speedSignView.setVisibility(GONE);   // no real speed limit source (directions reply has none) -> no sign
+        // Report hidden in live trips: it only has the demo's sample incident and no real report submission (review B13).
+        ((LinearLayout) buttonColumn).getChildAt(2).setVisibility(GONE);
         endRow.setVisibility(GONE);
+        // clear what an earlier trip / the demo left on the sign and tray (review B21)
+        road.setText(""); distance.setText(""); lanes.setLanes(null, (boolean[]) null); thenRow.setVisibility(GONE);
+        bannerArrow.setKind("proceed"); setMetric(etaArrival, "–"); setMetric(etaLeft, "–"); setMetric(etaDistance, "–");
+        ui.removeCallbacks(endPreview);
         ov.setSession(s);
         ov.setOnFollowChanged(() -> fade(recenterPill, live && !ov.isFollowing()));
         enterTransition();
@@ -1296,8 +1283,8 @@ final class IosNavView extends FrameLayout {
             shownRouteVersion = s.routeVersion;
             java.util.List<DemoStep> m = new java.util.ArrayList<>();
             for (NavRoute.Step rs : s.route.steps) m.add(fromReal(rs));
-            steps = m; realSteps = s.route.steps; spokenLines.clear(); shownStep = -1; spokenStep = -1; laneKey = "";
-            voice.prefetch(spokenVoice(), routeLines());
+            steps = m; realSteps = s.route.steps; spokenLines.clear(); shownStep = -1; spokenStep = -1; laneKey = null;
+            previewStep = -1; ui.removeCallbacks(endPreview);   // a preview index from the old route must not outlive it (B11)
             if (listExpanded) rebuildStepList();
         }
         NavEngine.Status st = s.status;
@@ -1308,16 +1295,17 @@ final class IosNavView extends FrameLayout {
         boolean rerouting = s.phase == NavSession.Phase.REROUTING;
         bannerContent.setVisibility(rerouting ? GONE : VISIBLE);
         rerouteRow.setVisibility(rerouting ? VISIBLE : GONE);
-        if (s.phase == NavSession.Phase.ARRIVED) {
-            road.setText("Arrived");   // iOS "Arrived [Driving/Walking Navigation]"
-            bannerArrow.setKind("arrival");
-        }
         show();
+        if (s.phase == NavSession.Phase.ARRIVED) {   // after show(), so the step swap cannot overwrite it (B22)
+            road.setText("Arrived");   // iOS "Arrived [Driving/Walking Navigation]"
+            bannerArrow.setKind("arrival"); lanes.setLanes(null, (boolean[]) null); laneKey = "arrived";
+        }
         overlay.update();
     }
 
     private static String failReasonText(String r) {
         if (r == null) return "";
+        if (r.equals("precise")) return "To get turn-by-turn directions, allow this app to use your precise location.";   // iOS Precise_Location_Off_Message
         if (r.startsWith("HTTP 401")) return "This build has no route key.";
         if (r.startsWith("HTTP")) return "The route server answered " + r + ". Try again in a moment.";
         if (r.contains("Unknown") || r.contains("Connect") || r.contains("Timeout") || r.contains("Socket")) return "There’s a problem with the network. Wait a few moments, and try again.";
@@ -1330,7 +1318,7 @@ final class IosNavView extends FrameLayout {
      * maneuver is lit, each lane shows its first arrow.
      */
     private void liveLanes() {
-        if (realSteps == null || step >= realSteps.size() || previewStep >= 0) return;
+        if (realSteps == null || step >= realSteps.size() || previewStep >= 0 || "arrived".equals(laneKey)) return;
         NavRoute.LaneSet use = null;
         for (NavRoute.LaneSet ls : realSteps.get(step).lanes)
             if (metersLeft <= ls.start && metersLeft >= ls.end && !ls.lanes.isEmpty()) { use = ls; break; }
@@ -1339,6 +1327,7 @@ final class IosNavView extends FrameLayout {
         laneKey = key;
         if (use == null) { lanes.setLanes(null, null); return; }
         String[] kinds = new String[use.lanes.size()]; boolean[] lit = new boolean[kinds.length];
+        // each lane shows its first arrow; iOS can draw several arrows per lane (LaneStrip draws one): STAND-IN
         for (int i = 0; i < kinds.length; i++) {
             NavRoute.Lane l = use.lanes.get(i);
             kinds[i] = l.arrows.isEmpty() ? "straight" : laneArrow(l.arrows.get(0));
@@ -1360,6 +1349,7 @@ final class IosNavView extends FrameLayout {
             default: break;
         }
         if (s.route == null || s.status == null) return new String[]{dest, ""};
+        if (s.secondsWithoutFix() >= 10) return new String[]{dest, "Locating"};   // GPS quiet: position is only projected (B32)
         NavRoute.Step st = s.route.steps.get(Math.max(0, Math.min(s.route.steps.size() - 1, s.status.step)));
         String what = !st.sign.isEmpty() ? st.sign : !st.names.isEmpty() ? st.names.get(0) : st.list;
         SharedPreferences p = ctx.getSharedPreferences("ios-nav-settings", Context.MODE_PRIVATE);
@@ -1438,7 +1428,7 @@ final class IosNavView extends FrameLayout {
             }).start();
         }
         distance.setText(formatDistance(previewStep >= 0 ? steps.get(previewStep).meters : metersLeft));
-        if (realSteps != null) speakRealLines();   // iOS's own per-turn lines
+        if (realSteps != null && !live) speakRealLines();   // iOS's own per-turn lines (live trips: NavPrompter speaks them)
         else if (step == 3 && !incidentShown) { incidentShown = true; showIncident(); }   // demo: one incident alert per run
         if (realSteps != null) { /* spoken above */ }
         else if (s.arrow.equals("reroute")) { if (spokenStep != step) { spokenStep = step; speak("Rerouting"); } }
@@ -1482,7 +1472,7 @@ final class IosNavView extends FrameLayout {
         bannerContent.setVisibility(rerouting ? GONE : VISIBLE);
         rerouteRow.setVisibility(rerouting ? VISIBLE : GONE);
         if (!rerouting) { bannerArrow.setKind(s.arrow); road.setText(s.road); }
-        if (live) laneKey = "";   // live lanes follow the distance window (liveLanes), not the step's first set
+        if (live) laneKey = null;   // live lanes follow the distance window (liveLanes), not the step's first set
         else lanes.setLanes(s.lanes, s.laneHighlight);
         java.util.regex.Matcher m = java.util.regex.Pattern.compile("\\b(?:US|I|CA|SR)-(\\d+)").matcher(s.road);
         if (m.find()) { shield.setText(m.group(1)); shield.setVisibility(VISIBLE); } else shield.setVisibility(GONE);

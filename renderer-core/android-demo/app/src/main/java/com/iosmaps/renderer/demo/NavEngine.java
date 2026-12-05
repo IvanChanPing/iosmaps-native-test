@@ -57,6 +57,7 @@ final class NavEngine {
     static final double ARRIVAL_LEFT_ON_ROUTE_M = 10;     // GEOComposedRoute checkDrivingArrival...
     static final double ARRIVAL_RADIUS_M = 30;
     static final double EARTH_R = 6367000;
+    static final double PRE_ARRIVAL_REROUTE_ACCURACY_M = 50;   // MinLocationAccuracyForPreArrivalReroute
 
     /** One GPS fix. Negative accuracy / course / speed = not available (CLLocation convention). */
     static final class Fix {
@@ -143,8 +144,6 @@ final class NavEngine {
 
     /** Feeds one real GPS fix. */
     Status onFix(Fix f) {
-        lastRealMs = f.timeMs;
-        if (f.speed >= 0) lastSpeed = f.speed;
         if (projecting) {
             if (f.accuracy < 0 || f.accuracy > PROJECTION_EXIT_ACCURACY_M || f.course < 0 || f.speed < 0) {
                 Status s = copyLast("projected-ignore-fix");
@@ -152,10 +151,10 @@ final class NavEngine {
             }
             projecting = false;
         }
-        if (f.accuracy > IGNORE_ACCURACY_ABOVE_M && last != null) {
-            lastFix = f;
-            return copyLast("ignored-accuracy");
-        }
+        if (f.accuracy > IGNORE_ACCURACY_ABOVE_M && last != null) return copyLast("ignored-accuracy");
+        // only an accepted fix counts as "GPS alive" (review B03: rejected fixes must not stop projection)
+        lastRealMs = f.timeMs;
+        if (f.speed >= 0) lastSpeed = f.speed;
         lastFix = f;
         return track(f, match(f), false);
     }
@@ -167,7 +166,9 @@ final class NavEngine {
         double v = lastSpeed > 0 ? lastSpeed : 0;
         double dt = (nowMs - (projecting ? projectedAt : lastRealMs)) / 1000.0;
         projecting = true; projectedAt = nowMs;
-        double along = Math.min(total, last.along + v * dt);
+        // DESIGN (review B02): projection never passes the maneuver ahead (which way the car went there is unknown) and
+        // can never cause arrival; iOS's exact projection limit is not read.
+        double along = Math.min(Math.min(total, stepEndDist[last.step]), last.along + v * dt);
         Match m = new Match(); m.along = along; m.seg = segAt(along); m.good = true; m.distance = 0;
         double[] p = pointAt(along); m.lat = p[0]; m.lng = p[1];
         return track(null, m, true);
@@ -215,7 +216,9 @@ final class NavEngine {
     private Match match(Fix f) {
         int n = lat.length;
         if (n < 2) return null;
-        int startSeg = prevAlong < 0 ? 0 : Math.max(0, stepStartIndex(prevStep));
+        // from the start of the step before the previous match's step, so a match that jumped past a turn too early can
+        // come back (review B18)
+        int startSeg = prevAlong < 0 ? 0 : Math.max(0, stepStartIndex(Math.max(0, prevStep - 1)));
         boolean useCourse = f.course >= 0 && f.courseAccuracy >= 0;   // DESIGN: Android without bearing accuracy -> no course test
         double acc = f.accuracy >= 0 ? f.accuracy : 0;
         Match[] top = new Match[3];
@@ -271,8 +274,8 @@ final class NavEngine {
         }
         s.distanceFromRoute = m == null ? -1 : m.distance;
         s.along = along;
-        int st = prevStep;
-        while (st < stepEndDist.length - 1 && along >= stepEndDist[st]) st++;   // movement-driven step advance
+        int st = 0;   // movement-driven step: the first maneuver still ahead of the car (can go back, review B18)
+        while (st < stepEndDist.length - 1 && along >= stepEndDist[st]) st++;
         prevStep = st;
         s.step = st;
         s.toManeuver = Math.max(0, stepEndDist[st] - along);
@@ -280,11 +283,16 @@ final class NavEngine {
         s.remainingSec = remainingSeconds(along, st);
         if (f != null && offRoute && !arrived) {
             String why = rerouteBlockedReason(f);
+            // iOS _handleOffRouteForLocation: in the pre-arrival region no reroute unless accuracy < 50 m
+            // (MinLocationAccuracyForPreArrivalReroute). DESIGN: pre-arrival region = within the server's arrival gate
+            // distance (iOS's own pre-arrival test, _checkForPreArrival, was not fully read).
+            if (why == null && arrival != null && arrival.gateDistance >= 0 && s.remaining <= arrival.gateDistance
+                    && (f.accuracy < 0 || f.accuracy >= PRE_ARRIVAL_REROUTE_ACCURACY_M))
+                why = "pre-arrival and accuracy " + Math.round(f.accuracy) + " m >= 50 m";
             s.wantsReroute = why == null;
             if (why != null) s.note = "reroute-blocked: " + why;
         }
         if (!arrived && f != null && arrivedAt(f, s)) arrived = true;
-        if (!arrived && projected && s.remaining < ARRIVAL_LEFT_ON_ROUTE_M) arrived = true;
         s.arrived = arrived;
         if (arrived) { s.wantsReroute = false; if (!s.note.startsWith("arrived")) s.note = "arrived"; }
         last = s;
