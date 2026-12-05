@@ -540,11 +540,12 @@ public final class NativeTileClient {
                 }
                 // iOS raised bridges/ramps (Claude 2026-12-04, user: Queensboro ramp missing): style-66 road shapes with
                 // attribute 14 == 2 (Apple isBridge) raised by their tag-20 heights (tile_wire.cpp bridge_mesh), drawn as
-                // building geometry so they share the 3D depth buffer. Live keys: TESTAPP_BRIDGES (1 on / 0 off),
+                // building geometry so they share the 3D depth buffer. Experimental fallback, OFF by default:
+                // supplied detailed XYZ is now authoritative. Live key TESTAPP_BRIDGES (1 on / 0 off),
                 // TESTAPP_BRIDGE_WIDTH_M (9), TESTAPP_BRIDGE_DECK_M (1.5), TESTAPP_BRIDGE_RGB (0xd0cec8) - all OURS.
                 Tileset elevated = manifest.elevated;
                 com.iosmaps.rea.flyover.FlyoverRules rules = com.iosmaps.rea.flyover.FlyoverRules.INSTANCE;
-                if (rules.dbl("TESTAPP_BRIDGES", 1d) >= 0.5 && elevated != null && elevated.zooms.contains(key.z)) {
+                if (rules.dbl("TESTAPP_BRIDGES", 0d) >= 0.5 && elevated != null && elevated.zooms.contains(key.z)) {
                     try {
                         seen = generation;
                         byte[] roads66;

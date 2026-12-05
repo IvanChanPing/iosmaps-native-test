@@ -58,13 +58,14 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         long bytes;         // vertex+index bytes this tile holds on the GPU (cache budget)
         boolean uploaded;   // every path of this tile has been sent to the GPU once
         long buildingsId;   // retained 3D building mesh (0 = none / not uploaded yet)
+        long[] detailedIds;  // float source surfaces; same upload budget and LRU as other geometry
         long[] treeInstanceIds;   // iOS trees: one retained instance buffer per (model, material map) group, null = not uploaded
         BuildingFootprints footprints;   // flat-map fill/outline taken from the geometry once built (Java arrays freed after upload)
         boolean footprintsUploaded;
         boolean drawFootprints;   // set by prepare(): this frame's draw includes the building fill/outline
         IosRoadStyles orderStyles;
         float orderZoom = Float.NaN;
-        int[] polygons, roads, surfaces;
+        int[] polygons, roads, surfaces, detailed;
 
         // Purpose: reuse style-sorted index arrays across camera-only redraws.
         // Invocation: resident Apple-color tile before draw; exact zoom/style identity invalidates.
@@ -75,6 +76,8 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             polygons = TileDrawOrder.sorted(g.polygons.length, i -> styles.appleOrder(g.polygons[i].style, g.polygons[i].variant, z));
             roads = TileDrawOrder.sorted(g.roads.length, i -> styles.appleOrder(g.roads[i].style, g.roads[i].variant, z));
             surfaces = TileDrawOrder.sorted(g.surfaces.length, i -> styles.appleOrder(g.surfaces[i].style, g.surfaces[i].variant, z));
+            detailed = TileDrawOrder.sorted(g.detailed.length, i -> g.detailed[i].style < 0 ? -1
+                    : styles.appleOrder(g.detailed[i].style, g.detailed[i].variant, z));
             orderStyles = styles; orderZoom = z;
         }
     }
@@ -246,7 +249,10 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
                 liveAgain = live.glFrame(new LiveFlyover.Cam(value.x, value.y, value.unit, value.pitch, value.bearing, width, height), liveGl);
             } else {
                 if (live != null && live.hasGpuTiles()) live.glReleaseAll(liveGl);
-                if (value.mode == NativeMapView.MODE_3D) drawBuildingPass(value, drawn);
+                if (value.mode == NativeMapView.MODE_3D) {
+                    drawDetailedPass(value, drawn);
+                    drawBuildingPass(value, drawn);
+                }
             }
             boolean animating = false;
             // What the user actually sees this frame: drawn/held tiles plus every fade already composited.
@@ -306,6 +312,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
                 if (item.frame == frame) continue;
                 item.paths.forEachValue(id -> remove(owner, id));
                 if (item.buildingsId != 0) remove(owner, item.buildingsId);
+                if (item.detailedIds != null) for (long id : item.detailedIds) if (id != 0) remove(owner, id);
                 if (item.treeInstanceIds != null) for (long id : item.treeInstanceIds) remove(owner, id);
                 gpuBytes -= item.bytes;
                 entries.remove(); perfEvicted++;
@@ -526,6 +533,10 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         float tx = (float) ((tile.x - s.x) * s.unit + width / 2.0);
         float ty = (float) ((tile.y + tile.span - s.y) * s.unit + height / 2.0);
         if (s.appleColors && styles != null) item.prepareOrder(g, styles, z);
+        // Purpose: replace only the same detailed source records in 3D, never roads
+        // beneath a bridge. Contract: MAP/Flyover and older XY-only streams unchanged.
+        // Visual: no duplicate flat bridge/paint. Verification: real-tile source checks.
+        boolean detailed3d = s.mode == NativeMapView.MODE_3D && g.detailed.length > 0;
         // Purpose: draw matched Apple landcover from full feature attrs before higher-order water.
         // Invocation: one resident tile in Apple-colors mode; current-colors mode omits these new fills.
         // Contract: reuse stable PID104 index order; paths and tile geometry remain immutable.
@@ -577,6 +588,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             }
             for (int i = 0; i < g.surfaces.length; i++) {
                 NativeMapGeometry.SurfaceGroup surface = g.surfaces[s.appleColors ? item.surfaces[i] : i];
+                if (detailed3d && DetailedSurface.selected(surface.attrs)) continue;
                 int color = s.appleColors ? styles.appleFill(surface.style, surface.variant, z)
                         : styles.fill(surface.style, z);
                 if ((color >>> 24) != 0) path(item, surface.path, tile, tx, ty, unit, 0, color, 0, 0, 0, 0);
@@ -585,11 +597,13 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             double lat = Math.atan(Math.sinh(Math.PI * (1 - 2 * yc / 4096.0)));
             double metres = tile.span * 40075016.686 / 4096.0 * Math.cos(lat);
             for (NativeMapGeometry.LaneGroup lane : g.lanes) {
+                if (detailed3d) continue;
                 if (styles.widths(lane.style, z, widths)) path(item, lane.path, tile, tx, ty, unit,
                         (float) (widths[0] / (2 * metres)), lane.color, 0, 0, 0, 0);
             }
         }
         for (NativeMapGeometry.Crosswalk crosswalk : g.crosswalks) {
+            if (detailed3d) continue;
             float len = crosswalk.dirX * crosswalk.dirX + crosswalk.dirY * crosswalk.dirY;
             boolean stripe = crosswalk.mapped && len > 0;
             float a = stripe ? crosswalk.dirX / len : 0, b = stripe ? crosswalk.dirY / len : 0;
@@ -605,6 +619,16 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         for (NativeMapGeometry.SurfaceGroup x : g.surfaces) done = done && upload(item, x.path);
         for (NativeMapGeometry.LaneGroup x : g.lanes) done = done && upload(item, x.path);
         for (NativeMapGeometry.Crosswalk x : g.crosswalks) done = done && upload(item, x.path);
+        if (item.detailedIds == null) item.detailedIds = new long[g.detailed.length];
+        for (int i = 0; done && i < g.detailed.length; i++) {
+            if (item.detailedIds[i] != 0) continue;
+            if (uploadPiecesFrame > 0 && uploadNanosFrame >= UPLOAD_TIME_BUDGET_NS) return false;
+            long t = System.nanoTime();
+            item.detailedIds[i] = addDetailed(owner, g.detailed[i].vertices);
+            long bytes = g.detailed[i].vertices.length / 24L * 36L; // includes native face normals
+            item.bytes += bytes; gpuBytes += bytes; uploadedThisFrame += bytes;
+            uploadNanosFrame += System.nanoTime() - t; uploadPiecesFrame++;
+        }
         if (done && g.buildings.length > 0 && item.buildingsId == 0) {   // 3D buildings: same per-frame time budget
             if (uploadPiecesFrame > 0 && uploadNanosFrame >= UPLOAD_TIME_BUDGET_NS) return false;
             long t = System.nanoTime();
@@ -614,6 +638,51 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             uploadedThisFrame += g.buildings.length; uploadPiecesFrame++;
         }
         return done;
+    }
+
+    // Purpose: draw source XYZ/material/mapping, ordered by PID104 and clipped to
+    // each visible tile region (including parent/child coverage), before buildings.
+    // Invocation: MODE_3D only. Contract: retained buffers, common camera/depth,
+    // fractional stylesheet sampling, no IO/geometry rebuilding on the GL thread.
+    // Visual: source-shaped pale bridge deck and elevated paint, with bevel shading.
+    // Verification: host data/GLES tests; Android click path remains separate.
+    private void drawDetailedPass(Scene s, java.util.List<Tile> drawn) {
+        IosRoadStyles styles = IosRoadStyles.loaded();
+        if (styles == null) return;
+        float z = (float) (Math.log(16.0 * s.unit / s.density) / Math.log(2));
+        com.iosmaps.rea.flyover.FlyoverRules rules = com.iosmaps.rea.flyover.FlyoverRules.INSTANCE;
+        float factor = (float) rules.dbl("TESTAPP_SURFACE_STEEPNESS_FACTOR", 0.2);
+        float minimum = (float) rules.dbl("TESTAPP_SURFACE_STEEPNESS_MIN", 0.05);
+        float maximum = (float) rules.dbl("TESTAPP_SURFACE_STEEPNESS_MAX", 0.3);
+        for (Tile tile : drawn) {
+            NativeMapGeometry g = tile.geometry;
+            Cached item = cache.get(g.gpuId);
+            if (item == null || item.detailedIds == null) continue;
+            item.prepareOrder(g, styles, z);
+            float unit = (float) (s.unit * tile.span);
+            float tx = (float) ((tile.x - s.x) * s.unit + width / 2.0);
+            float ty = (float) ((tile.y + tile.span - s.y) * s.unit + height / 2.0);
+            double lat = Math.atan(Math.sinh(Math.PI * (1 - 2 * (tile.y + tile.span / 2) / 4096.0)));
+            double metres = tile.span * 40075016.686 / 4096.0 * Math.cos(lat);
+            for (int i : item.detailed) {
+                DetailedSurface d = g.detailed[i];
+                if (d.style < 0 || item.detailedIds[i] == 0) continue;
+                // PINECrosswalk retains the existing white stripe material: its
+                // PID92 is unresolved magenta (no attr101 condition in these records).
+                // Lane attr101 colors DO resolve through the full stylesheet variant.
+                int color = Integer.valueOf(11).equals(d.attrs.get(100)) ? 0xffffffff
+                        : styles.appleFill(d.style, d.variant, z);
+                if ((color >>> 24) == 0) continue;
+                float radius = 0;
+                if (d.lane) {
+                    if (!styles.widths(d.style, d.variant, z, widths)) continue;
+                    radius = (float) (widths[0] / (2 * metres));
+                }
+                drawDetailed(owner, item.detailedIds[i], tx, ty, unit,
+                        tile.left, 1-tile.bottom, tile.right, 1-tile.top, radius, color,
+                        d.stripe[0], d.stripe[1], d.stripe[2], d.stripe[3], factor, minimum, maximum);
+            }
+        }
     }
 
     // 3D buildings pass (Claude 2026-12-01). Runs once per frame after every tile's 2D layers, so a tall building's
@@ -869,6 +938,10 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             float a, float b, float c, float stripe, boolean direct);
     private static native long stats(long owner);
     private static native long addBuildings(long owner, byte[] vertices);
+    private static native long addDetailed(long owner, byte[] vertices);
+    private static native void drawDetailed(long owner, long item, float tx, float ty, float unit,
+            float left, float bottom, float right, float top, float radius, int color,
+            float a, float b, float c, float stripe, float factor, float minimum, float maximum);
     private static native void drawBuildings(long owner, long item, float tx, float ty, float unit, float lift);
     private static native void endBuildings(long owner);
     private static native long addTreeMesh(long owner, byte[] vertices, byte[] atlas);

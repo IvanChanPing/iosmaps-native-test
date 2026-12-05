@@ -61,8 +61,20 @@ std::vector<SurfaceMesh> read_surface_meshes(const std::uint8_t* data, std::size
     if (flags & 4) r.skip(12);  // DepthDequantizer::readInfo: 3 x u32
     const auto xyBits = r.get<std::uint16_t>(), xyScaleBits = r.get<std::uint16_t>();
     const auto xyOffset = r.get<std::int32_t>();
-    r.get<std::int16_t>(); r.get<std::int16_t>(); r.get<float>();  // zMin, zMax, zDiv (z is not drawn in 2D)
-    const auto zBits = r.get<std::uint16_t>(); r.get<std::uint16_t>(); r.get<std::int32_t>();
+    // Purpose: retain the Mercator height contract for both mesh lists and mgcl.
+    // Invocation: every tag-100 decode. Contract: tile-local Z, no street datum
+    // subtraction; XY and existing MAP consumers remain byte-for-byte unchanged.
+    // Verification: real-tile material ranges in verify_surface_z.
+    const auto zMin = r.get<std::int16_t>(), zMax = r.get<std::int16_t>();
+    const float zDiv = r.get<float>();
+    const auto zBits = r.get<std::uint16_t>(), zScaleBits = r.get<std::uint16_t>();
+    const auto zOffset = r.get<std::int32_t>();
+    if (zScaleBits == 0 || zScaleBits > 32 || !std::isfinite(zDiv) || zDiv <= 0)
+        throw DecodeError("dv3d z scale");
+    const auto height = [&](std::int32_t raw) {
+        return static_cast<float>((double(zMin) + (double(zOffset) + raw)
+            * std::ldexp(1.0, 1 - int(zScaleBits)) * (double(zMax) - zMin)) / zDiv);
+    };
     const auto uvBits = r.get<std::uint16_t>(); r.get<std::uint16_t>(); r.get<std::int32_t>();
     if (xyScaleBits == 0 || xyScaleBits > 31) throw DecodeError("dv3d xy scale");
     const float xyScale = 1.0f / static_cast<float>(1u << (xyScaleBits - 1));
@@ -72,7 +84,8 @@ std::vector<SurfaceMesh> read_surface_meshes(const std::uint8_t* data, std::size
         xy[i * 2] = (xyOffset + static_cast<std::int32_t>(b.get(xyBits))) * xyScale;
         xy[i * 2 + 1] = (xyOffset + static_cast<std::int32_t>(b.get(xyBits))) * xyScale;
     }
-    for (std::uint32_t i = 0; i < nA; ++i) b.get(zBits);
+    std::vector<float> z(nA);
+    for (std::uint32_t i = 0; i < nA; ++i) z[i] = height(static_cast<std::int32_t>(b.get(zBits)));
     // texture mappings, keyed by the vertex start of the mesh they belong to
     std::vector<std::pair<std::uint32_t, std::array<float, 4>>> directional;
     const auto ntex = b.get(16);
@@ -181,27 +194,29 @@ std::vector<SurfaceMesh> read_surface_meshes(const std::uint8_t* data, std::size
                     if (km >= poly_first.size()) continue;
                     std::size_t pstart = 0;
                     for (std::size_t sidx = 0; sidx < poly_first[km]; ++sidx) pstart += std::size_t(poly.strip_len[sidx]);
-                    SurfaceMesh s; s.attributes = materials[mat];
+                    SurfaceMesh s; s.attributes = materials[mat]; s.z_div = zDiv;
                     for (int j = 0; j < poly.strips_per_mesh[km]; ++j) {
                         const std::size_t sidx = poly_first[km] + std::size_t(j);
                         if (sidx >= poly.strip_len.size()) break;
-                        std::vector<float> line;
+                        std::vector<float> line, lineZ;
                         for (int q = 0; q < poly.strip_len[sidx] && pstart < poly.points.size(); ++q, ++pstart) {
                             const auto& p = poly.points[pstart];
                             line.push_back((xyOffset + p[0]) * xyScale); line.push_back((xyOffset + p[1]) * xyScale);
+                            lineZ.push_back(height(p[2]));
                         }
-                        if (line.size() >= 4) s.lines.push_back(std::move(line));
+                        if (line.size() >= 4) { s.lines.push_back(std::move(line)); s.line_z.push_back(std::move(lineZ)); }
                     }
                     out.push_back(std::move(s));
                     continue;
                 }
-                SurfaceMesh s; s.attributes = materials[mat];
+                SurfaceMesh s; s.attributes = materials[mat]; s.z_div = zDiv;
                 const auto& range = logicalB[kb];
                 const auto& tm = decodedB.at(range.blob);
                 for (std::size_t ti = range.first; ti < range.first + range.count; ++ti)
                     for (int c3 = 0; c3 < 3; ++c3) {
                         const auto& p = tm.positions[static_cast<std::size_t>(tm.triangles[ti][c3])];
                         s.triangles.push_back((xyOffset + p[0]) * xyScale); s.triangles.push_back((xyOffset + p[1]) * xyScale);
+                        s.triangle_z.push_back(height(p[2]));
                     }
                 out.push_back(std::move(s));
                 continue;
@@ -209,12 +224,13 @@ std::vector<SurfaceMesh> read_surface_meshes(const std::uint8_t* data, std::size
             const auto& m = meshes[mesh];
             if (m.type != 0) continue;  // only triangle lists observed in list A of real tiles
             if (std::size_t{m.istart} + m.icount > idx.size()) throw DecodeError("dv3d index range");
-            SurfaceMesh s; s.attributes = materials[mat];
+            SurfaceMesh s; s.attributes = materials[mat]; s.z_div = zDiv;
             for (std::uint32_t i = 0; i + 2 < m.icount; i += 3) {
                 for (int c = 0; c < 3; ++c) {
                     const auto v = std::size_t{m.vstart} + idx[m.istart + i + c];
                     if (v >= nA) throw DecodeError("dv3d vertex range");
                     s.triangles.push_back(xy[v * 2]); s.triangles.push_back(xy[v * 2 + 1]);
+                    s.triangle_z.push_back(z[v]);
                 }
             }
             for (const auto& [id, mapping] : directional) if (id == m.vstart) { s.mapping = mapping; s.has_mapping = true; }

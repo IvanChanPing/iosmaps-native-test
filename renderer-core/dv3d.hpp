@@ -14,6 +14,13 @@ struct SurfaceMesh {
     std::array<float, 4> mapping{};                                   // directional texture mapping (originX, originY, dirX, dirY)
     bool has_mapping = false;
     std::vector<std::vector<float>> lines;                            // mgcl polyline strips: x,y pairs in tile units, y up
+    // Purpose: preserve source elevation without changing MAP's XY representation.
+    // Invocation: read_surface_meshes; Contract: one local-tile Z per XY vertex,
+    // including each polyline strip; metres = local Z * z_div (this tile's header).
+    // Verification: verify_surface_z host probe on retained style-58 chapters.
+    std::vector<float> triangle_z;
+    std::vector<std::vector<float>> line_z;
+    float z_div = 1;
 };
 // iOS 3D trees / instanced library models (Claude 2026-12-04). One instance of a DVas model placed by the ch100 tail:
 // GeoServices _readDaVinci3DData -> readRenderableTransforms 0x192f95a14 (u32 n, f32 scaleMin, f32 scaleMax, u16 rotBits,

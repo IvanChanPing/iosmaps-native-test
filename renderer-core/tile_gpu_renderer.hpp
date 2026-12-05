@@ -276,6 +276,65 @@ void main() {
         geometry(item);
         buildingDraws++;
     }
+    // Purpose: retain detailed XYZ and per-face normals at float precision.
+    // Invocation: JNI addDetailed, within the Java tile upload budget.
+    // Contract: input six floats (XYZ, expansion XY, disk); output nine floats with
+    // a face normal. Lanes reuse TilePath topology; width is a uniform, Z is never
+    // quantized into the building format. Degenerate triangles have a zero normal.
+    // Verification: actual captured meshes through the host EGL owner.
+    std::uint64_t addDetailed(std::vector<std::uint8_t> vertices) {
+        if (vertices.size() % 72 != 0) throw std::invalid_argument("Detailed triangle stride");
+        ensureSurfaceProgram();
+        std::vector<std::uint8_t> packed(vertices.size() / 24 * 36);
+        for (std::size_t t = 0; t < vertices.size() / 72; ++t) {
+            float v[3][6]; std::memcpy(v, vertices.data() + t * 72, sizeof(v));
+            for (const auto& p : v) for (float f : p)
+                if (!std::isfinite(f)) throw std::invalid_argument("Nonfinite detailed vertex");
+            float a[3], b[3];
+            for (int k = 0; k < 3; ++k) {
+                a[k] = v[1][k] - v[0][k]; b[k] = v[2][k] - v[0][k];
+                if (k < 2) { a[k] += v[1][k + 3] - v[0][k + 3]; b[k] += v[2][k + 3] - v[0][k + 3]; }
+            }
+            float n[3] = {a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]};
+            const float length = std::sqrt(n[0]*n[0]+n[1]*n[1]+n[2]*n[2]);
+            if (length > 0) for (float& f : n) f /= length;
+            for (int k = 0; k < 3; ++k) {
+                auto* dst = packed.data() + (t * 3 + k) * 36;
+                std::memcpy(dst, v[k], 24); std::memcpy(dst + 24, n, 12);
+            }
+        }
+        auto item = std::make_unique<Item>(false);
+        item->surface = true; item->count = static_cast<GLsizei>(packed.size() / 36);
+        item->buffer.replace(std::move(packed));
+        const auto id = ++next_; items_.emplace(id, std::move(item)); return id;
+    }
+
+    // Purpose: project source surfaces with the common camera, clipping by source tile.
+    // Invocation: 3D surface pass before buildings, after flat map tiles.
+    // Contract: same scene depth, no lift cap or Z bias. LEQUAL retains ordered paint
+    // on equal-depth source faces. This is the port render state, not recovered iOS
+    // global pass policy. Each call restores the flat program/depth state.
+    // Visual: stylesheet albedo with linear-light, face-steepness darkening and
+    // source crosswalk stripes; underside and bevel triangles are not culled.
+    void drawDetailed(std::uint64_t id, float tx, float ty, float unit, const float* clip,
+                      float radius, std::uint32_t argb, const float* stripe, const float* steep) {
+        auto it = items_.find(id);
+        if (it == items_.end() || !it->second->surface) throw std::invalid_argument("Missing detailed resource");
+        Item& item = *it->second;
+        uploadedBytes += item.buffer.upload();
+        setStencil(false); setMask(true); glDisable(GL_SCISSOR_TEST); glDisable(GL_CULL_FACE);
+        glEnable(GL_DEPTH_TEST); glDepthFunc(GL_LEQUAL); glDepthMask(GL_TRUE);
+        glUseProgram(surfaceProgram_);
+        glUniformMatrix4fv(surfaceMVP_, 1, GL_FALSE, mvpNdc_);
+        glUniform4f(surfaceTransform_, 2*unit/width_, 2*unit/height_, 2*tx/width_-1, 1-2*ty/height_);
+        glUniform1f(surfaceUnit_, unit); glUniform1f(surfaceRadius_, radius);
+        glUniform4fv(surfaceClip_, 1, clip); glUniform4fv(surfaceStripe_, 1, stripe);
+        glUniform3fv(surfaceSteep_, 1, steep);
+        glUniform4f(surfaceColour_, ((argb>>16)&255)/255.f, ((argb>>8)&255)/255.f, (argb&255)/255.f, (argb>>24)/255.f);
+        geometry(item);
+        glDisable(GL_DEPTH_TEST); glUseProgram(program_);
+        check("Draw detailed surfaces");
+    }
     void endBuildings() {
         if (!buildingsOn_) return;
         if (treeVao_) glBindVertexArray(0);
@@ -485,6 +544,8 @@ void main() {
         live_.release(current);
         if (current && buildingProgram_) glDeleteProgram(buildingProgram_);
         buildingProgram_ = 0; buildingsOn_ = false;
+        if (current && surfaceProgram_) glDeleteProgram(surfaceProgram_);
+        surfaceProgram_ = 0;
         if (current && treeProgram_) glDeleteProgram(treeProgram_);
         if (current && treeVao_) glDeleteVertexArrays(1, &treeVao_);
         treeProgram_ = 0; treeVao_ = 0; treesOn_ = false; astcSupport_ = 0;
@@ -545,6 +606,7 @@ private:
         explicit Item(bool value) : buffer(GL_ARRAY_BUFFER), indices(GL_ELEMENT_ARRAY_BUFFER), stroke(value) {}
         RetainedGpuBuffer buffer; RetainedGpuBuffer indices; bool stroke; bool indexed = false;
         bool building = false;   // 12-byte building vertices (bldg142.hpp), drawn only by drawBuildings
+        bool surface = false;    // float XYZ/expansion/face normal, drawDetailed only
         bool tree = false, treeInstances = false;   // iOS tree mesh (28 B/vertex) / instances (24 B), drawTrees only
         std::vector<std::uint8_t> astc; GLuint tex = 0;   // tree mesh atlas (.astc file) and its lazily made texture
         std::uint64_t texKey = 0;                          // FNV-1a of the atlas bytes: key into sharedTreeTextures_
@@ -560,7 +622,7 @@ private:
         if (item.vao == 0 || item.vaoBuffer != buffer || item.vaoIndices != indices) {
             if (item.vao == 0) glGenVertexArrays(1, &item.vao);
             glBindVertexArray(item.vao);
-            if (item.building) bindBuilding(buffer); else bind(buffer);
+            if (item.surface) bindSurface(buffer); else if (item.building) bindBuilding(buffer); else bind(buffer);
             if (item.indexed) glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, indices);
             item.vaoBuffer = buffer; item.vaoIndices = indices;
         } else glBindVertexArray(item.vao);
@@ -693,6 +755,80 @@ void main() {
         treeUseTex_ = glGetUniformLocation(treeProgram_, "uUseTex");
         glUseProgram(treeProgram_); glUniform1i(glGetUniformLocation(treeProgram_, "uTex"), 0);
         if (treeUseTex_ < 0 || treeTransform_ < 0 || treeLift_ < 0 || treeMVP_ < 0 || treeDist_ < 0) throw std::runtime_error("Missing tree uniform");
+    }
+    GLuint surfaceProgram_ = 0;
+    GLint surfaceMVP_ = -1, surfaceTransform_ = -1, surfaceUnit_ = -1, surfaceRadius_ = -1;
+    GLint surfaceClip_ = -1, surfaceColour_ = -1, surfaceStripe_ = -1, surfaceSteep_ = -1;
+    // Purpose: dedicated float surface shader; buildings keep their existing format.
+    // Contract: exact item-17 slope formula, sRGB albedo decoded before multiplication
+    // and encoded for the existing framebuffer. Full iOS lighting/AO is outside scope.
+    // Invocation: first detailed upload; lifecycle follows the native GL owner.
+    // Verification: host GLES compilation and real mesh readback.
+    void ensureSurfaceProgram() {
+        if (surfaceProgram_) return;
+        const char* vertex = R"(#version 300 es
+layout(location=0) in vec3 aPosition;
+layout(location=1) in vec3 aNormal;
+layout(location=2) in vec3 aExpansion;
+uniform mat4 uMVP;
+uniform vec4 uTransform;
+uniform float uUnit, uRadius;
+out highp vec2 vTile;
+out highp vec3 vExpansion;
+flat out highp vec3 vNormal;
+void main() {
+    vTile = aPosition.xy + aExpansion.xy * uRadius;
+    vExpansion = aExpansion; vNormal = aNormal;
+    gl_Position = uMVP * vec4(vTile * uTransform.xy + uTransform.zw, aPosition.z * uUnit, 1.0);
+})";
+        const char* fragment = R"(#version 300 es
+precision highp float;
+in vec2 vTile;
+in vec3 vExpansion;
+flat in vec3 vNormal;
+uniform vec4 uClip, uColour, uStripe;
+uniform vec3 uSteep;
+out vec4 colour;
+vec3 linearRGB(vec3 c) { return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), c)); }
+vec3 srgb(vec3 c) { return mix(12.92*c, 1.055*pow(c, vec3(1.0/2.4))-0.055, step(vec3(0.0031308), c)); }
+void main() {
+    if (vTile.x < uClip.x || vTile.y < uClip.y || vTile.x >= uClip.z || vTile.y >= uClip.w) discard;
+    if (vExpansion.z > 0.5 && dot(vExpansion.xy,vExpansion.xy) > 1.0) discard;
+    if (uStripe.w > 0.5 && fract(dot(vTile,uStripe.xy)+uStripe.z) >= 0.5) discard;
+    float light = 1.0;
+    if (uSteep.z > uSteep.y) {
+        float s = clamp(1.0-vNormal.z,0.0,1.0);
+        float t = clamp((s-uSteep.y)/(uSteep.z-uSteep.y),0.0,1.0);
+        light *= 1.0-uSteep.x*t;
+    }
+    colour = vec4(srgb(max(vec3(0.0),linearRGB(uColour.rgb)*light)),uColour.a);
+})";
+        GLuint vs = shader(GL_VERTEX_SHADER, vertex), fs = 0;
+        try { fs = shader(GL_FRAGMENT_SHADER, fragment); } catch (...) { glDeleteShader(vs); throw; }
+        surfaceProgram_ = glCreateProgram();
+        glAttachShader(surfaceProgram_, vs); glAttachShader(surfaceProgram_, fs); glLinkProgram(surfaceProgram_);
+        glDeleteShader(vs); glDeleteShader(fs);
+        GLint linked = 0; glGetProgramiv(surfaceProgram_, GL_LINK_STATUS, &linked);
+        if (!linked) {
+            std::array<char,4096> log{}; glGetProgramInfoLog(surfaceProgram_, log.size(), nullptr, log.data());
+            glDeleteProgram(surfaceProgram_); surfaceProgram_ = 0;
+            throw std::runtime_error(std::string("Detailed surface program: ")+log.data());
+        }
+        surfaceMVP_ = glGetUniformLocation(surfaceProgram_, "uMVP");
+        surfaceTransform_ = glGetUniformLocation(surfaceProgram_, "uTransform");
+        surfaceUnit_ = glGetUniformLocation(surfaceProgram_, "uUnit");
+        surfaceRadius_ = glGetUniformLocation(surfaceProgram_, "uRadius");
+        surfaceClip_ = glGetUniformLocation(surfaceProgram_, "uClip");
+        surfaceColour_ = glGetUniformLocation(surfaceProgram_, "uColour");
+        surfaceStripe_ = glGetUniformLocation(surfaceProgram_, "uStripe");
+        surfaceSteep_ = glGetUniformLocation(surfaceProgram_, "uSteep");
+    }
+    static void bindSurface(GLuint name) {
+        glBindBuffer(GL_ARRAY_BUFFER, name);
+        glEnableVertexAttribArray(0); glEnableVertexAttribArray(1); glEnableVertexAttribArray(2);
+        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 36, nullptr);
+        glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, 36, reinterpret_cast<void*>(24));
+        glVertexAttribPointer(2, 3, GL_FLOAT, GL_FALSE, 36, reinterpret_cast<void*>(12));
     }
     void ensureBuildingProgram() {
         if (buildingProgram_) return;

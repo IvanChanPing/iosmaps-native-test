@@ -380,7 +380,7 @@ std::vector<std::uint8_t> tile_geometry(const std::vector<std::uint8_t>& tile, u
         }
     }
     std::vector<std::uint8_t> out;
-    be(out, 0x4e585950); be(out, 9); be(out, 3);
+    be(out, 0x4e585950); be(out, 10); be(out, 3);
     for (const auto& pool : pools) {
         be(out, static_cast<std::uint32_t>(pool.shapes.size()));
         be(out, static_cast<std::uint32_t>(pool.vertices.size()));
@@ -488,6 +488,31 @@ std::vector<std::uint8_t> tile_geometry(const std::vector<std::uint8_t>& tile, u
     // u32 error byte count + UTF-8 error (empty = ok), u32 point-cloud points, u32 renderables, u32 instance count, then
     // per instance: asset key hi/lo, material-map key hi/lo (u32 each), x, y, yaw, sx, sy, sz (raw float bits).
     append_trees(out, trees);
+    // Purpose: NXYP/10 appends detailed XYZ without changing any NXYP/9 MAP bytes.
+    // Invocation: NativeMapGeometry -> DetailedSurface.readWire on the tile worker.
+    // Contract: same material order as the flattened records; each record carries
+    // attrs, mapping, XYZ triangle floats, then XYZ strips. Z is local tile units.
+    // Existing tree-only caller still consumes TreeResult and ignores surface Z.
+    // Verification: real capture decoder ranges and Java cache/wire host checks.
+    be(out, static_cast<std::uint32_t>(surface.size()));
+    auto fp = [&](float f) { std::uint32_t raw; std::memcpy(&raw, &f, 4); be(out, raw); };
+    for (const auto& mesh : surface) {
+        be(out, static_cast<std::uint32_t>(mesh.attributes.size()));
+        for (const auto& [key, value] : mesh.attributes) { be(out, key); be(out, value); }
+        be(out, mesh.has_mapping ? 1U : 0U);
+        for (float f : mesh.mapping) fp(f);
+        be(out, static_cast<std::uint32_t>(mesh.triangle_z.size() * 3));
+        for (std::size_t i = 0; i < mesh.triangle_z.size(); ++i) {
+            fp(mesh.triangles[2 * i]); fp(mesh.triangles[2 * i + 1]); fp(mesh.triangle_z[i]);
+        }
+        be(out, static_cast<std::uint32_t>(mesh.lines.size()));
+        for (std::size_t k = 0; k < mesh.lines.size(); ++k) {
+            be(out, static_cast<std::uint32_t>(mesh.line_z[k].size() * 3));
+            for (std::size_t i = 0; i < mesh.line_z[k].size(); ++i) {
+                fp(mesh.lines[k][2 * i]); fp(mesh.lines[k][2 * i + 1]); fp(mesh.line_z[k][i]);
+            }
+        }
+    }
     return out;
 }
 }

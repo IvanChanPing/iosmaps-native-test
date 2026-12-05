@@ -104,6 +104,33 @@ Java_com_iosmaps_renderer_demo_NativeGpuRenderer_draw(JNIEnv* env, jclass, jlong
                            static_cast<std::uint32_t>(color), stripe, direct == JNI_TRUE);
     } catch (const std::exception& error) { fail(env, error); }
 }
+// Purpose: minimal detailed-surface JNI: immutable six-float triangle vertices in,
+// retained resource ID out; drawing changes uniforms only. Invocation: 3D pass.
+// Contract: float tile XYZ never enters the decimetre building format. Exceptions
+// use the existing renderer failure route; Java LRU owns remove/context-loss.
+// Verification: host native/JNI syntax and real-data GLES checks; Android UI separate.
+extern "C" JNIEXPORT jlong JNICALL
+Java_com_iosmaps_renderer_demo_NativeGpuRenderer_addDetailed(JNIEnv* env, jclass, jlong handle, jbyteArray vertices) {
+    try {
+        if (!vertices) throw std::invalid_argument("Missing detailed vertices");
+        std::vector<std::uint8_t> bytes(static_cast<std::size_t>(env->GetArrayLength(vertices)));
+        if (!bytes.empty()) env->GetByteArrayRegion(vertices, 0, static_cast<jsize>(bytes.size()), reinterpret_cast<jbyte*>(bytes.data()));
+        if (env->ExceptionCheck()) return 0;
+        auto& value = owner(handle);
+        const auto id = value.addDetailed(std::move(bytes)); value.uploadNow(id);
+        return static_cast<jlong>(id);
+    } catch (const std::exception& error) { fail(env, error); return 0; }
+}
+extern "C" JNIEXPORT void JNICALL
+Java_com_iosmaps_renderer_demo_NativeGpuRenderer_drawDetailed(JNIEnv* env, jclass, jlong handle, jlong item,
+        jfloat tx, jfloat ty, jfloat unit, jfloat left, jfloat bottom, jfloat right, jfloat top,
+        jfloat radius, jint color, jfloat a, jfloat b, jfloat c, jfloat stripe,
+        jfloat factor, jfloat minimum, jfloat maximum) {
+    try {
+        const float clip[] = {left,bottom,right,top}, mapping[] = {a,b,c,stripe}, steep[] = {factor,minimum,maximum};
+        owner(handle).drawDetailed(static_cast<std::uint64_t>(item),tx,ty,unit,clip,radius,color,mapping,steep);
+    } catch (const std::exception& error) { fail(env,error); }
+}
 // 3D buildings (Claude 2026-12-01): retain/upload one building mesh, draw it, close the building pass.
 extern "C" JNIEXPORT jlong JNICALL
 Java_com_iosmaps_renderer_demo_NativeGpuRenderer_addBuildings(JNIEnv* env, jclass, jlong handle, jbyteArray vertices) {
