@@ -32,6 +32,7 @@
 - The top sign and the bottom card now use the same see-through glass as the round buttons.
 - New 'iOS Glass' switch in the Map card flips between that glass and a stronger iOS-style look (darker sign, lighter card, slightly whiter buttons, more colourful map behind the glass). Your choice is remembered.
 - Fixed: the app closed right away on opening after the full-screen map change.
+- Fixed: starting navigation tilts the map smoothly into 3D again, and the Map card's 3D switch tilts smoothly instead of jumping.
 - The map now fills the whole screen, under the status bar and the bottom bar, like iOS.
 - The bottom card now sits lower, closer to the bottom edge like iOS (just above the buttons if your phone shows navigation buttons).
 - Lane arrows in the demo trip now only appear as you get close to the turn, like iOS, instead of the whole time.

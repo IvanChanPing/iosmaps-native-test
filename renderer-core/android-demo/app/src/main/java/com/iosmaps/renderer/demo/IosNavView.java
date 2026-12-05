@@ -1271,10 +1271,23 @@ final class IosNavView extends FrameLayout {
         if (stepsMode || glassMap == null) return;
         glassMap.setMode(navMapMode(prefs));
         boolean flat = !prefs.getBoolean("nav3D", true);
-        if (live && overlay != null) overlay.setFlat(flat);
-        else glassMap.setNavCamera(glassMap.centerLat(), glassMap.centerLng(), glassMap.zoomValue(), glassMap.bearingRad(),
-                flat ? 0f : (float) Math.toRadians(mapTune("NAV_FOLLOW_PITCH_DEG", 45)), 0.5f);
+        if (live && overlay != null) { overlay.setFlat(flat); return; }
+        // Demo / no overlay: GLIDE the tilt. A one-shot setNavCamera here (8b7afb7) ran stopMotion() and jumped the pitch,
+        // which cut off setMode's 0.5 s Map->3D tilt on the demo GO (phone log d9cc963: "mode 3D tiltMs=500" then
+        // "start demo" 2 ms later; user 2026-12-05 "removed the smooth transition into nav"). Same 0.5 s / ease-in-out.
+        final NativeMapView m = glassMap;
+        final float from = m.pitch(), to = flat ? 0f : (float) Math.toRadians(mapTune("NAV_FOLLOW_PITCH_DEG", 45));
+        if (navTiltAnim != null) navTiltAnim.cancel();
+        if (Math.abs(to - from) < 1e-3f) return;
+        navTiltAnim = android.animation.ValueAnimator.ofFloat(0f, 1f);
+        navTiltAnim.setDuration((long) mapTune("TESTAPP_3D_TILT_MS", 500));
+        navTiltAnim.setInterpolator(IOS_EASE_IN_OUT);
+        navTiltAnim.addUpdateListener(a -> m.setNavCamera(m.centerLat(), m.centerLng(), m.zoomValue(), m.bearingRad(),
+                from + (to - from) * (float) a.getAnimatedValue(), 0.5f));
+        navTiltAnim.start();
+        DiagLog.log("iosnav map tilt glide deg " + Math.round(Math.toDegrees(from)) + "->" + Math.round(Math.toDegrees(to)));
     }
+    private android.animation.ValueAnimator navTiltAnim;   // demo Map-card / GO tilt glide (applyNavMap)
 
     private final Runnable mapAutoClose = () -> closeMapSheet("auto");
     private void toggleMapSheet() { if (mapOpen) closeMapSheet("toggle"); else openMapSheet(); }
@@ -1969,6 +1982,7 @@ final class IosNavView extends FrameLayout {
     }
 
     void stop() {
+        if (navTiltAnim != null) navTiltAnim.cancel();   // leaveNavMap's own tilt must not be overridden
         if (live && session != null) session.end("end route tapped");
         detachSession();
         running = false; ui.removeCallbacks(tick); routeGen++;
