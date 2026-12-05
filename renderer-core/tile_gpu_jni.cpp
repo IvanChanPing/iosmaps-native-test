@@ -104,22 +104,40 @@ Java_com_iosmaps_renderer_demo_NativeGpuRenderer_draw(JNIEnv* env, jclass, jlong
                            static_cast<std::uint32_t>(color), stripe, direct == JNI_TRUE);
     } catch (const std::exception& error) { fail(env, error); }
 }
-// Purpose: minimal detailed-surface JNI: immutable six-float triangle vertices in,
+// Purpose: detailed-surface JNI: immutable XYZ/expansion plus optional float2 UVs in,
 // retained resource ID out; drawing changes uniforms only. Invocation: 3D pass.
 // Contract: float tile XYZ never enters the decimetre building format. Exceptions
 // use the existing renderer failure route; Java LRU owns remove/context-loss.
 // Verification: host native/JNI syntax and real-data GLES checks; Android UI separate.
 extern "C" JNIEXPORT jlong JNICALL
-Java_com_iosmaps_renderer_demo_NativeGpuRenderer_addDetailed(JNIEnv* env, jclass, jlong handle, jbyteArray vertices) {
+Java_com_iosmaps_renderer_demo_NativeGpuRenderer_addDetailed(JNIEnv* env, jclass, jlong handle, jbyteArray vertices, jfloatArray uv) {
     try {
         if (!vertices) throw std::invalid_argument("Missing detailed vertices");
         std::vector<std::uint8_t> bytes(static_cast<std::size_t>(env->GetArrayLength(vertices)));
         if (!bytes.empty()) env->GetByteArrayRegion(vertices, 0, static_cast<jsize>(bytes.size()), reinterpret_cast<jbyte*>(bytes.data()));
+        std::vector<float> coords(uv?env->GetArrayLength(uv):0);
+        if(!coords.empty())env->GetFloatArrayRegion(uv,0,coords.size(),coords.data());
         if (env->ExceptionCheck()) return 0;
         auto& value = owner(handle);
-        const auto id = value.addDetailed(std::move(bytes)); value.uploadNow(id);
+        const auto id = value.addDetailed(std::move(bytes),coords); value.uploadNow(id);
         return static_cast<jlong>(id);
     } catch (const std::exception& error) { fail(env, error); return 0; }
+}
+// Purpose: upload decoded ground RGBA/factor under the renderer's existing GL budget.
+// Invocation: receiver preparation. Contract: no retained JNI refs or image decode;
+// all four finite factor channels survive. Verification: host JNI syntax/GLES probes.
+extern "C" JNIEXPORT void JNICALL
+Java_com_iosmaps_renderer_demo_NativeGpuRenderer_surfaceMaterial(JNIEnv* env,jclass,jlong handle,jlong item,
+        jfloatArray factor,jbyteArray pixels,jint width,jint height) {
+    try {
+        if(!factor||env->GetArrayLength(factor)!=4)throw std::invalid_argument("Ground factor length");
+        float f[4];env->GetFloatArrayRegion(factor,0,4,f);
+        for(float v:f)if(!std::isfinite(v))throw std::invalid_argument("Nonfinite ground factor");
+        std::vector<std::uint8_t> data(pixels?env->GetArrayLength(pixels):0);
+        if(!data.empty())env->GetByteArrayRegion(pixels,0,data.size(),reinterpret_cast<jbyte*>(data.data()));
+        if(env->ExceptionCheck())return;
+        owner(handle).surfaceMaterial(item,f,data,width,height);
+    }catch(const std::exception& error){fail(env,error);}
 }
 extern "C" JNIEXPORT void JNICALL
 Java_com_iosmaps_renderer_demo_NativeGpuRenderer_drawDetailed(JNIEnv* env, jclass, jlong handle, jlong item,
@@ -147,16 +165,19 @@ Java_com_iosmaps_renderer_demo_NativeGpuRenderer_addBuildings(JNIEnv* env, jclas
 }
 extern "C" JNIEXPORT void JNICALL
 Java_com_iosmaps_renderer_demo_NativeGpuRenderer_drawBuildings(JNIEnv* env, jclass, jlong handle, jlong item,
-        jfloat tx, jfloat ty, jfloat unit, jfloat lift, jintArray colours) {
+        jfloat tx, jfloat ty, jfloat unit, jfloat lift, jfloatArray factors) {
     // Purpose: material uniforms only, never vertex mutation. Invocation: 3D GL pass.
-    // Contract: null palette preserves old colour; copied JNI arrays have no retained refs.
+    // Contract: null palette preserves old colour; presence plus float RGBA preserves
+    // alpha26 without byte quantization. Copied JNI arrays have no retained refs.
     // Verification: host native/JNI syntax and exact fixture colour checks.
     try {
-        std::vector<jint> values(colours ? env->GetArrayLength(colours) : 0);
-        if (!values.empty()) env->GetIntArrayRegion(colours, 0, values.size(), values.data());
+        std::vector<float> values(factors ? env->GetArrayLength(factors) : 0);
+        if(values.size()%5!=0)throw std::invalid_argument("Building factor stride");
+        if (!values.empty()) env->GetFloatArrayRegion(factors, 0, values.size(), values.data());
+        for(float f:values)if(!std::isfinite(f))throw std::invalid_argument("Nonfinite building factor");
         if (env->ExceptionCheck()) return;
         owner(handle).drawBuildings(static_cast<std::uint64_t>(item), tx, ty, unit, lift,
-                                    std::vector<std::uint32_t>(values.begin(), values.end()));
+                                    {},{},values);
     }
     catch (const std::exception& error) { fail(env, error); }
 }
@@ -171,14 +192,14 @@ Java_com_iosmaps_renderer_demo_NativeGpuRenderer_buildingMaterials(JNIEnv* env, 
     } catch (const std::exception& error) { fail(env, error); return nullptr; }
 }
 // Purpose: one live diffuse/AO uniform contract for both 3D geometry programs.
-// Invocation: GL thread before a tile's detailed/building draws. Contract: twelve
+// Invocation: GL thread before a tile's detailed/building draws. Contract: fifteen
 // finite scalars, no retained Java references; invalid input uses renderer error path.
 // Verification: host JNI syntax and common GLES shader tests.
 extern "C" JNIEXPORT void JNICALL
 Java_com_iosmaps_renderer_demo_NativeGpuRenderer_setDaVinciLighting(JNIEnv* env, jclass, jlong handle, jfloatArray values) {
     try {
-        if (!values || env->GetArrayLength(values) != 12) throw std::invalid_argument("DaVinci uniform count");
-        float v[12]; env->GetFloatArrayRegion(values,0,12,v);
+        if (!values || env->GetArrayLength(values) != 15) throw std::invalid_argument("DaVinci uniform count");
+        float v[15]; env->GetFloatArrayRegion(values,0,15,v);
         if (env->ExceptionCheck()) return;
         for (float f : v) if (!std::isfinite(f)) throw std::invalid_argument("Nonfinite DaVinci uniform");
         iosmaps::DaVinciLighting light;
@@ -186,10 +207,35 @@ Java_com_iosmaps_renderer_demo_NativeGpuRenderer_setDaVinciLighting(JNIEnv* env,
         for(int k=0;k<3;++k){light.direct[k]=v[2+k];light.ambient[k]=v[5+k];}
         light.aoRadius=std::max(0.f,v[8]);light.aoIntensity=std::clamp(v[9],0.f,1.f);
         light.enabled=v[10]>0;light.aoEnabled=v[11]>0;
+        light.lowAltitudeStart=v[12];light.lowAltitudeSpan=std::max(0.f,v[13]);light.lowAltitudeScale=std::max(0.f,v[14]);
         owner(handle).setDaVinciLighting(light);
     } catch (const std::exception& error) { fail(env,error); }
 }
 // iOS 3D trees (Claude 2026-12-04): retained tree meshes (20 B/vertex, TreeAssets.buildMesh) and per-tile instance
+// Purpose: bridge the one-pass shadow collection contract; no Java references survive.
+// Invocation: 3D frame before receivers. Contract: finite live coefficients and positive
+// size/fade span; failures use the existing renderer error route. Verification: host syntax.
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_iosmaps_renderer_demo_NativeGpuRenderer_beginShadows(JNIEnv* env,jclass,jlong handle,
+        jfloat intensity,jfloat scale,jfloat modeScale,jfloat exponent,jfloat start,jfloat span) {
+    try {
+        for(float v : {intensity,scale,modeScale,exponent,start,span})
+            if(!std::isfinite(v))throw std::invalid_argument("Nonfinite shadow setting");
+        if(scale<=0 || scale>1 || modeScale<=0 || modeScale>1 || span<=0)
+            throw std::invalid_argument("Invalid shadow size/fade setting");
+        return owner(handle).beginShadows(intensity,scale,modeScale,exponent,start,span);
+    } catch(const std::exception& error){fail(env,error);return JNI_FALSE;}
+}
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_iosmaps_renderer_demo_NativeGpuRenderer_finishShadows(JNIEnv* env,jclass,jlong handle) {
+    try {
+        auto& r=owner(handle); r.finishShadows();
+        const std::string report=r.takeShadowReport();
+        return report.empty()?nullptr:env->NewStringUTF(report.c_str());
+    }catch(const std::exception& error){fail(env,error);}
+    return nullptr;
+}
+// iOS 3D trees: retained model meshes and per-tile instances.
 // lists (24 B/instance), drawn instanced inside the building pass (TileGpuRenderer::drawTrees).
 extern "C" JNIEXPORT jlong JNICALL
 Java_com_iosmaps_renderer_demo_NativeGpuRenderer_addTreeMesh(JNIEnv* env, jclass, jlong handle, jbyteArray vertices, jbyteArray atlas) {

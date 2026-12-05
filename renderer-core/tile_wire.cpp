@@ -391,7 +391,7 @@ std::vector<std::uint8_t> tile_geometry(const std::vector<std::uint8_t>& tile, u
         }
     }
     std::vector<std::uint8_t> out;
-    be(out, 0x4e585950); be(out, 11); be(out, 3);
+    be(out, 0x4e585950); be(out, 12); be(out, 3);
     for (const auto& pool : pools) {
         be(out, static_cast<std::uint32_t>(pool.shapes.size()));
         be(out, static_cast<std::uint32_t>(pool.vertices.size()));
@@ -508,6 +508,13 @@ std::vector<std::uint8_t> tile_geometry(const std::vector<std::uint8_t>& tile, u
     be(out, static_cast<std::uint32_t>(surface.size()));
     auto fp = [&](float f) { std::uint32_t raw; std::memcpy(&raw, &f, 4); be(out, raw); };
     for (const auto& mesh : surface) {
+        // Purpose: NXYP/12 carries native material ID and per-corner UVs in the 3D trailer.
+        // Invocation: tile worker. Contract: absent UV count is zero; flat XY unchanged.
+        // Verification: actual chapter100 binding and wire/cache host tests.
+        be(out,static_cast<std::uint32_t>(mesh.material_id>>32));
+        be(out,static_cast<std::uint32_t>(mesh.material_id));
+        be(out,static_cast<std::uint32_t>(mesh.triangle_uv.size()));
+        for(float f:mesh.triangle_uv)fp(f);
         be(out, static_cast<std::uint32_t>(mesh.attributes.size()));
         for (const auto& [key, value] : mesh.attributes) { be(out, key); be(out, value); }
         be(out, mesh.has_mapping ? 1U : 0U);

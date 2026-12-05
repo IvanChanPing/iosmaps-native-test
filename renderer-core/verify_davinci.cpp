@@ -67,6 +67,12 @@ int main(int argc,char** argv) {
             float value=albedo*(222.f/255*lambert[f]+(f==0?1.f:.75f)*180.f/255*cube);
             std::cout<<(k?",":"")<<value;
         }
+        std::cout<<" shadowRGB=";
+        for(int k=0;k<3;++k){
+            float cube=0;for(int y:{3,4})for(int x:{3,4})cube+=iosmaps::sky20Grey[faces[f]*256+(y*8+x)*4+k]/(4.f*255);
+            float albedo=((colour>>(16-8*k))&255)/255.f;
+            std::cout<<(k?",":"")<<albedo*(iosmaps::daVinciShadowFactor(.7f,.2f,.4f,1,1)*222.f/255*lambert[f]+(f==0?1.f:.75f)*180.f/255*cube);
+        }
         std::cout<<'\n';
     }
     renderer.release(true);

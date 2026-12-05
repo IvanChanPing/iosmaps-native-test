@@ -499,7 +499,7 @@ public final class NativeMapGeometry {
     public static NativeMapGeometry read(InputStream stream, IosRoadStyles styles) throws IOException {
         DataInputStream input = new DataInputStream(stream);
         int version;
-        if (input.readInt() != 0x4e585950 || ((version = input.readInt()) < 1 || version > 11)
+        if (input.readInt() != 0x4e585950 || ((version = input.readInt()) < 1 || version > 12)
                 || input.readInt() != 3) {
             throw new IOException("Unsupported map geometry");
         }
@@ -765,7 +765,7 @@ public final class NativeMapGeometry {
             }
         }
         TreeInstances trees = version >= 9 ? TreeInstances.readWire(input) : TreeInstances.EMPTY;
-        DetailedSurface[] detailed = version >= 10 ? DetailedSurface.readWire(input, styles) : DetailedSurface.EMPTY;
+        DetailedSurface[] detailed = version >= 10 ? DetailedSurface.readWire(input, styles, version >= 12) : DetailedSurface.EMPTY;
         if (version >= 11) trees = trees.readElevations(input);
         if (input.read() != -1) throw new IOException("Trailing map geometry data");
         NativeMapGeometry result = new NativeMapGeometry(paths[1], paths[2], points, water,
@@ -848,7 +848,7 @@ public final class NativeMapGeometry {
     // Appearance group style/attrs are serialized explicitly: composed base-label groups may not be drawn roads.
     // Readback interns groups within a tile; no per-label 24-row appearance array is allocated.
     // Verification: source/reader order and real NXYP/7 labels checked; Android presentation remains separate.
-    static final int CACHE_FORMAT = 18;   // 18 (2026-12-05): native building materials, AO base and normals in 3D vertices.
+    static final int CACHE_FORMAT = 19;   // 19 (2026-12-05): native ground material IDs and per-corner UVs; rejects old STYL-only 3D caches.
     // 11: drops tiles saved without buildings after a failed building child (2026-12-04)
     // was 10:  // 10: merge of road-label polyline/anchor (main 9) + source building-number points (numbers 9)
     void writeCache(java.io.DataOutputStream out) throws IOException {

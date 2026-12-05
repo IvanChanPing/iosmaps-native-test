@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstring>
 #include <memory>
+#include <functional>
 #include <unordered_map>
 
 namespace iosmaps {
@@ -147,6 +148,7 @@ void main() {
         if (it == items_.end()) throw std::invalid_argument("Unknown tile resource");
         if (it->second->vao) glDeleteVertexArrays(1, &it->second->vao);
         dropTreeTexture(*it->second);
+        if(it->second->surfaceTex)glDeleteTextures(1,&it->second->surfaceTex);
         it->second->buffer.release(); it->second->indices.release(); items_.erase(it);
     }
 
@@ -157,6 +159,7 @@ void main() {
     void begin(int width, int height) {
         if (width <= 0 || height <= 0) throw std::invalid_argument("Invalid tile viewport");
         width_ = width; height_ = height; uploadedBytes = 0; directDraws = 0; stencilDraws = 0; buildingDraws = 0;
+        shadowIntensity_ = 0;
         glViewport(0, 0, width, height); glDisable(GL_SCISSOR_TEST); glDisable(GL_DEPTH_TEST);
         glDisable(GL_CULL_FACE); glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
         glStencilMask(0xff); glClearStencil(0); glClearColor(249.f/255, 245.f/255, 237.f/255, 1);
@@ -279,15 +282,90 @@ void main() {
     // lift = screen-pixels-per-metre / camera distance in pixels (k = height * lift, clamped to 0.9).
     const std::vector<std::uint64_t>& buildingMaterials(std::uint64_t id) const { return items_.at(id)->materials; }
     void setDaVinciLighting(const DaVinciLighting& value) { lighting_ = value; }
+    // Purpose: collect the current visible 3D submissions, then render exactly one
+    // light-view pass. Invocation: Java before receiver draws; zero intensity skips
+    // collection/allocation. Contract: retained geometry, no material-alpha masking;
+    // square fitted bounds, texel-snapped corners, R32F projected depth and separate
+    // depth testing. GLES target support is checked, errors reach the existing UI.
+    // Visual: primary-light shadows on buildings and ground. Verification: host GLES.
+    bool beginShadows(float intensity, float scale, float modeScale, float exponent,
+                      float fadeStart, float fadeSpan) {
+        shadowIntensity_ = lighting_.enabled ? std::clamp(intensity,0.f,1.f) : 0;
+        shadowCalls_.clear(); shadowPoints_.clear();
+        shadowSize_ = daVinciShadowSize(width_,height_,scale,modeScale);
+        shadowExponent_ = exponent; shadowFadeStart_ = fadeStart; shadowFadeSpan_ = fadeSpan;
+        collectingShadows_ = shadowIntensity_ > 0;
+        return collectingShadows_;
+    }
+    void finishShadows() {
+        collectingShadows_ = false;
+        // Purpose: an optional effect must never stop the map. Contract: once the float
+        // shadow target is refused by this context, shadows stay off until context loss;
+        // the reason is reported once to Java (DiagLog upload). Verification: host EGL.
+        if (!shadowUnavailable_.empty()) { shadowIntensity_ = 0; shadowCalls_.clear(); shadowPoints_.clear(); return; }
+        if (shadowCalls_.empty()) { shadowIntensity_ = 0; return; }
+        const float az = lighting_.azimuth*.017453292519943295f, alt = lighting_.altitude*.017453292519943295f;
+        const float ca=std::cos(az), sa=std::sin(az), ct=std::cos(alt), st=std::sin(alt);
+        const float axes[3][3]={{ca,-sa,0},{sa*st,ca*st,-ct},{sa*ct,ca*ct,st}};
+        float lo[3]={INFINITY,INFINITY,INFINITY}, hi[3]={-INFINITY,-INFINITY,-INFINITY};
+        for (const auto& p : shadowPoints_) for(int k=0;k<3;++k) {
+            float q=0; for(int j=0;j<3;++j) q+=axes[k][j]*p[j];
+            lo[k]=std::min(lo[k],q); hi[k]=std::max(hi[k],q);
+        }
+        const float extent=std::max(hi[0]-lo[0],hi[1]-lo[1]);
+        if (!(extent>0) || !(hi[2]>lo[2])) { shadowIntensity_=0; shadowCalls_.clear(); return; }
+        const float step=extent/shadowSize_;
+        for(int k=0;k<2;++k) {
+            const float center=(hi[k]+lo[k])*.5f;
+            lo[k]=std::floor((center-extent*.5f)/step)*step;
+            hi[k]=std::floor((center+extent*.5f)/step)*step;
+        }
+        std::fill(shadowMatrix_,shadowMatrix_+16,0.f); shadowMatrix_[15]=1;
+        for(int j=0;j<3;++j) {
+            shadowMatrix_[4*j]=2*axes[0][j]/(hi[0]-lo[0]);
+            shadowMatrix_[4*j+1]=2*axes[1][j]/(hi[1]-lo[1]);
+            shadowMatrix_[4*j+2]=-axes[2][j]/(hi[2]-lo[2]);
+        }
+        shadowMatrix_[12]=-(hi[0]+lo[0])/(hi[0]-lo[0]);
+        shadowMatrix_[13]=-(hi[1]+lo[1])/(hi[1]-lo[1]);
+        shadowMatrix_[14]=hi[2]/(hi[2]-lo[2]);
+        GLint framebuffer=0, viewport[4]; glGetIntegerv(GL_FRAMEBUFFER_BINDING,&framebuffer); glGetIntegerv(GL_VIEWPORT,viewport);
+        try { ensureShadowTarget(); }
+        catch (const std::exception& refused) {
+            while (glGetError() != GL_NO_ERROR) {}
+            glBindFramebuffer(GL_FRAMEBUFFER,framebuffer);
+            shadowUnavailable_ = shadowReport_ = refused.what();
+            shadowIntensity_ = 0; shadowCalls_.clear(); shadowPoints_.clear(); return;
+        }
+        glBindFramebuffer(GL_FRAMEBUFFER,shadowFbo_); glViewport(0,0,shadowSize_,shadowSize_);
+        setStencil(false); setMask(true); glDisable(GL_BLEND); glDisable(GL_SCISSOR_TEST);
+        glDepthMask(GL_TRUE); glClearDepthf(1); glClearColor(1,1,1,1); glClear(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT);
+        castingShadow_=true;
+        try { for (auto& draw : shadowCalls_) draw(); endBuildings(); }
+        catch (...) {
+            castingShadow_=false; glBindFramebuffer(GL_FRAMEBUFFER,framebuffer); glViewport(viewport[0],viewport[1],viewport[2],viewport[3]);
+            glEnable(GL_BLEND); throw;
+        }
+        castingShadow_=false; shadowCalls_.clear(); shadowPoints_.clear();
+        glBindFramebuffer(GL_FRAMEBUFFER,framebuffer); glViewport(viewport[0],viewport[1],viewport[2],viewport[3]);
+        glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);
+        glUseProgram(program_); check("DaVinci shadow pass");
+    }
     // Purpose: resolve native albedo per retained material run without re-uploading
-    // geometry. Contract: zero/missing palette entries keep the exact old colour.
+    // geometry. Contract: explicit presence is separate from RGBA, including zero;
+    // absent entries retain old colour. Alpha survives to the blended output.
     // Invocation: 3D JNI draw only. Verification: host material and GLES probes.
     void drawBuildings(std::uint64_t id, float tx, float ty, float unit, float lift,
-                       const std::vector<std::uint32_t>& palette = {}) {
+                       const std::vector<std::uint32_t>& palette = {}, const std::vector<std::uint8_t>& present = {},
+                       const std::vector<float>& factors = {}) {
         auto it = items_.find(id);
         if (it == items_.end() || !it->second->building) throw std::invalid_argument("Missing building resource");
         Item& item = *it->second;
         if (item.count == 0) return;
+        if (collectingShadows_) {
+            shadowBounds(item,tx,ty,unit,item.absolute ? unit : lift*distance_/10.f);
+            shadowCalls_.push_back([=,this] { drawBuildings(id,tx,ty,unit,lift); }); return;
+        }
         uploadedBytes += item.buffer.upload();
         if (!buildingsOn_) {
             setStencil(false); setMask(true);
@@ -300,13 +378,22 @@ void main() {
         glUniform1f(buildingLift_, item.absolute ? unit / distance_ : lift / 10.f);
         glUniform1i(buildingAbsolute_, item.absolute ? 1 : 0);
         applyDaVinciLighting(buildingProgram_);
+        applyShadow(buildingProgram_);
         glUniform4f(buildingAlbedo_, 0, 0, 0, 0);
-        if (item.absolute && !palette.empty()) {
+        glUniform1i(glGetUniformLocation(buildingProgram_,"uHasAlbedo"),0);
+        if (item.absolute && (!palette.empty() || !factors.empty())) {
             geometry(item, false);
             for (const auto& batch : item.batches) {
                 const auto c = batch[2] < palette.size() ? palette[batch[2]] : 0;
+                const bool has=batch[2]<palette.size() && (present.empty()?c!=0:batch[2]<present.size() && present[batch[2]]!=0);
+                glUniform1i(glGetUniformLocation(buildingProgram_,"uHasAlbedo"),has?1:0);
                 glUniform4f(buildingAlbedo_, ((c >> 16) & 255) / 255.f, ((c >> 8) & 255) / 255.f,
-                            (c & 255) / 255.f, c ? 1.f : 0.f);
+                            (c & 255) / 255.f, (c >> 24) / 255.f);
+                const std::size_t offset=batch[2]*5;
+                if(offset+5<=factors.size()) {
+                    glUniform1i(glGetUniformLocation(buildingProgram_,"uHasAlbedo"),factors[offset]>0?1:0);
+                    glUniform4fv(buildingAlbedo_,1,factors.data()+offset+1);
+                }
                 glDrawArrays(GL_TRIANGLES, batch[0], batch[1]);
             }
         } else geometry(item);
@@ -315,13 +402,15 @@ void main() {
     // Purpose: retain detailed XYZ and per-face normals at float precision.
     // Invocation: JNI addDetailed, within the Java tile upload budget.
     // Contract: input six floats (XYZ, expansion XY, disk); output nine floats with
-    // a face normal. Lanes reuse TilePath topology; width is a uniform, Z is never
+    // a face normal and optional float2 UV (eleven output floats). Lanes reuse
+    // TilePath topology; width is a uniform, Z is never
     // quantized into the building format. Degenerate triangles have a zero normal.
     // Verification: actual captured meshes through the host EGL owner.
-    std::uint64_t addDetailed(std::vector<std::uint8_t> vertices) {
+    std::uint64_t addDetailed(std::vector<std::uint8_t> vertices, const std::vector<float>& uv = {}) {
         if (vertices.size() % 72 != 0) throw std::invalid_argument("Detailed triangle stride");
+        if (!uv.empty() && uv.size() != vertices.size()/24*2) throw std::invalid_argument("Detailed UV stride");
         ensureSurfaceProgram();
-        std::vector<std::uint8_t> packed(vertices.size() / 24 * 36);
+        std::vector<std::uint8_t> packed(vertices.size() / 24 * 44);
         for (std::size_t t = 0; t < vertices.size() / 72; ++t) {
             float v[3][6]; std::memcpy(v, vertices.data() + t * 72, sizeof(v));
             for (const auto& p : v) for (float f : p)
@@ -335,14 +424,32 @@ void main() {
             const float length = std::sqrt(n[0]*n[0]+n[1]*n[1]+n[2]*n[2]);
             if (length > 0) for (float& f : n) f /= length;
             for (int k = 0; k < 3; ++k) {
-                auto* dst = packed.data() + (t * 3 + k) * 36;
+                auto* dst = packed.data() + (t * 3 + k) * 44;
                 std::memcpy(dst, v[k], 24); std::memcpy(dst + 24, n, 12);
+                if (!uv.empty()) std::memcpy(dst+36,uv.data()+(t*3+k)*2,8);
             }
         }
         auto item = std::make_unique<Item>(false);
-        item->surface = true; item->count = static_cast<GLsizei>(packed.size() / 36);
+        item->surface = true; item->count = static_cast<GLsizei>(packed.size() / 44);
         item->buffer.replace(std::move(packed));
         const auto id = ++next_; items_.emplace(id, std::move(item)); return id;
+    }
+
+    // Purpose: upload worker-decoded native texture once when a material changes.
+    // Invocation: Java GL upload budget. Contract: RGBA bytes use repeat UVs and
+    // multiply float factor RGBA. No filesystem/image decode on this thread.
+    // Visual: actual diffuse image. Verification: native PNG and host GLES probes.
+    void surfaceMaterial(std::uint64_t id,const float* factor,const std::vector<std::uint8_t>& pixels,int w,int h) {
+        Item& item=*items_.at(id);
+        std::copy_n(factor,4,item.factor.begin()); item.hasMaterial=true;
+        if(item.surfaceTex){glDeleteTextures(1,&item.surfaceTex);item.surfaceTex=0;}
+        if(pixels.empty())return;
+        if(w<=0 || h<=0 || pixels.size()!=std::size_t(w)*h*4)throw std::invalid_argument("Ground texture dimensions");
+        glGenTextures(1,&item.surfaceTex);glActiveTexture(GL_TEXTURE0);glBindTexture(GL_TEXTURE_2D,item.surfaceTex);
+        glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA8,w,h,0,GL_RGBA,GL_UNSIGNED_BYTE,pixels.data());
+        glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR);glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_REPEAT);glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_REPEAT);
+        uploadedBytes+=pixels.size();check("Native ground texture upload");
     }
 
     // Purpose: project source surfaces with the common camera, clipping by source tile.
@@ -350,24 +457,34 @@ void main() {
     // Contract: same scene depth, no lift cap or Z bias. LEQUAL retains ordered paint
     // on equal-depth source faces. This is the port render state, not recovered iOS
     // global pass policy. Each call restores the flat program/depth state.
-    // Visual: stylesheet albedo with linear-light, face-steepness darkening and
-    // source crosswalk stripes; underside and bevel triangles are not culled.
+    // Visual: native factor/image albedo with optional face-steepness darkening;
+    // actual mapped crosswalk pixels, no analytical stripes. Undersides are not culled.
     void drawDetailed(std::uint64_t id, float tx, float ty, float unit, const float* clip,
                       float radius, std::uint32_t argb, const float* stripe, const float* steep) {
         auto it = items_.find(id);
         if (it == items_.end() || !it->second->surface) throw std::invalid_argument("Missing detailed resource");
         Item& item = *it->second;
+        if (collectingShadows_) {
+            shadowBounds(item,tx,ty,unit,unit,radius);
+            const std::array<float,4> bounds{clip[0],clip[1],clip[2],clip[3]};
+            shadowCalls_.push_back([=,this] { const float zero[4]={}; drawDetailed(id,tx,ty,unit,bounds.data(),radius,0xffffffff,zero,zero); }); return;
+        }
         uploadedBytes += item.buffer.upload();
         setStencil(false); setMask(true); glDisable(GL_SCISSOR_TEST); glDisable(GL_CULL_FACE);
         glEnable(GL_DEPTH_TEST); glDepthFunc(GL_LEQUAL); glDepthMask(GL_TRUE);
         glUseProgram(surfaceProgram_);
         applyDaVinciLighting(surfaceProgram_);
+        applyShadow(surfaceProgram_);
         glUniformMatrix4fv(surfaceMVP_, 1, GL_FALSE, mvpNdc_);
         glUniform4f(surfaceTransform_, 2*unit/width_, 2*unit/height_, 2*tx/width_-1, 1-2*ty/height_);
         glUniform1f(surfaceUnit_, unit); glUniform1f(surfaceRadius_, radius);
         glUniform4fv(surfaceClip_, 1, clip); glUniform4fv(surfaceStripe_, 1, stripe);
         glUniform3fv(surfaceSteep_, 1, steep);
         glUniform4f(surfaceColour_, ((argb>>16)&255)/255.f, ((argb>>8)&255)/255.f, (argb&255)/255.f, (argb>>24)/255.f);
+        if(item.hasMaterial)glUniform4fv(surfaceColour_,1,item.factor.data());
+        glActiveTexture(GL_TEXTURE0);glBindTexture(GL_TEXTURE_2D,item.surfaceTex);
+        glUniform1i(glGetUniformLocation(surfaceProgram_,"uDiffuse"),0);
+        glUniform1i(glGetUniformLocation(surfaceProgram_,"uDiffuseEnabled"),item.surfaceTex?1:0);
         geometry(item);
         glDisable(GL_DEPTH_TEST); glUseProgram(program_);
         check("Draw detailed surfaces");
@@ -413,6 +530,20 @@ void main() {
         if (m == items_.end() || !m->second->tree || in == items_.end() || !in->second->treeInstances)
             throw std::invalid_argument("Missing tree resource");
         Item& mi = *m->second; Item& ii = *in->second;
+        if (collectingShadows_) {
+            const auto& data=ii.buffer.data(); const unsigned stride=ii.absolute?28:24;
+            const auto box=itemBounds(mi);
+            for(std::size_t off=0;off<data.size();off+=stride) {
+                float v[7]={}; std::memcpy(v,data.data()+off,stride);
+                for(int c=0;c<8;++c) {
+                    float x=box[(c&1)?3:0]*v[3], y=box[(c&2)?4:1]*v[4], z=box[(c&4)?5:2]*v[5];
+                    float px=v[0]+std::cos(v[2])*x-std::sin(v[2])*y;
+                    float py=v[1]+std::sin(v[2])*x+std::cos(v[2])*y;
+                    shadowPoints_.push_back({tx-width_*.5f+px*unit,height_*.5f-ty+py*unit,(z+(terrain?v[6]:0))*unit});
+                }
+            }
+            shadowCalls_.push_back([=,this] { drawTrees(mesh,instances,tx,ty,unit,lift,false,terrain); }); return;
+        }
         uploadedBytes += mi.buffer.upload(); uploadedBytes += ii.buffer.upload();
         if (!buildingsOn_) {
             setStencil(false); setMask(true);
@@ -426,6 +557,7 @@ void main() {
         glUniform4f(treeTransform_, 2 * unit / width_, 2 * unit / height_, 2 * tx / width_ - 1, 1 - 2 * ty / height_);
         glUniform1f(treeLift_, lift);
         glUniform1i(treeTerrain_, terrain && ii.absolute ? 1 : 0);
+        applyShadow(treeProgram_);
         const bool sample = textured && treeTexture(mi);
         glUniform1f(treeUseTex_, sample ? 1.f : 0.f);
         if (sample) { glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, mi.tex); }
@@ -581,6 +713,7 @@ void main() {
         if (current && coverVao_) glDeleteVertexArrays(1, &coverVao_);
         coverVao_ = coverVaoBuffer_ = 0;
         for (auto& pair : items_) {
+            if(current && pair.second->surfaceTex)glDeleteTextures(1,&pair.second->surfaceTex);
             if (current && pair.second->vao) glDeleteVertexArrays(1, &pair.second->vao);
             pair.second->vao = 0;
             pair.second->tex = 0;   // tree atlases are owned by sharedTreeTextures_ (deleted below)
@@ -598,6 +731,9 @@ void main() {
         surfaceProgram_ = 0;
         if (current && ambientCube_) glDeleteTextures(1, &ambientCube_);
         ambientCube_ = 0;
+        if (current) { if(shadowFbo_)glDeleteFramebuffers(1,&shadowFbo_); if(shadowTex_)glDeleteTextures(1,&shadowTex_); if(shadowDepth_)glDeleteRenderbuffers(1,&shadowDepth_); }
+        shadowFbo_=shadowTex_=shadowDepth_=0; shadowAllocated_=0; shadowUnavailable_.clear();
+        shadowCalls_.clear(); shadowPoints_.clear(); collectingShadows_=castingShadow_=false;
         if (current && treeProgram_) glDeleteProgram(treeProgram_);
         if (current && treeVao_) glDeleteVertexArrays(1, &treeVao_);
         treeProgram_ = 0; treeVao_ = 0; treesOn_ = false; astcSupport_ = 0;
@@ -611,6 +747,51 @@ void main() {
     std::size_t directDraws = 0, stencilDraws = 0;   // per frame, reset in begin (perf trace)
 
 private:
+    bool collectingShadows_=false, castingShadow_=false;
+    float shadowIntensity_=0, shadowExponent_=-50, shadowFadeStart_=1.5f, shadowFadeSpan_=.5f;
+    float shadowMatrix_[16]={};
+    int shadowSize_=1, shadowAllocated_=0;
+    std::string shadowUnavailable_, shadowReport_;
+public:
+    // Returns the shadow-disable reason once (empty otherwise) for the Java diagnostics log.
+    std::string takeShadowReport() { std::string r; r.swap(shadowReport_); return r; }
+private:
+    GLuint shadowFbo_=0, shadowTex_=0, shadowDepth_=0;
+    std::vector<std::function<void()>> shadowCalls_;
+    std::vector<std::array<float,3>> shadowPoints_;
+    // Purpose: one float projected-depth attachment, no blur or secondary shadow pass.
+    // Invocation: finishShadows on size change. Contract: GL-thread/context ownership;
+    // framebuffer completeness is mandatory, never silently substitute low precision.
+    // Verification: host EGL allocation/readback; phone extension support separate.
+    void ensureShadowTarget() {
+        if(shadowAllocated_==shadowSize_)return;
+        GLint maxSize=0; glGetIntegerv(GL_MAX_TEXTURE_SIZE,&maxSize);
+        if(shadowSize_>maxSize)throw std::runtime_error("Shadow target exceeds GPU limit");
+        if(!shadowTex_)glGenTextures(1,&shadowTex_);
+        glActiveTexture(GL_TEXTURE2); glBindTexture(GL_TEXTURE_2D,shadowTex_);
+        glTexImage2D(GL_TEXTURE_2D,0,GL_R32F,shadowSize_,shadowSize_,0,GL_RED,GL_FLOAT,nullptr);
+        glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_NEAREST); glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE); glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
+        if(!shadowDepth_)glGenRenderbuffers(1,&shadowDepth_);
+        glBindRenderbuffer(GL_RENDERBUFFER,shadowDepth_); glRenderbufferStorage(GL_RENDERBUFFER,GL_DEPTH_COMPONENT24,shadowSize_,shadowSize_);
+        if(!shadowFbo_)glGenFramebuffers(1,&shadowFbo_);
+        glBindFramebuffer(GL_FRAMEBUFFER,shadowFbo_);
+        glFramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,shadowTex_,0);
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER,GL_DEPTH_ATTACHMENT,GL_RENDERBUFFER,shadowDepth_);
+        if(glCheckFramebufferStatus(GL_FRAMEBUFFER)!=GL_FRAMEBUFFER_COMPLETE)throw std::runtime_error("Float shadow framebuffer unavailable");
+        shadowAllocated_=shadowSize_;
+    }
+    void applyShadow(GLuint program) {
+        glUniformMatrix4fv(glGetUniformLocation(program,"uShadowMatrix"),1,GL_FALSE,shadowMatrix_);
+        glUniform2f(glGetUniformLocation(program,"uWorldScale"),width_*.5f,height_*.5f);
+        const float ey=-distance_*std::sin(pitch_);
+        glUniform3f(glGetUniformLocation(program,"uShadowEye"),std::sin(bearing_)*ey,std::cos(bearing_)*ey,distance_*std::cos(pitch_));
+        glUniform1i(glGetUniformLocation(program,"uShadowPass"),castingShadow_?1:0);
+        glUniform4f(glGetUniformLocation(program,"uShadowStyle"),castingShadow_?0:shadowIntensity_,1,shadowFadeStart_*distance_,std::max(shadowFadeSpan_*distance_,1e-6f));
+        glUniform1f(glGetUniformLocation(program,"uShadowExponent"),shadowExponent_);
+        glActiveTexture(GL_TEXTURE2); glBindTexture(GL_TEXTURE_2D,castingShadow_?0:shadowTex_);
+        glUniform1i(glGetUniformLocation(program,"uShadowTexture"),2); glActiveTexture(GL_TEXTURE0);
+    }
     DaVinciLighting lighting_;
     GLuint ambientCube_ = 0;
     // Purpose: share the six actual 8x8 sky20Grey faces between both 3D programs.
@@ -635,7 +816,12 @@ private:
         const float alt = lighting_.altitude * 0.017453292519943295f;
         glUniform3f(glGetUniformLocation(program,"uLightDirection"), std::sin(az)*std::cos(alt),
                     std::cos(az)*std::cos(alt), std::sin(alt));
-        glUniform3fv(glGetUniformLocation(program,"uLightColour"),1,lighting_.direct.data());
+        // Purpose: native low-altitude attenuation before upload, direct light only.
+        // Invocation: live per-tile lighting. Contract: radians; day specular is zero.
+        // Verification: boundary formula and real shader host tests.
+        const float attenuation=lighting_.lowAltitudeScale*std::clamp(alt-lighting_.lowAltitudeStart,0.f,lighting_.lowAltitudeSpan);
+        glUniform3f(glGetUniformLocation(program,"uLightColour"),lighting_.direct[0]*attenuation,
+                    lighting_.direct[1]*attenuation,lighting_.direct[2]*attenuation);
         glUniform3fv(glGetUniformLocation(program,"uAmbientColour"),1,lighting_.ambient.data());
         glUniform2f(glGetUniformLocation(program,"uSunRotation"),std::cos(az),std::sin(az));
         glUniform2f(glGetUniformLocation(program,"uGroundAO"),lighting_.aoRadius,
@@ -695,6 +881,9 @@ private:
         bool absolute = false;   // optional source-Z building/instance layout
         bool surface = false;    // float XYZ/expansion/face normal, drawDetailed only
         std::vector<std::uint64_t> materials;
+        std::array<float,6> bounds{}; bool boundsReady=false;
+        GLuint surfaceTex=0; bool hasMaterial=false;
+        std::array<float,4> factor{1,1,1,1};
         std::vector<std::array<unsigned, 3>> batches; // first vertex, count, material palette index
         bool tree = false, treeInstances = false;   // iOS tree mesh (28 B/vertex) / instances (24 B), drawTrees only
         std::vector<std::uint8_t> astc; GLuint tex = 0;   // tree mesh atlas (.astc file) and its lazily made texture
@@ -702,6 +891,29 @@ private:
         GLenum indexType = 0; GLsizei count = 0;
         GLuint vao = 0, vaoBuffer = 0, vaoIndices = 0;   // per-mesh vertex array (perf, 2026-12-01)
     };
+    // Purpose: cache conservative source-space bounds once per immutable GPU item.
+    // Invocation: first shadow collection. Contract: source XYZ, not camera-clipped
+    // screen depth; instance transforms are applied separately. Verification: host mesh.
+    std::array<float,6> itemBounds(Item& item) {
+        if(item.boundsReady)return item.bounds;
+        auto& b=item.bounds; b={INFINITY,INFINITY,INFINITY,-INFINITY,-INFINITY,-INFINITY};
+        const auto& data=item.buffer.data(); const unsigned stride=item.surface?44:item.tree?28:item.absolute?32:12;
+        for(std::size_t off=0;off<data.size();off+=stride) {
+            float p[3];
+            if(item.building) {
+                std::int16_t xy[2]; std::memcpy(xy,data.data()+off,4); p[0]=xy[0]/16384.f;p[1]=xy[1]/16384.f;
+                if(item.absolute)std::memcpy(p+2,data.data()+off+12,4);
+                else {std::uint16_t h;std::memcpy(&h,data.data()+off+4,2);p[2]=h;}
+            } else std::memcpy(p,data.data()+off,12);
+            for(int k=0;k<3;++k){b[k]=std::min(b[k],p[k]);b[k+3]=std::max(b[k+3],p[k]);}
+        }
+        item.boundsReady=true;return b;
+    }
+    void shadowBounds(Item& item,float tx,float ty,float unit,float zScale,float radius=0) {
+        const auto b=itemBounds(item);
+        for(int c=0;c<8;++c)shadowPoints_.push_back({tx-width_*.5f+(b[(c&1)?3:0]+((c&1)?radius:-radius))*unit,
+            height_*.5f-ty+(b[(c&2)?4:1]+((c&2)?radius:-radius))*unit,b[(c&4)?5:2]*zScale});
+    }
     // Per-mesh VAO (Claude 2026-12-01, perf): the vertex layout (3 attribute enables + 3 attribute pointers + 2 buffer
     // binds) used to be re-specified on EVERY draw (~170 draws/frame). Now it is recorded once per mesh and each draw
     // binds one VAO. Rebuilt if the retained buffer name changes (context recreation). Every raw bind() must run with
@@ -791,7 +1003,7 @@ private:
     int astcSupport_ = 0;   // 0 unknown, 1 yes, -1 no
     void ensureTreeProgram() {
         if (treeProgram_) return;
-        const char* vertex = R"(#version 300 es
+        const std::string vertex = std::string(R"(#version 300 es
 layout(location=0) in vec3 aPos;      // model units, z up
 layout(location=1) in vec4 aNormal;   // snorm8
 layout(location=2) in vec4 aColour;   // unorm8 rgb
@@ -807,6 +1019,7 @@ uniform float uDist;
 out vec3 vColour;
 out vec2 vUV;
 out float vTex;
+)") + daVinciShadowVertex + R"(
 void main() {
     float c = cos(iYawScale.x), s = sin(iYawScale.x);
     vec2 q = aPos.xy * iYawScale.yz;
@@ -817,9 +1030,10 @@ void main() {
     float light = 0.62 + 0.38 * max(dot(n, normalize(vec3(-0.35, 0.45, 0.82))), 0.0);   // ours
     vColour = aColour.rgb * light;
     vUV = aUV; vTex = aNormal.w;
-    gl_Position = uMVP * vec4(ndc, k * uDist, 1.0);
+    vec4 world=vec4(ndc,k*uDist,1.0);
+    gl_Position = shadowPosition(world,uMVP*world);
 })";
-        const char* fragment = R"(#version 300 es
+        const std::string fragment = std::string(R"(#version 300 es
 precision mediump float;
 in vec3 vColour;
 in vec2 vUV;
@@ -827,13 +1041,15 @@ in float vTex;
 uniform sampler2D uTex;
 uniform float uUseTex;
 out vec4 colour;
+)") + daVinciShadowFragment + R"(
 void main() {
+    if(uShadowPass!=0){colour=vec4(vShadow.z);return;}
     // Textured parts: DvMt texture 0 x material colour x our light (vColour = colour x light). Tree textures are pure
     // grey (saturation 0, 43/43), so the material colour is what makes them green; landmarks get white (TreeAssets).
     colour = (vTex * uUseTex > 0.5) ? vec4(texture(uTex, vUV).rgb * vColour, 1.0) : vec4(vColour, 1.0);
 })";
-        GLuint vs = shader(GL_VERTEX_SHADER, vertex), fs = 0;
-        try { fs = shader(GL_FRAGMENT_SHADER, fragment); } catch (...) { glDeleteShader(vs); throw; }
+        GLuint vs = shader(GL_VERTEX_SHADER, vertex.c_str()), fs = 0;
+        try { fs = shader(GL_FRAGMENT_SHADER, fragment.c_str()); } catch (...) { glDeleteShader(vs); throw; }
         treeProgram_ = glCreateProgram();
         glAttachShader(treeProgram_, vs); glAttachShader(treeProgram_, fs); glLinkProgram(treeProgram_);
         glDeleteShader(vs); glDeleteShader(fs);
@@ -862,43 +1078,52 @@ void main() {
     // Verification: host GLES compilation and real mesh readback.
     void ensureSurfaceProgram() {
         if (surfaceProgram_) return;
-        const char* vertex = R"(#version 300 es
+        const std::string vertex = std::string(R"(#version 300 es
 layout(location=0) in vec3 aPosition;
 layout(location=1) in vec3 aNormal;
 layout(location=2) in vec3 aExpansion;
+layout(location=3) in vec2 aUV;
 uniform mat4 uMVP;
 uniform vec4 uTransform;
 uniform float uUnit, uRadius;
 out highp vec2 vTile;
 out highp vec3 vExpansion;
-flat out highp vec3 vNormal;
+out highp vec3 vNormal;
+out highp vec2 vUV;
+)") + daVinciShadowVertex + daVinciVertexShader + R"(
 void main() {
     vTile = aPosition.xy + aExpansion.xy * uRadius;
-    vExpansion = aExpansion; vNormal = aNormal;
-    gl_Position = uMVP * vec4(vTile * uTransform.xy + uTransform.zw, aPosition.z * uUnit, 1.0);
+    vExpansion = aExpansion; vNormal = daVinciVertex(aNormal);
+    vUV = aUV;
+    vec4 world=vec4(vTile*uTransform.xy+uTransform.zw,aPosition.z*uUnit,1.0);
+    gl_Position = shadowPosition(world,uMVP*world);
 })";
         const std::string fragment = std::string(R"(#version 300 es
 precision highp float;
 in vec2 vTile;
 in vec3 vExpansion;
-flat in vec3 vNormal;
-uniform vec4 uClip, uColour, uStripe;
+in vec3 vNormal;
+in highp vec2 vUV;
+uniform highp sampler2D uDiffuse;
+uniform int uDiffuseEnabled;
+uniform vec4 uClip, uColour;
 uniform vec3 uSteep;
 out vec4 colour;
-)" ) + daVinciShader + R"(
+)" ) + daVinciShadowFragment + daVinciShader + R"(
 void main() {
     if (vTile.x < uClip.x || vTile.y < uClip.y || vTile.x >= uClip.z || vTile.y >= uClip.w) discard;
     if (vExpansion.z > 0.5 && dot(vExpansion.xy,vExpansion.xy) > 1.0) discard;
-    if (uStripe.w > 0.5 && fract(dot(vTile,uStripe.xy)+uStripe.z) >= 0.5) discard;
+    if(uShadowPass!=0){colour=vec4(vShadow.z);return;}
     float light = 1.0;
     if (uSteep.z > uSteep.y) {
         float s = clamp(1.0-vNormal.z,0.0,1.0);
         float t = clamp((s-uSteep.y)/(uSteep.z-uSteep.y),0.0,1.0);
         light *= 1.0-uSteep.x*t;
     }
-    colour = vec4(uColour.rgb * daVinciLight(vNormal,0.0) * light,uColour.a);
+    vec4 albedo=uColour*(uDiffuseEnabled!=0?texture(uDiffuse,vUV):vec4(1.0));
+    colour = vec4(albedo.rgb * daVinciLight(vNormal,0.0) * light,albedo.a);
 })";
-        GLuint vs = shader(GL_VERTEX_SHADER, vertex), fs = 0;
+        GLuint vs = shader(GL_VERTEX_SHADER, vertex.c_str()), fs = 0;
         try { fs = shader(GL_FRAGMENT_SHADER, fragment.c_str()); } catch (...) { glDeleteShader(vs); throw; }
         surfaceProgram_ = glCreateProgram();
         glAttachShader(surfaceProgram_, vs); glAttachShader(surfaceProgram_, fs); glLinkProgram(surfaceProgram_);
@@ -921,13 +1146,14 @@ void main() {
     static void bindSurface(GLuint name) {
         glBindBuffer(GL_ARRAY_BUFFER, name);
         glEnableVertexAttribArray(0); glEnableVertexAttribArray(1); glEnableVertexAttribArray(2);
-        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 36, nullptr);
-        glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, 36, reinterpret_cast<void*>(24));
-        glVertexAttribPointer(2, 3, GL_FLOAT, GL_FALSE, 36, reinterpret_cast<void*>(12));
+        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 44, nullptr);
+        glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, 44, reinterpret_cast<void*>(24));
+        glVertexAttribPointer(2, 3, GL_FLOAT, GL_FALSE, 44, reinterpret_cast<void*>(12));
+        glEnableVertexAttribArray(3);glVertexAttribPointer(3,2,GL_FLOAT,GL_FALSE,44,reinterpret_cast<void*>(36));
     }
     void ensureBuildingProgram() {
         if (buildingProgram_) return;
-        const char* vertex = R"(#version 300 es
+        const std::string vertex = std::string(R"(#version 300 es
 layout(location=0) in vec2 aPosition;   // int16, tile units * 16384, y up
 layout(location=1) in float aHeight;    // uint16 decimetres
 layout(location=2) in vec4 aColour;     // unorm8 rgb + pad
@@ -941,12 +1167,14 @@ uniform float uDist;  // camera distance in px; height px = k * uDist (k = old l
 out vec3 vColour;
 out highp vec3 vNormal;
 out highp float vGroundDistance;
+)") + daVinciShadowVertex + daVinciVertexShader + R"(
 void main() {
     vec2 ndc = (aPosition / 16384.0) * uTransform.xy + uTransform.zw;
     float k = uAbsolute != 0 ? aHeight * uLift : min(aHeight * uLift, 0.9);
     vColour = aColour.rgb;
-    vNormal = aNormal; vGroundDistance = aHeight-aBase;
-    gl_Position = uMVP * vec4(ndc, k * uDist, 1.0);   // pitch 0: = (ndc, ., 1-k) like the old pitch-0 lift
+    vNormal = daVinciVertex(aNormal); vGroundDistance = aHeight-aBase;
+    vec4 world=vec4(ndc,k*uDist,1.0);
+    gl_Position = shadowPosition(world,uMVP*world);
 })";
         const std::string fragment = std::string(R"(#version 300 es
 precision highp float;
@@ -954,10 +1182,11 @@ in vec3 vColour;
 in vec3 vNormal;
 in float vGroundDistance;
 uniform vec4 uAlbedo;
+uniform int uHasAlbedo;
 out vec4 colour;
-)" ) + daVinciShader + R"(
-void main() { colour = vec4(uAlbedo.a > 0.5 ? uAlbedo.rgb * daVinciLight(vNormal,vGroundDistance) : vColour, 1.0); })";
-        GLuint vs = shader(GL_VERTEX_SHADER, vertex), fs = 0;
+)" ) + daVinciShadowFragment + daVinciShader + R"(
+void main() { if(uShadowPass!=0){colour=vec4(vShadow.z);return;} colour = uHasAlbedo!=0 ? vec4(uAlbedo.rgb * daVinciLight(vNormal,vGroundDistance),uAlbedo.a) : vec4(vColour,1.0); })";
+        GLuint vs = shader(GL_VERTEX_SHADER, vertex.c_str()), fs = 0;
         try { fs = shader(GL_FRAGMENT_SHADER, fragment.c_str()); } catch (...) { glDeleteShader(vs); throw; }
         buildingProgram_ = glCreateProgram();
         glAttachShader(buildingProgram_, vs); glAttachShader(buildingProgram_, fs); glLinkProgram(buildingProgram_);

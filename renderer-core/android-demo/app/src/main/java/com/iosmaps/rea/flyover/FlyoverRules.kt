@@ -44,6 +44,13 @@ object FlyoverRules {
             "TESTAPP_AO" to 1.0, "TESTAPP_AO_RADIUS" to -1.0, "TESTAPP_AO_INTENSITY" to -1.0,
             "TESTAPP_AO_MIN_RADIUS" to 0.01, "TESTAPP_AO_MIN_INTENSITY" to 0.01,
             "TESTAPP_SHADOW_INTENSITY" to -1.0,
+            "TESTAPP_SHADOW_SCALE" to 0.25, "TESTAPP_SHADOW_MODE_SCALE" to 2.0/3.0,
+            "TESTAPP_SHADOW_EXPONENT" to -50.0,
+            "TESTAPP_SHADOW_FADE_START" to 1.5, "TESTAPP_SHADOW_FADE_SPAN" to 0.5,
+            "TESTAPP_TREE_SHADOW_CAST" to 0.0,
+            "TESTAPP_GROUND_UPLOAD_MS" to 4.0,
+            "TESTAPP_LIGHT_ATTENUATION_START" to 0.1, "TESTAPP_LIGHT_ATTENUATION_SPAN" to 0.1,
+            "TESTAPP_LIGHT_ATTENUATION_SCALE" to 10.0,
             "TESTAPP_AO_U" to -1.0, "TESTAPP_AO_Q" to -1.0, "TESTAPP_AO_C" to -1.0,
         ),
     )

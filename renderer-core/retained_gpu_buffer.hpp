@@ -97,6 +97,10 @@ public:
 
     GLuint name() const { return name_; }
     std::size_t size() const { return bytes_.size(); }
+    // Purpose: fit retained 3D caster bounds without a GPU readback or a second copy.
+    // Invocation: shadow collection on the GL owner. Contract: read-only until replace;
+    // caller caches the derived bounds. Verification: real-tile shadow host probe.
+    const std::vector<std::uint8_t>& data() const { return bytes_; }
 
     // Purpose: release a GPU allocation without discarding recoverable CPU bytes.
     // Invocation: render owner evicts tile or tears down its still-current context.

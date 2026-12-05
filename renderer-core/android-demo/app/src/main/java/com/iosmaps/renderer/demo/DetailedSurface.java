@@ -10,10 +10,11 @@ import java.util.Map;
 import java.util.TreeMap;
 
 /** Purpose: retain every supplied detailed-ground material and lane XYZ.
- * Invocation: NXYP/10 trailer on the tile worker; NativeGpuRenderer's 3D pass.
+ * Invocation: NXYP/12 trailer on the tile worker; NativeGpuRenderer's 3D pass.
  * Contract: MAP keeps its original paths. GPU input is six native float32 values
  * per vertex: XYZ, width-expansion XY, analytic-disk flag. Native upload adds one
- * face normal per triangle. No height rounding, datum subtraction or slab extrusion.
+ * face normal per triangle and carries separate native UVs. No height rounding,
+ * datum subtraction or slab extrusion. Lane UV generation remains unported.
  * Visual: source-shaped pale decks, bevels, undersides and elevated mapped paint.
  * Verification: real style-58 host decoder/wire/cache/GLES tests; device UI separate.
  */
@@ -25,14 +26,17 @@ final class DetailedSurface {
     final boolean lane;
     final float[] stripe;
     final byte[] vertices;
+    final long materialId;
+    final float[] uv;
 
     private DetailedSurface(Map<Integer, Integer> attrs, boolean lane, float[] stripe,
-                            byte[] vertices, IosRoadStyles styles) {
+                            byte[] vertices, IosRoadStyles styles, long materialId, float[] uv) {
         this.attrs = new TreeMap<>(attrs);
         for (int[] client : IosRoadStyles.CLIENT) this.attrs.put(client[0], client[1]);
         this.style = styles.match(this.attrs);
         this.variant = style < 0 ? null : styles.variant(style, this.attrs);
         this.lane = lane; this.stripe = stripe; this.vertices = vertices;
+        this.materialId = materialId; this.uv = uv;
     }
 
     static boolean selected(Map<Integer, Integer> attrs) {
@@ -40,12 +44,20 @@ final class DetailedSurface {
     }
 
     // Purpose: consume the append-only wire trailer, preserving each source record.
-    // Contract: counts bounded before allocation, finite floats, unknown materials
-    // consumed but not drawn; complete material matching uses the existing client attrs.
+    // Contract: counts bounded before allocation, finite floats; native material IDs
+    // are independent of STYL matching. Full source feature attributes are retained.
     static DetailedSurface[] readWire(DataInputStream in, IosRoadStyles styles) throws IOException {
+        return readWire(in, styles, false);
+    }
+    // Purpose: retain the native material binding and exact directional/explicit UVs.
+    // Invocation: NXYP/12 worker read. Contract: absent mapping stays absent, source
+    // UV repeat scale is unchanged. Verification: real crosswalk wire/cache checks.
+    static DetailedSurface[] readWire(DataInputStream in, IosRoadStyles styles, boolean materials) throws IOException {
         ArrayList<DetailedSurface> out = new ArrayList<>();
         int records = count(in, 1 << 16);
         for (int r = 0; r < records; r++) {
+            long materialId = materials ? in.readLong() : 0;
+            float[] uv = materials ? floats(in, count(in, 1 << 22)) : new float[0];
             Map<Integer, Integer> attrs = attrs(in);
             boolean mapped = in.readInt() == 1;
             float[] mapping = floats(in, 4);
@@ -58,10 +70,11 @@ final class DetailedSurface {
             int n = count(in, 1 << 22);
             if (n % 9 != 0) throw new IOException("Detailed triangle XYZ count");
             float[] xyz = floats(in, n);
+            if (uv.length != 0 && uv.length != n / 3 * 2) throw new IOException("Detailed UV count");
             if (n > 0) {
                 ByteBuffer b = ByteBuffer.allocate(Math.multiplyExact(n, 8)).order(ByteOrder.nativeOrder());
                 for (int i = 0; i < n; i += 3) put(b, xyz, i, 0, 0, 0);
-                out.add(new DetailedSurface(attrs, false, stripe, b.array(), styles));
+                out.add(new DetailedSurface(attrs, false, stripe, b.array(), styles, materialId, uv));
             }
             int strips = count(in, 1 << 20);
             for (int s = 0; s < strips; s++) {
@@ -69,7 +82,7 @@ final class DetailedSurface {
                 if (size % 3 != 0) throw new IOException("Detailed lane XYZ count");
                 float[] line = floats(in, size);
                 if (size >= 6)
-                    out.add(new DetailedSurface(attrs, true, new float[4], laneVertices(line), styles));
+                    out.add(new DetailedSurface(attrs, true, new float[4], laneVertices(line), styles, materialId, new float[0]));
             }
         }
         return out.toArray(EMPTY);
@@ -123,12 +136,14 @@ final class DetailedSurface {
         return out;
     }
 
-    // Purpose: persist all prepared 3D materials with the decoded tile, under CACHE_FORMAT 17.
+    // Purpose: persist all native 3D material IDs and UVs under CACHE_FORMAT 19.
     // Invocation: NativeMapGeometry cache read/write. Contract: same immutable packed
     // vertices/material/mapping, no duplicate reconstruction or rounded building format.
     static void writeCache(DataOutputStream out, DetailedSurface[] records) throws IOException {
         out.writeInt(records.length);
         for (DetailedSurface d : records) {
+            out.writeLong(d.materialId); out.writeInt(d.uv.length);
+            for (float f : d.uv) out.writeFloat(f);
             out.writeInt(d.attrs.size());
             for (Map.Entry<Integer, Integer> e : d.attrs.entrySet()) { out.writeInt(e.getKey()); out.writeInt(e.getValue()); }
             out.writeBoolean(d.lane);
@@ -139,12 +154,14 @@ final class DetailedSurface {
     static DetailedSurface[] readCache(DataInputStream in, IosRoadStyles styles) throws IOException {
         DetailedSurface[] out = new DetailedSurface[count(in, 1 << 20)];
         for (int i = 0; i < out.length; i++) {
+            long materialId = in.readLong(); float[] uv = floats(in, count(in, 1 << 22));
             Map<Integer, Integer> attrs = attrs(in);
             boolean lane = in.readBoolean(); float[] stripe = floats(in, 4);
             int n = count(in, 64 << 20);
             if (n % 72 != 0) throw new IOException("Cached detailed triangle stride");
             byte[] b = new byte[n]; in.readFully(b);
-            out[i] = new DetailedSurface(attrs, lane, stripe, b, styles);
+            if (uv.length != 0 && uv.length != n / 24 * 2) throw new IOException("Cached UV count");
+            out[i] = new DetailedSurface(attrs, lane, stripe, b, styles, materialId, uv);
         }
         return out;
     }
