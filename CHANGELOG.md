@@ -1,5 +1,6 @@
 # Changelog
 
+- 2026-12-05: 3D buildings now match the iPhone's brightness: roofs show slightly lighter than walls and are never pure white. Roads and ground are unchanged.
 - 2026-12-05: House numbers now show only once they fit inside their building. Zoom in and they appear; a number that would spill over its building's edge stays hidden.
 - 2026-12-05: Release notes are now written in plain words.
 - 2026-12-05: 3D view is back to how it looked earlier today. Today's lighting changes made the roads disappear and turned buildings pure white, so they have been undone. Better lighting will come back once it matches the iPhone look.

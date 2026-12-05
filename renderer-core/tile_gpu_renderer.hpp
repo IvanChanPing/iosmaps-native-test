@@ -300,6 +300,8 @@ void main() {
         glUniform1f(buildingLift_, item.absolute ? unit / distance_ : lift / 10.f);
         glUniform1i(buildingAbsolute_, item.absolute ? 1 : 0);
         applyDaVinciLighting(buildingProgram_);
+        glUniform3f(glGetUniformLocation(buildingProgram_, "uFlatLook"), lighting_.flatLook ? 1.f : 0.f,
+                    lighting_.flatAmbient, lighting_.flatSun);
         glUniform4f(buildingAlbedo_, 0, 0, 0, 0);
         if (item.absolute && !palette.empty()) {
             geometry(item, false);
@@ -956,7 +958,14 @@ in float vGroundDistance;
 uniform vec4 uAlbedo;
 out vec4 colour;
 )" ) + daVinciShader + R"(
-void main() { colour = vec4(uAlbedo.a > 0.5 ? uAlbedo.rgb * daVinciLight(vNormal,vGroundDistance) : vColour, 1.0); })";
+uniform vec3 uFlatLook;   // on, ambient, sun (iPhone-measured plain-building look; davinci_lighting.hpp)
+void main() {
+    vec3 n = dot(vNormal,vNormal) > 0.0 ? normalize(vNormal) : vec3(0.0,0.0,1.0);
+    vec3 lit = uFlatLook.x > 0.5 && uLightingEnabled != 0
+        ? vec3(uFlatLook.y + uFlatLook.z * clamp(dot(uLightDirection,n),0.0,1.0))
+        : daVinciLight(vNormal,vGroundDistance);
+    colour = vec4(uAlbedo.a > 0.5 ? uAlbedo.rgb * lit : vColour, 1.0);
+})";
         GLuint vs = shader(GL_VERTEX_SHADER, vertex), fs = 0;
         try { fs = shader(GL_FRAGMENT_SHADER, fragment.c_str()); } catch (...) { glDeleteShader(vs); throw; }
         buildingProgram_ = glCreateProgram();

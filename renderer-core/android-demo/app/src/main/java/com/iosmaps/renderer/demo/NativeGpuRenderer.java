@@ -762,7 +762,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         treeDiag();
     }
 
-    private final float[] daVinciUniforms = new float[12];
+    private final float[] daVinciUniforms = new float[15];
     // Purpose: live scene lighting shared by detailed ground and building materials.
     // Invocation: 3D only, once per source tile draw. Contract: camera/geometry never
     // rebuild for tuning; all defaults follow the supplied native scene. The native
@@ -792,6 +792,11 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         daVinciUniforms[9] = (float) Math.max(0, Math.min(1, r.dbl("TESTAPP_AO_INTENSITY", 0.5)));
         daVinciUniforms[10] = r.dbl("TESTAPP_LIGHTING", 1) > 0 ? 1 : 0;
         daVinciUniforms[11] = r.dbl("TESTAPP_AO", 1) > 0 ? 1 : 0;
+        // Plain buildings: iPhone-measured look (roofs ~0.92 of their colour, shaded walls ~0.745, never white).
+        // Live keys: TESTAPP_BUILDING_LOOK (1 on, 0 = previous formula), TESTAPP_BUILDING_AMBIENT, TESTAPP_BUILDING_SUN.
+        daVinciUniforms[12] = r.dbl("TESTAPP_BUILDING_LOOK", 1) > 0 ? 1 : 0;
+        daVinciUniforms[13] = (float) r.dbl("TESTAPP_BUILDING_AMBIENT", 0.745);
+        daVinciUniforms[14] = (float) r.dbl("TESTAPP_BUILDING_SUN", 0.186);
         setDaVinciLighting(owner, daVinciUniforms);
     }
 

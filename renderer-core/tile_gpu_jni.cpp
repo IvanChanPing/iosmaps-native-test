@@ -177,8 +177,9 @@ Java_com_iosmaps_renderer_demo_NativeGpuRenderer_buildingMaterials(JNIEnv* env, 
 extern "C" JNIEXPORT void JNICALL
 Java_com_iosmaps_renderer_demo_NativeGpuRenderer_setDaVinciLighting(JNIEnv* env, jclass, jlong handle, jfloatArray values) {
     try {
-        if (!values || env->GetArrayLength(values) != 12) throw std::invalid_argument("DaVinci uniform count");
-        float v[12]; env->GetFloatArrayRegion(values,0,12,v);
+        const jsize count = values ? env->GetArrayLength(values) : 0;
+        if (count != 12 && count != 15) throw std::invalid_argument("DaVinci uniform count");
+        float v[15] = {}; env->GetFloatArrayRegion(values,0,count,v);
         if (env->ExceptionCheck()) return;
         for (float f : v) if (!std::isfinite(f)) throw std::invalid_argument("Nonfinite DaVinci uniform");
         iosmaps::DaVinciLighting light;
@@ -186,6 +187,7 @@ Java_com_iosmaps_renderer_demo_NativeGpuRenderer_setDaVinciLighting(JNIEnv* env,
         for(int k=0;k<3;++k){light.direct[k]=v[2+k];light.ambient[k]=v[5+k];}
         light.aoRadius=std::max(0.f,v[8]);light.aoIntensity=std::clamp(v[9],0.f,1.f);
         light.enabled=v[10]>0;light.aoEnabled=v[11]>0;
+        if(count==15){light.flatLook=v[12]>0;light.flatAmbient=std::clamp(v[13],0.f,2.f);light.flatSun=std::clamp(v[14],0.f,2.f);}
         owner(handle).setDaVinciLighting(light);
     } catch (const std::exception& error) { fail(env,error); }
 }

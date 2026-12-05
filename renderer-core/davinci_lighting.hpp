@@ -18,6 +18,11 @@ struct DaVinciLighting {
     std::array<float, 3> ambient{180.f/255,180.f/255,180.f/255};
     float aoRadius = 0, aoIntensity = 0.5f;
     bool enabled = true, aoEnabled = true;
+    // Plain-building look measured from the iPhone (iOS Simulator, Columbus Circle z17, 2026-12-05): roofs show
+    // ~0.92 of the material colour, walls facing away from the sun ~0.745, never clipped to white. Buildings use
+    // albedo * (flatAmbient + flatSun * sunLambert) when flatLook is on; ground and roads keep daVinciLight.
+    bool flatLook = true;
+    float flatAmbient = 0.745f, flatSun = 0.186f;
 };
 inline constexpr unsigned char sky20Grey[] = {
 #include "sky20grey.inc"
