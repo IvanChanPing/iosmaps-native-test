@@ -16,6 +16,7 @@
 - The next street you turn onto is shown on a white label at the turn on the map.
 - When you arrive the map flattens to a top-down view, and if the destination is off the road a walking line with a walker badge leads to it.
 - Ending the route shows the destination's card on the map, with Directions to go there again.
+- The round map buttons (route, speaker, Recenter, compass) are now see-through glass with a soft shadow, like iOS.
 
 ## 2026-12-05 Satellite mode (iOS mode 3): Apple style-7 imagery as a fourth mode button
 - User: "We need sat mode". iOS VectorKit 24B156 via REA (claude-review/sat-mode/SPEC_DRAFT.md): createMode case 3 = SatelliteMapEngineMode; its raster layer 9 = RasterRenderLayer type 2 ("Textured" pipeline, no CLUT, no reverse alpha, no time fade); RasterTileResourceDecoder stores 2 bytes/pixel as (rgb555<<1)|1; a 4-byte reply is an empty tile whose parent is kept in a 150-entry LRU; GridLogic satellite background (0.3176,0.3176,0.3176,1) read from the dyld cache.

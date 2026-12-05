@@ -458,8 +458,8 @@ final class IosNavView extends FrameLayout {
         for (String[] b : buttons) {
             NavIcon btn = new NavIcon(ctx, b[0]);
             btn.setContentDescription(b[1]);
-            btn.setBackground(round(0xFFFFFFFF, 30, 30, 30, 30));
-            btn.setElevation(2 * dp);
+            btn.setBackground(glassButton());
+            btn.setElevation(glassShadow());
             btn.setOnClickListener(v -> {
                 DiagLog.log("iosnav button " + b[1]);
                 if (b[1].equals("Audio Control")) toggleVoiceSheet();   // iOS: opens the Voice Controls card (simrc-0030/0070)
@@ -790,8 +790,8 @@ final class IosNavView extends FrameLayout {
         // STAND-IN glyph (navigation arrow; SF Symbols are not on Android).
         NavIcon rc = new NavIcon(ctx, "recenter");
         rc.setContentDescription("Recenter");
-        rc.setBackground(round(0xFFFFFFFF, 30, 30, 30, 30));
-        rc.setElevation(2 * dp);
+        rc.setBackground(glassButton());
+        rc.setElevation(glassShadow());
         rc.setVisibility(GONE);
         rc.setOnClickListener(v -> { if (overlay != null) overlay.recenter(); });
         recenterPill = rc;
@@ -804,8 +804,8 @@ final class IosNavView extends FrameLayout {
         // STAND-IN artwork (MKCompassButton drawing not extracted; ring/letter drawn by eye from simrc-0025).
         compass = new CompassView(ctx);
         compass.setContentDescription("Compass");
-        compass.setBackground(round(0xFFFFFFFF, 30, 30, 30, 30));
-        compass.setElevation(2 * dp);
+        compass.setBackground(glassButton());
+        compass.setElevation(glassShadow());
         compass.setVisibility(GONE);
         compass.setOnClickListener(v -> { DiagLog.log("iosnav compass tapped -> north up"); if (overlay != null) overlay.northUp(); });
         FrameLayout.LayoutParams cpLp = new FrameLayout.LayoutParams(px(60), px(60), Gravity.TOP | Gravity.START);
@@ -1958,6 +1958,18 @@ final class IosNavView extends FrameLayout {
     }
 
     private int px(float pt) { return Math.round(pt * dp); }
+
+    /**
+     * Round map buttons (Overview, Audio, Recenter, Compass) are see-through glass with a soft shadow on iOS (user phone
+     * screenshot of simrc-0025, 2026-12-05: the map shows through the button). Translucent white circle, live hooks
+     * NAV_BUTTON_GLASS_ALPHA (0.6) and NAV_BUTTON_SHADOW_DP (4). STAND-IN: iOS Liquid Glass blur/refraction is not
+     * reproduced (no backdrop blur behind a View on Android before API 31 RenderEffect on the content itself).
+     */
+    private GradientDrawable glassButton() {
+        float a = (float) com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("NAV_BUTTON_GLASS_ALPHA", 0.6d);
+        return round(applyAlpha(0xFFFFFFFF, a), 30, 30, 30, 30);
+    }
+    private float glassShadow() { return (float) com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("NAV_BUTTON_SHADOW_DP", 4d) * dp; }
 
     private static int applyAlpha(int color, float a) { return (Math.round(Color.alpha(color) * a) << 24) | (color & 0xFFFFFF); }
 
