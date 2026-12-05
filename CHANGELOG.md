@@ -23,3 +23,5 @@
 - Adds a Satellite mode button that draws Apple style-7 raster tiles with ancestor fallback, parallel fetchers, GPU/disk budgets and per-tile "sat" diagnostics. Not checked on a phone yet.
 
 - Pushes to main now publish the debug APK and its sha256 to the main-latest GitHub prerelease, so one stable link always serves the newest build, with diagnostics and logging off.
+
+- Main-latest release notes now include new CHANGELOG.md entries and the commit list since the previous main-latest build.

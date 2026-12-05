@@ -42,6 +42,8 @@ jobs:
     steps:
       - name: Check out source
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0   # full history + tags: the main-latest release notes diff against the previous release
 
       - name: Set up Java 21
         uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
@@ -114,9 +116,26 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          # Changelog (user 2026-12-05: "add a changelog", like the one given in chat per build): the CHANGELOG.md
+          # lines added since the previous main-latest build, then the commit list for the same range.
+          PREV=$(git rev-parse -q --verify 'refs/tags/main-latest^{commit}' || true)
+          if [ -n "$PREV" ] && git merge-base --is-ancestor "$PREV" "$GITHUB_SHA" && [ "$PREV" != "$GITHUB_SHA" ]; then
+            RANGE="$PREV..$GITHUB_SHA"
+          else
+            RANGE="$GITHUB_SHA~1..$GITHUB_SHA"
+          fi
+          {
+            echo "Automatic build of main at \`${GITHUB_SHA::7}\` (run $GITHUB_RUN_NUMBER). Logging OFF. Not phone-tested by CI."
+            echo
+            echo "## Changelog (since previous main-latest)"
+            git diff "$RANGE" -- renderer-core/CHANGELOG.md CHANGELOG.md | grep '^+' | grep -v '^+++' | sed 's/^+//' > "$RUNNER_TEMP/added.md" || true
+            if [ -s "$RUNNER_TEMP/added.md" ]; then cat "$RUNNER_TEMP/added.md"; else echo "_No CHANGELOG.md entries in this range._"; fi
+            echo
+            echo "## Commits"
+            git log --no-merges --format='- %h %s' "$RANGE"
+          } | head -c 120000 > "$RUNNER_TEMP/notes.md"
           gh release delete main-latest --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes || true
           gh release create main-latest iosmaps-native-test-debug.apk iosmaps-native-test-debug.apk.sha256 \
             --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease \
-            --title "Latest main build (${GITHUB_SHA::7})" \
-            --notes "Automatic build of main at $GITHUB_SHA (run $GITHUB_RUN_NUMBER). Diagnostics/logging OFF. Device UI testing is separate."
+            --title "Latest main build (${GITHUB_SHA::7})" --notes-file "$RUNNER_TEMP/notes.md"
           echo "Published main-latest: https://github.com/$GITHUB_REPOSITORY/releases/download/main-latest/iosmaps-native-test-debug.apk" >> "$GITHUB_STEP_SUMMARY"
