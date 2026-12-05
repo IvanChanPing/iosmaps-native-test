@@ -69,5 +69,28 @@ int main(int argc,char** argv) {
     require(images[0]==images[1],"Horizon direct light must equal black direct colour");
     require(glGetError()==GL_NO_ERROR,"Alpha/attenuation readback");
     std::cout<<"PASS actual alpha0 framebuffer unchanged; horizon attenuation equals zero-direct frame\n";
+    // Purpose: exercise the new camera-depth chain with the unmodified real mesh,
+    // then both shadow and colour programs in the same frame and again next frame.
+    // Contract: native default passes, material key35=0 excludes the receiver;
+    // no fabricated geometry. Verification: changed pixels and restored FBO/viewport.
+    iosmaps::DaVinciLighting lighting;lighting.aoEnabled=false;r.setDaVinciLighting(lighting);
+    iosmaps::DaVinciSsaoSettings ao;ao.intensity=.9f;ao.radius=16;
+    for(int pass=0;pass<2;pass++) {
+        r.setPitch(.65f);r.beginLayer(512,512);r.begin(512,512);
+        GLint fbo=0;glGetIntegerv(GL_FRAMEBUFFER_BINDING,&fbo);
+        require(r.beginSsao(ao,{63.f/255,78.f/255,119.f/255}),"SSAO collection");
+        r.drawBuildings(id,0,512,512,.001f,palette);
+        require(r.finishSsao().empty(),"Real SSAO pass refusal");
+        GLint restored=0,vp[4];glGetIntegerv(GL_FRAMEBUFFER_BINDING,&restored);glGetIntegerv(GL_VIEWPORT,vp);
+        require(fbo==restored && vp[2]==512 && vp[3]==512,"SSAO restores framebuffer/viewport");
+        std::vector<float> materialAO(palette.size(),pass?1.f:0.f);
+        r.drawBuildings(id,0,512,512,.001f,palette,{}, {},materialAO);r.endBuildings();
+        glReadPixels(0,0,512,512,GL_RGBA,GL_UNSIGNED_BYTE,images[pass].data());
+        require(glGetError()==GL_NO_ERROR,"SSAO receiver readback");r.endLayer();
+    }
+    changed=0;for(std::size_t i=0;i<images[0].size();i+=4)if(std::memcmp(&images[0][i],&images[1][i],3))++changed;
+    require(changed>0,"Real SSAO receiver must change pixels");
+    ao.intensity=.01f;require(!r.beginSsao(ao,{0,0,0}),"SSAO threshold skips collection");
+    std::cout<<"PASS real SSAO changedPixels="<<changed<<" key35 zero control and next-frame state\n";
     r.release(true);
 }

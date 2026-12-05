@@ -18,9 +18,11 @@ final class DaVinciMaterial {
     final float[] factor;
     final byte[] texture;
     final int textureFormat;
+    final float ssaoIntensity;
 
-    private DaVinciMaterial(float[] factor, byte[] texture, int format) {
+    private DaVinciMaterial(float[] factor, byte[] texture, int format, float ssao) {
         this.factor = factor; this.texture = texture; this.textureFormat = format;
+        this.ssaoIntensity = ssao;
     }
 
     static DaVinciMaterial decode(byte[] bytes, float zoom, Map<Integer, Integer> attributes) throws IOException {
@@ -52,6 +54,12 @@ final class DaVinciMaterial {
             float[] rgb = typed(resolve(27, selected, records, parent, base), 3);
             float[] rgba = typed(resolve(8, selected, records, parent, base), 4);
             Object alpha = resolve(26, selected, records, parent, base);
+            // Purpose: preserve material35 separately from producer/global intensity.
+            // Invocation: existing selected/parent resolver. Contract: float kind3,
+            // absent -> 1, explicit zero -> no receiver. Verification: real road fixture.
+            Object ssao = resolve(35, selected, records, parent, base);
+            if (ssao != null && (!(ssao instanceof Float) || !Float.isFinite((Float) ssao)))
+                throw new IOException("Invalid DvMt SSAO intensity");
             if (alpha != null && !(alpha instanceof Float)) throw new IOException("Invalid DvMt alpha type");
             float[] factor = rgb != null ? new float[] {rgb[0], rgb[1], rgb[2], alpha == null ? 1f : (Float) alpha}
                     : rgba != null ? rgba : new float[] {1, 1, 1, 1};
@@ -70,7 +78,7 @@ final class DaVinciMaterial {
             if (selectedTexture >= textures) throw new IOException("DvMt texture outside table");
             if (in.hasRemaining()) throw new IOException("Trailing DvMt data");
             for (float f : factor) if (!Float.isFinite(f)) throw new IOException("Nonfinite DvMt factor");
-            return new DaVinciMaterial(factor, texture, format);
+            return new DaVinciMaterial(factor, texture, format, ssao == null ? 1f : (Float) ssao);
         } catch (java.nio.BufferUnderflowException | IllegalArgumentException bad) {
             throw new IOException("Malformed DvMt material", bad);
         }

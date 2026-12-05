@@ -33,7 +33,7 @@ object FlyoverRules {
         // Purpose: native daytime 3D lighting defaults before remote/cache rules.
         // Invocation: renderer tune lookup. Contract: MAP never samples these keys;
         // negative AO radius/intensity selects scene; negative U/Q/C selects the
-        // reported port equivalents until native camera calibration.
+        // camera-derived values. Negative sky colours select the generated day STYL.
         // Verification: source/default parity with flyover-rules.json and host shaders.
         tune = mapOf(
             "TESTAPP_SURFACE_STEEPNESS_FACTOR" to 0.0,
@@ -52,6 +52,24 @@ object FlyoverRules {
             "TESTAPP_LIGHT_ATTENUATION_START" to 0.1, "TESTAPP_LIGHT_ATTENUATION_SPAN" to 0.1,
             "TESTAPP_LIGHT_ATTENUATION_SCALE" to 10.0,
             "TESTAPP_AO_U" to -1.0, "TESTAPP_AO_Q" to -1.0, "TESTAPP_AO_C" to -1.0,
+            "TESTAPP_STYLE_RENDER_SCALE" to 1.0, "TESTAPP_STYLE_REFERENCE_WIDTH" to 512.0,
+            "TESTAPP_GROUND_FOG" to 1.0, "TESTAPP_FOG_RANGE_K" to 1.0309277772903442,
+            "TESTAPP_SKY_TOP" to -1.0, "TESTAPP_SKY_BOTTOM" to -1.0,
+            // Native SSAO defaults; negative style values use the generated STYL asset.
+            "TESTAPP_SSAO" to 1.0, "TESTAPP_SSAO_INTENSITY" to -1.0,
+            "TESTAPP_SSAO_TOP_DOWN" to -1.0, "TESTAPP_SSAO_RADIUS" to -1.0, "TESTAPP_SSAO_TINT" to -1.0,
+            "TESTAPP_SSAO_PITCH_SCALE" to 12.73239517211914, "TESTAPP_SSAO_RADIUS_SCALE" to 20.0,
+            "TESTAPP_SSAO_SCALE" to 0.4, "TESTAPP_DEPTH_SCALE" to 0.8,
+            "TESTAPP_SSAO_BIAS" to 0.02, "TESTAPP_SSAO_DEPTH_THRESHOLD" to 5.0,
+            "TESTAPP_SSAO_FALLOFF" to 40.0, "TESTAPP_SSAO_MAX_DISTANCE" to 0.04,
+            "TESTAPP_SSAO_MAX_INTENSITY" to 1.0, "TESTAPP_SSAO_BLURRINESS" to 4.0,
+            "TESTAPP_SSAO_DEPTH_BLURRINESS" to 0.1, "TESTAPP_SSAO_BLUR" to 1.0,
+            "TESTAPP_SSAO_HIGH_COUNT" to 1.0, "TESTAPP_SSAO_DEPTH_AWARE_BLUR" to 0.0,
+            "TESTAPP_SSAO_BLUR_SIZE" to 1.0, "TESTAPP_SSAO_MIN_INTENSITY" to 0.01,
+            "TESTAPP_SSAO_METRES_PER_PIXEL" to -1.0,
+            "TESTAPP_SSAO_RECONSTRUCTION_SCALE" to 1000.0, "TESTAPP_SSAO_DISTANCE_SCALE" to 0.0010000000474974513,
+            "TESTAPP_SSAO_GAIN" to 1.75, "TESTAPP_SSAO_DIAGONAL_SCALE" to 0.7070000171661377,
+            "TESTAPP_SSAO_NOISE_EPSILON" to 0.000010013580322265625,
         ),
     )
 

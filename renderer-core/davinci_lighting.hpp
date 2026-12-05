@@ -20,7 +20,21 @@ struct DaVinciLighting {
     float aoRadius = 0, aoIntensity = 0.5f;
     float lowAltitudeStart = .1f, lowAltitudeSpan = .1f, lowAltitudeScale = 10;
     bool enabled = true, aoEnabled = true;
+    bool fogEnabled = false;
+    float fogRangeK = 1.0309277772903442f;
+    std::array<float,3> skyTop{}, skyBottom{};
 };
+// Purpose: native flat-plane ground/far-clip boundary and forward-depth fog range.
+// Invocation: 3D receiver uniforms and host camera probes. Contract: consistent
+// near/far/eye units; pitch from nadir, zero pitch is the off limiting case.
+// Verification: sol.md final arithmetic; GLES depth is already forward [0,1].
+inline float daVinciFogBoundary(float pitch, float verticalFov, float farPlane, float eyeHeight) {
+    if (pitch == 0) return INFINITY;
+    return .5f+(farPlane*std::cos(pitch)-eyeHeight)/(2*farPlane*std::sin(pitch)*std::tan(verticalFov*.5f));
+}
+inline float daVinciFogStart(float nearPlane, float farPlane, float k) {
+    return (k/farPlane-1/nearPlane)/(1/farPlane-1/nearPlane);
+}
 // Purpose: reproduce the mode-2 shadow attachment rule and receiver arithmetic.
 // Invocation: 3D shadow setup and host probes; MAP has no caller.
 // Contract: truncate before float32 scaling, ceil before power-of-two rounding;
@@ -55,13 +69,16 @@ uniform mat4 uShadowMatrix;
 uniform vec2 uWorldScale;
 uniform vec3 uShadowEye;
 uniform highp int uShadowPass;
+uniform highp float uCameraFar;
 out highp vec3 vShadow;
 out highp float vCameraDistance;
+out highp float vLinearDepth;
 vec4 shadowPosition(vec4 world, vec4 cameraClip) {
     vec3 p = vec3(world.xy*uWorldScale,world.z);
     vShadow = (uShadowMatrix*vec4(p,1.0)).xyz;
     vCameraDistance = length(p-uShadowEye);
-    return uShadowPass != 0 ? vec4(vShadow.xy,2.0*vShadow.z-1.0,1.0) : cameraClip;
+    vLinearDepth = cameraClip.w/uCameraFar;
+    return uShadowPass == 1 ? vec4(vShadow.xy,2.0*vShadow.z-1.0,1.0) : cameraClip;
 }
 )";
 inline constexpr const char* daVinciShadowFragment = R"(
@@ -71,6 +88,7 @@ uniform float uShadowExponent;
 uniform highp int uShadowPass;
 in highp vec3 vShadow;
 in highp float vCameraDistance;
+in highp float vLinearDepth;
 float shadowFactor() {
     if (uShadowStyle.x <= 0.0) return 1.0;
     vec2 uv = vShadow.xy*0.5+0.5;
@@ -102,13 +120,37 @@ vec3 daVinciVertex(vec3 normal) {
 )";
 inline constexpr const char* daVinciShader = R"(
 uniform vec2 uGroundAO;
+uniform highp sampler2D uSSAO;
+uniform highp vec2 uRenderSize;
+uniform highp vec3 uSSAOTint;
+uniform highp float uMaterialSSAO;
+uniform highp int uSSAOEnabled;
+uniform highp vec3 uFog; // boundary height (top-origin), forward-depth z, target height
+uniform highp vec3 uSkyTop, uSkyBottom;
 uniform highp int uLightingEnabled;
 in highp vec3 vDirect, vIndirect;
+float dvHalf(float x) { return unpackHalf2x16(packHalf2x16(vec2(x,0))).x; }
+vec3 dvHalf3(vec3 x) { return vec3(unpackHalf2x16(packHalf2x16(x.xy)),dvHalf(x.z)); }
+// Purpose: fog after albedo/light, preserving alpha; no planar atmosphere term.
+// Invocation: ground/building fragment only. Contract: convert GLES Y to top-origin;
+// disabled boundary is zero. Verification: host GLES and camera range probes.
+vec4 daVinciFog(vec4 lit) {
+    if (uFog.x <= 0.0) return lit;
+    float sky = clamp(dvHalf(dvHalf(uFog.z-gl_FragCoord.y)/dvHalf(dvHalf(uFog.x)*dvHalf(uFog.z))),0.0,1.0);
+    float z=dvHalf(uFog.y);
+    float amount = dvHalf(clamp((1.0+z)*gl_FragCoord.z-z,0.0,1.0));
+    return vec4(mix(lit.rgb,dvHalf3(mix(dvHalf3(uSkyTop),dvHalf3(uSkyBottom),sky)),amount),lit.a);
+}
 vec3 daVinciLight(vec3 normal, float distanceFromGround) {
     if (uLightingEnabled == 0) return vec3(1.0);
     float height = uGroundAO.x > 0.0 ? distanceFromGround/uGroundAO.x : 1.0;
     float ao = mix(1.0,0.5+0.5*clamp(normal.z+height,0.0,1.0),uGroundAO.y);
-    return shadowFactor()*vDirect + ao*vIndirect;
+    vec3 indirect=ao*vIndirect;
+    if(uGroundAO.y<=0.0 && uSSAOEnabled!=0 && uMaterialSSAO>0.01) {
+        float s=dvHalf(texture(uSSAO,gl_FragCoord.xy/uRenderSize).r);
+        indirect=dvHalf3(mix(dvHalf3(uSSAOTint),dvHalf3(vIndirect),dvHalf(1.0-dvHalf(dvHalf(1.0-s)*dvHalf(uMaterialSSAO)))));
+    }
+    return shadowFactor()*vDirect + indirect;
 }
 )";
 }

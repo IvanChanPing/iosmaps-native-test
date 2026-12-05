@@ -4,6 +4,7 @@
 #include "flyover_scene.hpp"
 #include "live_flyover.hpp"
 #include "davinci_lighting.hpp"
+#include "davinci_ssao.hpp"
 #include <array>
 #include <cmath>
 #include <cstring>
@@ -160,6 +161,7 @@ void main() {
         if (width <= 0 || height <= 0) throw std::invalid_argument("Invalid tile viewport");
         width_ = width; height_ = height; uploadedBytes = 0; directDraws = 0; stencilDraws = 0; buildingDraws = 0;
         shadowIntensity_ = 0;
+        ssaoActive_ = false;
         glViewport(0, 0, width, height); glDisable(GL_SCISSOR_TEST); glDisable(GL_DEPTH_TEST);
         glDisable(GL_CULL_FACE); glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
         glStencilMask(0xff); glClearStencil(0); glClearColor(249.f/255, 245.f/255, 237.f/255, 1);
@@ -282,6 +284,40 @@ void main() {
     // lift = screen-pixels-per-metre / camera distance in pixels (k = height * lift, clamped to 0.9).
     const std::vector<std::uint64_t>& buildingMaterials(std::uint64_t id) const { return items_.at(id)->materials; }
     void setDaVinciLighting(const DaVinciLighting& value) { lighting_ = value; }
+    // Purpose: collect the same visible 3D geometry for linear CAMERA depth.
+    // Invocation: before shadows/receivers. Contract: shared draw closures retain
+    // clipping/expansion/height; pass2 selects -viewZ/far, never light projection.
+    // Disabled intensity performs no allocation or collection. Optional target
+    // refusal is returned once for DiagLog; main framebuffer is always restored.
+    // Verification: production GLES host pass, no Android/UI parity assertion.
+    bool beginSsao(const DaVinciSsaoSettings& settings,const std::array<float,3>& tint) {
+        ssao_.settings=settings;ssaoTint_=tint;ssaoActive_=false;
+        if(!ssao_.unavailable.empty() || !lighting_.enabled || settings.intensity<=settings.minIntensity)return false;
+        shadowCalls_.clear();shadowPoints_.clear();collectingShadows_=true;return true;
+    }
+    std::string finishSsao() {
+        collectingShadows_=false;
+        if(shadowCalls_.empty())return {};
+        GLint framebuffer=0,viewport[4];glGetIntegerv(GL_FRAMEBUFFER_BINDING,&framebuffer);glGetIntegerv(GL_VIEWPORT,viewport);
+        std::string report;
+        try {
+            glDisable(GL_BLEND);glDisable(GL_SCISSOR_TEST);setStencil(false);setMask(true);
+            ssao_.beginDepth(width_,height_);castingDepth_=true;
+            for(auto& draw:shadowCalls_)draw();
+            endBuildings();castingDepth_=false;
+            ssao_.finish(nearPlane_*ssao_.settings.metresPerPixel,farPlane_*ssao_.settings.metresPerPixel);
+            check("DaVinci SSAO passes");ssaoActive_=true;
+        } catch(const std::exception& error) {
+            // Cleanup cannot throw before the saved main target is restored.
+            castingDepth_=false;buildingsOn_=treesOn_=false;glDisable(GL_DEPTH_TEST);
+            while(glGetError()!=GL_NO_ERROR){}
+            ssao_.unavailable=report=error.what();ssaoActive_=false;
+        }
+        shadowCalls_.clear();shadowPoints_.clear();
+        glBindFramebuffer(GL_FRAMEBUFFER,framebuffer);glViewport(viewport[0],viewport[1],viewport[2],viewport[3]);
+        glEnable(GL_BLEND);glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);glUseProgram(program_);glActiveTexture(GL_TEXTURE0);
+        return report;
+    }
     // Purpose: collect the current visible 3D submissions, then render exactly one
     // light-view pass. Invocation: Java before receiver draws; zero intensity skips
     // collection/allocation. Contract: retained geometry, no material-alpha masking;
@@ -357,7 +393,7 @@ void main() {
     // Invocation: 3D JNI draw only. Verification: host material and GLES probes.
     void drawBuildings(std::uint64_t id, float tx, float ty, float unit, float lift,
                        const std::vector<std::uint32_t>& palette = {}, const std::vector<std::uint8_t>& present = {},
-                       const std::vector<float>& factors = {}) {
+                       const std::vector<float>& factors = {}, const std::vector<float>& ssao = {}) {
         auto it = items_.find(id);
         if (it == items_.end() || !it->second->building) throw std::invalid_argument("Missing building resource");
         Item& item = *it->second;
@@ -381,9 +417,11 @@ void main() {
         applyShadow(buildingProgram_);
         glUniform4f(buildingAlbedo_, 0, 0, 0, 0);
         glUniform1i(glGetUniformLocation(buildingProgram_,"uHasAlbedo"),0);
+        glUniform1f(glGetUniformLocation(buildingProgram_,"uMaterialSSAO"),1);
         if (item.absolute && (!palette.empty() || !factors.empty())) {
             geometry(item, false);
             for (const auto& batch : item.batches) {
+                glUniform1f(glGetUniformLocation(buildingProgram_,"uMaterialSSAO"),batch[2]<ssao.size()?ssao[batch[2]]:1);
                 const auto c = batch[2] < palette.size() ? palette[batch[2]] : 0;
                 const bool has=batch[2]<palette.size() && (present.empty()?c!=0:batch[2]<present.size() && present[batch[2]]!=0);
                 glUniform1i(glGetUniformLocation(buildingProgram_,"uHasAlbedo"),has?1:0);
@@ -439,8 +477,9 @@ void main() {
     // Invocation: Java GL upload budget. Contract: RGBA bytes use repeat UVs and
     // multiply float factor RGBA. No filesystem/image decode on this thread.
     // Visual: actual diffuse image. Verification: native PNG and host GLES probes.
-    void surfaceMaterial(std::uint64_t id,const float* factor,const std::vector<std::uint8_t>& pixels,int w,int h) {
+    void surfaceMaterial(std::uint64_t id,const float* factor,const std::vector<std::uint8_t>& pixels,int w,int h,float ssao=1) {
         Item& item=*items_.at(id);
+        item.ssao=ssao;
         std::copy_n(factor,4,item.factor.begin()); item.hasMaterial=true;
         if(item.surfaceTex){glDeleteTextures(1,&item.surfaceTex);item.surfaceTex=0;}
         if(pixels.empty())return;
@@ -475,6 +514,7 @@ void main() {
         glUseProgram(surfaceProgram_);
         applyDaVinciLighting(surfaceProgram_);
         applyShadow(surfaceProgram_);
+        glUniform1f(glGetUniformLocation(surfaceProgram_,"uMaterialSSAO"),item.ssao);
         glUniformMatrix4fv(surfaceMVP_, 1, GL_FALSE, mvpNdc_);
         glUniform4f(surfaceTransform_, 2*unit/width_, 2*unit/height_, 2*tx/width_-1, 1-2*ty/height_);
         glUniform1f(surfaceUnit_, unit); glUniform1f(surfaceRadius_, radius);
@@ -734,6 +774,7 @@ void main() {
         if (current) { if(shadowFbo_)glDeleteFramebuffers(1,&shadowFbo_); if(shadowTex_)glDeleteTextures(1,&shadowTex_); if(shadowDepth_)glDeleteRenderbuffers(1,&shadowDepth_); }
         shadowFbo_=shadowTex_=shadowDepth_=0; shadowAllocated_=0; shadowUnavailable_.clear();
         shadowCalls_.clear(); shadowPoints_.clear(); collectingShadows_=castingShadow_=false;
+        ssao_.release(current);ssaoActive_=castingDepth_=false;
         if (current && treeProgram_) glDeleteProgram(treeProgram_);
         if (current && treeVao_) glDeleteVertexArrays(1, &treeVao_);
         treeProgram_ = 0; treeVao_ = 0; treesOn_ = false; astcSupport_ = 0;
@@ -747,6 +788,9 @@ void main() {
     std::size_t directDraws = 0, stencilDraws = 0;   // per frame, reset in begin (perf trace)
 
 private:
+    DaVinciSsao ssao_;
+    bool ssaoActive_=false,castingDepth_=false;
+    std::array<float,3> ssaoTint_{};
     bool collectingShadows_=false, castingShadow_=false;
     float shadowIntensity_=0, shadowExponent_=-50, shadowFadeStart_=1.5f, shadowFadeSpan_=.5f;
     float shadowMatrix_[16]={};
@@ -786,7 +830,8 @@ private:
         glUniform2f(glGetUniformLocation(program,"uWorldScale"),width_*.5f,height_*.5f);
         const float ey=-distance_*std::sin(pitch_);
         glUniform3f(glGetUniformLocation(program,"uShadowEye"),std::sin(bearing_)*ey,std::cos(bearing_)*ey,distance_*std::cos(pitch_));
-        glUniform1i(glGetUniformLocation(program,"uShadowPass"),castingShadow_?1:0);
+        glUniform1i(glGetUniformLocation(program,"uShadowPass"),castingDepth_?2:castingShadow_?1:0);
+        glUniform1f(glGetUniformLocation(program,"uCameraFar"),farPlane_);
         glUniform4f(glGetUniformLocation(program,"uShadowStyle"),castingShadow_?0:shadowIntensity_,1,shadowFadeStart_*distance_,std::max(shadowFadeSpan_*distance_,1e-6f));
         glUniform1f(glGetUniformLocation(program,"uShadowExponent"),shadowExponent_);
         glActiveTexture(GL_TEXTURE2); glBindTexture(GL_TEXTURE_2D,castingShadow_?0:shadowTex_);
@@ -827,11 +872,26 @@ private:
         glUniform2f(glGetUniformLocation(program,"uGroundAO"),lighting_.aoRadius,
                     lighting_.aoEnabled ? lighting_.aoIntensity : 0.f);
         glUniform1i(glGetUniformLocation(program,"uLightingEnabled"),lighting_.enabled ? 1 : 0);
+        glUniform1i(glGetUniformLocation(program,"uSSAOEnabled"),ssaoActive_ && !castingShadow_ && !castingDepth_?1:0);
+        glUniform2f(glGetUniformLocation(program,"uRenderSize"),width_,height_);
+        glUniform3fv(glGetUniformLocation(program,"uSSAOTint"),1,ssaoTint_.data());
+        glActiveTexture(GL_TEXTURE3);glBindTexture(GL_TEXTURE_2D,ssaoActive_ && !castingDepth_?ssao_.result():0);
+        glUniform1i(glGetUniformLocation(program,"uSSAO"),3);
+        // Purpose: use the projection's own clip planes and half-upload fog contract.
+        // Invocation: 3D only. Contract: no independent near/far approximation and
+        // no planar atmosphere. Verification: shared camera equations and host GLES.
+        const float boundary=daVinciFogBoundary(pitch_,kFovDeg*.017453292519943295f,farPlane_,distance_*std::cos(pitch_));
+        const float start=daVinciFogStart(nearPlane_,farPlane_,lighting_.fogRangeK);
+        const bool fog=lighting_.fogEnabled && boundary<1 && start<1;
+        glUniform3f(glGetUniformLocation(program,"uFog"),fog?1-boundary:0,fog?start/(1-start):0,height_);
+        glUniform3fv(glGetUniformLocation(program,"uSkyTop"),1,lighting_.skyTop.data());
+        glUniform3fv(glGetUniformLocation(program,"uSkyBottom"),1,lighting_.skyBottom.data());
         glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_CUBE_MAP,ambientCube_);
         glUniform1i(glGetUniformLocation(program,"uAmbientCube"),1);
         glActiveTexture(GL_TEXTURE0);
     }
     float pitch_ = 0.f, bearing_ = 0.f, distance_ = 1.f, mvp_[16] = {}, mvpNdc_[16] = {};
+    float nearPlane_=0,farPlane_=0;
     std::unique_ptr<FlyoverScene> flyover_;
     LiveFlyover live_;
     GLint mvpLoc_ = -1;
@@ -840,6 +900,7 @@ private:
         const float half = 0.5f * kFovDeg * 3.14159265f / 180.f, t = 1.f / std::tan(half);
         distance_ = (height * 0.5f) / std::tan(half);
         const float aspect = static_cast<float>(width) / height, n = distance_ * 0.02f, f = distance_ * 12.f;
+        nearPlane_=n;farPlane_=f;
         float P[16] = {}; P[0] = t / aspect; P[5] = t; P[10] = (f + n) / (n - f); P[11] = -1.f; P[14] = 2.f * f * n / (n - f);
         const float c = std::cos(pitch_), s = std::sin(pitch_);
         // view = translate(0,0,-D) * rotateX(-pitch): y' = y c + z s, z' = -y s + z c - D
@@ -884,6 +945,7 @@ private:
         std::array<float,6> bounds{}; bool boundsReady=false;
         GLuint surfaceTex=0; bool hasMaterial=false;
         std::array<float,4> factor{1,1,1,1};
+        float ssao=1;
         std::vector<std::array<unsigned, 3>> batches; // first vertex, count, material palette index
         bool tree = false, treeInstances = false;   // iOS tree mesh (28 B/vertex) / instances (24 B), drawTrees only
         std::vector<std::uint8_t> astc; GLuint tex = 0;   // tree mesh atlas (.astc file) and its lazily made texture
@@ -1043,7 +1105,7 @@ uniform float uUseTex;
 out vec4 colour;
 )") + daVinciShadowFragment + R"(
 void main() {
-    if(uShadowPass!=0){colour=vec4(vShadow.z);return;}
+    if(uShadowPass!=0){colour=vec4(uShadowPass==2?vLinearDepth:vShadow.z);return;}
     // Textured parts: DvMt texture 0 x material colour x our light (vColour = colour x light). Tree textures are pure
     // grey (saturation 0, 43/43), so the material colour is what makes them green; landmarks get white (TreeAssets).
     colour = (vTex * uUseTex > 0.5) ? vec4(texture(uTex, vUV).rgb * vColour, 1.0) : vec4(vColour, 1.0);
@@ -1113,7 +1175,7 @@ out vec4 colour;
 void main() {
     if (vTile.x < uClip.x || vTile.y < uClip.y || vTile.x >= uClip.z || vTile.y >= uClip.w) discard;
     if (vExpansion.z > 0.5 && dot(vExpansion.xy,vExpansion.xy) > 1.0) discard;
-    if(uShadowPass!=0){colour=vec4(vShadow.z);return;}
+    if(uShadowPass!=0){colour=vec4(uShadowPass==2?vLinearDepth:vShadow.z);return;}
     float light = 1.0;
     if (uSteep.z > uSteep.y) {
         float s = clamp(1.0-vNormal.z,0.0,1.0);
@@ -1121,7 +1183,7 @@ void main() {
         light *= 1.0-uSteep.x*t;
     }
     vec4 albedo=uColour*(uDiffuseEnabled!=0?texture(uDiffuse,vUV):vec4(1.0));
-    colour = vec4(albedo.rgb * daVinciLight(vNormal,0.0) * light,albedo.a);
+    colour = daVinciFog(vec4(albedo.rgb * daVinciLight(vNormal,0.0) * light,albedo.a));
 })";
         GLuint vs = shader(GL_VERTEX_SHADER, vertex.c_str()), fs = 0;
         try { fs = shader(GL_FRAGMENT_SHADER, fragment.c_str()); } catch (...) { glDeleteShader(vs); throw; }
@@ -1185,7 +1247,7 @@ uniform vec4 uAlbedo;
 uniform int uHasAlbedo;
 out vec4 colour;
 )" ) + daVinciShadowFragment + daVinciShader + R"(
-void main() { if(uShadowPass!=0){colour=vec4(vShadow.z);return;} colour = uHasAlbedo!=0 ? vec4(uAlbedo.rgb * daVinciLight(vNormal,vGroundDistance),uAlbedo.a) : vec4(vColour,1.0); })";
+void main() { if(uShadowPass!=0){colour=vec4(uShadowPass==2?vLinearDepth:vShadow.z);return;} colour = daVinciFog(uHasAlbedo!=0 ? vec4(uAlbedo.rgb * daVinciLight(vNormal,vGroundDistance),uAlbedo.a) : vec4(vColour,1.0)); })";
         GLuint vs = shader(GL_VERTEX_SHADER, vertex.c_str()), fs = 0;
         try { fs = shader(GL_FRAGMENT_SHADER, fragment.c_str()); } catch (...) { glDeleteShader(vs); throw; }
         buildingProgram_ = glCreateProgram();

@@ -93,8 +93,10 @@ final class TreeAssets {
         final float[] factor;
         final byte[] pixels;
         final int width, height;
-        GroundMaterial(float[] factor, byte[] pixels, int width, int height) {
+        final float ssaoIntensity; // native key35, independent of global SSAO strength
+        GroundMaterial(float[] factor, byte[] pixels, int width, int height, float ssaoIntensity) {
             this.factor=factor; this.pixels=pixels; this.width=width; this.height=height;
+            this.ssaoIntensity=ssaoIntensity;
         }
     }
     private static final class GroundEntry {
@@ -138,11 +140,11 @@ final class TreeAssets {
                                 int[] argb=new int[Math.multiplyExact(w,h)];bitmap.getPixels(argb,0,w,0,0,w,h);
                                 byte[] rgba=new byte[Math.multiplyExact(argb.length,4)];
                                 for(int p=0;p<argb.length;p++){int c=argb[p];rgba[p*4]=(byte)(c>>16);rgba[p*4+1]=(byte)(c>>8);rgba[p*4+2]=(byte)c;rgba[p*4+3]=(byte)(c>>>24);}
-                                image=new GroundMaterial(m.factor,rgba,w,h);encoded.add(m.texture);decoded.add(image);
+                                image=new GroundMaterial(m.factor,rgba,w,h,m.ssaoIntensity);encoded.add(m.texture);decoded.add(image);
                             } finally {bitmap.recycle();}
                         }
                     }
-                    resolved[z]=new GroundMaterial(m.factor,image==null?null:image.pixels,image==null?0:image.width,image==null?0:image.height);
+                    resolved[z]=new GroundMaterial(m.factor,image==null?null:image.pixels,image==null?0:image.width,image==null?0:image.height,m.ssaoIntensity);
                 }
                 e.ready=resolved;e.failedAt=0;
                 DiagLog.log("nativeGroundMaterial id="+Long.toUnsignedString(id)+" resolved attrs="+selected);

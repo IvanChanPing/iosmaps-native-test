@@ -164,15 +164,15 @@ public final class NativeTileClient {
         Thread preload = new Thread(() -> {
             long started = System.nanoTime();
             // Purpose: publish generated native scene scalars on the existing style worker.
-            // Invocation: startup preload. Contract: bounded ISL1 bytes; no GL-thread IO,
+            // Invocation: startup preload. Contract: bounded ISL2 bytes; no GL-thread IO,
             // failures use this worker's existing diagnostic path. MAP never samples it.
             // Verification: real scene generator/sampler host test; Android UI separate.
             try {
                 IosRoadStyles.load(assets); IosBuildingAppearance.load(assets);
                 try (InputStream scene = assets.open("ios_scene_lighting.bin")) {
-                    byte[] bytes = new byte[324];
+                    byte[] bytes = new byte[1508];
                     new java.io.DataInputStream(scene).readFully(bytes);
-                    if (scene.read() != -1) throw new IOException("Trailing ISL1 scene bytes");
+                    if (scene.read() != -1) throw new IOException("Trailing ISL2 scene bytes");
                     IosSceneLighting.publish(bytes);
                 }
                 DiagLog.log(String.format(java.util.Locale.US, "styles loaded ms=%.0f", (System.nanoTime() - started) / 1e6));

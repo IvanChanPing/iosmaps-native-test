@@ -61,6 +61,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         long terrainBuildingsId; // float source-Z mesh; legacy MAP mesh is separate
         long[] buildingMaterials;
         float[] buildingFactors; // presence + exact native float RGBA, five scalars per material
+        float[] buildingSsao; // independently resolved key35, absent -> 1
         long[] detailedIds;  // float source surfaces; same upload budget and LRU as other geometry
         TreeAssets.GroundMaterial[] detailedMaterials;
         long[] treeInstanceIds;   // iOS trees: one retained instance buffer per (model, material map) group, null = not uploaded
@@ -262,6 +263,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             } else {
                 if (live != null && live.hasGpuTiles()) live.glReleaseAll(liveGl);
                 if (value.mode == NativeMapView.MODE_3D) {
+                    drawSsaoPass(value, drawn, z);
                     drawShadowPass(value, drawn, z);
                     drawDetailedPass(value, drawn);
                     drawBuildingPass(value, drawn);
@@ -660,6 +662,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             item.terrainBuildingsId = addBuildings(owner, g.terrainBuildings, true);
             item.buildingMaterials = buildingMaterials(owner, item.terrainBuildingsId);
             item.buildingFactors = new float[item.buildingMaterials.length * 5];
+            item.buildingSsao = new float[item.buildingMaterials.length];
             item.bytes += g.terrainBuildings.length; gpuBytes += g.terrainBuildings.length;
             uploadedThisFrame += g.terrainBuildings.length;
             uploadNanosFrame += System.nanoTime() - t; uploadPiecesFrame++;
@@ -709,7 +712,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
                         long start=System.nanoTime();
                         if(material.pixels!=null && d.uv.length==0)
                             DiagLog.log("nativeGroundMaterial id="+Long.toUnsignedString(d.materialId)+" UV-unavailable factor-only lane="+d.lane);
-                        surfaceMaterial(owner,item.detailedIds[i],material.factor,d.uv.length==0?null:material.pixels,material.width,material.height);
+                        surfaceMaterial(owner,item.detailedIds[i],material.factor,d.uv.length==0?null:material.pixels,material.width,material.height,material.ssaoIntensity);
                         item.detailedMaterials[i]=material;uploadPiecesFrame++;uploadNanosFrame+=System.nanoTime()-start;
                     }
                     if(material.factor[3]<=0)continue;
@@ -738,6 +741,56 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
     // field of view has not been read yet. lift = screen px per ground metre / distance (TileGpuRenderer::drawBuildings).
     static final double BUILDING_FOV_DEG = 30;
     private boolean shadowCollection;
+    private boolean ssaoCollection;
+    private final float[] ssaoUniforms = new float[25];
+    /** Purpose: native linear-depth/downsample/16-tap/two-blur chain in 3D only.
+     * Invocation: before light shadows. Contract: same retained geometry and camera;
+     * normal day STYL inputs, pitch attenuation once in producer, no GL-thread IO.
+     * Trees drawn in 3D enter this camera depth even when light-shadow casting is off.
+     * Visual: indirect corner shading. Verification: GPU synthetic/real-data host tests. */
+    private void drawSsaoPass(Scene s, java.util.List<Tile> drawn, float zoom) {
+        IosSceneLighting style = IosSceneLighting.loaded();
+        com.iosmaps.rea.flyover.FlyoverRules r = com.iosmaps.rea.flyover.FlyoverRules.INSTANCE;
+        if (drawn.isEmpty() || style == null || !style.hasDay || r.dbl("TESTAPP_SSAO", 1) <= 0) return;
+        float intensity = (float) r.dbl("TESTAPP_SSAO_INTENSITY", -1);
+        if (intensity < 0) intensity = style.day(0, zoom);
+        float top = (float) r.dbl("TESTAPP_SSAO_TOP_DOWN", -1);
+        if (top < 0) top = style.day(1, zoom);
+        ssaoUniforms[0] = intensity*(1+(1-Math.min(s.pitch*(float)r.dbl("TESTAPP_SSAO_PITCH_SCALE",12.73239517211914),1))*(top-1));
+        float radius = (float) r.dbl("TESTAPP_SSAO_RADIUS", -1);
+        ssaoUniforms[1] = (radius < 0 ? style.day(2,zoom) : radius)*(float)r.dbl("TESTAPP_SSAO_RADIUS_SCALE",20);
+        ssaoUniforms[2]=(float)r.dbl("TESTAPP_SSAO_SCALE",.4);
+        ssaoUniforms[3]=(float)r.dbl("TESTAPP_DEPTH_SCALE",.8);
+        ssaoUniforms[4]=(float)r.dbl("TESTAPP_SSAO_BIAS",.02);
+        ssaoUniforms[5]=(float)r.dbl("TESTAPP_SSAO_DEPTH_THRESHOLD",5);
+        ssaoUniforms[6]=(float)r.dbl("TESTAPP_SSAO_FALLOFF",40);
+        ssaoUniforms[7]=(float)r.dbl("TESTAPP_SSAO_MAX_DISTANCE",.04);
+        ssaoUniforms[8]=(float)r.dbl("TESTAPP_SSAO_MAX_INTENSITY",1);
+        ssaoUniforms[9]=(float)r.dbl("TESTAPP_SSAO_BLURRINESS",4);
+        ssaoUniforms[10]=(float)r.dbl("TESTAPP_SSAO_DEPTH_BLURRINESS",.1);
+        ssaoUniforms[11]=(float)r.dbl("TESTAPP_SSAO_BLUR",1);
+        ssaoUniforms[12]=(float)r.dbl("TESTAPP_SSAO_HIGH_COUNT",1);
+        ssaoUniforms[13]=(float)r.dbl("TESTAPP_SSAO_DEPTH_AWARE_BLUR",0);
+        ssaoUniforms[14]=(float)r.dbl("TESTAPP_SSAO_BLUR_SIZE",1);
+        ssaoUniforms[15]=(float)r.dbl("TESTAPP_SSAO_MIN_INTENSITY",.01);
+        int tint=(int)r.dbl("TESTAPP_SSAO_TINT",-1);
+        for(int k=0;k<3;k++)ssaoUniforms[16+k]=tint<0?style.day(3+k,zoom):((tint>>(16-8*k))&255)/255f;
+        double metresPerPixel=r.dbl("TESTAPP_SSAO_METRES_PER_PIXEL",-1);
+        if(metresPerPixel<0)metresPerPixel=IosSceneLighting.metresPerPixel(Math.atan(Math.sinh(Math.PI*(1-2*s.y/4096))),4096*s.unit);
+        ssaoUniforms[19]=(float)metresPerPixel;
+        ssaoUniforms[20]=(float)r.dbl("TESTAPP_SSAO_RECONSTRUCTION_SCALE",1000);
+        ssaoUniforms[21]=(float)r.dbl("TESTAPP_SSAO_DISTANCE_SCALE",.0010000000474974513);
+        ssaoUniforms[22]=(float)r.dbl("TESTAPP_SSAO_GAIN",1.75);
+        ssaoUniforms[23]=(float)r.dbl("TESTAPP_SSAO_DIAGONAL_SCALE",.7070000171661377);
+        ssaoUniforms[24]=(float)r.dbl("TESTAPP_SSAO_NOISE_EPSILON",.000010013580322265625);
+        configureDaVinci(s,drawn.get(0),(float)(s.unit*drawn.get(0).span),zoom);
+        if(!beginSsao(owner,ssaoUniforms))return;
+        ssaoCollection=shadowCollection=true;
+        try { drawDetailedPass(s,drawn);drawBuildingPass(s,drawn); }
+        finally { ssaoCollection=shadowCollection=false; }
+        String disabled=finishSsao(owner);
+        if(disabled!=null)DiagLog.log("SSAO disabled for this GL context: "+disabled);
+    }
     /** Purpose: submit the same retained visible ground/buildings once from the primary light.
      * Invocation: 3D before receivers. Contract: scene key80 or its live override; zero
      * performs no collection/pass. Tree/landmark casting is opt-in because its native ECS
@@ -767,7 +820,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         java.util.IdentityHashMap<NativeMapGeometry, Boolean> done = new java.util.IdentityHashMap<>();
         double distance = (height / 2.0) / Math.tan(Math.toRadians(BUILDING_FOV_DEG) / 2);
         boolean trees = com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_TREES", 1d) > 0d;
-        trees &= !shadowCollection || com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_TREE_SHADOW_CAST", 0) > 0;
+        trees &= !shadowCollection || ssaoCollection || com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_TREE_SHADOW_CAST", 0) > 0;
         for (Tile tile : drawn) {
             NativeMapGeometry g = tile.geometry;
             boolean hasTrees = trees && g.trees.groupAsset.length > 0;
@@ -801,25 +854,25 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
                 for (int m = 0; m < item.buildingMaterials.length; m++) {
                     TreeAssets.GroundMaterial material = TreeAssets.INSTANCE.material(item.buildingMaterials[m], zoom, java.util.Collections.emptyMap());
                     item.buildingFactors[m*5] = material == null ? 0 : 1;
+                    item.buildingSsao[m] = material == null ? 1 : material.ssaoIntensity;
                     if(material!=null)System.arraycopy(material.factor,0,item.buildingFactors,m*5+1,4);
                 }
             }
             drawBuildings(owner, buildingId, tx, ty, unit, (float) (unit / metres / distance),
-                    terrain ? item.buildingFactors : null);
+                    terrain ? item.buildingFactors : null, terrain ? item.buildingSsao : null);
         }
         endBuildings(owner);
         treeDiag();
     }
 
-    private final float[] daVinciUniforms = new float[15];
+    private final float[] daVinciUniforms = new float[23];
     // Purpose: live scene lighting shared by detailed ground and building materials.
     // Invocation: 3D only, once per source tile draw. Contract: camera/geometry never
     // rebuild for tuning; AO defaults sample the generated native scene asset. The native
-    // AO U is native 2^tileZoom/40075017; the Q/C camera mapping remains incomplete.
-    // -1 selects tile units/metre, map zoom and camera distance in Mercator metres;
-    // nonnegative
-    // overrides allow exact native values without another build. This boundary is
-    // reported rather than describing these equivalents as native parity.
+    // AO U is native 2^tileZoom/40075017; Q uses horizontal display span and viewport
+    // correction, C is forward range in paired Mercator-equivalent metres. Negative
+    // U/Q/C selects these camera values; nonnegative live overrides remain available.
+    // Fog uses native style sky colours and the actual native camera near/far planes.
     // Verification: host native/GLES and real DvMt fixtures; device UI separate.
     private void configureDaVinci(Scene s, Tile tile, float unit, float zoom) {
         com.iosmaps.rea.flyover.FlyoverRules r = com.iosmaps.rea.flyover.FlyoverRules.INSTANCE;
@@ -834,8 +887,10 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         double tileMetres = tile.span * 40075017.0 / 4096.0;
         double u = r.dbl("TESTAPP_AO_U", -1), q = r.dbl("TESTAPP_AO_Q", -1), c = r.dbl("TESTAPP_AO_C", -1);
         if (u < 0) u = 1.0 / tileMetres;
-        if (q < 0) q = zoom;
-        if (c < 0) c = (height / 2.0) / Math.tan(Math.toRadians(BUILDING_FOV_DEG) / 2) * tileMetres / unit;
+        double cameraRange = IosSceneLighting.cameraRange(height, Math.toRadians(BUILDING_FOV_DEG), 4096*s.unit);
+        if (q < 0) q = IosSceneLighting.cameraQ(cameraRange, Math.toRadians(BUILDING_FOV_DEG), width, height,
+                r.dbl("TESTAPP_STYLE_RENDER_SCALE", 1), r.dbl("TESTAPP_STYLE_REFERENCE_WIDTH", 512));
+        if (c < 0) c = cameraRange;
         // Purpose: distinguish scene zeros from debug overrides. Invocation: 3D draws.
         // Contract: negative overrides mean scene; unloaded scene disables AO. Both
         // source values must be positive and scaled radius/intensity must meet native
@@ -854,6 +909,15 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         daVinciUniforms[12] = (float) r.dbl("TESTAPP_LIGHT_ATTENUATION_START", .1);
         daVinciUniforms[13] = (float) r.dbl("TESTAPP_LIGHT_ATTENUATION_SPAN", .1);
         daVinciUniforms[14] = (float) r.dbl("TESTAPP_LIGHT_ATTENUATION_SCALE", 10);
+        daVinciUniforms[15] = scene != null && scene.hasDay && r.dbl("TESTAPP_GROUND_FOG", 1) > 0 ? 1 : 0;
+        daVinciUniforms[16] = (float) r.dbl("TESTAPP_FOG_RANGE_K", 1.0309277772903442);
+        int top = (int) r.dbl("TESTAPP_SKY_TOP", -1), bottom = (int) r.dbl("TESTAPP_SKY_BOTTOM", -1);
+        for (int k = 0; k < 3; k++) {
+            daVinciUniforms[17+k] = top >= 0 ? ((top >> (16-8*k)) & 255)/255f
+                    : scene != null && scene.hasDay ? scene.day(6+k, zoom) : 0;
+            daVinciUniforms[20+k] = bottom >= 0 ? ((bottom >> (16-8*k)) & 255)/255f
+                    : scene != null && scene.hasDay ? scene.day(9+k, zoom) : 0;
+        }
         setDaVinciLighting(owner, daVinciUniforms);
     }
 
@@ -1072,16 +1136,18 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
     private static native long stats(long owner);
     private static native long addBuildings(long owner, byte[] vertices, boolean terrain);
     private static native long addDetailed(long owner, byte[] vertices, float[] uv);
-    private static native void surfaceMaterial(long owner, long item, float[] factor, byte[] pixels, int width, int height);
+    private static native void surfaceMaterial(long owner, long item, float[] factor, byte[] pixels, int width, int height, float ssao);
     private static native void drawDetailed(long owner, long item, float tx, float ty, float unit,
             float left, float bottom, float right, float top, float radius, int color,
             float a, float b, float c, float stripe, float factor, float minimum, float maximum);
     private static native long[] buildingMaterials(long owner, long item);
     private static native void setDaVinciLighting(long owner, float[] values);
+    private static native boolean beginSsao(long owner, float[] values);
+    private static native String finishSsao(long owner);
     private static native boolean beginShadows(long owner, float intensity, float scale, float modeScale,
             float exponent, float fadeStart, float fadeSpan);
     private static native String finishShadows(long owner);
-    private static native void drawBuildings(long owner, long item, float tx, float ty, float unit, float lift, float[] factors);
+    private static native void drawBuildings(long owner, long item, float tx, float ty, float unit, float lift, float[] factors, float[] ssao);
     private static native void endBuildings(long owner);
     private static native long addTreeMesh(long owner, byte[] vertices, byte[] atlas);
     private static native long addTreeInstances(long owner, byte[] instances);

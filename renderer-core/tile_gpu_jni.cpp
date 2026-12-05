@@ -128,7 +128,7 @@ Java_com_iosmaps_renderer_demo_NativeGpuRenderer_addDetailed(JNIEnv* env, jclass
 // all four finite factor channels survive. Verification: host JNI syntax/GLES probes.
 extern "C" JNIEXPORT void JNICALL
 Java_com_iosmaps_renderer_demo_NativeGpuRenderer_surfaceMaterial(JNIEnv* env,jclass,jlong handle,jlong item,
-        jfloatArray factor,jbyteArray pixels,jint width,jint height) {
+        jfloatArray factor,jbyteArray pixels,jint width,jint height,jfloat ssao) {
     try {
         if(!factor||env->GetArrayLength(factor)!=4)throw std::invalid_argument("Ground factor length");
         float f[4];env->GetFloatArrayRegion(factor,0,4,f);
@@ -136,7 +136,8 @@ Java_com_iosmaps_renderer_demo_NativeGpuRenderer_surfaceMaterial(JNIEnv* env,jcl
         std::vector<std::uint8_t> data(pixels?env->GetArrayLength(pixels):0);
         if(!data.empty())env->GetByteArrayRegion(pixels,0,data.size(),reinterpret_cast<jbyte*>(data.data()));
         if(env->ExceptionCheck())return;
-        owner(handle).surfaceMaterial(item,f,data,width,height);
+        if(!std::isfinite(ssao))throw std::invalid_argument("Nonfinite material SSAO");
+        owner(handle).surfaceMaterial(item,f,data,width,height,ssao);
     }catch(const std::exception& error){fail(env,error);}
 }
 extern "C" JNIEXPORT void JNICALL
@@ -165,7 +166,7 @@ Java_com_iosmaps_renderer_demo_NativeGpuRenderer_addBuildings(JNIEnv* env, jclas
 }
 extern "C" JNIEXPORT void JNICALL
 Java_com_iosmaps_renderer_demo_NativeGpuRenderer_drawBuildings(JNIEnv* env, jclass, jlong handle, jlong item,
-        jfloat tx, jfloat ty, jfloat unit, jfloat lift, jfloatArray factors) {
+        jfloat tx, jfloat ty, jfloat unit, jfloat lift, jfloatArray factors, jfloatArray ssao) {
     // Purpose: material uniforms only, never vertex mutation. Invocation: 3D GL pass.
     // Contract: null palette preserves old colour; presence plus float RGBA preserves
     // alpha26 without byte quantization. Copied JNI arrays have no retained refs.
@@ -175,9 +176,12 @@ Java_com_iosmaps_renderer_demo_NativeGpuRenderer_drawBuildings(JNIEnv* env, jcla
         if(values.size()%5!=0)throw std::invalid_argument("Building factor stride");
         if (!values.empty()) env->GetFloatArrayRegion(factors, 0, values.size(), values.data());
         for(float f:values)if(!std::isfinite(f))throw std::invalid_argument("Nonfinite building factor");
+        std::vector<float> strengths(ssao?env->GetArrayLength(ssao):0);
+        if(!strengths.empty())env->GetFloatArrayRegion(ssao,0,strengths.size(),strengths.data());
+        for(float f:strengths)if(!std::isfinite(f))throw std::invalid_argument("Nonfinite material SSAO");
         if (env->ExceptionCheck()) return;
         owner(handle).drawBuildings(static_cast<std::uint64_t>(item), tx, ty, unit, lift,
-                                    {},{},values);
+                                    {},{},values,strengths);
     }
     catch (const std::exception& error) { fail(env, error); }
 }
@@ -198,8 +202,8 @@ Java_com_iosmaps_renderer_demo_NativeGpuRenderer_buildingMaterials(JNIEnv* env, 
 extern "C" JNIEXPORT void JNICALL
 Java_com_iosmaps_renderer_demo_NativeGpuRenderer_setDaVinciLighting(JNIEnv* env, jclass, jlong handle, jfloatArray values) {
     try {
-        if (!values || env->GetArrayLength(values) != 15) throw std::invalid_argument("DaVinci uniform count");
-        float v[15]; env->GetFloatArrayRegion(values,0,15,v);
+        if (!values || env->GetArrayLength(values) != 23) throw std::invalid_argument("DaVinci uniform count");
+        float v[23]; env->GetFloatArrayRegion(values,0,23,v);
         if (env->ExceptionCheck()) return;
         for (float f : v) if (!std::isfinite(f)) throw std::invalid_argument("Nonfinite DaVinci uniform");
         iosmaps::DaVinciLighting light;
@@ -208,6 +212,8 @@ Java_com_iosmaps_renderer_demo_NativeGpuRenderer_setDaVinciLighting(JNIEnv* env,
         light.aoRadius=std::max(0.f,v[8]);light.aoIntensity=std::clamp(v[9],0.f,1.f);
         light.enabled=v[10]>0;light.aoEnabled=v[11]>0;
         light.lowAltitudeStart=v[12];light.lowAltitudeSpan=std::max(0.f,v[13]);light.lowAltitudeScale=std::max(0.f,v[14]);
+        light.fogEnabled=v[15]>0;light.fogRangeK=v[16];
+        for(int k=0;k<3;++k){light.skyTop[k]=v[17+k];light.skyBottom[k]=v[20+k];}
         owner(handle).setDaVinciLighting(light);
     } catch (const std::exception& error) { fail(env,error); }
 }
@@ -215,6 +221,31 @@ Java_com_iosmaps_renderer_demo_NativeGpuRenderer_setDaVinciLighting(JNIEnv* env,
 // Purpose: bridge the one-pass shadow collection contract; no Java references survive.
 // Invocation: 3D frame before receivers. Contract: finite live coefficients and positive
 // size/fade span; failures use the existing renderer error route. Verification: host syntax.
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_iosmaps_renderer_demo_NativeGpuRenderer_beginSsao(JNIEnv* env,jclass,jlong handle,jfloatArray values) {
+    // Purpose: validated live SSAO uniforms on GL thread; no retained JNI refs.
+    // Contract: array order matches Java; optional target errors use DiagLog.
+    // Verification: host JNI syntax and production GPU probes.
+    try {
+        if(!values || env->GetArrayLength(values)!=25)throw std::invalid_argument("SSAO uniform count");
+        float v[25];env->GetFloatArrayRegion(values,0,25,v);if(env->ExceptionCheck())return JNI_FALSE;
+        for(float f:v)if(!std::isfinite(f))throw std::invalid_argument("Nonfinite SSAO setting");
+        if(v[2]<=0 || v[2]>1 || v[3]<=0 || v[3]>1 || v[9]<=0 || v[10]<=0 || v[14]<0 || v[14]>32 || v[19]<=0)
+            throw std::invalid_argument("Invalid SSAO size/filter");
+        iosmaps::DaVinciSsaoSettings s;
+        s.intensity=v[0];s.radius=v[1];s.scale=v[2];s.depthScale=v[3];s.bias=v[4];s.threshold=v[5];
+        s.falloff=v[6];s.maxDistance=v[7];s.maxIntensity=v[8];s.sigma=v[9];s.depthSigma=v[10];
+        s.blur=v[11]>0;s.highCount=v[12]>0;s.depthAware=v[13]>0;s.blurSize=int(v[14]);s.minIntensity=v[15];
+        s.metresPerPixel=v[19];
+        s.reconstructionScale=v[20];s.distanceScale=v[21];s.gain=v[22];s.diagonalScale=v[23];s.noiseEpsilon=v[24];
+        return owner(handle).beginSsao(s,{v[16],v[17],v[18]});
+    }catch(const std::exception& error){fail(env,error);return JNI_FALSE;}
+}
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_iosmaps_renderer_demo_NativeGpuRenderer_finishSsao(JNIEnv* env,jclass,jlong handle) {
+    try {const auto report=owner(handle).finishSsao();return report.empty()?nullptr:env->NewStringUTF(report.c_str());}
+    catch(const std::exception& error){fail(env,error);return nullptr;}
+}
 extern "C" JNIEXPORT jboolean JNICALL
 Java_com_iosmaps_renderer_demo_NativeGpuRenderer_beginShadows(JNIEnv* env,jclass,jlong handle,
         jfloat intensity,jfloat scale,jfloat modeScale,jfloat exponent,jfloat start,jfloat span) {
