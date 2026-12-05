@@ -1970,10 +1970,21 @@ final class IosNavView extends FrameLayout {
         getViewTreeObserver().addOnPreDrawListener(() -> { publishGlass(); return true; });
     }
 
+    /** Corner radius (px) of a glass surface: the sign uses the MapsDesign radius, others their background's corner. */
+    private float glassCorner(View v) {
+        if (v == signTop) return MD_SIGN_RADIUS * dp;
+        if (v.getBackground() instanceof GradientDrawable) {
+            float[] radii = ((GradientDrawable) v.getBackground()).getCornerRadii();
+            return radii != null ? radii[0] : ((GradientDrawable) v.getBackground()).getCornerRadius();
+        }
+        return Math.min(v.getWidth(), v.getHeight()) / 2f;
+    }
+
     private void publishGlass() {
         if (glassMap == null) return;
-        View[] views = {overviewButton, audioButton, recenterPill, compass};
-        float[] out = new float[views.length * 5];
+        // round buttons + the top sign (with the 'Then' row / open step list) + the bottom ETA card
+        View[] views = {overviewButton, audioButton, recenterPill, compass, signTop, tray};
+        float[] out = new float[views.length * 6];
         int n = 0;
         if (isShown()) {
             glassMap.getLocationInWindow(glassMapLoc);
@@ -1987,13 +1998,16 @@ final class IosNavView extends FrameLayout {
                 if (a <= 0.01f) continue;
                 v.getLocationInWindow(glassLoc);
                 out[n++] = glassLoc[0] - glassMapLoc[0]; out[n++] = glassLoc[1] - glassMapLoc[1];
-                out[n++] = v.getWidth() * v.getScaleX(); out[n++] = v.getHeight() * v.getScaleY(); out[n++] = a;
+                float h = v.getHeight();
+                if (v == signTop && listReveal >= 0) h = Math.min(h, listReveal);   // step list opening/closing: clip edge
+                out[n++] = v.getWidth() * v.getScaleX(); out[n++] = h * v.getScaleY(); out[n++] = a;
+                out[n++] = glassCorner(v);
             }
         }
         float[] r = java.util.Arrays.copyOf(out, n);
         if (java.util.Arrays.equals(r, glassSent)) return;
         if ((r.length == 0) != (glassSent.length == 0) || r.length != glassSent.length)
-            DiagLog.log("iosnav glass regions=" + r.length / 5);
+            DiagLog.log("iosnav glass regions=" + r.length / 6);
         glassSent = r;
         glassMap.setGlassRegions(r);
     }

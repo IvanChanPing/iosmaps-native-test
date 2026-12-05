@@ -18,7 +18,9 @@ import java.nio.FloatBuffer;
  * Per region: resolve-blit the surface pixels into a surface-size texture (the map surface can be 4x MSAA; GLES 3.0
  * glBlitFramebuffer from a multisampled source needs identical source/destination bounds), downsample by D,
  * 5-tap linear-sampled Gaussian horizontally then vertically, then draw back circle-masked with the button's alpha.
- * Regions: IosNavView -> NativeMapView.setGlassRegions, map-view pixels, top-left origin: [x, y, w, h, alpha] per button.
+ * Regions: IosNavView -> NativeMapView.setGlassRegions, map-view pixels, top-left origin: [x, y, w, h, alpha, cornerRadius]
+ * per glass surface (round buttons = radius w/2; top sign and bottom card = their rounded-rect corners, user 2026-12-05
+ * "blur behind top and bottom too").
  * Live hooks: NAV_BUTTON_BLUR (1 on, 0 off), NAV_BUTTON_BLUR_DP (blur size, 12; STAND-IN, iOS glass radius not read).
  * Failure is never silent: a GL error or incomplete framebuffer turns the pass off and logs "glass pass off: ..." once
  * (DiagLog, auto-uploaded); the buttons then stay tinted-only. The first good frame logs "glass pass on ...".
@@ -28,7 +30,8 @@ import java.nio.FloatBuffer;
 final class GlassBlurPass {
     private volatile float[] regions = new float[0];
     private boolean disabled, loggedOk, ready;
-    private int prog, aPos, uDst, uSrc, uTex, uMode, uStep, uAlpha, uSize, vao, vbo;
+    private static final int STRIDE = 6;   // x, y, w, h, alpha, corner radius
+    private int prog, aPos, uDst, uSrc, uTex, uMode, uStep, uAlpha, uSize, uRadius, vao, vbo;
     private int resolveTex, resolveFbo, resolveW, resolveH;
     private final int[] smallTex = new int[2], smallFbo = new int[2];
     private int capW, capH;
@@ -46,7 +49,7 @@ final class GlassBlurPass {
     /** GL thread, end of the map frame. width/height = surface pixels. */
     void draw(int width, int height, float density) {
         float[] r = regions;
-        if (disabled || r.length < 5) return;
+        if (disabled || r.length < STRIDE) return;
         com.iosmaps.rea.flyover.FlyoverRules rules = com.iosmaps.rea.flyover.FlyoverRules.INSTANCE;
         if (rules.dbl("NAV_BUTTON_BLUR", 1d) <= 0d) return;
         float blurPx = (float) rules.dbl("NAV_BUTTON_BLUR_DP", 12d) * density;
@@ -88,8 +91,9 @@ final class GlassBlurPass {
                 GLES30.glUseProgram(prog);
                 GLES30.glBindVertexArray(vao);
                 GLES30.glUniform1i(uTex, 0);
-                for (int i = 0; i + 4 < r.length; i += 5) {
+                for (int i = 0; i + STRIDE - 1 < r.length; i += STRIDE) {
                     float x = r[i], y = r[i + 1], w = r[i + 2], h = r[i + 3], alpha = r[i + 4];
+                    float radius = Math.max(0f, Math.min(r[i + 5], Math.min(w, h) / 2f));
                     if (w <= 0 || h <= 0 || alpha <= 0.01f) continue;
                     // grab rect in GL pixels (bottom-left origin), clamped to the surface
                     int x0 = Math.max(0, (int) Math.floor(x - pad)), x1 = Math.min(width, (int) Math.ceil(x + w + pad));
@@ -119,6 +123,7 @@ final class GlassBlurPass {
                     GLES30.glUniform1i(uMode, 2);
                     GLES30.glUniform1f(uAlpha, Math.min(1f, alpha));
                     GLES30.glUniform2f(uSize, w, h);
+                    GLES30.glUniform1f(uRadius, radius);
                     GLES30.glUniform4f(uDst, bx0 / width * 2 - 1, by0 / height * 2 - 1, bx1 / width * 2 - 1, by1 / height * 2 - 1);
                     GLES30.glUniform4f(uSrc, (bx0 - x0) / d / capW, (by0 - y0) / d / capH, (bx1 - x0) / d / capW, (by1 - y0) / d / capH);
                     GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4);
@@ -174,9 +179,9 @@ final class GlassBlurPass {
             + "in vec2 aPos;\nuniform vec4 uDst;\nuniform vec4 uSrc;\nout vec2 vUv;\nout vec2 vLocal;\n"
             + "void main(){ vLocal = aPos; vUv = mix(uSrc.xy, uSrc.zw, aPos);"
             + " gl_Position = vec4(mix(uDst.xy, uDst.zw, aPos), 0.0, 1.0); }\n";
-    // mode 0: copy; 1: 5-tap linear-sampled Gaussian (9-tap weights) along uStep; 2: circle mask, premultiplied
+    // mode 0: copy; 1: 5-tap linear-sampled Gaussian (9-tap weights) along uStep; 2: rounded-rect mask (SDF), premultiplied
     private static final String FS = "#version 300 es\nprecision mediump float;\n"
-            + "uniform sampler2D uTex;\nuniform int uMode;\nuniform vec2 uStep;\nuniform float uAlpha;\nuniform vec2 uSize;\n"
+            + "uniform sampler2D uTex;\nuniform int uMode;\nuniform vec2 uStep;\nuniform float uAlpha;\nuniform vec2 uSize;\nuniform float uRadius;\n"
             + "in vec2 vUv;\nin vec2 vLocal;\nout vec4 o;\n"
             + "void main(){\n"
             + " if (uMode == 0) { o = texture(uTex, vUv); return; }\n"
@@ -185,8 +190,9 @@ final class GlassBlurPass {
             + "   + (texture(uTex, vUv + uStep * 1.3846153846) + texture(uTex, vUv - uStep * 1.3846153846)) * 0.3162162162"
             + "   + (texture(uTex, vUv + uStep * 3.2307692308) + texture(uTex, vUv - uStep * 3.2307692308)) * 0.0702702703;\n"
             + "  return; }\n"
-            + " vec2 p = (vLocal - 0.5) * uSize;\n"
-            + " float a = clamp(min(uSize.x, uSize.y) * 0.5 - length(p) + 0.5, 0.0, 1.0) * uAlpha;\n"
+            + " vec2 q = abs((vLocal - 0.5) * uSize) - (uSize * 0.5 - uRadius);\n"
+            + " float dist = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - uRadius;\n"
+            + " float a = clamp(0.5 - dist, 0.0, 1.0) * uAlpha;\n"
             + " o = vec4(texture(uTex, vUv).rgb * a, a);\n"
             + "}\n";
 
@@ -203,7 +209,7 @@ final class GlassBlurPass {
         uDst = GLES30.glGetUniformLocation(prog, "uDst"); uSrc = GLES30.glGetUniformLocation(prog, "uSrc");
         uTex = GLES30.glGetUniformLocation(prog, "uTex"); uMode = GLES30.glGetUniformLocation(prog, "uMode");
         uStep = GLES30.glGetUniformLocation(prog, "uStep"); uAlpha = GLES30.glGetUniformLocation(prog, "uAlpha");
-        uSize = GLES30.glGetUniformLocation(prog, "uSize");
+        uSize = GLES30.glGetUniformLocation(prog, "uSize"); uRadius = GLES30.glGetUniformLocation(prog, "uRadius");
         FloatBuffer quad = ByteBuffer.allocateDirect(8 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer();
         quad.put(new float[]{0, 0, 1, 0, 0, 1, 1, 1}).position(0);
         GLES30.glGenVertexArrays(1, iv, 0); vao = iv[0];
@@ -236,7 +242,7 @@ final class GlassBlurPass {
             resolveW = width; resolveH = height;
         }
         int needW = 0, needH = 0;
-        for (int i = 0; i + 4 < r.length; i += 5) {
+        for (int i = 0; i + STRIDE - 1 < r.length; i += STRIDE) {
             needW = Math.max(needW, ((int) Math.ceil(r[i + 2]) + 2 * pad + 2 + d - 1) / d);
             needH = Math.max(needH, ((int) Math.ceil(r[i + 3]) + 2 * pad + 2 + d - 1) / d);
         }

@@ -18,6 +18,7 @@
 - Ending the route shows the destination's card on the map, with Directions to go there again.
 - The round map buttons (route, speaker, Recenter, compass) are now see-through glass with a soft shadow, like iOS.
 - The map behind those round buttons is now blurred (frosted glass), like iOS.
+- The map is now also blurred behind the top direction sign (and the open step list) and the bottom arrival card.
 - The step list now opens and closes as one smooth rounded panel: the bottom corners stay round the whole way, the "Then" row joins the list without a seam, and the list always starts at its first step.
 
 ## 2026-12-05 Satellite mode (iOS mode 3): Apple style-7 imagery as a fourth mode button
