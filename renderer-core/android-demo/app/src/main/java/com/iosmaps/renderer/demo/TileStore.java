@@ -108,6 +108,10 @@ public final class TileStore {
         this.listener = listener;
     }
     public int levelFor(int desired) { return source.levelFor(desired); }
+    /** Purpose: share the existing geo-manifest/transport with Satellite.
+     * Invocation: NativeMapView creates its raster owner. Contract: TileStore retains close ownership;
+     * satellite cancels only its own interest. Verification: lifecycle/caller source review. */
+    NativeTileClient satelliteSource() { return source; }
     public NativeMapGeometry get(TileKey key) {
         NativeMapGeometry result = cache.get(key);
         return result != null ? result : pinned.get(key);

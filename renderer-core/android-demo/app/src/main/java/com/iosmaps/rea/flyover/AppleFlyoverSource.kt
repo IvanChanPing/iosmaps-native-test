@@ -249,7 +249,17 @@ class AppleFlyoverSource(private val cacheDir: File, private val northCorrM: Dou
         log("manifest ok style98 v=${m[98]!!.second} style100 v=${m[100]!!.second} | ${FlyoverRules.status}")
     }
 
-    private fun sign(url: String): String {
+    /** Purpose: preserve Flyover signing while sharing it with raster style 7.
+     * Invocation: existing download workers. Contract: same token and random source.
+     * Verification: signing body preserved; device requests not executed. */
+    private fun sign(url: String): String = Cdn.sign(url, token, rng)
+
+    /** Purpose: canonical CDN signer, callable without creating a Flyover loader.
+     * Invocation: Flyover and satellite workers. Contract: no IO, token/URL never logged;
+     * iOS evidence: existing fetch_tile_cdn algorithm. Verification: source comparison. */
+    object Cdn {
+    /** Purpose/Invocation: sign one URL on a worker. Contract: exact path/query AES signature. */
+    @JvmStatic fun sign(url: String, token: String, rng: SecureRandom): String {
         val alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
         val nonce = String(CharArray(16) { alphabet[rng.nextInt(alphabet.length)] })
         val expiry = System.currentTimeMillis() / 1000 + 4200
@@ -263,6 +273,7 @@ class AppleFlyoverSource(private val cacheDir: File, private val northCorrM: Dou
         val sb = StringBuilder()
         for (ch in access) if (ch.isLetterOrDigit() && ch.code < 128 || ch in "_.-~") sb.append(ch) else sb.append('%').append(String.format("%02X", ch.code))
         return url + (if (u.rawQuery != null) "&" else "?") + "accessKey=" + sb
+    }
     }
 
     /** ver = explicit Apple data version (FlyoverRules pin/fallback); null = the manifest's current version. */

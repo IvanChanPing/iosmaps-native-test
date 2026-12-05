@@ -17,6 +17,10 @@
   "lastCheck": "2026-12-02T13:17:07Z",
   "lastResult": "ok v1490",
   "tune": {
+    "TESTAPP_SAT_SCALE": 1,
+    "TESTAPP_SAT_GPU_MB": 96,
+    "TESTAPP_SAT_DISK_MB": 150,
+    "TESTAPP_SAT_UPLOAD_MS": 4,
     "GPU_BUDGET_MB": 400,
     "WEB_FLYOVER_V2": 0,
     "WARM_BUDGET_MB": 128,

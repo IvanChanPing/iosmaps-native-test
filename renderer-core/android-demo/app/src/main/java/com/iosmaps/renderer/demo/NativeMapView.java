@@ -68,6 +68,8 @@ public final class NativeMapView extends GLSurfaceView {
     private boolean appleColors = true; // UI-owned palette choice, copied into every immutable GL scene.
     private boolean resourceLoading;
     private LiveFlyover live;   // created by the first setMode(MODE_FLYOVER)
+    private SatelliteTiles satellite;
+    private SatelliteTiles.Placement[] satelliteScene = new SatelliteTiles.Placement[0];
     private final double[] ground = new double[2];
     private final int touchSlop;
 
@@ -228,7 +230,16 @@ public final class NativeMapView extends GLSurfaceView {
                 exL = Math.min(exL, ground[0]); exR = Math.max(exR, ground[0]);
                 exT = Math.min(exT, ground[1]); exB = Math.max(exB, ground[1]);
             }
-            int z = tiles.levelFor((int) Math.floor(12 + Math.log(zoom) / Math.log(2)));
+            // Purpose: reuse the exact vector ground-window/LOD calculation for raster tiles.
+            // Invocation: Satellite camera updates. Contract: only advertised level set differs;
+            // no vector loads/draws in pure satellite. Verification: source branch review.
+            if (mode == MODE_SATELLITE && satellite == null) {
+                satellite = new SatelliteTiles(tiles.satelliteSource(), new java.io.File(getContext().getCacheDir(), "satellite-jpeg"),
+                        () -> post(this::refreshVisible), this::requestRender);
+                gpu.setSatellite(satellite);
+            }
+            int desired = (int) Math.floor(12 + Math.log(zoom) / Math.log(2));
+            int z = mode == MODE_SATELLITE ? satellite.levelFor(desired) : tiles.levelFor(desired);
             int extent = 1 << z;
             double span = Math.scalb(1.0, 12 - z);
             int left = (int) Math.floor((centerX + exL / unit()) / span);
@@ -252,6 +263,16 @@ public final class NativeMapView extends GLSurfaceView {
             LinkedHashSet<TileKey> keys = new LinkedHashSet<>();
             for (Placement placement : priority) keys.add(placement.key);
             List<TileKey> visibleKeys = new ArrayList<>(keys);
+            if (mode == MODE_SATELLITE) {
+                satelliteScene = new SatelliteTiles.Placement[visible.size()];
+                for (int i = 0; i < visible.size(); i++) {
+                    Placement p = visible.get(i);
+                    satelliteScene[i] = new SatelliteTiles.Placement(p.key, p.x, p.y, p.span);
+                }
+                satellite.plan(visibleKeys);
+                drawable.clear(); sceneTiles = null; lastCoverage = null;
+                return;
+            }
             // Zoomed-out prefetch (Claude 2026-12-01, MapLibre DEFAULT_PREFETCH_ZOOM_DELTA = 4): after the
             // visible tiles, load the few tiles covering the view 4 levels out. Apple's fallback
             // (native_coverage.hpp, up to 5 ancestors) then always has something to draw while detail loads.
@@ -458,6 +479,7 @@ public final class NativeMapView extends GLSurfaceView {
         super.onDetachedFromWindow();
         // GLSurfaceView has joined the render thread and destroyed its EGL context.
         gpu.abandon();
+        if (satellite != null) { satellite.close(); satellite = null; gpu.setSatellite(null); }
         if (live != null) { live.shutdown(); live = null; gpu.setLive(null); }   // stop Flyover downloads with the view
     }
 
@@ -533,7 +555,7 @@ public final class NativeMapView extends GLSurfaceView {
             sceneTiles = scene;
         }
         NativeGpuRenderer.Scene snapshot = new NativeGpuRenderer.Scene(sceneTiles, centerX, centerY, unit(),
-                getResources().getDisplayMetrics().density, pitch, mode, bearing, appleColors);
+                getResources().getDisplayMetrics().density, pitch, mode, bearing, appleColors, satelliteScene);
         gpu.submit(snapshot);
         if (planFlyover && mode == MODE_FLYOVER && live != null)   // palette taps do not replan Flyover tiles
             live.plan(new LiveFlyover.Cam(centerX, centerY, unit(), pitch, bearing, getWidth(), getHeight()));
@@ -603,8 +625,8 @@ public final class NativeMapView extends GLSurfaceView {
     //   MODE_FLYOVER = camera tilted 45 deg, the LIVE iOS Flyover photo-3D streamed for wherever the camera is
     //                  (LiveFlyover, created on first use) instead of the vector buildings.
     // Two-finger tilt keeps working in every mode. Mode changes are logged ("mode ...").
-    static final int MODE_MAP = 0, MODE_3D = 1, MODE_FLYOVER = 2;
-    static final String[] MODE_NAMES = {"Map", "3D", "Flyover"};
+    static final int MODE_MAP = 0, MODE_3D = 1, MODE_FLYOVER = 2, MODE_SATELLITE = 3;
+    static final String[] MODE_NAMES = {"Map", "3D", "Flyover", "Satellite"};
     public int mode() { return mode; }
     // Purpose: switch palette uniforms without refetching or repacking resident tile geometry.
     // Invocation: MapActivity's bottom Apple colors / Current colors switch.
@@ -624,8 +646,18 @@ public final class NativeMapView extends GLSurfaceView {
         if (live != null) live.setResourceLoading(enabled);
     }
 
+    /** Purpose: select pure satellite (iOS MapEngineModeType 3) without changing old mode transitions.
+     * Invocation: fourth bottom button. Contract: UI clears interest; GL queue releases textures;
+     * entering Satellite targets pitch zero. Visual: imagery only. Verification: source-only. */
     public void setMode(int value) {
-        if (value < MODE_MAP || value > MODE_FLYOVER || value == mode) return;
+        if (value < MODE_MAP || value > MODE_SATELLITE || value == mode) return;
+        if (mode == MODE_SATELLITE && satellite != null) {
+            SatelliteTiles leaving = satellite;
+            leaving.deactivate(); queueEvent(() -> leaving.release(true));
+        }
+        if (value == MODE_SATELLITE && tiles != null)
+            tiles.update(java.util.Collections.emptyList(), java.util.Collections.emptyList());
+        if (value == MODE_SATELLITE || mode == MODE_SATELLITE) coverageLevel = -1;
         if (value == MODE_FLYOVER && live == null) {
             live = new LiveFlyover(getContext(), () -> { requestRender(); return kotlin.Unit.INSTANCE; });
             live.setResourceLoading(resourceLoading);
@@ -635,7 +667,7 @@ public final class NativeMapView extends GLSurfaceView {
         int previous = mode;
         mode = value;
         stopMotion();
-        float target = value == MODE_MAP ? 0f : (float) Math.toRadians(value == MODE_3D
+        float target = value == MODE_MAP || value == MODE_SATELLITE ? 0f : (float) Math.toRadians(value == MODE_3D
                 ? com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_3D_PITCH_DEG", 45d) : 45d);
         boolean animated = (value == MODE_3D && previous == MODE_MAP) || (value == MODE_MAP && previous == MODE_3D);
         if (animated) animatePitchTo(target); else setPitchInternal(target);

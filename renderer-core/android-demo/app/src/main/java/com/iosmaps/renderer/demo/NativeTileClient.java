@@ -281,6 +281,7 @@ public final class NativeTileClient {
     private static final class Manifest {
         final Tileset base, roads, surface, buildings;
         Tileset elevated;   // style 66: roads with tag-20 heights (raised bridges/ramps in 3D), null if absent
+        final java.util.Map<Integer, Tileset> satellite = new java.util.HashMap<>();
         final int[] levels;
         final String identity;
         // Diagnostic identity belongs to this exact immutable credential snapshot, not the latest global one.
@@ -305,6 +306,60 @@ public final class NativeTileClient {
         return level;
     }
     public String revision() { return versionKey(); }
+    /** Purpose: publish style-7 metadata from the same atomic geo manifest as vectors.
+     * Invocation: satellite worker; never UI/GL. Contract: advertised scale/version only,
+     * refreshed after 20 minutes; credentials remain private. iOS evidence: task requirement 2.
+     * Verification: source review; network/runtime not executed. */
+    SatelliteSpec satelliteSpec(int scale) throws IOException {
+        Manifest current = manifest;
+        if (current == null || TileRetryPolicy.now() - current.loadedAt >= 20 * 60_000L)
+            refreshIfStale(generation);
+        current = manifest;
+        Tileset set = current.satellite.get(scale);
+        if (set == null) throw new IOException("Manifest lacks satellite scale " + scale);
+        return new SatelliteSpec(current, set, scale);
+    }
+    /** Purpose: select advertised raster LOD using the vector owner's floor-level rule.
+     * Invocation: UI visibility selection. Contract: no IO; initial range is supplied iOS 1–22.
+     * Verification: source-only; manifest publication triggers a new visibility pass. */
+    int satelliteLevelFor(int desired, int scale) {
+        Manifest current = manifest;
+        Tileset set = current == null ? null : current.satellite.get(scale);
+        if (set == null) return Math.max(1, Math.min(22, desired));
+        Integer floor = set.zooms.floor(desired);
+        return floor == null ? set.zooms.first() : floor;
+    }
+    /** Purpose: freeze endpoint/version/token together for one raster fetch and disk identity.
+     * Invocation: satelliteSpec. Contract: opaque manifest reference; never serialize credentials. */
+    static final class SatelliteSpec {
+        private final Manifest manifest;
+        private final Tileset set;
+        final int scale;
+        final String version;
+        SatelliteSpec(Manifest manifest, Tileset set, int scale) {
+            this.manifest = manifest; this.set = set; this.scale = scale; version = set.version;
+        }
+    }
+    private final java.security.SecureRandom satelliteRandom = new java.security.SecureRandom();
+    /** Purpose: fetch signed JPEGs with the existing bounded, cancellable HTTP and server pause.
+     * Invocation: satellite worker. Contract: query parameters, no vector Maps-* headers;
+     * exactly four bytes is interpreted by the raster owner, never by HTTP status.
+     * Verification: signature/request source review; device requests untested. */
+    byte[] fetchSatellite(SatelliteSpec spec, TileKey key, java.util.function.BooleanSupplier wanted) throws IOException {
+        String base = spec.set.base;
+        String url = base + (base.contains("?") ? "&" : "?") + "style=7&size=2&scale=" + spec.scale
+                + "&v=" + spec.version + "&z=" + key.z + "&x=" + key.x + "&y=" + key.y;
+        interest.set(wanted);
+        try {
+            String signed = com.iosmaps.rea.flyover.AppleFlyoverSource.Cdn.sign(url, spec.manifest.diagnosticToken, satelliteRandom);
+            return request(signed, key, "style=7", spec.version, spec.manifest.diagnosticToken, spec.manifest, true);
+        } catch (AuthenticationExpired rejected) {
+            // Share the existing refresh cooldown; retry remains scheduled by TileRetryPolicy,
+            // never an immediate second satellite request during the app-wide server pause.
+            if (manifest == spec.manifest) refreshIfStale(generation);
+            throw rejected;
+        } finally { interest.remove(); }
+    }
     public void close() {
         closed = true;
         for (okhttp3.Call call : active.keySet()) call.cancel();
@@ -690,12 +745,20 @@ public final class NativeTileClient {
 
     private byte[] request(String address, TileKey key, String style, String tileVersion, String auth, Manifest selectedManifest)
             throws IOException {
+        return request(address, key, style, tileVersion, auth, selectedManifest, false);
+    }
+
+    /** Purpose: share transport admission/cancellation while selecting CDN versus vector headers.
+     * Invocation: existing vector wrapper or fetchSatellite. Contract: all previous deadlines,
+     * size bounds and server-pause paths preserved. Verification: branch and caller review. */
+    private byte[] request(String address, TileKey key, String style, String tileVersion, String auth, Manifest selectedManifest,
+            boolean cdn) throws IOException {
         if (closed) throw new IOException("Tile source closed");
         java.util.function.BooleanSupplier wanted = key == null ? () -> !closed : interest.get();
         if (wanted == null) wanted = () -> !closed;
         if (!wanted.getAsBoolean()) throw new TileSkipped();
         okhttp3.Request.Builder request = new okhttp3.Request.Builder().url(address);
-        if (key != null) {
+        if (key != null && !cdn) {
             request.header("Maps-Tile-X", Integer.toString(key.x));
             request.header("Maps-Tile-Y", Integer.toString(key.y));
             request.header("Maps-Tile-Z", Integer.toString(key.z));
@@ -861,6 +924,7 @@ public final class NativeTileClient {
         boolean baseFound = false;
         Tileset baseSet = null, roadSet = null, surfaceSet = null, buildingSet = null;
         Tileset elevatedSet = null;
+        java.util.Map<Integer, Tileset> satelliteSets = new java.util.HashMap<>();
         String treeModels = null, treeMaterials = null;   // style 59 / 60 asset tileset versions (iOS trees, 2026-12-04)
         for (byte[] candidate : candidates) {
             CodedInputStream tile = CodedInputStream.newInstance(candidate);
@@ -894,7 +958,11 @@ public final class NativeTileClient {
             boolean isSurface = surfaceSet == null && style == 58;   // manifest: gspe19 tile.vf, scale0 size2 requestStyle0
             boolean isBuildings = buildingSet == null && style == 73;   // manifest: gspe19 tile.vf, scale0 size2, z12-15
             boolean isElevated = elevatedSet == null && style == 66;   // roads + heights (raised bridges), box probe 2026-12-04
-            if ((!isBase && !isRoads && !isSurface && !isBuildings && !isElevated) || scale != 0 || size != 2 || url == null || versions.isEmpty()) continue;
+            // Purpose: admit only style-7 scale 1/2 raster entries alongside unchanged vectors.
+            // Contract: common host/version/coverage validation; iOS task requirement 2.
+            boolean isSatellite = style == 7 && (scale == 1 || scale == 2);
+            if ((!isBase && !isRoads && !isSurface && !isBuildings && !isElevated && !isSatellite)
+                    || (!isSatellite && scale != 0) || size != 2 || url == null || versions.isEmpty()) continue;
             URL selected = new URL(url);
             if (!"https".equals(selected.getProtocol()) || !selected.getHost().endsWith(".ls.apple.com")) {
                 throw new IOException("Unsupported native tileset host");
@@ -917,6 +985,10 @@ public final class NativeTileClient {
             }
             if (identifier < 0 || zooms.isEmpty()) throw new IOException("Native tileset lacks version/zooms");
             String nextVersion = Long.toString(identifier);
+            if (isSatellite) {
+                satelliteSets.putIfAbsent(scale, new Tileset(7, url, nextVersion, "", zooms));
+                continue;
+            }
             String nextAuthorization;
             try {
                 byte[] key = MessageDigest.getInstance("SHA-512").digest(
@@ -941,6 +1013,7 @@ public final class NativeTileClient {
                 "manifestFp=" + diagnosticHash(manifestBytes) + " tokenFp="
                         + diagnosticHash(token.getBytes(StandardCharsets.UTF_8)) + " generation=" + (generation + 1), token);
         next.elevated = elevatedSet;
+        next.satellite.putAll(satelliteSets);
         manifest = next;
         levels = next.levels;
         java.io.File dir = disk;

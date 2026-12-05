@@ -56,7 +56,7 @@ public final class MapActivity extends Activity {
         // Purpose: keep every mode and zoom button inside the available screen width.
         // Invocation: bottom Map / 3D / Flyover and + / − / Reset rows on activity creation.
         // Contract: explicit horizontal rows and equal-width children; existing callbacks stay unchanged.
-        // Visual: two complete three-button rows below the centered palette switch.
+        // Visual: four equal-width mode buttons, including Satellite after Flyover, above zoom controls.
         // Verification: Java parsing and source sizing checks; phone layout awaits an authorized APK build.
         zoomRow.setOrientation(LinearLayout.HORIZONTAL); modeRow.setOrientation(LinearLayout.HORIZONTAL);
         zoomRow.setGravity(Gravity.CENTER_HORIZONTAL); modeRow.setGravity(Gravity.CENTER_HORIZONTAL);
@@ -105,14 +105,16 @@ public final class MapActivity extends Activity {
         // Bottom row (Claude 5zer 2026-12-02): "+", "−", "Reset", then the three map mode buttons "Map", "3D", "Flyover"
         // (user: one for the regular map, one for 3D, one for Flyover). The active mode button is shown bold and fully
         // opaque, the other two dimmed; tapping one switches NativeMapView.setMode.
-        String[] names = {"+", "−", "Reset", "Map", "3D", "Flyover"};
-        Button[] modeButtons = new Button[3];
+        // Purpose/Invocation: Satellite selects iOS mode 3 through the same styled mode-button callback.
+        // Contract: active bold/opaque and inactive dim styling is shared. Verification: source-only, UI unbuilt.
+        String[] names = {"+", "−", "Reset", "Map", "3D", "Flyover", "Satellite"};
+        Button[] modeButtons = new Button[4];
         for (int i = 0; i < names.length; i++) {
             final int action = i;
             Button button = new Button(this);
             button.setText(names[i]);
             button.setContentDescription(i == 0 ? "Zoom in" : i == 1 ? "Zoom out" : i == 2 ? "Reset map"
-                    : i == 3 ? "Regular map" : i == 4 ? "3D map" : "iOS Flyover 3D");
+                    : i == 3 ? "Regular map" : i == 4 ? "3D map" : i == 5 ? "iOS Flyover 3D" : "Satellite map");
             if (i >= 3) modeButtons[i - 3] = button;
             button.setOnClickListener(view -> {
                 if (action >= 3) { map.setMode(action - 3); showMode(modeButtons, map.mode()); }

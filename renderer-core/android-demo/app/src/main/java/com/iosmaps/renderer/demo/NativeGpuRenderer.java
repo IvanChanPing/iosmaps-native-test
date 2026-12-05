@@ -43,10 +43,12 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         // Visual: selected polygon, water, road and surface colors; geometry is retained.
         // Verification: source/Java parsing; device pixels remain UNVERIFIED.
         final boolean appleColors;
+        final SatelliteTiles.Placement[] satelliteTiles;
         Scene(Tile[] tiles, double x, double y, double unit, float density, float pitch, int mode, float bearing,
-                boolean appleColors) {
+                boolean appleColors, SatelliteTiles.Placement[] satelliteTiles) {
             this.tiles = tiles; this.x = x; this.y = y; this.unit = unit; this.density = density;
             this.pitch = pitch; this.mode = mode; this.bearing = bearing; this.appleColors = appleColors;
+            this.satelliteTiles = satelliteTiles;
         }
     }
     private static final class Cached {
@@ -118,6 +120,10 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         roadLabels = new MapRoadLabels(context);
     }
     void submit(Scene value) { scene = value; }
+    private volatile SatelliteTiles satellite;
+    /** Purpose/Invocation: attach UI-created raster owner. Contract: GL resources stay on GL;
+     * immutable scene carries placements. Verification: caller review. */
+    void setSatellite(SatelliteTiles value) { satellite = value; }
 
     // Purpose: create a fresh context owner and forget only genuinely lost GL names.
     // Invocation: platform onSurfaceCreated (new EGL context), including resume.
@@ -160,6 +166,16 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             setBearing(owner, value == null ? 0f : value.bearing);
             begin(owner, width, height);
             if (value == null) return;
+            // Purpose: pure satellite bypasses every vector, label, tree and fade path (iOS mode 3).
+            // Invocation: GL frame. Contract: reuse native camera; Activity overlays remain above GL.
+            // Visual: immediate opaque raster quads/gray gaps. Verification: source-only, UI unbuilt.
+            SatelliteTiles raster = satellite;
+            if (value.mode == NativeMapView.MODE_SATELLITE) {
+                if (live != null && live.hasGpuTiles()) live.glReleaseAll(liveGl);
+                copyCamera(owner, labelCamera);
+                if (raster != null) raster.draw(value, labelCamera);
+                return;
+            }
             frame++;
             IosRoadStyles styles = IosRoadStyles.loaded();
             float z = (float) (Math.log(16.0 * value.unit / value.density) / Math.log(2));
@@ -406,7 +422,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         for (Tile t : incoming.tiles) if (!coveredBy(t, completeList)) held.add(t);   // ready or not: per-tile no-flash path
         java.util.Collections.addAll(held, complete);
         return new Scene(held.toArray(new Tile[0]), incoming.x, incoming.y, incoming.unit, incoming.density, incoming.pitch,
-                incoming.mode, incoming.bearing, incoming.appleColors);
+                incoming.mode, incoming.bearing, incoming.appleColors, incoming.satelliteTiles);
     }
     /** True when every waiting tile's area is covered by the union of the tiles in {@code view}.
      *  Fix 2026-12-04 (user video 01:47:41, 4.4-4.6 s, rotated pinch): the old test required {@code view} to fill its
@@ -792,6 +808,8 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
     void abandon() {
         if (owner != 0) { destroy(owner, false); owner = 0; }
         roadLabels.abandon(); // old context destroyed, or GL thread already joined: no GL calls
+        SatelliteTiles raster = satellite;
+        if (raster != null) raster.release(false);
         LiveFlyover live = this.live;
         if (live != null) live.glContextLost();   // its GL names died with the context; tiles reload from disk
         cache.clear(); gpuBytes = 0;
