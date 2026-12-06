@@ -138,6 +138,11 @@ public final class NativeMapView extends GLSurfaceView {
                 performClick();
                 return true;
             }
+            // Tap on the map (2026-12-06, alternate routes): confirmed single taps only, so double-tap zoom never selects.
+            @Override public boolean onSingleTapConfirmed(MotionEvent event) {
+                if (tapListener != null && !pinchedThisGesture) tapListener.onTap(event.getX(), event.getY());
+                return true;
+            }
             // Long-press = choose a destination (nav 2026-12-05): reports the ground point under the finger.
             @Override public void onLongPress(MotionEvent event) {
                 if (longPressListener == null || pinchedThisGesture) return;
@@ -630,6 +635,10 @@ public final class NativeMapView extends GLSurfaceView {
     private LongPressListener longPressListener;
     private Runnable userTouchListener, cameraListener;
     void setLongPressListener(LongPressListener l) { longPressListener = l; }
+    /** A confirmed single tap on the map, in view pixels (NavMapOverlay: tap an alternate route line to switch to it). */
+    interface TapListener { void onTap(float x, float y); }
+    private TapListener tapListener;
+    void setTapListener(TapListener l) { tapListener = l; }
     /** Runs on every finger-down on the map (follow camera pauses; "Recenter" appears). */
     void setUserTouchListener(Runnable r) { userTouchListener = r; }
     /** Runs whenever a new camera is published (the overlay redraws in the same frame). */

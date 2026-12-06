@@ -320,6 +320,23 @@ final class NavSession {
     }
     private static String key(NavRoute.Step s) { return s.maneuver + "|" + (s.names.isEmpty() ? "" : s.names.get(0)); }
 
+    /**
+     * The user tapped alternate route i on the map (2026-12-06): it becomes the route; the old route becomes an alternate.
+     * Same path as a reroute install (engine, step list, voice prefetch follow routeVersion). Refreshes only take a fresh
+     * route when it does the same remaining maneuvers, so a later refresh does not switch back on its own.
+     */
+    boolean selectAlternate(int i) {
+        if (ended || route == null || i < 0 || i >= alternates.size()) return false;
+        List<NavRoute> order = new ArrayList<>();
+        order.add(alternates.get(i));
+        order.add(route);
+        for (int k = 0; k < alternates.size(); k++) if (k != i) order.add(alternates.get(k));
+        if (!install(order, "alternate picked")) return false;
+        lastRefreshMs = System.currentTimeMillis();
+        if (lastFix != null) apply(engine.onFix(lastFix), null); else notifyListeners();
+        return true;
+    }
+
     /** Installs routes[0]; false (nothing changed) when it has no steps or no line to follow (review B15). */
     private boolean install(List<NavRoute> routes, String why) {
         NavRoute r = routes.get(0);

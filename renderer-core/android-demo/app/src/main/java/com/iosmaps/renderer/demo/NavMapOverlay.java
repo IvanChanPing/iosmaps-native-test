@@ -53,6 +53,7 @@ final class NavMapOverlay extends View {
         for (Paint p : new Paint[]{route, done, casing}) { p.setStyle(Paint.Style.STROKE); p.setStrokeCap(Paint.Cap.ROUND); p.setStrokeJoin(Paint.Join.ROUND); }
         map.setCameraListener(this::postInvalidateOnAnimation);
         map.setUserTouchListener(() -> { if (session != null && following) setFollowing(false, "user touched map"); });
+        map.setTapListener(this::onMapTap);
         setWillNotDraw(false);
     }
 
@@ -245,6 +246,7 @@ final class NavMapOverlay extends View {
                     carIdx = i;
                 }
             }
+            drawAlternates(c, s);
             drawLine(c, pl, 0, carIdx + 1, done, null);
             drawLine(c, pl, carIdx, pl.size(), casing, null);
             drawLine(c, pl, carIdx, pl.size(), route, s.route);
@@ -256,6 +258,54 @@ final class NavMapOverlay extends View {
         } else if (droppedPin != null) {
             drawPin(c, droppedPin[0], droppedPin[1]);
         }
+    }
+
+    private final Paint altRoute = new Paint(Paint.ANTI_ALIAS_FLAG), altCasing = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private boolean showAlternates(NavSession s) {
+        return FlyoverRules.INSTANCE.dbl("NAV_ALT_ROUTES", 1d) > 0 && s.phase != NavSession.Phase.ARRIVED && !s.alternates.isEmpty();
+    }
+
+    /**
+     * Alternate routes (2026-12-06, user: "alternative routes ... clicking the line"): the other routes from the same reply,
+     * under the main line in a paler blue; tap one to drive it (onMapTap). Colours STAND-IN (iOS alternate-route style not
+     * read yet): hooks NAV_ALT_ROUTE_COLOR 0xFF9CCBF5, NAV_ALT_ROUTE_CASING_COLOR 0xFF5E9BD6, NAV_ALT_ROUTES (1 on / 0 off).
+     */
+    private void drawAlternates(Canvas c, NavSession s) {
+        if (!showAlternates(s)) return;
+        FlyoverRules r = FlyoverRules.INSTANCE;
+        for (Paint p : new Paint[]{altRoute, altCasing}) { p.setStyle(Paint.Style.STROKE); p.setStrokeCap(Paint.Cap.ROUND); p.setStrokeJoin(Paint.Join.ROUND); }
+        altCasing.setStrokeWidth(casing.getStrokeWidth()); altCasing.setColor((int) (long) r.dbl("NAV_ALT_ROUTE_CASING_COLOR", (double) 0xFF5E9BD6L));
+        altRoute.setStrokeWidth(route.getStrokeWidth()); altRoute.setColor((int) (long) r.dbl("NAV_ALT_ROUTE_COLOR", (double) 0xFF9CCBF5L));
+        for (NavRoute a : s.alternates) strokeRange(c, a.polyline, 0, a.polyline.size(), altCasing);
+        for (NavRoute a : s.alternates) strokeRange(c, a.polyline, 0, a.polyline.size(), altRoute);
+    }
+
+    /** Tap: the nearest alternate line within NAV_ALT_TAP_DP (24 dp) of the finger becomes the route. */
+    private void onMapTap(float x, float y) {
+        NavSession s = session;
+        if (s == null || s.isEnded() || s.route == null || !showAlternates(s)) return;
+        double best = FlyoverRules.INSTANCE.dbl("NAV_ALT_TAP_DP", 24d) * dp, bestD = Double.MAX_VALUE;
+        int pick = -1;
+        float[] a = new float[2], b = new float[2];
+        for (int k = 0; k < s.alternates.size(); k++) {
+            List<double[]> pl = s.alternates.get(k).polyline;
+            boolean have = false;
+            for (double[] p : pl) {
+                if (!map.latLngToScreen(p[0], p[1], b)) { have = false; continue; }
+                double d = have ? segDist(x, y, a[0], a[1], b[0], b[1]) : Math.hypot(x - b[0], y - b[1]);
+                if (d < bestD) { bestD = d; if (d <= best) pick = k; }
+                a[0] = b[0]; a[1] = b[1]; have = true;
+            }
+        }
+        DiagLog.log("iosnav alt tap x=" + Math.round(x) + " y=" + Math.round(y) + " nearestPx=" + Math.round(bestD) + " pick=" + pick
+                + " alternates=" + s.alternates.size());
+        if (pick >= 0 && s.selectAlternate(pick)) invalidate();
+    }
+
+    private static double segDist(float px, float py, float ax, float ay, float bx, float by) {
+        double dx = bx - ax, dy = by - ay, len2 = dx * dx + dy * dy;
+        double t = len2 == 0 ? 0 : Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / len2));
+        return Math.hypot(px - (ax + t * dx), py - (ay + t * dy));
     }
 
     /**
