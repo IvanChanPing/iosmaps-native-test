@@ -37,6 +37,7 @@
 - Fixed: the map no longer stays tilted after you end a route.
 - Fixed: the bottom card is solid dark again at night.
 - New: the real GPS navigation work is now in this build too. "Real Nav" guides you to a pin you dropped, and "Sim Nav" plays the demo trip, both with the new iOS-style screens.
+- Fixed: Real Nav no longer sits on "Locating". It now uses the phone's combined location (GPS, Wi-Fi and cell together), so your position arrives quickly even before satellites are found.
 - The map now fills the whole screen, under the status bar and the bottom bar, like iOS.
 - The bottom card now sits lower, closer to the bottom edge like iOS (just above the buttons if your phone shows navigation buttons).
 - Lane arrows in the demo trip now only appear as you get close to the turn, like iOS, instead of the whole time.

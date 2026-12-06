@@ -119,7 +119,11 @@ public final class NavService extends Service implements NavSession.Listener {
         if (session != null) session.setPrecise(fine);
         if (!fine && !coarse) { DiagLog.log("iosnav service no location permission"); session.serviceFailed("Location permission is off"); return; }
         lm = getSystemService(LocationManager.class);
-        String provider = fine ? LocationManager.GPS_PROVIDER : LocationManager.NETWORK_PROVIDER;
+        // Fused (GPS + Wi-Fi + cell, best-for-navigation) on Android 12+: GPS alone delivered no fix at all in 5-43 s on the
+        // phone (imelog 2026-12-06, five Real Nav trips: "service gps on provider=gps last=true", zero callbacks) and the
+        // trip sat on Locating. iOS uses CoreLocation's blended best-for-navigation source the same way. Older Android: GPS.
+        boolean fused = fine && Build.VERSION.SDK_INT >= 31 && lm.hasProvider(LocationManager.FUSED_PROVIDER);
+        String provider = fused ? LocationManager.FUSED_PROVIDER : fine ? LocationManager.GPS_PROVIDER : LocationManager.NETWORK_PROVIDER;
         try {
             boolean providerEnabled = lm.isProviderEnabled(provider);
             DiagLog.log("iosnav gps-diag register-enter " + diagnosticState(NavSession.current()) + " provider=" + provider + " enabled=" + providerEnabled);
@@ -127,9 +131,16 @@ public final class NavService extends Service implements NavSession.Listener {
                 DiagLog.log("iosnav service provider " + provider + " is OFF (Location Services off?)");
                 session.serviceFailed("Location Services Is Off");
             }
-            lm.requestLocationUpdates(provider, 1000L, 0f, gps, Looper.getMainLooper());
+            if (fused) lm.requestLocationUpdates(provider, new android.location.LocationRequest.Builder(1000L)
+                    .setQuality(android.location.LocationRequest.QUALITY_HIGH_ACCURACY).setMinUpdateDistanceMeters(0f).build(),
+                    getMainExecutor(), gps);
+            else lm.requestLocationUpdates(provider, 1000L, 0f, gps, Looper.getMainLooper());
             DiagLog.log("iosnav gps-diag register-return " + diagnosticState(NavSession.current()) + " provider=" + provider);
             Location last = lm.getLastKnownLocation(provider);
+            if (fused) {   // the fused cache can lag a fresher GPS-only fix: take the newer of the two
+                Location g = lm.getLastKnownLocation(LocationManager.GPS_PROVIDER);
+                if (g != null && (last == null || g.getElapsedRealtimeNanos() > last.getElapsedRealtimeNanos())) last = g;
+            }
             // a recent last fix (< 30 s) starts the route request at once instead of waiting for the first new fix
             long wallAgeMs = last != null ? System.currentTimeMillis() - last.getTime() : -1;
             boolean forwardCached = last != null && wallAgeMs < 30_000;
