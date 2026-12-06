@@ -58,6 +58,10 @@ final class NavVoice {
     // One request at a time, in route order: the Gemini key is on the free tier (3 lines/minute per model, verified
     // 2026-12-04), so the box relay queues calls; asking in order makes the first turns ready first.
     private final ExecutorService pool = Executors.newSingleThreadExecutor();
+    // A line that is about to be spoken but is not downloaded yet jumps the prefetch queue on its own thread
+    // (user 2026-12-06: "wait a set reasonable time, then default").
+    private final ExecutorService urgent = Executors.newSingleThreadExecutor();
+    private boolean waiting;   // a prompt is waiting (at most NAV_VOICE_WAIT_MS) for its Gemini audio
     private final Set<String> inFlight = ConcurrentHashMap.newKeySet();
     private final File dir;
     private TextToSpeech tts; private boolean ttsReady;
@@ -229,7 +233,7 @@ final class NavVoice {
     /** Fetches every line in the background so it is ready before it is needed (no-op for "Google" or no token). */
     void prefetch(String voice, Collection<String> lines) {
         if (!isGemini(voice) || !hasRelay()) return;
-        for (String line : lines) fetch(voice, line);
+        for (String line : lines) fetch(voice, line, pool);
         DiagLog.log("iosnav voice prefetch voice=" + voice + " lines=" + lines.size());
     }
 
@@ -237,7 +241,9 @@ final class NavVoice {
     void speak(String voice, String text, float volume, Done done) { speak(voice, text, volume, done, null); }
 
     /** Same, and reports whether it really started (focus granted, engine accepted it). */
-    void speak(String voice, String text, float volume, Done done, Started started) {
+    void speak(String voice, String text, float volume, Done done, Started started) { speak(voice, text, volume, done, started, false); }
+
+    private void speak(String voice, String text, float volume, Done done, Started started, boolean waited) {
         if (busy() || (!ttsReady && !ttsFailed && tts != null && !(isGemini(voice) && hasRelay() && file(voice, text).exists()))) {
             if (pending.size() >= 4) {
                 Object[] dropped = pending.pollFirst();
@@ -247,6 +253,29 @@ final class NavVoice {
             pending.addLast(new Object[]{voice, text, volume, done, started});
             DiagLog.log("iosnav voice queued (" + (busy() ? "speaking" : "engine starting") + ") n=" + pending.size() + " \"" + text + "\"");
             return;
+        }
+        // Gemini audio not downloaded yet: fetch it now (ahead of the prefetch queue) and wait a set time (live hook
+        // NAV_VOICE_WAIT_MS, default 4 s; 0 = never wait). Ready in time -> Gemini voice; otherwise the Google voice.
+        if (!waited && isGemini(voice) && hasRelay() && !file(voice, text).exists()) {
+            final long waitMs = (long) com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("NAV_VOICE_WAIT_MS", 4000);
+            if (waitMs > 0) {
+                fetch(voice, text, urgent);
+                waiting = true;
+                final long t0 = android.os.SystemClock.uptimeMillis();
+                DiagLog.log("iosnav voice waiting for gemini max=" + waitMs + "ms \"" + text + "\"");
+                main.postDelayed(new Runnable() {
+                    @Override public void run() {
+                        if (!waiting) return;   // stopped meanwhile
+                        long waited = android.os.SystemClock.uptimeMillis() - t0;
+                        boolean ready = file(voice, text).exists();
+                        if (!ready && waited < waitMs) { main.postDelayed(this, 150); return; }
+                        waiting = false;
+                        DiagLog.log("iosnav voice wait " + (ready ? "ready" : "timed out -> google") + " ms=" + waited + " \"" + text + "\"");
+                        speak(voice, text, volume, done, started, true);
+                    }
+                }, 150);
+                return;
+            }
         }
         if (!takeFocus()) {
             DiagLog.log("iosnav voice skipped: audio focus refused (call in progress?) \"" + text + "\"");
@@ -277,7 +306,7 @@ final class NavVoice {
             }
         } else if (isGemini(voice)) {
             DiagLog.log("iosnav voice gemini not ready (" + (hasRelay() ? "not fetched yet" : "no token") + ") -> google");
-            if (hasRelay()) fetch(voice, text);   // ready for the next time this line is spoken
+            if (hasRelay()) fetch(voice, text, pool);   // ready for the next time this line is spoken
         }
         if (!ttsReady) { DiagLog.log("iosnav voice google not ready, line skipped"); reportStarted(false); finished(); return; }
         android.os.Bundle p = new android.os.Bundle();
@@ -307,7 +336,7 @@ final class NavVoice {
     }
 
     private void stopCurrent() {
-        ttsSpeaking = false; utteranceId = ""; onDone = null; onStarted = null;
+        ttsSpeaking = false; waiting = false; utteranceId = ""; onDone = null; onStarted = null;
         if (player != null) { MediaPlayer mp = player; player = null; try { mp.stop(); } catch (IllegalStateException ignored) { } mp.release(); }
         if (tts != null) tts.stop();
         releaseFocus();
@@ -338,7 +367,7 @@ final class NavVoice {
         focus = null;
     }
 
-    private boolean busy() { return player != null || ttsSpeaking; }
+    private boolean busy() { return player != null || ttsSpeaking || waiting; }
 
     private void playNext() {
         if (busy() || pending.isEmpty()) return;
@@ -349,6 +378,7 @@ final class NavVoice {
     void release() {
         stop();
         pool.shutdownNow();
+        urgent.shutdownNow();
         if (tts != null) { tts.shutdown(); tts = null; }
     }
 
@@ -375,10 +405,15 @@ final class NavVoice {
         }
     }
 
-    private void fetch(String voice, String text) {
+    /** Downloads one line on the given queue. The urgent queue may repeat a line still waiting in the prefetch queue;
+     *  each task re-checks the cache when it starts and writes its own temp file, so the duplicate is skipped or harmless. */
+    private void fetch(String voice, String text, ExecutorService queue) {
         File f = file(voice, text);
-        if (f.exists() || !inFlight.add(f.getName())) return;
-        pool.execute(() -> {
+        if (f.exists()) return;
+        final String key = (queue == urgent ? "u:" : "p:") + f.getName();
+        if (!inFlight.add(key)) return;
+        queue.execute(() -> {
+            if (f.exists()) { inFlight.remove(key); return; }
             HttpURLConnection c = null;
             long t0 = System.currentTimeMillis();
             try {
@@ -391,7 +426,7 @@ final class NavVoice {
                 try (OutputStream o = c.getOutputStream()) { o.write(body.toString().getBytes(StandardCharsets.UTF_8)); }
                 int code = c.getResponseCode();
                 if (code != 200) { DiagLog.log("iosnav voice fetch http=" + code + " voice=" + voice); return; }
-                File tmp = new File(dir, f.getName() + ".tmp");
+                File tmp = new File(dir, f.getName() + "." + Thread.currentThread().getId() + ".tmp");
                 try (InputStream in = c.getInputStream(); OutputStream o = new FileOutputStream(tmp)) {
                     byte[] buf = new byte[16384]; int n;
                     while ((n = in.read(buf)) > 0) o.write(buf, 0, n);
@@ -402,7 +437,7 @@ final class NavVoice {
                 DiagLog.log("iosnav voice fetch failed " + e.getClass().getSimpleName() + ": " + e.getMessage());
             } finally {
                 if (c != null) c.disconnect();
-                inFlight.remove(f.getName());
+                inFlight.remove(key);
             }
         });
     }

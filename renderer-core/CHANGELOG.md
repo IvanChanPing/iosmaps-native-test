@@ -1,5 +1,8 @@
 # Changelog
 
+## 2026-12-06
+- The navigation voice no longer switches voices so often: when the next line is not downloaded yet, it fetches that line first and waits up to 4 seconds before using the phone's voice.
+
 ## 2026-12-05 Navigation screens now match iOS Maps
 - The speaker button opens a Voice Controls card like on iPhone: pick Muted, Alerts Only or Unmuted, and the voice volume (Louder, Normal, Softer). It closes by itself after a few seconds. "More Settings" at the bottom still opens the full settings.
 - Only two round buttons on the right, as on iPhone. The route button switches to overview, and its icon changes so you can tap it again to go back to following the car.
