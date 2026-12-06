@@ -45,3 +45,5 @@
 - 2026-12-05 21:17: Source-only navigation entry draft: ordinary Nav requests a live trip to the selected pin, with a selection hint when absent; long-press Nav explicitly starts the demo. Restored selection redraws the pin; close/end clear it. JDK parse-only and six source checks passed; Android compilation and phone UI/GPS acceptance incomplete. Uncommitted on codex/actual-nav-20261205; no APK.
 
 - 2026-12-05 21:50 Nav now uses your selected destination; touch and hold Nav for the demo. Selected pins return after rotation and dismissed pins clear. Source-only checkpoint; Android compilation and phone testing pending.
+
+- 2026-12-06 14:49 Built the live Nav entry changes from e37c7dc in diagnostic Actions run47662441009. APK15152985bytes SHA256a71cdebc36f40a2ef572fe8fd3ed75e38c9e283aad28c586082f0da43870861d; usual test signing key and HTTPS download verified. Phone testing pending; blue-line animation port not included.
