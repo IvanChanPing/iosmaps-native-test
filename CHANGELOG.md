@@ -47,3 +47,5 @@
 - 2026-12-05 21:50 Nav now uses your selected destination; touch and hold Nav for the demo. Selected pins return after rotation and dismissed pins clear. Source-only checkpoint; Android compilation and phone testing pending.
 
 - 2026-12-06 14:49 Built the live Nav entry changes from e37c7dc in diagnostic Actions run47662441009. APK15152985bytes SHA256a71cdebc36f40a2ef572fe8fd3ed75e38c9e283aad28c586082f0da43870861d; usual test signing key and HTTPS download verified. Phone testing pending; blue-line animation port not included.
+
+- 2026-12-06 14:56 — Separate Real Nav and Sim Nav controls; remove navigation longpress shortcut, update destination hint and owner documentation. Source parsing2/2 and diff check passed; APK not rebuilt.

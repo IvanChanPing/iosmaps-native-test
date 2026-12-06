@@ -20,7 +20,7 @@ import android.widget.TextView;
 public final class MapActivity extends Activity {
     private TileStore tiles;
     private NativeMapView map;
-    private IosNavView navView;   // live guidance from a selected pin; long-press "Nav" opens the demo
+    private IosNavView navView;   // "Real Nav" guides to a selected pin; "Sim Nav" opens the demo
     // Live trips (2026-12-05): long-press the map -> droppedPinCard -> "Directions" -> NavSession + NavService.
     private NavMapOverlay navOverlay;        // route line / car / pins over the map, follow camera
     private LinearLayout droppedPinCard, resumeBanner;
@@ -139,35 +139,37 @@ public final class MapActivity extends Activity {
         }
         showMode(modeButtons, map.mode());
         root.addView(controls, new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL));
-        // Purpose: make the ordinary Nav action start real guidance to the selected destination.
-        // Invocation: tap the bottom-row Nav button after dropping a pin; long-press it for the existing demo.
-        // Contract: reuse requestTrip for permissions/GPS/service; no destination means no trip or demo is started.
-        // Visual: the same Nav button; its accessibility description names the live action and explicit demo gesture.
+        // Purpose: expose real guidance and simulated guidance as separate, explicit actions.
+        // Invocation: tap Real Nav after dropping a pin, or tap Sim Nav for the existing demo.
+        // Contract: Real Nav reuses requestTrip for permissions/GPS/service; Sim Nav reuses start without GPS.
+        // Visual: distinct Real Nav and Sim Nav buttons share the bottom row's equal-width layout.
         // Verification: Java parse and source call-path review; Android compile and real taps remain UNVERIFIED.
         navView = new IosNavView(this);
         navView.setVisibility(android.view.View.GONE);
         root.addView(navView, new FrameLayout.LayoutParams(-1, -1));
-        Button navButton = new Button(this);
-        navButton.setText("Nav");
-        navButton.setContentDescription("Navigate to selected pin; touch and hold for navigation demo");
-        navButton.setOnClickListener(view -> {
+        Button realNavButton = new Button(this);
+        realNavButton.setText("Real Nav");
+        realNavButton.setContentDescription("Real navigation to selected pin");
+        realNavButton.setOnClickListener(view -> {
             if (pendingDest != null) {
                 DiagLog.log("iosnav navigate selected pin");
                 requestTrip(pendingDest, pendingName);
                 return;
             }
-            String hint = "Touch and hold the map to choose a destination, then tap Directions or Nav.";
+            String hint = "Touch and hold the map to choose a destination, then tap Directions or Real Nav.";
             status.setText(hint);
             android.widget.Toast.makeText(this, hint, android.widget.Toast.LENGTH_LONG).show();
             DiagLog.log("iosnav choose destination");
         });
-        navButton.setOnLongClickListener(view -> {
+        Button simNavButton = new Button(this);
+        simNavButton.setText("Sim Nav");
+        simNavButton.setContentDescription("Simulated navigation demo");
+        simNavButton.setOnClickListener(view -> {
             DiagLog.log("iosnav open demo");
             // map -> nav: browse controls leave and nav chrome enters together, 0.25 s ease-in-out (iOS GroupAnimation default)
             IosNavView.fade(controls, false);
             IosNavView.fade(status, false);
             navView.start();
-            return true;
         });
         navView.setOnEnd(() -> {
             navView.stop();   // a live trip ends here too (NavSession.end -> NavService stops)
@@ -184,7 +186,8 @@ public final class MapActivity extends Activity {
             if (navView.isLive() || navView.getVisibility() == android.view.View.VISIBLE) return;   // not while navigating
             showDroppedPin(lat, lng);
         });
-        zoomRow.addView(navButton, new LinearLayout.LayoutParams(0, -2, 1f));
+        zoomRow.addView(realNavButton, new LinearLayout.LayoutParams(0, -2, 1f));
+        zoomRow.addView(simNavButton, new LinearLayout.LayoutParams(0, -2, 1f));
         root.setOnApplyWindowInsetsListener((view, insets) -> {
             view.setPadding(insets.getSystemWindowInsetLeft(), insets.getSystemWindowInsetTop(),
                     insets.getSystemWindowInsetRight(), insets.getSystemWindowInsetBottom());
