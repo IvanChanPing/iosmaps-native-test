@@ -242,10 +242,17 @@ final class NavSession {
     // Invocation: accepted LOCATING fix, retry or reroute. Contract: existing generation and phase ordering retained;
     // adding IDs to the existing log does not change fetch arguments, callbacks or cancellation.
     // Verification: Java parsing/source review; actual fix-to-request transition remains UNVERIFIED.
-    private void requestRoute(NavEngine.Fix from, boolean reroute) {
-        final int gen = ++requestGen;
+    private void requestRoute(NavEngine.Fix from, boolean reroute) { requestRoute(from, reroute, 0, ++requestGen); }
+
+    /**
+     * Same, attempt n of a request generation. A dropped connection (IOException) or a 5xx from the relay is retried
+     * (user 2026-12-06: route lookups were failing after ~32 s on a slow box) up to NAV_ROUTE_RETRIES times (live hook,
+     * default 2) after a random wait of 0..min(4 s, 1 s * 2^n) ("full jitter" backoff). The lookup is read-only and the
+     * relay caches identical requests for 60 s, so repeating it is safe. 4xx answers are not retried.
+     */
+    private void requestRoute(NavEngine.Fix from, boolean reroute, int attempt, int gen) {
         setPhase(reroute ? Phase.REROUTING : Phase.LOADING);
-        DiagLog.log("iosnav session request " + (reroute ? "reroute" : "route") + " trip=" + diagnosticId + " gen=" + gen);
+        DiagLog.log("iosnav session request " + (reroute ? "reroute" : "route") + " trip=" + diagnosticId + " gen=" + gen + " attempt=" + attempt);
         NavRoute.fetch(from.lat, from.lng, destLat, destLng, "drive", options(from), new NavRoute.Callback() {
             @Override public void onRoutes(List<NavRoute> routes) {
                 ui.post(() -> {
@@ -261,7 +268,19 @@ final class NavSession {
                 });
             }
             @Override public void onError(String reason) {
-                ui.post(() -> { if (gen == requestGen && !ended) fail(reroute, reason); });
+                ui.post(() -> {
+                    if (gen != requestGen || ended) return;
+                    int max = (int) com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("NAV_ROUTE_RETRIES", 2d);
+                    boolean transientError = !reason.startsWith("HTTP ") || reason.startsWith("HTTP 5");
+                    if (transientError && attempt < max) {
+                        long waitMs = (long) (Math.random() * Math.min(4000d, 1000d * (1 << attempt)));
+                        DiagLog.log("iosnav session " + (reroute ? "reroute" : "route") + " retry " + (attempt + 1) + "/" + max
+                                + " in " + waitMs + "ms after " + reason + " trip=" + diagnosticId + " gen=" + gen);
+                        ui.postDelayed(() -> { if (gen == requestGen && !ended) requestRoute(from, reroute, attempt + 1, gen); }, waitMs);
+                        return;
+                    }
+                    fail(reroute, reason);
+                });
             }
         });
     }
