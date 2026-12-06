@@ -644,6 +644,12 @@ public final class NativeMapView extends GLSurfaceView {
     /** Runs whenever a new camera is published (the overlay redraws in the same frame). */
     void setCameraListener(Runnable r) { cameraListener = r; }
 
+    /** Purpose: UI-to-GL navigation publication without queueing historical cameras.
+     * Invocation: NavMapOverlay session/status/live-rule updates. Contract: list owns
+     * immutable numeric data and retained artwork; GL captures it once per frame.
+     * Visual: navigation is inside the map surface, below glass. Verification: javac only. */
+    void setNavDrawList(NavGlLayer.DrawList list) { gpu.nav.submit(list); requestRender(); }
+
     static double worldX(double lng) { return (lng + 180.0) / 360.0 * 4096.0; }
     static double worldY(double lat) {
         double s = Math.sin(Math.toRadians(Math.max(-85.0511, Math.min(85.0511, lat))));
@@ -664,24 +670,8 @@ public final class NativeMapView extends GLSurfaceView {
      * of groundOffset: map-aligned offset -> screen-aligned (rotate by bearing) -> perspective (pitch, 30 deg FOV).
      */
     boolean latLngToScreen(double lat, double lng, float[] out) {
-        int w = getWidth(), h = getHeight();
-        if (w <= 0 || h <= 0) return false;
-        double dx = worldX(lng) - centerX;
-        if (dx > 2048) dx -= 4096; else if (dx < -2048) dx += 4096;
-        double mx = dx * unit(), myUp = -(worldY(lat) - centerY) * unit();
-        double cb = Math.cos(bearing), sb = Math.sin(bearing);
-        double x = cb * mx - sb * myUp, yUp = sb * mx + cb * myUp;
-        if (pitch == 0f) { out[0] = (float) (x + w / 2.0); out[1] = (float) (-yUp + h / 2.0); return true; }
-        double tanH = Math.tan(Math.toRadians(NativeGpuRenderer.BUILDING_FOV_DEG) / 2), d = (h / 2.0) / tanH;
-        double c = Math.cos(pitch), s = Math.sin(pitch);
-        double den = d + yUp * s;
-        if (den <= 1e-6) return false;
-        double ey = yUp * c / den;
-        double t = c * d / (c - s * ey);
-        double ex = x / t;
-        out[0] = (float) ((ex * h / (tanH * w) + 1) * w / 2.0);
-        out[1] = (float) ((1 - ey / tanH) * h / 2.0);
-        return true;
+        return NavProjection.project(lat, lng, centerX, centerY, unit(), pitch, bearing,
+                getWidth(), getHeight(), out);
     }
 
     /** Metres per screen pixel at the screen centre (flat map). */

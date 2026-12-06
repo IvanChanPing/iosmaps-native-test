@@ -174,6 +174,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
     @Override public void onSurfaceCreated(GL10 gl, EGLConfig config) {
         abandon(); failed = false;
         glass.contextLost();
+        nav.contextLost();
         try { System.loadLibrary("iosmaps_renderer"); owner = create(); }
         catch (RuntimeException | UnsatisfiedLinkError error) { fail(error); }
     }
@@ -202,18 +203,25 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
     // Verification: host submission/translation tests; device frame timing pending.
     // Frosted glass under the round nav buttons (GlassBlurPass): blurred last, after the road names, on every frame.
     final GlassBlurPass glass = new GlassBlurPass();
+    final NavGlLayer nav = new NavGlLayer();
+    // Purpose/Invocation: one camera instant for map, navigation and glass, per GL callback.
+    // Contract: capture scene once; holdOrSwitch may replace tiles but copies this camera.
+    // Visual: map-pinned navigation is composited before the glass backdrop is sampled.
+    // Verification: projection JVM test and javac; device presentation not exercised.
     @Override public void onDrawFrame(GL10 gl) {
-        drawMapFrame(gl);
-        if (failed || owner == 0 || width <= 0 || height <= 0) return;
         Scene s = scene;
+        NavGlLayer.DrawList navigation = nav.snapshot();
+        drawMapFrame(gl, s);
+        if (failed || owner == 0 || width <= 0 || height <= 0) return;
+        try { nav.draw(s, navigation, width, height); }
+        catch (RuntimeException error) { DiagLog.log("iosnav gl-layer failed: " + error); fail(error); return; }
         glass.draw(width, height, s == null ? 3f : s.density);
     }
 
-    private void drawMapFrame(GL10 gl) {
+    private void drawMapFrame(GL10 gl, Scene value) {
         if (failed || owner == 0 || width <= 0 || height <= 0) return;
         try {
             long started = System.nanoTime();
-            Scene value = scene;
             liveDepthDrawn = false;
             setPitch(owner, value == null ? 0f : value.pitch);   // camera pitch for this frame (begin builds the camera)
             setBearing(owner, value == null ? 0f : value.bearing);
@@ -846,7 +854,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
     // Apple stores a border building whole in every tile it touches. Camera: perspective at pitch 0 about the screen
     // centre, distance = (height / 2) / tan(BUILDING_FOV_DEG / 2). BUILDING_FOV_DEG is OUR value - VectorKit's camera
     // field of view has not been read yet. lift = screen px per ground metre / distance (TileGpuRenderer::drawBuildings).
-    static final double BUILDING_FOV_DEG = 30;
+    static final double BUILDING_FOV_DEG = NavProjection.FOV_DEG;
     private void drawBuildingPass(Scene s, java.util.List<Tile> drawn) {
         java.util.IdentityHashMap<NativeMapGeometry, Boolean> done = new java.util.IdentityHashMap<>();
         double distance = (height / 2.0) / Math.tan(Math.toRadians(BUILDING_FOV_DEG) / 2);

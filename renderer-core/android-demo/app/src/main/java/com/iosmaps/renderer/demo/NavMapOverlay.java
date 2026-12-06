@@ -3,6 +3,7 @@ package com.iosmaps.renderer.demo;
 import android.animation.ValueAnimator;
 import android.content.Context;
 import android.graphics.Canvas;
+import android.graphics.Bitmap;
 import android.graphics.Paint;
 import android.graphics.Path;
 import android.view.View;
@@ -13,8 +14,9 @@ import com.iosmaps.rea.flyover.FlyoverRules;
 import java.util.List;
 
 /**
- * NavMapOverlay — drawn on top of the native map, under the nav screen: the live trip's route line, the car marker and
- * the destination pin, plus the nav follow camera. Also draws the "dropped pin" before a trip starts.
+ * NavMapOverlay — UI owner of navigation artwork, hit testing and the follow camera.
+ * NAV_GL_LAYER (default 1) publishes geographic drawing commands to the map GL frame;
+ * 0 retains the original Canvas drawing path for A/B. Also owns the pre-trip dropped pin.
  *
  *  routeLine        — blue line (darker blue edge) along the route ahead; the part already driven is grey.
  *  carMarker        — white disc with a blue arrow pointing the way the car drives (at the snapped position).
@@ -46,12 +48,45 @@ final class NavMapOverlay extends View {
     private boolean entering; private double eLat, eLng, eBear;   // nav entry glide running + its newest target (enterGlide)
     private double camLat = Double.NaN, camLng, camBearing;   // where the follow camera currently is (deg)
 
+    // Purpose: record the existing painter into geographic commands, never screen coordinates.
+    // Invocation: session/status updates, camera notification and attached live-rule observation.
+    // Contract: UI thread only; artwork becomes immutable before publication. No published bitmap
+    // is recycled or redrawn. GL keeps its own texture cache. Geometry is copied once per route
+    // identity; caches are pruned to the current list after every publication.
+    // Visual: same pin, lights, walker, callout and car artwork; car heading uses the frame bearing.
+    // Verification: javac/source checks; actual device pixels require UI acceptance.
+    private java.util.ArrayList<NavGlLayer.Item> building;
+    private final java.util.IdentityHashMap<List<double[]>, NavGlLayer.Polyline> lineCache = new java.util.IdentityHashMap<>();
+    private final java.util.LinkedHashMap<String, Bitmap> artwork = new java.util.LinkedHashMap<>();
+    private java.util.Set<String> usedArtwork;
+    private java.util.Set<List<double[]>> usedLines;
+    private boolean rasterizing, glLayer = true;
+    private float rasterX, rasterY;
+    private Object lastRules;
+    // IosNavView deliberately returns early for ended sessions; clear the GL list on that notification too.
+    private final NavSession.Listener endedListener = s -> { if (s.isEnded()) publishNavigation(); };
+    private static final long RULE_CHECK_MS = 250; // no rule listener exists; attached UI-only poll, no redraw when unchanged
+    private final Runnable checkRules = new Runnable() {
+        @Override public void run() {
+            if (!isAttachedToWindow()) return;
+            Object rules = FlyoverRules.INSTANCE.getCurrent();
+            if (rules != lastRules) { lastRules = rules; publishNavigation(); invalidate(); }
+            postDelayed(this, RULE_CHECK_MS);
+        }
+    };
+
     NavMapOverlay(Context ctx, NativeMapView map) {
         super(ctx);
         this.map = map;
         dp = ctx.getResources().getDisplayMetrics().density;
         for (Paint p : new Paint[]{route, done, casing}) { p.setStyle(Paint.Style.STROKE); p.setStrokeCap(Paint.Cap.ROUND); p.setStrokeJoin(Paint.Join.ROUND); }
-        map.setCameraListener(this::postInvalidateOnAnimation);
+        map.setCameraListener(() -> {
+            if (onCamera != null) onCamera.run();
+            if (FlyoverRules.INSTANCE.getCurrent() != lastRules) {
+                lastRules = FlyoverRules.INSTANCE.getCurrent(); publishNavigation();
+            }
+            if (!glLayer) postInvalidateOnAnimation();
+        });
         map.setUserTouchListener(() -> { if (session != null && following) setFollowing(false, "user touched map"); });
         map.setTapListener(this::onMapTap);
         setWillNotDraw(false);
@@ -59,9 +94,12 @@ final class NavMapOverlay extends View {
 
     void setSession(NavSession s) {
         if (glide != null) glide.cancel();   // an old trip's camera glide must not keep moving the map (review B30)
+        if (session != null) session.removeListener(endedListener);
         session = s; following = true; camLat = Double.NaN; invalidate();
+        if (session != null) session.addListener(endedListener);
+        publishNavigation();
     }
-    void setDroppedPin(double[] ll) { droppedPin = ll; invalidate(); }
+    void setDroppedPin(double[] ll) { droppedPin = ll == null ? null : ll.clone(); publishNavigation(); invalidate(); }
     boolean isFollowing() { return following; }
     void setOnFollowChanged(Runnable r) { onFollowChanged = r; }
     void setOnCamera(Runnable r) { onCamera = r; }
@@ -159,6 +197,7 @@ final class NavMapOverlay extends View {
     /** Called on every session update: moves the follow camera towards the car and redraws. */
     void update() {
         invalidate();
+        publishNavigation();
         NavSession s = session;
         if (s == null || !following || s.status == null || getWidth() <= 0) return;
         FlyoverRules r = FlyoverRules.INSTANCE;
@@ -227,6 +266,14 @@ final class NavMapOverlay extends View {
 
     @Override protected void onDraw(Canvas c) {
         if (onCamera != null) onCamera.run();
+        if (glLayer) return;
+        drawItems(c);
+    }
+
+    /** Purpose/Invocation: use the same ordered painter for Canvas A/B and GL list construction.
+     * Contract: building intercepts strokes/markers; no geographic projection while recording.
+     * Visual: original layer order and hook defaults. Verification: diff and javac checks. */
+    private void drawItems(Canvas c) {
         FlyoverRules r = FlyoverRules.INSTANCE;
         NavSession s = session;
         if (s != null && s.route != null && !s.isEnded()) {
@@ -299,7 +346,7 @@ final class NavMapOverlay extends View {
         }
         DiagLog.log("iosnav alt tap x=" + Math.round(x) + " y=" + Math.round(y) + " nearestPx=" + Math.round(bestD) + " pick=" + pick
                 + " alternates=" + s.alternates.size());
-        if (pick >= 0 && s.selectAlternate(pick)) invalidate();
+        if (pick >= 0 && s.selectAlternate(pick)) { publishNavigation(); invalidate(); }
     }
 
     private static double segDist(float px, float py, float ax, float ay, float bx, float by) {
@@ -319,6 +366,14 @@ final class NavMapOverlay extends View {
     }
 
     private void strokeRange(Canvas c, List<double[]> pl, int from, int to, Paint p) {
+        if (rasterizing) return; // walking-badge rasterization must not bake the geographic leg into its bitmap
+        if (building != null) {
+            NavGlLayer.Polyline geo = lineCache.get(pl);
+            if (geo == null) { geo = new NavGlLayer.Polyline(pl); lineCache.put(pl, geo); }
+            usedLines.add(pl);
+            building.add(new NavGlLayer.Line(geo, from, to, p.getColor(), p.getStrokeWidth(), 0, 0));
+            return;
+        }
         path.reset();
         boolean open = false;
         for (int i = Math.max(0, from); i < Math.min(pl.size(), to); i++) {
@@ -338,7 +393,12 @@ final class NavMapOverlay extends View {
         List<double[]> leg = java.util.Arrays.asList(end, new double[]{dLat, dLng});
         strokeRange(c, leg, 0, 2, casing);
         strokeRange(c, leg, 0, 2, route);
-        if (!map.latLngToScreen(end[0], end[1], xy)) return;
+        if (recording()) {
+            recordMarker("walk", end[0], end[1], 28 * dp, 28 * dp, 0.5f, 0.5f, Double.NaN,
+                    canvas -> drawWalk(canvas, end, dLat, dLng));
+            return;
+        }
+        if (!projectMarker(end[0], end[1])) return;
         float x = xy[0], y = xy[1], rr = 11 * dp;
         fill.setStyle(Paint.Style.FILL); fill.setColor(0xFFFFFFFF); c.drawCircle(x, y, rr, fill);
         fill.setStyle(Paint.Style.STROKE); fill.setStrokeWidth(2 * dp); fill.setColor(0xFFFF9F0A); c.drawCircle(x, y, rr, fill);
@@ -361,10 +421,23 @@ final class NavMapOverlay extends View {
         FlyoverRules r = FlyoverRules.INSTANCE;
         if (r.dbl("NAV_TRAFFIC_LIGHTS", 1d) <= 0 || s.status == null || s.phase == NavSession.Phase.ARRIVED) return;
         double range = r.dbl("NAV_TRAFFIC_LIGHT_RANGE_M", 1500d);
-        float w = 10 * dp, h = 22 * dp, cr = 3 * dp, dot = 2.5f * dp;
         for (double[] g : s.route.signals) {
             if (g[2] != 1 || NavEngine.hav(s.status.lat, s.status.lng, g[0], g[1]) > range) continue;
-            if (!map.latLngToScreen(g[0], g[1], xy)) continue;
+            drawSignal(c, g[0], g[1]);
+        }
+    }
+
+    /** Purpose/Visual: preserve the dark traffic-light box and its three colored dots as cached artwork.
+     * Invocation: drawSignals, UI only. Contract: one light per geographic marker; same Canvas body.
+     * Verification: source/javac; GPU sampling not exercised. */
+    private void drawSignal(Canvas c, double lat, double lng) {
+        if (recording()) {
+            recordMarker("signal", lat, lng, 16 * dp, 30 * dp, 0.5f, 0.9f, Double.NaN,
+                    canvas -> drawSignal(canvas, lat, lng));
+            return;
+        }
+        if (!projectMarker(lat, lng)) return;
+        float w = 10 * dp, h = 22 * dp, cr = 3 * dp, dot = 2.5f * dp;
             float x = xy[0], b = xy[1] - 2 * dp, t = b - h;
             fill.setStyle(Paint.Style.FILL);
             fill.setColor(0x40000000); c.drawRoundRect(x - w / 2, t + 1.5f * dp, x + w / 2, b + 1.5f * dp, cr, cr, fill);
@@ -374,7 +447,6 @@ final class NavMapOverlay extends View {
             fill.setColor(0xFFFF3B30); c.drawCircle(x, cy - step, dot, fill);
             fill.setColor(0xFFFFCC00); c.drawCircle(x, cy, dot, fill);
             fill.setColor(0xFF34C759); c.drawCircle(x, cy + step, dot, fill);
-        }
     }
 
     private final Paint calloutText = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -393,11 +465,16 @@ final class NavMapOverlay extends View {
         if (st.endIndex < 0 || st.endIndex >= s.route.polyline.size() || st.names.isEmpty()
                 || st.maneuver.contains("ARRIVE") || st.maneuver.contains("START_ROUTE")) return;
         double[] p = s.route.polyline.get(st.endIndex);
-        if (!map.latLngToScreen(p[0], p[1], xy)) return;
         String name = st.names.get(0);
         calloutText.setTextSize(15 * dp); calloutText.setColor(0xFF007AFF);
         calloutText.setTypeface(android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL));
         float tw = calloutText.measureText(name), padX = 10 * dp, h = 28 * dp, cr = 9 * dp;
+        if (recording()) {
+            recordMarker("callout:" + name, p[0], p[1], tw + 2 * padX + 4 * dp, 40 * dp, 0.5f, 1f, Double.NaN,
+                    canvas -> drawRoadCallout(canvas, s));
+            return;
+        }
+        if (!projectMarker(p[0], p[1])) return;
         float l = xy[0] - tw / 2 - padX, b = xy[1] - 8 * dp, t = b - h;
         fill.setStyle(Paint.Style.FILL);
         fill.setColor(0x33000000); c.drawRoundRect(l, t + 1.5f * dp, l + tw + 2 * padX, b + 1.5f * dp, cr, cr, fill);
@@ -406,7 +483,12 @@ final class NavMapOverlay extends View {
     }
 
     private void drawPin(Canvas c, double lat, double lng) {
-        if (!map.latLngToScreen(lat, lng, xy)) return;
+        if (recording()) {
+            recordMarker("pin", lat, lng, 32 * dp, 36 * dp, 0.5f, 0.5f, Double.NaN,
+                    canvas -> drawPin(canvas, lat, lng));
+            return;
+        }
+        if (!projectMarker(lat, lng)) return;
         fill.setStyle(Paint.Style.FILL);
         fill.setColor(0x40000000); c.drawCircle(xy[0], xy[1] + 2 * dp, 13 * dp, fill);
         fill.setColor(0xFFFF3B30); c.drawCircle(xy[0], xy[1], 12 * dp, fill);
@@ -414,18 +496,103 @@ final class NavMapOverlay extends View {
     }
 
     private void drawCar(Canvas c, double lat, double lng, double courseDeg) {
+        if (recording()) {
+            recordMarker("car-disc", lat, lng, 40 * dp, 40 * dp, 0.5f, 0.5f, Double.NaN,
+                    canvas -> drawCarDisc(canvas, rasterX, rasterY));
+            recordMarker("car-arrow", lat, lng, 24 * dp, 24 * dp, 0.5f, 0.5f, courseDeg,
+                    canvas -> drawCarArrow(canvas, rasterX, rasterY));
+            return;
+        }
         if (!map.latLngToScreen(lat, lng, xy)) return;
         float x = xy[0], y = xy[1];
-        fill.setStyle(Paint.Style.FILL);
-        fill.setColor(0x40000000); c.drawCircle(x, y + 2 * dp, 17 * dp, fill);
-        fill.setColor(0xFFFFFFFF); c.drawCircle(x, y, 16 * dp, fill);
+        drawCarDisc(c, x, y);
         // arrow direction on screen = course minus the map's rotation (screen angle of a map direction c is c - bearing,
         // from the inverse projection in NativeMapView.latLngToScreen); heading-up camera sets bearing = course -> arrow up
         float screenDeg = (float) (courseDeg - Math.toDegrees(map.bearingRad()));
         c.save(); c.rotate(screenDeg, x, y);
+        drawCarArrow(c, x, y);
+        c.restore();
+    }
+
+    /** Purpose/Visual: unchanged white puck disc with its offset shadow, separate from the blue arrow.
+     * Invocation: Canvas path or one-time UI rasterization. Contract: no rotation of the disc shadow.
+     * Verification: original Canvas statements retained; javac only. */
+    private void drawCarDisc(Canvas c, float x, float y) {
+        fill.setStyle(Paint.Style.FILL);
+        fill.setColor(0x40000000); c.drawCircle(x, y + 2 * dp, 17 * dp, fill);
+        fill.setColor(0xFFFFFFFF); c.drawCircle(x, y, 16 * dp, fill);
+    }
+
+    /** Purpose/Visual: unchanged blue car arrow. Invocation: original Canvas rotation or GL marker quad.
+     * Contract: GL rotates only this artwork by course minus the captured Scene bearing.
+     * Verification: source and javac only; UI rotation not exercised. */
+    private void drawCarArrow(Canvas c, float x, float y) {
+        fill.setStyle(Paint.Style.FILL);
         Path a = new Path();
         a.moveTo(x, y - 10 * dp); a.lineTo(x + 8 * dp, y + 8 * dp); a.lineTo(x, y + 4 * dp); a.lineTo(x - 8 * dp, y + 8 * dp); a.close();
         fill.setColor(0xFF00A1FE); c.drawPath(a, fill);
-        c.restore();
+    }
+
+    /** Purpose: publish an immutable, ordered draw list and wake the on-demand GL surface.
+     * Invocation: all navigation data setters/updates and live-rule identity changes.
+     * Contract: UI only, no GL calls; one volatile reference swap in NativeMapView's renderer.
+     * Empty/ended navigation clears prior commands. A/B choice travels with this same list.
+     * Verification: source invariants and javac; device presentation not exercised. */
+    private void publishNavigation() {
+        if (building != null) return;
+        glLayer = FlyoverRules.INSTANCE.dbl("NAV_GL_LAYER", 1d) > 0d;
+        if (!glLayer) { map.setNavDrawList(NavGlLayer.DrawList.CANVAS); return; }
+        building = new java.util.ArrayList<>();
+        usedArtwork = new java.util.HashSet<>();
+        usedLines = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+        try {
+            drawItems(new Canvas());
+            map.setNavDrawList(new NavGlLayer.DrawList(true, building));
+            artwork.keySet().retainAll(usedArtwork);
+            lineCache.keySet().retainAll(usedLines);
+        } finally { building = null; usedArtwork = null; usedLines = null; }
+    }
+
+    private boolean recording() { return building != null && !rasterizing; }
+    private boolean projectMarker(double lat, double lng) {
+        if (!rasterizing) return map.latLngToScreen(lat, lng, xy);
+        xy[0] = rasterX; xy[1] = rasterY; return true;
+    }
+
+    /** Purpose: render the original Canvas artwork once per identity/density, not per map frame.
+     * Invocation: marker interception while building. Contract: private immutable ARGB_8888 copy
+     * published only after drawing finishes; never recycle bitmap still reachable by GL.
+     * Visual: normalized anchor plus zero pixel offset reproduces each original screen offset.
+     * Verification: ownership review/javac; Canvas-vs-texture filtering requires device comparison. */
+    private void recordMarker(String key, double lat, double lng, float width, float height,
+                              float ax, float ay, double course, java.util.function.Consumer<Canvas> painter) {
+        usedArtwork.add(key);
+        Bitmap image = artwork.get(key);
+        if (image == null) {
+            Bitmap raster = Bitmap.createBitmap(Math.max(1, (int) Math.ceil(width)), Math.max(1, (int) Math.ceil(height)), Bitmap.Config.ARGB_8888);
+            rasterX = raster.getWidth() * ax; rasterY = raster.getHeight() * ay;
+            rasterizing = true;
+            try { painter.accept(new Canvas(raster)); }
+            finally { rasterizing = false; }
+            image = raster.copy(Bitmap.Config.ARGB_8888, false);
+            if (image == null) throw new IllegalStateException("Navigation artwork allocation failed");
+            artwork.put(key, image);
+        }
+        building.add(new NavGlLayer.Marker(image, lat, lng, ax, ay, 0, 0, course));
+    }
+
+    @Override protected void onAttachedToWindow() {
+        super.onAttachedToWindow();
+        if (session != null) session.addListener(endedListener);
+        publishNavigation();
+        removeCallbacks(checkRules); post(checkRules);
+    }
+
+    @Override protected void onDetachedFromWindow() {
+        removeCallbacks(checkRules);
+        if (session != null) session.removeListener(endedListener);
+        if (glide != null) glide.cancel();
+        map.setNavDrawList(NavGlLayer.DrawList.EMPTY);
+        super.onDetachedFromWindow();
     }
 }
