@@ -230,9 +230,11 @@ final class NavMapOverlay extends View {
         NavSession s = session;
         if (s != null && s.route != null && !s.isEnded()) {
             float w = (float) r.dbl("NAV_ROUTE_WIDTH_DP", 5.8d) * dp;   // Apple web blue line: width 5.8, stroke 1.5 outside
-            casing.setStrokeWidth(w + 2 * (float) r.dbl("NAV_ROUTE_CASING_DP", 1.5d) * dp); casing.setColor((int) r.dbl("NAV_ROUTE_CASING_COLOR", (double) 0xFF004DE9L));   // Apple web blue line stroke
-            route.setStrokeWidth(w); route.setColor((int) r.dbl("NAV_ROUTE_COLOR", (double) 0xFF00A1FEL));   // Apple web blue line fill
-            done.setStrokeWidth(w); done.setColor((int) r.dbl("NAV_ROUTE_DONE_COLOR", (double) 0xFF9AA0A6L));
+            // (int)(long): a plain (int) cast of an opaque ARGB colour stored as a double (> Integer.MAX_VALUE) clamps to
+            // 0x7FFFFFFF = half-transparent white, which made the route line invisible against the roads (2026-12-06).
+            casing.setStrokeWidth(w + 2 * (float) r.dbl("NAV_ROUTE_CASING_DP", 1.5d) * dp); casing.setColor((int) (long) r.dbl("NAV_ROUTE_CASING_COLOR", (double) 0xFF004DE9L));   // Apple web blue line stroke
+            route.setStrokeWidth(w); route.setColor((int) (long) r.dbl("NAV_ROUTE_COLOR", (double) 0xFF00A1FEL));   // Apple web blue line fill
+            done.setStrokeWidth(w); done.setColor((int) (long) r.dbl("NAV_ROUTE_DONE_COLOR", (double) 0xFF9AA0A6L));
             List<double[]> pl = s.route.polyline;
             int carIdx = 0;
             if (s.status != null) {

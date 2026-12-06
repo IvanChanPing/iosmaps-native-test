@@ -1079,7 +1079,7 @@ final class IosNavView extends FrameLayout {
         return (float) com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl(key, fallback);
     }
     private static int mapColor(String key, int fallback) {
-        return (int) com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl(key, fallback);
+        return (int) (long) com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl(key, fallback);   // via long: opaque ARGB > Integer.MAX_VALUE
     }
     /** Purpose: one UI-side glass mode. Invocation: glass construction, Map switch and pre-draw refresh.
      * Contract: the saved choice defaults off; NAV_GLASS_IOS_LOOK > 0 forces it on until the live hook is cleared.
