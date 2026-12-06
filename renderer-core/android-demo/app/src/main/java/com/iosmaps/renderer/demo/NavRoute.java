@@ -3,12 +3,6 @@ package com.iosmaps.renderer.demo;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
-import java.io.ByteArrayOutputStream;
-import java.io.InputStream;
-import java.io.OutputStream;
-import java.net.HttpURLConnection;
-import java.net.URL;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -18,12 +12,11 @@ import java.util.concurrent.Executors;
 /**
  * NavRoute — real turn-by-turn route data for the iOS nav screen (IosNavView, live trips run by NavSession).
  *
- * Source: the same route data iOS Maps uses. The box relay (navroute-relay.service,
- * POST https://204-168-163-118.sslip.io/navroute/v1/directions, code /mnt/HC_Volume_105518598/agent-work/navroute)
- * calls iOS Maps' directions server (gsp-ssl.ls.apple.com/directions.arpc, ARPC requestType 44) with the request
- * iOS builds (GEOPlatform client capabilities + GEORouteAttributes defaults, REA'd from GeoServices 24B156) and
- * returns compact JSON. Auth: X-Nav-Token = BuildConfig.NAV_TTS_TOKEN (same GitHub secret as the voice relay; an
- * empty token makes every fetch fail with HTTP 401, reported through Callback.onError).
+ * Source: the same route data iOS Maps uses. Since 2026-12-06 the phone itself (AppleDirections) calls iOS Maps'
+ * directions server (gsp-ssl.ls.apple.com/directions.arpc, ARPC requestType 44) with the request iOS builds
+ * (GEOPlatform client capabilities + GEORouteAttributes defaults, REA'd from GeoServices 24B156) and builds the compact
+ * JSON parsed below. Before, the box relay (navroute-relay.service, code /mnt/HC_Volume_105518598/agent-work/navroute)
+ * did this; AppleDirections is a golden-tested port of it (same request bytes, same JSON), so no box hop or token.
  *
  * Data per route: name ("Bay Bridge"), label ("Fastest"), distance, ETA (live / static / historic seconds),
  * traffic colours + offsets, decoded route line (lat/lng list; port of +[GEOPointUtility unpackBasicPoints:]),
@@ -39,7 +32,6 @@ import java.util.concurrent.Executors;
  * Status: compile-only; box relay verified with curl (SF -> Oakland: 3 routes, 11 steps). App path UNVERIFIED.
  */
 final class NavRoute {
-    static final String RELAY_URL = "https://204-168-163-118.sslip.io/navroute/v1/directions";
 
     /** One maneuver of the route. */
     static final class Step {
@@ -134,34 +126,14 @@ final class NavRoute {
     /** Same, with Avoid Tolls / Avoid Highways and the car's course (relay passes them to iOS's request). */
     static void fetch(double fromLat, double fromLng, double toLat, double toLng, String mode, Options opt, Callback cb) {
         POOL.execute(() -> {
-            HttpURLConnection c = null;
             long t0 = System.currentTimeMillis();
             try {
-                JSONObject body = new JSONObject()
-                        .put("from", new JSONArray().put(fromLat).put(fromLng))
-                        .put("to", new JSONArray().put(toLat).put(toLng))
-                        .put("mode", mode);
-                if (opt.avoidTolls) body.put("avoidTolls", true);
-                if (opt.avoidHighways) body.put("avoidHighways", true);
-                if (opt.course >= 0 && opt.course < 360) body.put("course", opt.course);
-                c = (HttpURLConnection) new URL(RELAY_URL).openConnection();
-                c.setConnectTimeout(10_000); c.setReadTimeout(45_000);   // relay itself answers within ~32 s (review B33)
-                c.setRequestMethod("POST"); c.setDoOutput(true);
-                c.setRequestProperty("Content-Type", "application/json");
-                c.setRequestProperty("X-Nav-Token", BuildConfig.NAV_TTS_TOKEN);
-                try (OutputStream o = c.getOutputStream()) { o.write(body.toString().getBytes(StandardCharsets.UTF_8)); }
-                int code = c.getResponseCode();
-                if (code != 200) {
-                    DiagLog.log("iosnav route http=" + code + " mode=" + mode);
-                    cb.onError("HTTP " + code);
-                    return;
-                }
-                ByteArrayOutputStream buf = new ByteArrayOutputStream();
-                try (InputStream in = c.getInputStream()) {
-                    byte[] b = new byte[16384]; int n;
-                    while ((n = in.read(b)) > 0) buf.write(b, 0, n);
-                }
-                List<NavRoute> routes = parse(new JSONObject(buf.toString("UTF-8")));
+                // On the phone (2026-12-06, user: the box relay added lag): AppleDirections asks iOS Maps' own directions
+                // server (gsp-ssl.ls.apple.com/directions.arpc) directly and builds the same compact JSON the box relay did
+                // (port of navroute/apple_directions.py + relay.compact, golden-tested byte-for-byte on 4 captured routes).
+                JSONObject reply = AppleDirections.directions(fromLat, fromLng, toLat, toLng, mode,
+                        opt.avoidTolls, opt.avoidHighways, opt.course >= 0 && opt.course < 360 ? opt.course : -1);
+                List<NavRoute> routes = parse(reply);
                 DiagLog.log("iosnav route ok tolls=" + opt.avoidTolls + " hw=" + opt.avoidHighways + " course=" + (opt.course >= 0)
                         + " routes=" + routes.size() + " ms=" + (System.currentTimeMillis() - t0)
                         + (routes.isEmpty() ? "" : " steps=" + routes.get(0).steps.size() + " pts=" + routes.get(0).polyline.size()));
@@ -169,8 +141,6 @@ final class NavRoute {
             } catch (Exception e) {
                 DiagLog.log("iosnav route failed " + e.getClass().getSimpleName() + ": " + e.getMessage());
                 cb.onError(e.getClass().getSimpleName());
-            } finally {
-                if (c != null) c.disconnect();
             }
         });
     }

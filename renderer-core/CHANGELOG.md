@@ -1,6 +1,7 @@
 # Changelog
 
 ## 2026-12-06
+- Routes now come straight from Apple to the phone instead of through our server, so starting navigation is faster and no longer slows down when the server is busy.
 - During navigation the other suggested routes show as paler blue lines; tap one to switch to it.
 - Map logs and the navigation voice keep working when the phone's network can't look up the server's name: the app then connects straight to the server's address.
 - If the route download drops or the server hiccups, the app quietly tries again (up to 2 more times) instead of showing an error.
