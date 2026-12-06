@@ -33,10 +33,18 @@ import android.os.Looper;
 public final class NavService extends Service implements NavSession.Listener {
     static final String CHANNEL = "navigation";
     static final int NOTIFICATION_ID = 4711;
+    // Purpose: correlate GPS delivery without retaining locations. Invocation: service creation and GPS events.
+    // Contract: IDs/counters are diagnostic-only; four initial callbacks plus target changes avoid queue flooding.
+    // Verification: source/Java parsing; actual phone delivery remains UNVERIFIED.
+    private static final java.util.concurrent.atomic.AtomicLong DIAGNOSTIC_IDS = new java.util.concurrent.atomic.AtomicLong();
+    private static final int DIAGNOSTIC_CALLBACK_SAMPLES = 4;
+    private final long diagnosticId = DIAGNOSTIC_IDS.incrementAndGet();
+    private long diagnosticCallbacks, diagnosticCacheForwards;
+    private long diagnosticLastCurrentId = -1;
     private LocationManager lm;
     // All four callbacks overridden: below Android 11 the provider callbacks are abstract (review B01).
     private final LocationListener gps = new LocationListener() {
-        @Override public void onLocationChanged(Location l) { onGps(l); }
+        @Override public void onLocationChanged(Location l) { onGps(l, "callback"); }
         @Override public void onProviderEnabled(String p) { DiagLog.log("iosnav service provider " + p + " on"); }
         @Override public void onProviderDisabled(String p) {
             DiagLog.log("iosnav service provider " + p + " off");
@@ -68,12 +76,18 @@ public final class NavService extends Service implements NavSession.Listener {
         }
     }
 
+    // Purpose: distinguish foreground-service entry from successful GPS registration.
+    // Invocation: existing live trip start/retry. Contract: diagnostic scalars only; start/stop behavior unchanged.
+    // Verification: Java parsing/source review; runtime registration and permissions remain UNVERIFIED.
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
+        DiagLog.log("iosnav gps-diag service-enter " + diagnosticState(NavSession.current()) + " startId=" + startId);
         Notification n = build("Directions", "Locating");
         try {
             if (Build.VERSION.SDK_INT >= 29) startForeground(NOTIFICATION_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION);
             else startForeground(NOTIFICATION_ID, n);
+            DiagLog.log("iosnav gps-diag foreground-ok " + diagnosticState(NavSession.current()));
         } catch (RuntimeException e) {   // e.g. location permission missing -> Android refuses a location foreground service
+            DiagLog.log("iosnav gps-diag foreground-error " + diagnosticState(NavSession.current()) + " type=" + e.getClass().getSimpleName());
             DiagLog.log("iosnav service startForeground failed " + e.getClass().getSimpleName() + ": " + e.getMessage());
             NavSession s = NavSession.current();
             if (s != null) s.serviceFailed("Navigation could not start in the background (" + e.getClass().getSimpleName() + ").");
@@ -82,6 +96,7 @@ public final class NavService extends Service implements NavSession.Listener {
         }
         session = NavSession.current();
         if (session == null || session.isEnded()) {
+            DiagLog.log("iosnav gps-diag no-active-trip " + diagnosticState(session));
             DiagLog.log("iosnav service started without a trip -> stop");
             stopSelf();
             return START_NOT_STICKY;
@@ -93,31 +108,65 @@ public final class NavService extends Service implements NavSession.Listener {
         return START_NOT_STICKY;
     }
 
+    // Purpose: explain cache withholding separately from GPS registration and callback delivery.
+    // Invocation: existing service start. Contract: preserve provider selection and the strict <30 s wall-age gate;
+    // elapsed age is diagnostic only. No coordinates or raw Location values enter the existing bounded uploader.
+    // Verification: Java parsing/source review; cached and fresh phone observations remain UNVERIFIED.
     private void startGps() {
         boolean fine = checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED;
         boolean coarse = checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED;
+        DiagLog.log("iosnav gps-diag permissions " + diagnosticState(NavSession.current()) + " fine=" + fine + " coarse=" + coarse);
         if (session != null) session.setPrecise(fine);
         if (!fine && !coarse) { DiagLog.log("iosnav service no location permission"); session.serviceFailed("Location permission is off"); return; }
         lm = getSystemService(LocationManager.class);
         String provider = fine ? LocationManager.GPS_PROVIDER : LocationManager.NETWORK_PROVIDER;
         try {
-            if (!lm.isProviderEnabled(provider)) {
+            boolean providerEnabled = lm.isProviderEnabled(provider);
+            DiagLog.log("iosnav gps-diag register-enter " + diagnosticState(NavSession.current()) + " provider=" + provider + " enabled=" + providerEnabled);
+            if (!providerEnabled) {
                 DiagLog.log("iosnav service provider " + provider + " is OFF (Location Services off?)");
                 session.serviceFailed("Location Services Is Off");
             }
             lm.requestLocationUpdates(provider, 1000L, 0f, gps, Looper.getMainLooper());
+            DiagLog.log("iosnav gps-diag register-return " + diagnosticState(NavSession.current()) + " provider=" + provider);
             Location last = lm.getLastKnownLocation(provider);
             // a recent last fix (< 30 s) starts the route request at once instead of waiting for the first new fix
-            if (last != null && System.currentTimeMillis() - last.getTime() < 30_000) onGps(last);
+            long wallAgeMs = last != null ? System.currentTimeMillis() - last.getTime() : -1;
+            boolean forwardCached = last != null && wallAgeMs < 30_000;
+            long elapsedAgeMs = last != null ? (android.os.SystemClock.elapsedRealtimeNanos() - last.getElapsedRealtimeNanos()) / 1_000_000L : -1;
+            DiagLog.log("iosnav gps-diag cache " + diagnosticState(NavSession.current()) + " present=" + (last != null)
+                    + " wallAgeMs=" + wallAgeMs + " elapsedAgeMs=" + elapsedAgeMs
+                    + " decision=" + (forwardCached ? "forward" : last == null ? "absent" : "wall-age-withheld"));
+            if (forwardCached) onGps(last, "cache");
             DiagLog.log("iosnav service gps on provider=" + provider + " last=" + (last != null));
         } catch (SecurityException e) {
+            DiagLog.log("iosnav gps-diag registration-or-cache-error " + diagnosticState(NavSession.current()) + " type=" + e.getClass().getSimpleName());
             DiagLog.log("iosnav service gps refused " + e.getMessage());
         }
     }
 
-    private void onGps(Location l) {
+    // Purpose: observe receipt before a null/current-session gate can discard a real callback.
+    // Invocation: LocationListener or cached-fix forwarding. Contract: keep delivery to current() unchanged;
+    // sample four callbacks and every target change, with total counts retained for service teardown.
+    // Verification: Java parsing/source review; OS-to-app delivery remains UNVERIFIED.
+    private void onGps(Location l, String source) {
         NavSession s = NavSession.current();
+        boolean callback = source.equals("callback");
+        long sequence = callback ? ++diagnosticCallbacks : ++diagnosticCacheForwards;
+        long currentId = s == null ? 0 : s.diagnosticId;
+        if (!callback || sequence <= DIAGNOSTIC_CALLBACK_SAMPLES || currentId != diagnosticLastCurrentId)
+            DiagLog.log("iosnav gps-diag delivery " + diagnosticState(s) + " source=" + source + " seq=" + sequence
+                    + " decision=" + (s == null ? "drop-no-current" : "forward") + " capturedMatchesCurrent=" + (session == s));
+        diagnosticLastCurrentId = currentId;
         if (s != null) s.onLocation(l);
+    }
+
+    // Purpose: compact service/trip identity for existing diagnostics. Invocation: lifecycle and delivery records.
+    // Contract: scalar process-local IDs only; no Location access or change to the session chosen for delivery.
+    // Verification: Java parsing/source review; emitted phone correlation remains UNVERIFIED.
+    private String diagnosticState(NavSession active) {
+        return "service=" + diagnosticId + " captured=" + (session == null ? 0 : session.diagnosticId)
+                + " current=" + (active == null ? 0 : active.diagnosticId);
     }
 
     @Override public void onSession(NavSession s) {
@@ -144,9 +193,15 @@ public final class NavService extends Service implements NavSession.Listener {
         return b.build();
     }
 
+    // Purpose: retain delivery totals after sampled callbacks. Invocation: existing service destruction.
+    // Contract: existing listener cleanup order is preserved; counters do not decide navigation state.
+    // Verification: Java parsing/source review; real service teardown remains UNVERIFIED.
     @Override public void onDestroy() {
+        DiagLog.log("iosnav gps-diag service-destroy " + diagnosticState(NavSession.current())
+                + " callbacks=" + diagnosticCallbacks + " cacheForwards=" + diagnosticCacheForwards);
         running = false;
         if (lm != null) lm.removeUpdates(gps);
+        DiagLog.log("iosnav gps-diag listener-cleanup " + diagnosticState(NavSession.current()) + " managerPresent=" + (lm != null));
         if (session != null) session.removeListener(this);
         DiagLog.log("iosnav service destroyed");
         super.onDestroy();
