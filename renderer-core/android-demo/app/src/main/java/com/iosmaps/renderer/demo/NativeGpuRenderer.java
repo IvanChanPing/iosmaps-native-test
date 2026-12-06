@@ -21,17 +21,30 @@ import javax.microedition.khronos.opengles.GL10;
  * Verification: native owner host checks and Java parse; APK/Redroid pending.
  */
 final class NativeGpuRenderer implements GLSurfaceView.Renderer {
+    /** Purpose: retain one drawable placement and its immutable coverage-demand provenance.
+     * Invocation: existing UI placement construction; GL also makes clipped draw-only copies.
+     * Contract: UI captures the thread-local snapshot once; GL copies need no mutable store access.
+     * Visual: geometry/clipping is unchanged. Verification: caller review and host Java parsing. */
     static final class Tile {
         final NativeMapGeometry geometry;
+        final TileStore.SceneDemand demand;
         final double x, y, span;
         final float left, top, right, bottom;
         Tile(NativeMapGeometry g, double x, double y, double span, float l, float t, float r, float b) {
             geometry = g; this.x = x; this.y = y; this.span = span;
+            demand = TileStore.currentSceneDemand();
             left = l; top = t; right = r; bottom = b;
         }
     }
+    /** Purpose: preserve required visible members, including missing exact data, independently of fallbacks.
+     * Invocation: existing UI Scene constructor; held scenes copy this immutable demand on GL.
+     * Contract: required is readiness-only, never drawn; null geometry means data is still absent.
+     * UI row-major keys determine membership; nearest world copies are used only for hold diagnostics.
+     * Visual: all required tiles promote together. Verification: host parse/source checks, UI untested. */
     static final class Scene {
         final Tile[] tiles;
+        final TileStore.SceneDemand demand;
+        final Tile[] required;
         final double x, y, unit;
         final float density;
         final float pitch;        // camera pitch, radians (0 = flat top-down), applied by begin() (Claude 2026-12-01)
@@ -49,6 +62,21 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             this.tiles = tiles; this.x = x; this.y = y; this.unit = unit; this.density = density;
             this.pitch = pitch; this.mode = mode; this.bearing = bearing; this.appleColors = appleColors;
             this.satelliteTiles = satelliteTiles;
+            demand = tiles.length == 0 ? TileStore.currentSceneDemand() : tiles[0].demand;
+            required = new Tile[demand == null ? 0 : demand.requested.length];
+            for (int i = 0; i < required.length; i++) {
+                TileKey key = demand.requested[i];
+                double span = Math.scalb(1.0, 12 - key.z);
+                double px = key.x * span;
+                px += Math.rint((x - px - span / 2) / 4096.0) * 4096.0;
+                required[i] = new Tile(demand.exact[i], px, key.y * span, span, 0, 0, 1, 1);
+            }
+        }
+        Scene(Scene camera, Tile[] tiles) {
+            this.tiles = tiles; demand = camera.demand; required = camera.required;
+            x = camera.x; y = camera.y; unit = camera.unit; density = camera.density;
+            pitch = camera.pitch; mode = camera.mode; bearing = camera.bearing;
+            appleColors = camera.appleColors; satelliteTiles = camera.satelliteTiles;
         }
     }
     private static final class Cached {
@@ -168,6 +196,8 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
     // Purpose: render the latest scene using resident immutable resources.
     // Invocation: on-demand GL callback after gesture, resize, tile/style arrival.
     // Contract: draw all current coverage before LRU eviction; no GL access from UI.
+    // Coherent vector replacements reserve the existing fade layer exclusively, render both cohorts
+    // with the live camera, and blend once after incoming detail/buildings. Timeout/Flyover keep tile fades.
     // Visual: parent clips stay while detail loads, with the original Y-up mapping.
     // Verification: host submission/translation tests; device frame timing pending.
     // Frosted glass under the round nav buttons (GlassBlurPass): blurred last, after the road names, on every frame.
@@ -194,6 +224,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             // Visual: immediate opaque raster quads/gray gaps. Verification: source-only, UI unbuilt.
             SatelliteTiles raster = satellite;
             if (value.mode == NativeMapView.MODE_SATELLITE) {
+                if (holdMode != value.mode) { resetSceneHold(); holdMode = value.mode; }
                 if (live != null && live.hasGpuTiles()) live.glReleaseAll(liveGl);
                 copyCamera(owner, labelCamera);
                 if (raster != null) raster.draw(value, labelCamera);
@@ -209,20 +240,23 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             float z = (float) (Math.log(16.0 * value.unit / value.density) / Math.log(2));
             uploadedThisFrame = 0; deferredThisFrame = 0; freshNanosFrame = residentNanosFrame = freshTilesFrame = 0;
             uploadNanosFrame = stencilNanosFrame = directNanosFrame = 0; uploadPiecesFrame = 0; treeNanosFrame = 0;
-            value = holdOrSwitch(value);
             // No-flash hand-over (Claude 2026-12-01, user: "noticeable flash when it switches from one tile to the next";
             // build-11 log: 125 tile-frames where a chosen tile was still uploading and drew NOTHING -> bare land).
             // Like Apple's pending scene, keep showing what was on screen there until the new tile is GPU-ready:
             // a tile that can't draw yet is replaced by last frame's drawn tiles, clipped to its area.
             // Tile cross-fade (on by default, live key TESTAPP_TILE_FADE_MS). Pass 1 draws fading tiles opaque
             // into the offscreen layer; pass 2 below shows their predecessors; pass 3 blends the layer over them.
-            long now = System.nanoTime();
             // Tile fade-in ON by default again (user 2026-12-03 "make tiles fade in"; builds 9-10 user liked it, felt no lag).
             // Live key TESTAPP_TILE_FADE_MS (default 300 ms, 0 = off) via the existing rules reader: no rebuild to tune/disable.
             double fadeMs = com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_TILE_FADE_MS", 300d);
-            boolean tileFade = Double.isFinite(fadeMs) && fadeMs > 0d;
-            fadeNs = tileFade ? (long) (Math.min(fadeMs, 5000d) * 1_000_000d) : FADE_NS;
+            sceneFadeEnabled = Double.isFinite(fadeMs) && fadeMs > 0d;
+            fadeNs = sceneFadeEnabled ? Math.max(1L, (long) (Math.min(fadeMs, 5000d) * 1_000_000d)) : FADE_NS;
+            value = holdOrSwitch(value);
+            long now = System.nanoTime(); // sample after holdOrSwitch can commit the shared transition start
+            boolean tileFade = sceneFadeEnabled && transitionFrom == null && (value.demand == null || holdReleased
+                    || value.mode == NativeMapView.MODE_FLYOVER);
             if (!tileFade) fades.clear();
+            if (transitionFrom != null) drawOutgoingScene(new Scene(value, transitionFrom), styles, z);
             java.util.ArrayList<Tile> fading = tileFade ? classifyFades(value, now) : NO_TILES;
             if (!fading.isEmpty()) {
                 beginLayer(owner, width, height);
@@ -279,7 +313,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
                     drawBuildingPass(value, drawn);
                 }
             }
-            boolean animating = false;
+            boolean animating = transitionFrom != null;
             // What the user actually sees this frame: drawn/held tiles plus every fade already composited.
             java.util.ArrayList<Tile> shown = new java.util.ArrayList<>(drawn);
             for (Tile tile : fading) {
@@ -294,6 +328,16 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
                 // native side projects the tile through the camera (bearing/pitch) and blends only pixels it painted
                 composite(owner, FADE_EASE.getInterpolation(t), tx, ty, unit, tile.left, 1 - tile.bottom, tile.right, 1 - tile.top);
                 if (t >= 1f) fades.remove(tile.geometry); else animating = true;
+            }
+            if (transitionFrom != null) {
+                float t = Math.min(1f, (now - transitionStart) / (float) fadeNs);
+                // The retained layer already contains old ground, detail and buildings. Blend it once,
+                // using a screen scissor, so tall buildings crossing tile boundaries are not clipped away.
+                setPitch(owner, 0f); setBearing(owner, 0f);
+                float extent = Math.max(width, height);
+                composite(owner, 1f - FADE_EASE.getInterpolation(t), 0, height, extent,
+                        0, 0, width / extent, height / extent);
+                setPitch(owner, value.pitch); setBearing(owner, value.bearing);
             }
             // Flash fix (user 2026-12-04 "a tile flash sometimes"): a new tile used to fade in over the previous SCENE
             // list, which can name tiles that were never drawn (still uploading / waiting for buildings). If those
@@ -417,45 +461,115 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         prevX0 = s.x - hw; prevX1 = s.x + hw; prevY0 = s.y - hh; prevY1 = s.y + hh;
     }
     private long perfHeld, perfFadeUnderMiss, perfHoldFrames, perfHoldSwitches, perfHoldTimeouts, perfHoldNoCover;
+    private long perfHoldWaitTiles, perfHoldDataWaitTiles, perfHoldGpuWaitTiles, perfHoldTargets, perfSceneFades;
 
-    // Whole-view switch (iOS md::PendingSceneLogic, user 2026-12-04 "switches to the new view all at once"): every tile
-    // of the incoming view is prepared first (uploads within the frame budget, buildings ready) without being drawn.
-    // While any is not ready, the last COMPLETE view keeps being drawn with the new camera; when all are ready the
-    // whole view switches at once (the tile fade then runs from what was on screen). The hold is only used while the
-    // complete view fully covers the area still loading - otherwise its edge would be blank - and at most
-    // TESTAPP_SCENE_HOLD_MS (live key, default 1500, 0 = off); past that, the per-tile hold below takes over.
+    /** Purpose: wait for the desired visible cohort, not a resolved list containing ready fallbacks.
+     * Invocation: one pre-pass per vector GL frame; required exact data and prepare's full GPU readiness
+     * must both pass before promotion. CPU/name arrivals do not restart a target's monotonic deadline.
+     * Contract: TESTAPP_SCENE_HOLD_MS (1500, 0 disables) releases a pending generation once; uploads retain
+     * their existing budget. Superseding targets discard pending membership, never freeze the camera.
+     * Uncovered pan edges draw incoming fallbacks below the retained cohort. Startup/timeout remains progressive.
+     * Visual: zoom replacement has one shared TESTAPP_TILE_FADE_MS (300) clock, including 3D geometry.
+     * Verification: source/parser and host invariant checks; phone pixels, timing and memory remain untested. */
     private Tile[] complete;
-    private long holdSince;
+    private Tile[] transitionFrom;
+    private Object holdTarget;
+    private long holdSince, transitionStart;
+    private int holdMode = -1;
+    private boolean holdAppleColors, holdReleased, holdComplete, sceneFadeEnabled;
     private Scene holdOrSwitch(Scene incoming) {
+        long now = System.nanoTime();
+        if (holdMode != incoming.mode || holdAppleColors != incoming.appleColors) {
+            resetSceneHold(); holdMode = incoming.mode; holdAppleColors = incoming.appleColors;
+        }
+        if (!sceneFadeEnabled || now - transitionStart >= fadeNs) transitionFrom = null;
+        if (incoming.demand == null || incoming.mode == NativeMapView.MODE_FLYOVER) return incoming;
+        if (holdTarget != incoming.demand.target) {
+            holdTarget = incoming.demand.target; holdSince = now;
+            holdReleased = false; holdComplete = false; perfHoldTargets++;
+        }
         double holdMs = com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_SCENE_HOLD_MS", 1500d);
         java.util.ArrayList<Tile> waiting = new java.util.ArrayList<>();
-        for (Tile t : incoming.tiles) if (!prepare(t, incoming)) waiting.add(t);
-        if (waiting.isEmpty()) {
-            if (holdSince != 0) perfHoldSwitches++;
-            complete = incoming.tiles; holdSince = 0;
+        for (Tile t : incoming.required) {
+            if (t.geometry == null) { waiting.add(t); perfHoldDataWaitTiles++; }
+            else if (!prepare(t, incoming)) { waiting.add(t); perfHoldGpuWaitTiles++; }
+        }
+        perfHoldWaitTiles += waiting.size();
+        boolean drawsReady = true;
+        for (Tile t : incoming.tiles) if (!prepare(t, incoming)) drawsReady = false;
+        if (waiting.isEmpty() && drawsReady && (transitionFrom == null || sameTiles(complete, incoming.tiles))) {
+            if (!sameTiles(complete, incoming.tiles) && complete != null && sceneFadeEnabled && !holdReleased) {
+                transitionFrom = heldTiles(incoming); transitionStart = now; perfSceneFades++;
+            }
+            if (!holdComplete) { perfHoldSwitches++; holdComplete = true; }
+            complete = incoming.tiles;
             return incoming;
         }
-        long now = System.nanoTime();
-        if (holdSince == 0) holdSince = now;
-        boolean expired = !(holdMs > 0d) || now - holdSince > (long) (holdMs * 1_000_000d);
-        if (expired) { if (holdMs > 0d && complete != null) perfHoldTimeouts++; complete = null; return incoming; }
-        if (complete == null) return incoming;
-        // Partial cover (user 2026-12-04: outlines "swipe across the screen", phone log a9555e3: holdNoCover 7-20/s,
-        // holdTimeouts 0): one new tile reaching past the old view used to drop the hold for the WHOLE screen, so every
-        // tile then appeared on its own. Now the part the old view covers keeps holding and switches together; only
-        // new tiles outside it (nothing else to show there) are drawn as they become ready, under the old view.
+        boolean expired = !Double.isFinite(holdMs) || !(holdMs > 0d)
+                || now - holdSince >= (long) (holdMs * 1_000_000d);
+        if (holdReleased || expired) {
+            if (!holdReleased && Double.isFinite(holdMs) && holdMs > 0d) perfHoldTimeouts++;
+            holdReleased = true; complete = null; transitionFrom = null;
+            return incoming;
+        }
+        deferredThisFrame++; // includes missing CPU data: keep the hold deadline observable without tile callbacks
+        if (complete == null) {
+            if (drawsReady && incoming.tiles.length > 0) complete = incoming.tiles;
+            return incoming;
+        }
         if (!covers(complete, waiting)) perfHoldNoCover++;
         for (Tile t : complete) if (!prepare(t, incoming)) return incoming;   // complete view must still be drawable
         perfHoldFrames++;
-        deferredThisFrame++;   // keep frames coming until the new view is ready
-        // Ready incoming tiles that reach past the complete view (pan edges) are drawn first, under it, so the held
-        // frame never shows bare background where the new view already has a drawable tile.
+        return new Scene(incoming, heldTiles(incoming));
+    }
+    /** Purpose/Invocation: retain old coverage while adding exposed pan edges underneath, for holds and fades.
+     * Contract: use the existing union test; never admit a covered replacement early. Camera stays incoming.
+     * Visual: new edge fallbacks remain visible. Verification: host source checks; device pan test pending. */
+    private Tile[] heldTiles(Scene incoming) {
         java.util.ArrayList<Tile> held = new java.util.ArrayList<>(complete.length + 4);
         java.util.List<Tile> completeList = java.util.Arrays.asList(complete);
         for (Tile t : incoming.tiles) if (!coveredBy(t, completeList)) held.add(t);   // ready or not: per-tile no-flash path
         java.util.Collections.addAll(held, complete);
-        return new Scene(held.toArray(new Tile[0]), incoming.x, incoming.y, incoming.unit, incoming.density, incoming.pitch,
-                incoming.mode, incoming.bearing, incoming.appleColors, incoming.satelliteTiles);
+        return held.toArray(new Tile[0]);
+    }
+    /** Purpose/Invocation: compare presented cohorts before starting a shared transition.
+     * Contract: metadata-only copies retain gpuId; names cannot restart identical geometry/clips.
+     * Verification: actual publication/caller review and host source checks; UI pending. */
+    private static boolean sameTiles(Tile[] a, Tile[] b) {
+        if (a == b) return true;
+        if (a == null || b == null || a.length != b.length) return false;
+        for (int i = 0; i < a.length; i++) {
+            Tile x = a[i], y = b[i];
+            if (x.geometry.gpuId != y.geometry.gpuId || x.x != y.x || x.y != y.y || x.span != y.span
+                    || x.left != y.left || x.top != y.top || x.right != y.right || x.bottom != y.bottom) return false;
+        }
+        return true;
+    }
+    /** Purpose: retain the entire outgoing vector scene in the existing depth-backed fade layer.
+     * Invocation: shared scene transition before incoming base/detail/building passes on the default target.
+     * Contract: reuse retained uploads and native begin/endLayer; no new targets, decoding or IO. Incoming
+     * depth stays on the default target for labels; current camera/style are used for both cohorts.
+     * Visual: ground, detailed surfaces and raised buildings fade on one clock, with no tile-sized masks.
+     * Verification: native layer/depth source contract and Java parsing; GPU/UI presentation untested. */
+    private void drawOutgoingScene(Scene outgoing, IosRoadStyles styles, float z) {
+        beginLayer(owner, width, height);
+        begin(owner, width, height); // opaque ground, with the layer's own depth/stencil attachment
+        java.util.ArrayList<Tile> drawn = new java.util.ArrayList<>(outgoing.tiles.length);
+        for (Tile t : outgoing.tiles) {
+            if (render(t, outgoing, styles, z)) drawn.add(t); else perfFadeUnderMiss++;
+        }
+        if (outgoing.mode == NativeMapView.MODE_3D) {
+            drawDetailedPass(outgoing, drawn); drawBuildingPass(outgoing, drawn);
+        }
+        endLayer(owner);
+        begin(owner, width, height);
+    }
+    /** Purpose/Invocation: discard presentation references on context loss or mode/palette changes.
+     * Contract: no GPU calls; old names cannot seed a new context's fade. Verification: lifecycle source review. */
+    private void resetSceneHold() {
+        complete = transitionFrom = null; holdTarget = null; holdSince = transitionStart = 0;
+        holdReleased = holdComplete = false; holdMode = -1;
+        lastDrawn = java.util.Collections.emptyList(); prevTiles = null; prevGeometries.clear(); fades.clear();
     }
     /** True when every waiting tile's area is covered by the union of the tiles in {@code view}.
      *  Fix 2026-12-04 (user video 01:47:41, 4.4-4.6 s, rotated pinch): the old test required {@code view} to fill its
@@ -924,6 +1038,8 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
     // Purpose: expose GL-frame cost and Java-heap pressure during Map→3D OOM diagnosis.
     // Invocation: onDrawFrame reports once per second through the existing DiagLog uploader.
     // Contract: GL-thread only, no UI I/O; heap is Java-used bytes, separate from native/GPU memory.
+    // holdWaitTiles is missing tile-frames (data + GPU); holdTargets/switches/timeouts/fades count events.
+    // Keep hold counters first: DiagLog retains only the first 600 characters of ordinary lines.
     // Verification: Java parse and source review; new APK/phone telemetry remains untested.
     private long perfWindow, perfFrames, perfNanos, perfMax, perfDirect, perfStencil, perfTiles, perfDeferred;
     private long perfLabelNanos, perfLabelMax, perfLabelAgain;
@@ -947,14 +1063,19 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
                     + " redrawRequests=" + perfLabelAgain);
             perfLabelNanos = perfLabelMax = perfLabelAgain = 0;
             DiagLog.log(String.format(java.util.Locale.US,
-                    "gl frames=%d avgMs=%.2f maxMs=%.2f tiles/f=%.1f direct/f=%.0f stencil/f=%.0f gpuCache=%d gpuMB=%d javaHeapMB=%d deferred=%d"
+                    "gl frames=%d holdFrames=%d holdSwitches=%d holdTimeouts=%d holdNoCover=%d"
+                    + " holdWaitTiles=%d holdDataWaitTiles=%d holdGpuWaitTiles=%d holdTargets=%d sceneFades=%d"
+                    + " avgMs=%.2f maxMs=%.2f tiles/f=%.1f direct/f=%.0f stencil/f=%.0f gpuCache=%d gpuMB=%d javaHeapMB=%d deferred=%d"
                     + " freshTiles=%d freshMaxMs=%.2f residentMaxMs=%.2f uploadMaxMs=%.2f stencilMaxMs=%.2f directMaxMs=%.2f"
-                    + " late=%d evicted=%d piecesMax=%d uploadKBMax=%d held=%d fadeUnderMiss=%d holdFrames=%d holdSwitches=%d holdTimeouts=%d holdNoCover=%d treeMaxMs=%.2f",
-                    perfFrames, perfNanos / 1e6 / perfFrames, perfMax / 1e6, (double) perfTiles / perfFrames,
+                    + " late=%d evicted=%d piecesMax=%d uploadKBMax=%d held=%d fadeUnderMiss=%d treeMaxMs=%.2f",
+                    perfFrames, perfHoldFrames, perfHoldSwitches, perfHoldTimeouts, perfHoldNoCover,
+                    perfHoldWaitTiles, perfHoldDataWaitTiles, perfHoldGpuWaitTiles, perfHoldTargets, perfSceneFades,
+                    perfNanos / 1e6 / perfFrames, perfMax / 1e6, (double) perfTiles / perfFrames,
                     (double) perfDirect / perfFrames, (double) perfStencil / perfFrames, cache.size(), gpuBytes >> 20, javaHeapMB, perfDeferred,
                     perfFreshTiles, perfFreshMaxNanos / 1e6, perfResidentMaxNanos / 1e6, perfUploadMax / 1e6,
-                    perfStencilMax / 1e6, perfDirectMax / 1e6, perfLate, perfEvicted, perfPiecesMax, perfUploadBytesMax >> 10, perfHeld, perfFadeUnderMiss, perfHoldFrames, perfHoldSwitches, perfHoldTimeouts, perfHoldNoCover, perfTreeMax / 1e6));
+                    perfStencilMax / 1e6, perfDirectMax / 1e6, perfLate, perfEvicted, perfPiecesMax, perfUploadBytesMax >> 10, perfHeld, perfFadeUnderMiss, perfTreeMax / 1e6));
             perfHeld = 0; perfFadeUnderMiss = 0; perfHoldFrames = perfHoldSwitches = perfHoldTimeouts = perfHoldNoCover = 0;
+            perfHoldWaitTiles = perfHoldDataWaitTiles = perfHoldGpuWaitTiles = perfHoldTargets = perfSceneFades = 0;
             perfPiecesMax = perfUploadBytesMax = 0;
             perfUploadMax = perfStencilMax = perfDirectMax = perfLate = perfEvicted = perfTreeMax = 0;
             perfDeferred = 0; perfFreshMaxNanos = perfFreshTiles = perfResidentMaxNanos = 0;
@@ -972,6 +1093,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
     // Contract: destroy(false) makes no GL calls; cache identities cannot survive contexts.
     // Verification: AOSP join/finally ordering reviewed; host context-loss tests pass.
     void abandon() {
+        resetSceneHold();
         if (owner != 0) { destroy(owner, false); owner = 0; }
         roadLabels.abandon(); // old context destroyed, or GL thread already joined: no GL calls
         SatelliteTiles raster = satellite;

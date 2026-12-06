@@ -43,6 +43,16 @@ final class NavSession {
     private static NavSession current;
     static NavSession current() { return current; }
 
+    // Purpose: correlate accepted/rejected fixes with a particular live trip, without retaining location data.
+    // Invocation: session creation and existing GPS/end paths. Contract: diagnostic-only process-local IDs;
+    // sample four fixes plus decision changes to preserve the existing bounded upload queue.
+    // Verification: Java parsing/source review; real GPS decision traces remain UNVERIFIED.
+    private static final java.util.concurrent.atomic.AtomicLong DIAGNOSTIC_IDS = new java.util.concurrent.atomic.AtomicLong();
+    private static final int DIAGNOSTIC_FIX_SAMPLES = 4;
+    final long diagnosticId = DIAGNOSTIC_IDS.incrementAndGet();
+    private long diagnosticFixCount, diagnosticAcceptedFixes, diagnosticStaleFixes;
+    private String diagnosticLastFixDecision;
+
     final double destLat, destLng; final String destName;
     Phase phase = Phase.LOCATING;
     String failReason = "";
@@ -70,7 +80,10 @@ final class NavSession {
         settings = app.getSharedPreferences("ios-nav-settings", Context.MODE_PRIVATE);
     }
 
-    /** Starts a live trip (ends any previous one) and the foreground service that owns GPS. */
+    /** Purpose: start a live trip and identify it across service/fix diagnostics.
+     * Invocation: existing Directions, Real Nav and Resume flow through MapActivity.
+     * Contract: end the previous trip, persist this destination and start GPS as before; IDs only label diagnostics.
+     * Verification: Java parsing/source review; phone start and diagnostic delivery remain UNVERIFIED. */
     static NavSession start(Context ctx, double lat, double lng, String name) { return start(ctx, lat, lng, name, false); }
 
     /** steps = iOS 'Steps' trip: same route + GPS, but the screen browses maneuvers and nothing is spoken. */
@@ -82,7 +95,7 @@ final class NavSession {
         ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
                 .putLong("lat", Double.doubleToLongBits(lat)).putLong("lng", Double.doubleToLongBits(lng))
                 .putString("name", name).apply();
-        DiagLog.log("iosnav session start dest=" + name);
+        DiagLog.log("iosnav session start dest=" + name + " trip=" + current.diagnosticId);
         NavService.start(ctx);
         current.ui.postDelayed(current.tick, 1000);
         return current;
@@ -99,16 +112,20 @@ final class NavSession {
     void addListener(Listener l) { if (!listeners.contains(l)) listeners.add(l); l.onSession(this); }
     void removeListener(Listener l) { listeners.remove(l); }
 
-    /** End Route: stops GPS, the service, the notification and forgets the saved trip. */
+    /** Purpose: stop the existing trip and retain sampled GPS totals for diagnosis.
+     * Invocation: End Route or session replacement. Contract: existing teardown/order and saved-trip clearing remain;
+     * counters are diagnostic only and repeated end calls cannot change the terminal decision.
+     * Verification: Java parsing/source review; phone teardown and correlation remain UNVERIFIED. */
     void end(String why) {
-        if (ended) return;
+        if (ended) { DiagLog.log("iosnav gps-diag already-ended trip=" + diagnosticId); return; }
         ended = true; requestGen++;
         ui.removeCallbacks(tick);
         clearSavedTrip(app);
         if (current == this) current = null;
         NavService.stop(app);
         if (prompter != null) prompter.release();
-        DiagLog.log("iosnav session end why=" + why);
+        DiagLog.log("iosnav session end why=" + why + " trip=" + diagnosticId + " fixes=" + diagnosticFixCount
+                + " accepted=" + diagnosticAcceptedFixes + " stale=" + diagnosticStaleFixes);
         for (Listener l : new ArrayList<>(listeners)) l.onSession(this);
         listeners.clear();
     }
@@ -127,12 +144,16 @@ final class NavSession {
         requestRoute(lastFix, false);
     }
 
-    /** GPS fix from NavService (main thread). */
+    /** Purpose: distinguish each existing location acceptance gate before the first route request.
+     * Invocation: NavService cached or listener delivery on the main thread. Contract: ended/precise checks retain
+     * their order; >10 s elapsed age stays rejected. Only diagnostic counters/records are added, without coordinates.
+     * Verification: Java parsing/source review; actual callback receipt and acceptance remain UNVERIFIED. */
     void onLocation(Location l) {
-        if (ended || !preciseLocation) return;   // no turn-by-turn on approximate location (iOS needs precise location)
+        diagnosticFixCount++;
+        if (ended || !preciseLocation) { traceFix(ended ? "ended" : "imprecise", -1); return; }   // precise location required
         // fix time = when the fix was taken (elapsed-realtime age), not when it was delivered (review B03)
         long ageMs = (android.os.SystemClock.elapsedRealtimeNanos() - l.getElapsedRealtimeNanos()) / 1_000_000L;
-        if (ageMs > 10_000) { DiagLog.log("iosnav session stale fix ignored ageMs=" + ageMs); return; }
+        if (ageMs > 10_000) { diagnosticStaleFixes++; traceFix("stale", ageMs); DiagLog.log("iosnav session stale fix ignored ageMs=" + ageMs); return; }
         NavEngine.Fix f = new NavEngine.Fix(l.getLatitude(), l.getLongitude(),
                 l.hasAccuracy() ? l.getAccuracy() : -1,
                 l.hasBearing() ? l.getBearing() : -1,
@@ -140,11 +161,25 @@ final class NavSession {
                 l.hasSpeed() ? l.getSpeed() : -1,
                 System.currentTimeMillis() - Math.max(0, ageMs));
         lastFix = f; lastFixMs = f.timeMs;
-        if (phase == Phase.FAILED) return;   // waiting for Try Again
-        if (phase == Phase.LOCATING) { requestRoute(f, false); return; }
+        diagnosticAcceptedFixes++;
+        if (phase == Phase.FAILED) { traceFix("waiting-retry", ageMs); return; }   // waiting for Try Again
+        if (phase == Phase.LOCATING) { traceFix("request-route", ageMs); requestRoute(f, false); return; }
+        traceFix("accepted", ageMs);
         if (engine == null) { notifyListeners(); return; }
         NavEngine.Status s = engine.onFix(f);
         apply(s, f);
+    }
+
+    // Purpose: bounded, coordinate-free evidence for otherwise silent GPS gates.
+    // Invocation: onLocation at the actual decision. Contract: first four decisions plus changes; age -1 means
+    // not inspected because an earlier gate rejected delivery. Counts continue when repeated records are omitted.
+    // Verification: Java parsing/source review; upload and phone decision coverage remain UNVERIFIED.
+    private void traceFix(String decision, long ageMs) {
+        if (diagnosticFixCount <= DIAGNOSTIC_FIX_SAMPLES || !decision.equals(diagnosticLastFixDecision))
+            DiagLog.log("iosnav gps-diag fix trip=" + diagnosticId + " seq=" + diagnosticFixCount + " decision=" + decision
+                    + " elapsedAgeMs=" + ageMs + " phase=" + phase + " ended=" + ended + " precise=" + preciseLocation
+                    + " gen=" + requestGen);
+        diagnosticLastFixDecision = decision;
     }
 
     /** NavService says only approximate location is allowed (no turn-by-turn without precise location). */
@@ -203,10 +238,14 @@ final class NavSession {
         return o;
     }
 
+    // Purpose: correlate the first native route request with its accepted fix and trip.
+    // Invocation: accepted LOCATING fix, retry or reroute. Contract: existing generation and phase ordering retained;
+    // adding IDs to the existing log does not change fetch arguments, callbacks or cancellation.
+    // Verification: Java parsing/source review; actual fix-to-request transition remains UNVERIFIED.
     private void requestRoute(NavEngine.Fix from, boolean reroute) {
         final int gen = ++requestGen;
         setPhase(reroute ? Phase.REROUTING : Phase.LOADING);
-        DiagLog.log("iosnav session request " + (reroute ? "reroute" : "route"));
+        DiagLog.log("iosnav session request " + (reroute ? "reroute" : "route") + " trip=" + diagnosticId + " gen=" + gen);
         NavRoute.fetch(from.lat, from.lng, destLat, destLng, "drive", options(from), new NavRoute.Callback() {
             @Override public void onRoutes(List<NavRoute> routes) {
                 ui.post(() -> {
@@ -279,8 +318,12 @@ final class NavSession {
         return true;
     }
 
+    // Purpose: identify the trip/generation owning an existing phase transition.
+    // Invocation: existing session state paths. Contract: preserve notification ordering and phase assignment;
+    // diagnostic IDs do not choose states. Verification: Java parsing/source review; phone phases UNVERIFIED.
     private void setPhase(Phase p) {
-        if (phase != p) DiagLog.log("iosnav session phase " + phase + " -> " + p + (p == Phase.FAILED ? " (" + failReason + ")" : ""));
+        if (phase != p) DiagLog.log("iosnav session phase " + phase + " -> " + p + (p == Phase.FAILED ? " (" + failReason + ")" : "")
+                + " trip=" + diagnosticId + " gen=" + requestGen);
         phase = p;
         notifyListeners();
     }

@@ -36,6 +36,7 @@
 - Fixed: navigation keeps the map style you were browsing in (Flyover, 3D or Satellite) until you pick a different one in the Map card.
 - Fixed: the map no longer stays tilted after you end a route.
 - Fixed: the bottom card is solid dark again at night.
+- New: the real GPS navigation work is now in this build too. "Real Nav" guides you to a pin you dropped, and "Sim Nav" plays the demo trip, both with the new iOS-style screens.
 - The map now fills the whole screen, under the status bar and the bottom bar, like iOS.
 - The bottom card now sits lower, closer to the bottom edge like iOS (just above the buttons if your phone shows navigation buttons).
 - Lane arrows in the demo trip now only appear as you get close to the turn, like iOS, instead of the whole time.

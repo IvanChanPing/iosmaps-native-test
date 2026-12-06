@@ -1,5 +1,9 @@
 # Changelog
 
+- 2026-12-05: 3D ground, roads and the bridge frame are no longer washed out and too bright; they now show their real colours like on iPhone.
+- 2026-12-05: When Apple's server refuses one map layer, the other layers keep loading, so the map no longer goes half blank.
+- 2026-12-05: Test builds now record more detail when Apple's map server refuses a request, so we can find out why.
+- 2026-12-05: Zooming in and out no longer fills the map one square at a time; the old view stays until the new one is ready, then it fades in all at once.
 - 2026-12-05: 3D landmarks like One World Trade Center are now brighter, matching the iPhone. Trees and plain buildings are unchanged.
 - 2026-12-05: 3D buildings, trees and bridges now stand on the map instead of floating above it. Bridges and ramps still rise above the street around them.
 - 2026-12-05: Less memory use while moving around in 3D, to stop the slowdowns and crashes when zoomed out.
@@ -37,3 +41,15 @@
 - Publishes the main-latest build as the repository's latest release instead of a prerelease.
 
 - 2026-12-05 16:53 Reduce repeated local tile loading by remembering actual tile sizes, bounding prefetch admission and retaining visible coverage during cache trimming; host policy/source checks passed, phone validation pending.
+
+- 2026-12-05 21:17: Source-only navigation entry draft: ordinary Nav requests a live trip to the selected pin, with a selection hint when absent; long-press Nav explicitly starts the demo. Restored selection redraws the pin; close/end clear it. JDK parse-only and six source checks passed; Android compilation and phone UI/GPS acceptance incomplete. Uncommitted on codex/actual-nav-20261205; no APK.
+
+- 2026-12-05 21:50 Nav now uses your selected destination; touch and hold Nav for the demo. Selected pins return after rotation and dismissed pins clear. Source-only checkpoint; Android compilation and phone testing pending.
+
+- 2026-12-06 14:49 Built the live Nav entry changes from e37c7dc in diagnostic Actions run47662441009. APK15152985bytes SHA256a71cdebc36f40a2ef572fe8fd3ed75e38c9e283aad28c586082f0da43870861d; usual test signing key and HTTPS download verified. Phone testing pending; blue-line animation port not included.
+
+- 2026-12-06 14:56 — Separate Real Nav and Sim Nav controls; remove navigation longpress shortcut, update destination hint and owner documentation. Source parsing2/2 and diff check passed; APK not rebuilt.
+
+- 2026-12-06 15:02 — Built and delivered test APK with separate Real Nav and Sim Nav buttons from 6e3e539 (Actions 47664151220), diagnostics enabled. APK 15152985 bytes SHA256 464b8aaaa5e25a35506a0dc5d81514166a2c0a3326227dc65bff4d68406ff475; signing and HTTPS download checks passed; phone UI untested.
+
+- 2026-12-06 15:32 — Add bounded GPS registration, cache-age, callback/session and fix-decision diagnostics with automatic upload; retain existing navigation behavior. Source parsing 2/2 and whitespace checks passed, Sol reviewed; APK not rebuilt and root cause not yet proven.
