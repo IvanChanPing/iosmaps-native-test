@@ -10,8 +10,6 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
-import java.net.HttpURLConnection;
-import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.Collection;
@@ -414,29 +412,30 @@ final class NavVoice {
         if (!inFlight.add(key)) return;
         queue.execute(() -> {
             if (f.exists()) { inFlight.remove(key); return; }
-            HttpURLConnection c = null;
             long t0 = System.currentTimeMillis();
+            int fb0 = BoxNet.fallbacks();
             try {
-                c = (HttpURLConnection) new URL(RELAY_URL).openConnection();
-                c.setConnectTimeout(10_000); c.setReadTimeout(240_000);   // relay may queue for minutes
-                c.setRequestMethod("POST"); c.setDoOutput(true);
-                c.setRequestProperty("Content-Type", "application/json");
-                c.setRequestProperty("X-Nav-Token", BuildConfig.NAV_TTS_TOKEN);
                 org.json.JSONObject body = new org.json.JSONObject().put("text", text).put("voice", voice);
-                try (OutputStream o = c.getOutputStream()) { o.write(body.toString().getBytes(StandardCharsets.UTF_8)); }
-                int code = c.getResponseCode();
-                if (code != 200) { DiagLog.log("iosnav voice fetch http=" + code + " voice=" + voice); return; }
+                // Through BoxNet (2026-12-06): a failed name lookup of the sslip.io relay falls back to its address.
+                okhttp3.Request req = new okhttp3.Request.Builder().url(RELAY_URL)
+                        .header("X-Nav-Token", BuildConfig.NAV_TTS_TOKEN)
+                        .post(okhttp3.RequestBody.create(body.toString().getBytes(StandardCharsets.UTF_8),
+                                okhttp3.MediaType.get("application/json"))).build();
                 File tmp = new File(dir, f.getName() + "." + Thread.currentThread().getId() + ".tmp");
-                try (InputStream in = c.getInputStream(); OutputStream o = new FileOutputStream(tmp)) {
-                    byte[] buf = new byte[16384]; int n;
-                    while ((n = in.read(buf)) > 0) o.write(buf, 0, n);
+                try (okhttp3.Response r = BoxNet.client(null, 240_000).newCall(req).execute()) {   // relay may queue for minutes
+                    int code = r.code();
+                    if (code != 200) { DiagLog.log("iosnav voice fetch http=" + code + " voice=" + voice); return; }
+                    try (InputStream in = r.body().byteStream(); OutputStream o = new FileOutputStream(tmp)) {
+                        byte[] buf = new byte[16384]; int n;
+                        while ((n = in.read(buf)) > 0) o.write(buf, 0, n);
+                    }
                 }
+                if (BoxNet.fallbacks() != fb0) DiagLog.log("iosnav voice fetch used address fallback (name lookup failed)");
                 if (!tmp.renameTo(f)) DiagLog.log("iosnav voice cache rename failed");
                 DiagLog.log("iosnav voice fetched ms=" + (System.currentTimeMillis() - t0) + " bytes=" + f.length() + " \"" + text + "\"");
             } catch (Exception e) {
                 DiagLog.log("iosnav voice fetch failed " + e.getClass().getSimpleName() + ": " + e.getMessage());
             } finally {
-                if (c != null) c.disconnect();
                 inFlight.remove(key);
             }
         });

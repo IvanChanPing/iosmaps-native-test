@@ -1,6 +1,7 @@
 # Changelog
 
 ## 2026-12-06
+- Map logs and the navigation voice keep working when the phone's network can't look up the server's name: the app then connects straight to the server's address.
 - If the route download drops or the server hiccups, the app quietly tries again (up to 2 more times) instead of showing an error.
 - The navigation voice no longer switches voices so often: when the next line is not downloaded yet, it fetches that line first and waits up to 4 seconds before using the phone's voice.
 

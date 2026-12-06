@@ -7,9 +7,6 @@ import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.os.Build;
 import android.util.Log;
-import java.io.OutputStream;
-import java.net.HttpURLConnection;
-import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 
@@ -35,6 +32,7 @@ final class DiagLog {
     private static Thread uploader;
     private static volatile Context appContext;
     private static String lastError; private static int failedBatches; private static boolean toastShown;
+    private static int reportedFallbacks;   // BoxNet address fallbacks already written to the log
     private static final long START = System.nanoTime();
 
     private DiagLog() { }
@@ -102,6 +100,8 @@ final class DiagLog {
             if (error != null) error = error + " | default route: " + post(text, null);
             if (error == null || error.endsWith("default route: null")) {
                 failedBatches = 0; lastError = null;
+                int fb = BoxNet.fallbacks();
+                if (fb != reportedFallbacks) { reportedFallbacks = fb; log("upload name lookup failed " + fb + "x so far; used the address fallback (BoxNet)"); }
                 continue;
             }
             failedBatches++; lastError = error;
@@ -117,20 +117,18 @@ final class DiagLog {
         }
     }
 
-    /** One POST; returns null on HTTP 2xx, else the exception/status text. */
+    /** One POST; returns null on HTTP 2xx, else the exception/status text. Goes through BoxNet so a failed name
+     *  lookup of the sslip.io collector falls back to its address (user 2026-12-06 screenshot: UnknownHostException). */
     private static String post(String text, Network network) {
         try {
-            URL url = new URL(ENDPOINT);
-            HttpURLConnection c = (HttpURLConnection) (network != null ? network.openConnection(url) : url.openConnection());
-            c.setRequestMethod("POST"); c.setDoOutput(true);
-            c.setConnectTimeout(10000); c.setReadTimeout(10000);
-            c.setRequestProperty("X-Device", Build.MODEL);
-            c.setRequestProperty("Content-Type", "text/plain; charset=utf-8");
             byte[] bytes = text.getBytes(StandardCharsets.UTF_8);
-            c.setFixedLengthStreamingMode(bytes.length);
-            try (OutputStream out = c.getOutputStream()) { out.write(bytes); }
-            int code = c.getResponseCode(); c.disconnect();
-            return code >= 200 && code < 300 ? null : "HTTP " + code;
+            okhttp3.Request req = new okhttp3.Request.Builder().url(ENDPOINT)
+                    .header("X-Device", Build.MODEL)
+                    .post(okhttp3.RequestBody.create(bytes, okhttp3.MediaType.get("text/plain; charset=utf-8"))).build();
+            try (okhttp3.Response r = BoxNet.client(network, 10000).newCall(req).execute()) {
+                int code = r.code();
+                return code >= 200 && code < 300 ? null : "HTTP " + code;
+            }
         } catch (Exception e) {
             return e.getClass().getSimpleName() + ": " + e.getMessage();
         }
