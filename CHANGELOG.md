@@ -49,3 +49,5 @@
 - 2026-12-06 14:49 Built the live Nav entry changes from e37c7dc in diagnostic Actions run47662441009. APK15152985bytes SHA256a71cdebc36f40a2ef572fe8fd3ed75e38c9e283aad28c586082f0da43870861d; usual test signing key and HTTPS download verified. Phone testing pending; blue-line animation port not included.
 
 - 2026-12-06 14:56 — Separate Real Nav and Sim Nav controls; remove navigation longpress shortcut, update destination hint and owner documentation. Source parsing2/2 and diff check passed; APK not rebuilt.
+
+- 2026-12-06 15:02 — Built and delivered test APK with separate Real Nav and Sim Nav buttons from 6e3e539 (Actions 47664151220), diagnostics enabled. APK 15152985 bytes SHA256 464b8aaaa5e25a35506a0dc5d81514166a2c0a3326227dc65bff4d68406ff475; signing and HTTPS download checks passed; phone UI untested.
