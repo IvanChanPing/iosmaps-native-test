@@ -1,6 +1,7 @@
 #include "tile_wire.hpp"
 #include "dv3d.hpp"
 #include "native_tile.hpp"
+#include "tmesh.hpp"
 #include <array>
 #include <cmath>
 #include <cstring>
@@ -360,7 +361,7 @@ std::vector<std::uint8_t> tile_geometry(const std::vector<std::uint8_t>& tile, u
         }
         Chapter chapter{tag, {}};
         // Decode only geometry and referring feature chapters; preserve ordinal slots.
-        if (tag == 10 || tag == 20 || tag == 30 || tag == 31 || tag == 32 || tag == 100) {
+        if (tag == 10 || tag == 20 || tag == 30 || tag == 31 || tag == 32 || tag == 100 || tag == 155) {
             chapter_payload(tile, offset, length, chapter.bytes);
         }
         chapters.push_back(std::move(chapter));
@@ -391,7 +392,7 @@ std::vector<std::uint8_t> tile_geometry(const std::vector<std::uint8_t>& tile, u
         }
     }
     std::vector<std::uint8_t> out;
-    be(out, 0x4e585950); be(out, 11); be(out, 3);
+    be(out, 0x4e585950); be(out, 12); be(out, 3);
     for (const auto& pool : pools) {
         be(out, static_cast<std::uint32_t>(pool.shapes.size()));
         be(out, static_cast<std::uint32_t>(pool.vertices.size()));
@@ -525,6 +526,41 @@ std::vector<std::uint8_t> tile_geometry(const std::vector<std::uint8_t>& tile, u
         }
     }
     append_tree_z(out, trees);
+    // NXYP/12 (Claude 2026-12-07): iOS ground material raster of the style-58 tag-155 chapter (tmesh.hpp MaterialRaster).
+    // Why: iOS colours the 3D ground per pixel from it (md::MaterialRaster + DaVinci::ground_fragment); parks/cemeteries
+    // in Kittyhawk regions have no flat fill there. Contract: u32 status 0 = no chapter, 1 = ok, 2 = decode error.
+    // ok: u32 width, u32 height, u32 material count + (hi, lo) u32 per u64 DvMt id, u32 stack count + per stack u32 n + n
+    // u32 material indices, u32 byte count + the decoded chapter bytes (pixels are decoded again natively at GPU upload,
+    // so the 1 MB index image never lives in the Java heap). error: u32 byte count + UTF-8 message.
+    // Verification: decode_material_raster == mraster.py on 13 real tiles; Java wire read host check.
+    const std::vector<std::uint8_t>* groundChapter = nullptr;
+    for (const auto& chapter : chapters) if (chapter.tag == 155) { groundChapter = &chapter.bytes; break; }
+    if (!groundChapter) {
+        be(out, 0U);
+    } else {
+        try {
+            const auto ground = decode_material_raster(groundChapter->data(), groundChapter->size());
+            std::vector<std::uint8_t> body;
+            be(body, static_cast<std::uint32_t>(ground.width)); be(body, static_cast<std::uint32_t>(ground.height));
+            be(body, static_cast<std::uint32_t>(ground.material_ids.size()));
+            for (const auto id : ground.material_ids) {
+                be(body, static_cast<std::uint32_t>(id >> 32)); be(body, static_cast<std::uint32_t>(id));
+            }
+            be(body, static_cast<std::uint32_t>(ground.stacks.size()));
+            for (const auto& stack : ground.stacks) {
+                be(body, static_cast<std::uint32_t>(stack.size()));
+                for (const auto index : stack) be(body, static_cast<std::uint32_t>(index));
+            }
+            be(body, static_cast<std::uint32_t>(groundChapter->size()));
+            body.insert(body.end(), groundChapter->begin(), groundChapter->end());
+            be(out, 1U);
+            out.insert(out.end(), body.begin(), body.end());
+        } catch (const DecodeError& e) {
+            const std::string message = e.what();
+            be(out, 2U); be(out, static_cast<std::uint32_t>(message.size()));
+            out.insert(out.end(), message.begin(), message.end());
+        }
+    }
     return out;
 }
 }
