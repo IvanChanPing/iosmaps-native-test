@@ -261,7 +261,11 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             fadeNs = sceneFadeEnabled ? Math.max(1L, (long) (Math.min(fadeMs, 5000d) * 1_000_000d)) : FADE_NS;
             value = holdOrSwitch(value);
             long now = System.nanoTime(); // sample after holdOrSwitch can commit the shared transition start
-            boolean tileFade = sceneFadeEnabled && transitionFrom == null && (value.demand == null || holdReleased
+            // Flyover photo ground (NativeMapView.flyoverSatelliteGround): the raster replaces the vector ground, so
+            // vector tile fades are off (their layer would blend the standard map over the photos).
+            boolean satGround = value.mode == NativeMapView.MODE_FLYOVER && live != null && raster != null
+                    && value.satelliteTiles != null && value.satelliteTiles.length > 0 && NativeMapView.flyoverSatelliteGround();
+            boolean tileFade = !satGround && sceneFadeEnabled && transitionFrom == null && (value.demand == null || holdReleased
                     || value.mode == NativeMapView.MODE_FLYOVER);
             if (!tileFade) fades.clear();
             if (transitionFrom != null) drawOutgoingScene(new Scene(value, transitionFrom), styles, z);
@@ -313,6 +317,11 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             LiveFlyover live = this.live;
             boolean liveAgain = false;
             if (value.mode == NativeMapView.MODE_FLYOVER && live != null) {
+                if (satGround) {   // opaque photo ground over the vector pass; drawLive restores the native GL state
+                    copyCamera(owner, labelCamera);
+                    raster.draw(value, labelCamera);
+                    GLES30.glEnable(GLES30.GL_BLEND); GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA);
+                }
                 liveAgain = live.glFrame(new LiveFlyover.Cam(value.x, value.y, value.unit, value.pitch, value.bearing, width, height), liveGl);
             } else {
                 if (live != null && live.hasGpuTiles()) live.glReleaseAll(liveGl);

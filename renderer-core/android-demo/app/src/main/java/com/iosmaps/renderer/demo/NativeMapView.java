@@ -244,12 +244,32 @@ public final class NativeMapView extends GLSurfaceView {
             // Purpose: reuse the exact vector ground-window/LOD calculation for raster tiles.
             // Invocation: Satellite camera updates. Contract: only advertised level set differs;
             // no vector loads/draws in pure satellite. Verification: source branch review.
-            if (mode == MODE_SATELLITE && satellite == null) {
+            if ((mode == MODE_SATELLITE || (mode == MODE_FLYOVER && flyoverSatelliteGround())) && satellite == null) {
                 satellite = new SatelliteTiles(tiles.satelliteSource(), new java.io.File(getContext().getCacheDir(), "satellite-jpeg"),
                         () -> post(this::refreshVisible), this::requestRender);
                 gpu.setSatellite(satellite);
             }
             int desired = (int) Math.floor(12 + Math.log(zoom) / Math.log(2));
+            // Purpose (Claude 2026-12-07): Flyover ground = satellite photos. iOS Flyover is the satellite 3D view, so
+            // where no Flyover mesh exists or has loaded yet the ground is imagery, never the standard map. Live hook
+            // FLYOVER_SATELLITE_GROUND (1 on, 0 = old vector ground). Vector tiles still load below for road names.
+            // Raster placements use the satellite manifest level and are sent centre-first like pure Satellite.
+            if (mode == MODE_FLYOVER && satellite != null && flyoverSatelliteGround()) {
+                int sz = satellite.levelFor(desired), sExtent = 1 << sz;
+                double sSpan = Math.scalb(1.0, 12 - sz);
+                int sl = (int) Math.floor((centerX + exL / unit()) / sSpan), sr = (int) Math.floor((centerX + exR / unit()) / sSpan);
+                int st = Math.max(0, (int) Math.floor((centerY + exT / unit()) / sSpan));
+                int sb = Math.min(sExtent - 1, (int) Math.floor((centerY + exB / unit()) / sSpan));
+                List<SatelliteTiles.Placement> placed = new ArrayList<>();
+                for (int y = st; y <= sb; y++) for (int x = sl; x <= sr; x++)
+                    placed.add(new SatelliteTiles.Placement(new TileKey(sz, Math.floorMod(x, sExtent), y), x * sSpan, y * sSpan, sSpan));
+                final double cx = centerX, cy = centerY, half = sSpan / 2;
+                placed.sort((a, b) -> Double.compare(Math.hypot(a.x + half - cx, a.y + half - cy), Math.hypot(b.x + half - cx, b.y + half - cy)));
+                List<TileKey> rasterKeys = new ArrayList<>(placed.size());
+                for (SatelliteTiles.Placement p : placed) rasterKeys.add(p.key);
+                satelliteScene = placed.toArray(new SatelliteTiles.Placement[0]);
+                satellite.plan(rasterKeys);
+            }
             int z = mode == MODE_SATELLITE ? satellite.levelFor(desired) : tiles.levelFor(desired);
             int extent = 1 << z;
             double span = Math.scalb(1.0, 12 - z);
@@ -735,9 +755,13 @@ public final class NativeMapView extends GLSurfaceView {
     /** Purpose: select pure satellite (iOS MapEngineModeType 3) without changing old mode transitions.
      * Invocation: fourth bottom button. Contract: UI clears interest; GL queue releases textures;
      * entering Satellite targets pitch zero. Visual: imagery only. Verification: source-only. */
+    static boolean flyoverSatelliteGround() {
+        return com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("FLYOVER_SATELLITE_GROUND", 1d) > 0d;
+    }
     public void setMode(int value) {
         if (value < MODE_MAP || value > MODE_SATELLITE || value == mode) return;
-        if (mode == MODE_SATELLITE && satellite != null) {
+        // Satellite and (photo-ground) Flyover share the raster loader; release it only when leaving both.
+        if ((mode == MODE_SATELLITE || mode == MODE_FLYOVER) && value != MODE_SATELLITE && value != MODE_FLYOVER && satellite != null) {
             SatelliteTiles leaving = satellite;
             leaving.deactivate(); queueEvent(() -> leaving.release(true));
         }

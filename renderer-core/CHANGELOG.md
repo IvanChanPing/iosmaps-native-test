@@ -1,6 +1,7 @@
 # Changelog
 
 ## 2026-12-07
+- Flyover (Satellite with 3D) now shows satellite photos as the ground wherever the 3D city has not loaded or does not exist, instead of the standard map.
 - The faint see-through part of the route (behind buildings) no longer shows dark stacked circles at turns and corners.
 - Fixed the blue route line turning pale on open streets when zoomed in close. Only a building or tree standing in front of the route now fades it; raised kerbs, sidewalks and bridges no longer do.
 
