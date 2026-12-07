@@ -95,6 +95,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         // flat and 3D copies share one gpuId, so the 3D ids remember WHICH arrays they were made from.
         Object detailedFor, terrainFor;
         long bytes3d;
+        boolean ready3d;   // every 3D layer of detailedFor/terrainFor is on the GPU (3D preload gate, 2026-12-07)
         BuildingFootprints footprints;   // flat-map fill/outline taken from the geometry once built (Java arrays freed after upload)
         boolean footprintsUploaded;
         boolean drawFootprints;   // set by prepare(): this frame's draw includes the building fill/outline
@@ -343,6 +344,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
                 if (value.mode == NativeMapView.MODE_3D) {
                     drawDetailedPass(value, drawn);
                     drawBuildingPass(value, drawn);
+                    countPending3d(value);
                 }
             }
             boolean animating = transitionFrom != null;
@@ -438,7 +440,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             if (item.buildingsId != 0) { remove(owner, item.buildingsId); item.buildingsId = 0; }
             if (item.terrainBuildingsId != 0) { remove(owner, item.terrainBuildingsId); item.terrainBuildingsId = 0; }
             if (item.detailedIds != null) for (long id : item.detailedIds) if (id != 0) remove(owner, id);
-            item.detailedIds = null; item.detailedFor = null; item.terrainFor = null;
+            item.detailedIds = null; item.detailedFor = null; item.terrainFor = null; item.ready3d = false;
             item.buildingMaterials = null; item.buildingColours = null;
             item.bytes -= item.bytes3d; gpuBytes -= item.bytes3d; freed += item.bytes3d; item.bytes3d = 0;
         }
@@ -834,6 +836,9 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             }
             return true;
         }
+        // A flat-only copy (same gpuId as its 3D copy, e.g. drawn as a held stand-in) must never undo the 3D upload.
+        if (!g.has3d) return true;
+        if (item.detailedFor != g.detailed || item.terrainFor != g.terrainBuildings) item.ready3d = false;
         if (item.detailedFor != g.detailed) {   // first 3D upload, or this gpuId now carries a different (3D) copy
             if (item.detailedIds != null) {
                 DetailedSurface[] old = (DetailedSurface[]) item.detailedFor;
@@ -872,7 +877,26 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             uploadedThisFrame += g.terrainBuildings.length;
             uploadNanosFrame += System.nanoTime() - t; uploadPiecesFrame++;
         }
+        item.ready3d = true;
         return true;
+    }
+    // Purpose (Claude 2026-12-07, user: "buildings appear before the camera tilts"): after each 3D frame, how many of the
+    // exact on-screen tiles still lack their 3D layers on the GPU. NativeMapView holds the Map->3D tilt until this is 0.
+    private volatile int pending3d;
+    private volatile long frames3d;
+    int pending3d() { return pending3d; }
+    long frames3d() { return frames3d; }
+    private void countPending3d(Scene s) {
+        int pending = 0;
+        for (Tile t : s.required) {
+            NativeMapGeometry g = t.geometry;
+            Cached c = g == null ? null : cache.get(g.gpuId);
+            boolean ready = c != null && (terrain
+                    ? g.has3d && c.ready3d && c.detailedFor == g.detailed && c.terrainFor == g.terrainBuildings
+                    : g.buildings.length == 0 || c.buildingsId != 0);
+            if (!ready) pending++;
+        }
+        pending3d = pending; frames3d++;
     }
 
     // Purpose: draw source XYZ/material/mapping, ordered by PID104 and clipped to

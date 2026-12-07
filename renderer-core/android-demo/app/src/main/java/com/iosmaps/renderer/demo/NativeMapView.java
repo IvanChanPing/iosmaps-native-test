@@ -488,6 +488,33 @@ public final class NativeMapView extends GLSurfaceView {
         removeCallbacks(tiltStep);
         postOnAnimation(tiltStep);
     }
+    // Purpose (Claude 2026-12-07, user: "I want the buildings to appear before the camera tilts"): Map -> 3D first loads and
+    // uploads the 3D buildings of the on-screen tiles with the camera still flat (they show as roofs from above), then
+    // tilts. NativeGpuRenderer.pending3d() counts exact on-screen tiles still missing 3D layers. Safety limit: live key
+    // TESTAPP_3D_PRELOAD_MAX_MS (default 1500; 0 = old behaviour, tilt at once). Log line: 3dPreload.
+    private float pendingTilt = Float.NaN;
+    private long pendingTiltSince, pendingTiltFrames;
+    private static long preload3dMaxMs() {
+        return (long) com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_3D_PRELOAD_MAX_MS", 1500d);
+    }
+    private void holdTiltFor3d(float target) {
+        pendingTilt = target;
+        pendingTiltSince = android.os.SystemClock.uptimeMillis();
+        pendingTiltFrames = gpu.frames3d();
+        postDelayed(tiltAfter3d, 32);
+    }
+    private final Runnable tiltAfter3d = new Runnable() {
+        @Override public void run() {
+            if (mode != MODE_3D || Float.isNaN(pendingTilt)) return;
+            long waited = android.os.SystemClock.uptimeMillis() - pendingTiltSince;
+            boolean ready = gpu.frames3d() > pendingTiltFrames + 1 && gpu.pending3d() == 0;
+            if (!ready && waited < preload3dMaxMs()) { requestRender(); postDelayed(this, 32); return; }
+            DiagLog.log("3dPreload v=1 ready=" + ready + " waitedMs=" + waited + " pending=" + gpu.pending3d());
+            float target = pendingTilt;
+            pendingTilt = Float.NaN;
+            animatePitchTo(target);
+        }
+    };
     private void stopMotion() {
         tilting = false;
         removeCallbacks(tiltStep);
@@ -789,7 +816,9 @@ public final class NativeMapView extends GLSurfaceView {
         stopMotion();
         float target = modePitch(value);
         boolean animated = (value == MODE_3D && previous == MODE_MAP) || (value == MODE_MAP && previous == MODE_3D);
-        if (animated) animatePitchTo(target); else setPitchInternal(target);
+        removeCallbacks(tiltAfter3d); pendingTilt = Float.NaN;
+        if (value == MODE_3D && previous == MODE_MAP && preload3dMaxMs() > 0) holdTiltFor3d(target);
+        else if (animated) animatePitchTo(target); else setPitchInternal(target);
         DiagLog.log("mode " + MODE_NAMES[value] + " pitchDeg=" + Math.round(Math.toDegrees(target)) + " zoom=" + zoom
                 + " tiltMs=" + (animated ? tiltMs : 0));
         refreshVisible();

@@ -55,3 +55,5 @@
 - 2026-12-06 15:32 — Add bounded GPS registration, cache-age, callback/session and fix-decision diagnostics with automatic upload; retain existing navigation behavior. Source parsing 2/2 and whitespace checks passed, Sol reviewed; APK not rebuilt and root cause not yet proven.
 
 - Fixes out-of-memory crashes on the flat map by loading 3D building and street data only in 3D mode, and frees map memory when Android asks for it.
+
+- Tapping 3D now shows the buildings first and then tilts the camera; if loading takes longer than 1.5 seconds, the tilt starts anyway.
