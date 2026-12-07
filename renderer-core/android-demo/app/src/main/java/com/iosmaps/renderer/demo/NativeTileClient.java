@@ -197,6 +197,16 @@ public final class NativeTileClient {
     }
 
     /** Versions of the three tilesets once the manifest is known; null before. Part of every decoded-cache entry. */
+    /** True when this tile's decoded-cache entry is a full (3D-capable) copy for the current tileset versions.
+     *  Reads only the version line. Tile worker only (file IO). Used by TileStore's idle 3D warm-up. */
+    boolean hasFullDecoded(TileKey key) {
+        java.io.File file = decodedFile(key);
+        if (file == null || !file.isFile()) return false;
+        try (java.io.DataInputStream in = new java.io.DataInputStream(new java.io.FileInputStream(file))) {
+            String stored = in.readUTF(), current = versionKey();
+            return !stored.endsWith(FLAT_ONLY) && (current == null || current.equals(stored));
+        } catch (IOException bad) { return false; }
+    }
     /** Suffix on a decoded-cache entry's version line: written from a Map-mode (keep3d=false) fetch. */
     private static final String FLAT_ONLY = "|flat";
     String versionKey() {

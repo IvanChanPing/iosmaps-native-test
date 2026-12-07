@@ -19,6 +19,7 @@
 - 3D no longer lags when you zoom out over a big area: the far part of the tilted view now uses simpler map tiles, like on iPhone, so far fewer tiles and buildings are drawn at once.
 - Buildings no longer flash dark brown for a moment when they first appear in 3D; they now wait until their real colours have loaded.
 - Map tiles load faster in the flat map: it no longer builds the 3D street surfaces or downloads the extra 3D tree tiles it never shows; 3D still gets them when you switch to it.
+- While the flat map sits still, the app quietly prepares the 3D version of the tiles on screen and saves it, so switching to 3D is quick again.
 
 ## 2026-12-06
 - The car marker now lies flat on the map and tilts with the 3D view, like the iPhone badge, instead of always facing the screen.

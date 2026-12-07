@@ -270,6 +270,13 @@ public final class TileStore {
     // mutated, so an in-flight decoded-cache write still saves the full tile. If the GPU later loses them, reload3d marks
     // the key and pump re-reads only the 3D part (disk cache, else network). UI thread only.
     private final java.util.Set<TileKey> reload3dKeys = new java.util.HashSet<>();
+    // Idle 3D warm-up (Claude 2026-12-07): Map mode loads tiles flat (no 3D surfaces / finer trees, phone log 025aaef:
+    // Java parse 26-373 ms vs 136-858), which made the next switch to 3D re-decode every tile (0.2-1.1 s each, 3D preload
+    // timed out with 14 pending). While the flat map is idle and nothing visible is loading, one visible tile at a time
+    // is decoded in full and written to the decoded disk cache only (screen untouched), so 3D reads it back fast.
+    // Reference: MapLibre/our TESTAPP_PREFETCH_IDLE_MS idle prefetch. Live hook TESTAPP_WARM3D (1 on / 0 off). UI thread.
+    private final java.util.Set<TileKey> warmed3d = new java.util.HashSet<>();
+    private TileKey warm3dKey;
     private long released3dTiles, released3dBytes, reload3dRequests;
     private TileKey residentKey(NativeMapGeometry g) {
         for (Map.Entry<TileKey, NativeMapGeometry> e : pinned.entrySet())
@@ -489,6 +496,37 @@ public final class TileStore {
                 });
                 if (result != null && !fromDecodedCache) source.writeDecoded(key, result);   // after the hand-off
             });
+        }
+        if (!mode3d && warm3dKey == null && memoryPressure == 0 && inFlight.isEmpty()
+                && com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_WARM3D", 1d) >= 0.5) {
+            if (idleMs > 0 && sinceChange < idleMs) wait = Math.min(wait, idleMs - sinceChange);
+            else for (TileKey key : visibleWanted) {
+                if (warmed3d.contains(key) || get(key) == null) continue;
+                final TileKey warmKey = key;
+                warm3dKey = warmKey;
+                worker.execute(() -> {
+                    long started = SystemClock.uptimeMillis();
+                    String outcome;
+                    try {
+                        if (source.hasFullDecoded(warmKey)) outcome = "cached";
+                        else {
+                            NativeMapGeometry full = source.fetch(warmKey, () -> wantedSnapshot.contains(warmKey), true);
+                            source.writeDecoded(warmKey, full);
+                            outcome = "built";
+                        }
+                    } catch (NativeTileClient.TileSkipped skipped) { outcome = "skipped";
+                    } catch (IOException | RuntimeException failed) { outcome = "fail:" + failed.getClass().getSimpleName(); }
+                    String result = outcome;
+                    DiagLog.log("warm3d v=1 key=" + warmKey.z + "/" + warmKey.x + "/" + warmKey.y + " " + result
+                            + " ms=" + (SystemClock.uptimeMillis() - started));
+                    main.post(() -> {
+                        warm3dKey = null;
+                        if (!"skipped".equals(result)) { if (warmed3d.size() > 4096) warmed3d.clear(); warmed3d.add(warmKey); }
+                        if (!closed) pump();
+                    });
+                });
+                break;
+            }
         }
         if (wait != Long.MAX_VALUE) main.postDelayed(retry, wait);
         pumpPlaces();
