@@ -6,8 +6,19 @@
 - In 3D, some parks and cemeteries (for example Cemetery of the Evergreens, Queens) were plain white while Map mode showed them green. In these detailed-map areas, iOS hides the flat park fill and colours the 3D ground pixel by pixel from Apple's ground map that ships in each tile. The test app now does the same thing, so these areas show grass green, paving and so on. This also covers every other place that uses the same ground map.
 - The ground map is unpacked in native code when the tile is drawn, so it adds no memory pressure in Java. While the ground colours are still loading, the ground keeps its old flat colour. Checked on the computer with real tiles; not yet checked on the phone.
 - Zooming in no longer turns those areas beige. Apple only sends the ground map with zoom 14 and 15 tiles; closer tiles get one plain beige ground colour, so on a real iPhone the cemetery also goes from green to beige as you zoom in. On request, the test app now keeps the colours from the nearest zoomed-out tile that has a ground map, lined up exactly with it (computer check: zoom-16 ground matched its zoom-15 parent on 97.8% of pixels). This one is on purpose different from iPhone. Not yet checked on the phone.
+## 2026-12-07
+- Opening the bottom trip panel no longer moves the map and pushes the car up under the turn sign; the car stays put.
+- When the car marker goes behind a building it now shows through faintly in a paler blue, like on iPhone.
+- In dark mode the route lines (main, other routes, and the faint parts behind buildings) now use the iPhone's dark-mode blues.
+- The faint part of the other routes behind buildings now uses the iPhone's own colours for it.
+- The paler other-route lines now also hide behind buildings and show only faintly through them, instead of being drawn on top.
+- Flyover (Satellite with 3D) now shows satellite photos as the ground wherever the 3D city has not loaded or does not exist, instead of the standard map.
+- The faint see-through part of the route (behind buildings) no longer shows dark stacked circles at turns and corners.
+- Fixed the blue route line turning pale on open streets when zoomed in close. Only a building or tree standing in front of the route now fades it; raised kerbs, sidewalks and bridges no longer do.
 
 ## 2026-12-06
+- The car marker now lies flat on the map and tilts with the 3D view, like the iPhone badge, instead of always facing the screen.
+- The navigation camera now behaves like iPhone: tilted steeply with the car low on screen on a straight road, flattening to a top-down view as you reach a turn, and the overview fits the route between the sign and the bottom card.
 - Where a building stands in front of the route in 3D, the blue line now hides behind it and shows only as a faint thin line through the building, like on iPhone (when zoomed in to street level).
 - The car marker during navigation now looks like the iPhone one: a blue disc with a white rim and a rounded white arrow, with a soft shadow, and a little bigger than before.
 - In the navigation Map card, choosing Satellite with 3D Map on now shows the 3D Flyover view, like on iPhone. Satellite with 3D off stays flat satellite, and tapping Standard leaves Flyover.

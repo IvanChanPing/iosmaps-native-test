@@ -27,8 +27,8 @@ import java.util.List;
  * STAND-IN: iOS draws the route/puck in VectorKit with its own styles and nav camera (VKNavCameraController pitch/distance
  *   from style values not read yet). Colours, widths, zoom, pitch and the car's screen position here are live-tunable
  *   keys (FlyoverRules): NAV_ROUTE_WIDTH_DP 5.8 + NAV_ROUTE_CASING_DP 1.5, NAV_ROUTE_COLOR 0xFF00A1FE / NAV_ROUTE_CASING_COLOR 0xFF004DE9 (the blue-line
- *   fill/stroke measured from maps.apple.com, memory reference_apple_directions_route_spec_2026_07_14) ... NAV_FOLLOW_ZOOM_Z 17, NAV_FOLLOW_PITCH_DEG 45,
- *   NAV_FOLLOW_CAR_Y 0.68, NAV_FOLLOW_GLIDE_MS 1000.
+ *   fill/stroke measured from maps.apple.com, memory reference_apple_directions_route_spec_2026_07_14) ... follow camera = iOS presets NAV_CAM_* (cameraPreset),
+ *   NAV_FOLLOW_GLIDE_MS 1000.
  * Logging: DiagLog "iosnav overlay ..." on follow / recenter / overview changes. Status: compile-only; phone UNVERIFIED.
  */
 final class NavMapOverlay extends View {
@@ -126,9 +126,53 @@ final class NavMapOverlay extends View {
     }
 
     private float followPitch() {
-        return (float) Math.toRadians(session != null && session.phase == NavSession.Phase.ARRIVED
-                ? FlyoverRules.INSTANCE.dbl("NAV_ARRIVAL_PITCH_DEG", 0d)
-                : flat ? 0d : FlyoverRules.INSTANCE.dbl("NAV_FOLLOW_PITCH_DEG", 45d));
+        if (session != null && session.phase == NavSession.Phase.ARRIVED)   // iOS arrived styles 20/21: 0 deg (VERIFIED)
+            return (float) Math.toRadians(FlyoverRules.INSTANCE.dbl("NAV_ARRIVAL_PITCH_DEG", 0d));
+        if (flat) return 0f;
+        return (float) Math.toRadians(cameraPreset()[0]);
+    }
+
+    /**
+     * iOS navigation camera presets by distance to the next maneuver, decoded from the phone scene stylesheets
+     * (scene-1152.styl / scene-1061@3x.styl, VectorKit 24B156; /tmp/navscreens/navcam2/out/answer.md):
+     *   far  (> 310 m): pitch 58 deg, ideal puck Y 0  -> bottom of the viewable rect, height 420-440 m (~z17.92)
+     *   near (100-310 m): pitch 20 deg, ideal Y 0.15 -> 85 % down the viewable rect
+     *   turn (<= 100 m): pitch 0 deg, ideal Y 0.5 (centred), fallback camera distance 650 m (~z18.24)
+     * Returns {pitchDeg, zoomLevel, viewableFraction}. Zoom for "near" keeps the far height: iOS fits the maneuver points
+     * there (height 500-1600 m), which is NOT ported. All values are live hooks NAV_CAM_*.
+     * PUCK ROW OVERRIDE (real iOS 26 nav recording /tmp/navtrk/rcvideo/x/session.mp4, frames 1316 s "0.4 mi" and 1342 s
+     * "200 ft", saved captures/user-2026-12-07/frames/g1316.png, g1342.png): the car sits just above the road-name pill in
+     * BOTH (screen 0.77 far, 0.74 at the turn; rect 0.206..0.81 of the screen) -> viewable fractions 0.93 / 0.885. The
+     * decoded "turn = centred 0.5" did not show on screen, so the observed rows are the defaults; the near row is
+     * interpolated (0.9). Pitch steep far / flat at the turn matches the recording.
+     */
+    // TILE-HEIGHT REWORK (2026-12-07): preset pitch/zoom and the puck row (followCarY / viewable fraction) assume the car and the
+    // camera target are on flat ground. With terrain the target must include ground height, else the puck drifts off
+    // its row on slopes. overview() fits the route on the flat plane for the same reason.
+    private double[] cameraPreset() {
+        FlyoverRules r = FlyoverRules.INSTANCE;
+        double to = session != null && session.status != null ? session.status.toManeuver : Double.POSITIVE_INFINITY;
+        if (to <= r.dbl("NAV_CAM_TURN_M", 100d))
+            return new double[]{r.dbl("NAV_CAM_TURN_PITCH_DEG", 0d), r.dbl("NAV_CAM_TURN_Z", 18.24d), r.dbl("NAV_CAM_TURN_Y", 0.885d)};
+        if (to <= r.dbl("NAV_CAM_NEAR_M", 310d))
+            return new double[]{r.dbl("NAV_CAM_NEAR_PITCH_DEG", 20d), r.dbl("NAV_CAM_NEAR_Z", 17.92d), r.dbl("NAV_CAM_NEAR_Y", 0.9d)};
+        return new double[]{r.dbl("NAV_CAM_FAR_PITCH_DEG", 58d), r.dbl("NAV_CAM_FAR_Z", 17.92d), r.dbl("NAV_CAM_FAR_Y", 0.93d)};
+    }
+
+    // Viewable rect (iOS calculateViewableScreenRectForEdgeInsets): between the bottom of the top sign and the top of the
+    // road-name pill / bottom card, in px; set by IosNavView on every layout. 0/0 = unknown -> whole view.
+    private float chromeTop, chromeBottom;
+    private double lastPresetPitch = Double.NaN;
+    void setChromeInsets(float top, float bottom) { chromeTop = top; chromeBottom = bottom; }
+
+    /** iOS puck row: y = top + f*(bottom-top), clamped by half the puck (VectorKit puckScreenPoint 0x1b74bdddc). */
+    private float followCarY(double fraction) {
+        float h = getHeight();
+        if (h <= 0) return 0.68f;
+        float top = chromeTop > 0 ? chromeTop : 0, bottom = chromeBottom > top ? chromeBottom : h, half = puckBox() / 2f;
+        float y = top + (float) fraction * (bottom - top);
+        y = Math.max(top + half, Math.min(bottom - half, y));
+        return y / h;
     }
 
     /**
@@ -185,8 +229,17 @@ final class NavMapOverlay extends View {
         if (getWidth() <= 0) return;
         // a straight north-south (or east-west) route has zero width (review B29): give each axis a minimum span
         double spanX = Math.max(maxX - minX, 1e-4) * 512, spanY = Math.max(maxY - minY, 1e-4) * 512;   // px at zoom 1
-        float zoom = (float) Math.min(getWidth() * 0.8 / spanX, getHeight() * 0.55 / spanY);
-        map.setNavCamera(NativeMapView.latOf((minY + maxY) / 2), NativeMapView.lngOf((minX + maxX) / 2), zoom, 0f, 0f, 0.5f);
+        // iOS overview scene (default 0x10018 branch): fixed insets L/R 50, T/B 40 pt, proportional L/R/B 0.0039216,
+        // T 0.0901961, plus the client chrome (sign above, card below); pitch 0, north up. Hooks NAV_OVERVIEW_*.
+        FlyoverRules r = FlyoverRules.INSTANCE;
+        float w = getWidth(), h = getHeight();
+        float left = (float) (r.dbl("NAV_OVERVIEW_SIDE_PT", 50d) * dp + 0.0039216 * w);
+        float top = chromeTop + (float) (r.dbl("NAV_OVERVIEW_TOP_PT", 40d) * dp + r.dbl("NAV_OVERVIEW_TOP_FRAC", 0.0901961d) * h);
+        float bottom = (chromeBottom > chromeTop ? chromeBottom : h) - (float) (r.dbl("NAV_OVERVIEW_BOTTOM_PT", 40d) * dp + 0.0039216 * h);
+        if (bottom - top < h * 0.2f) { top = h * 0.2f; bottom = h * 0.8f; }   // chrome unknown / tiny screen: stay usable
+        float zoom = (float) Math.min((w - 2 * left) / spanX, (bottom - top) / spanY);
+        map.setNavCamera(NativeMapView.latOf((minY + maxY) / 2), NativeMapView.lngOf((minX + maxX) / 2), zoom, 0f, 0f,
+                ((top + bottom) / 2f) / h);
     }
 
     private void setFollowing(boolean f, String why) {
@@ -205,10 +258,17 @@ final class NavMapOverlay extends View {
         if (s == null || !following || s.status == null || getWidth() <= 0) return;
         FlyoverRules r = FlyoverRules.INSTANCE;
         double toLat = s.status.lat, toLng = s.status.lng, toBearing = s.status.course;
-        float zoom = (float) (Math.pow(2, r.dbl("NAV_FOLLOW_ZOOM_Z", 17d) - 17) * 16 * dp);   // z17 at 256-pt tiles = 16*density
-        // arrival: iOS goes flat top-down (simrc-0096); hook NAV_ARRIVAL_PITCH_DEG 0
+        double[] preset = cameraPreset();   // iOS distance-to-maneuver camera (see cameraPreset)
+        boolean arrived = s.phase == NavSession.Phase.ARRIVED;
+        float zoom = (float) (Math.pow(2, (arrived ? 18.24d : preset[1]) - 17) * 16 * dp);   // z17 at 256-pt tiles = 16*density
         float pitch = followPitch();
-        float carY = (float) r.dbl("NAV_FOLLOW_CAR_Y", 0.68d);
+        // car row: iOS viewable-rect formula; arrived styles use the centred ideal (0.5); flat 2D keeps the preset row
+        float carY = followCarY(arrived ? 0.5d : preset[2]);
+        if (lastPresetPitch != preset[0]) {   // log each preset change (far / near / turn) with its inputs
+            DiagLog.log("iosnav cam preset pitch=" + preset[0] + " z=" + preset[1] + " f=" + preset[2] + " carY=" + carY
+                    + " toManeuver=" + Math.round(s.status.toManeuver) + " chrome=" + Math.round(chromeTop) + "/" + Math.round(chromeBottom));
+            lastPresetPitch = preset[0];
+        }
         long ms = (long) r.dbl("NAV_FOLLOW_GLIDE_MS", 1000d);
         if (entering) { eLat = toLat; eLng = toLng; eBear = toBearing; return; }   // entry glide steers to the newest fix
         long enterMs = (long) r.dbl("NAV_ENTER_CAMERA_MS", 1000d);
@@ -291,8 +351,8 @@ final class NavMapOverlay extends View {
             // (int)(long): a plain (int) cast of an opaque ARGB colour stored as a double (> Integer.MAX_VALUE) clamps to
             // 0x7FFFFFFF = half-transparent white, which made the route line invisible against the roads (2026-12-06).
             // Colours: iOS native style 5430 Route-Line-Base-Nav-Light, P92 fill #1197FF, P93 casing #004DE9 (REA-decoded STYL).
-            casing.setStrokeWidth(w + 2 * wc[1] * unit); casing.setColor((int) (long) r.dbl("NAV_ROUTE_CASING_COLOR", (double) 0xFF004DE9L));   // iOS nav casing
-            route.setStrokeWidth(w); route.setColor((int) (long) r.dbl("NAV_ROUTE_COLOR", (double) 0xFF1197FFL));   // iOS nav fill
+            casing.setStrokeWidth(w + 2 * wc[1] * unit); casing.setColor((int) (long) r.dbl(mode("NAV_ROUTE_CASING_COLOR"), (double) (night() ? 0xFF369EFFL : 0xFF004DE9L)));   // iOS nav casing
+            route.setStrokeWidth(w); route.setColor((int) (long) r.dbl(mode("NAV_ROUTE_COLOR"), (double) (night() ? 0xFF0572F8L : 0xFF1197FFL)));   // iOS nav fill
             done.setStrokeWidth(w); done.setColor((int) (long) r.dbl("NAV_ROUTE_DONE_COLOR", (double) 0xFF9AA0A6L));
             List<double[]> pl = s.route.polyline;
             int carIdx = 0;
@@ -363,12 +423,22 @@ final class NavMapOverlay extends View {
      * light" (REA-decoded STYL): P92 fill #6EC1FC, P93 casing #3896F6; hooks NAV_ALT_ROUTE_COLOR, NAV_ALT_ROUTE_CASING_COLOR,
      * NAV_ALT_ROUTES (1 on / 0 off).
      */
+    /** Dark mode for the route colours (user 2026-12-07 "do dark mode too"): the phone's night mode, the same signal
+     * IosNavView.isNight uses. iOS dark nav styles, REA-decoded STYL (/tmp/navscreens/routeline*, altocc): 5434 fill
+     * #0572F8 casing #369EFF; occluded 5441 #106AC9 / #0B7BE3 a0.4; alternate 5484/5450 #5584BD / #508BCE; alternate
+     * occluded 5485/5452 #4975AD / #4896EF a0.2. Every live colour key reads KEY_DARK instead of KEY in dark mode. */
+    private boolean night() {
+        return (getResources().getConfiguration().uiMode & android.content.res.Configuration.UI_MODE_NIGHT_MASK)
+                == android.content.res.Configuration.UI_MODE_NIGHT_YES;
+    }
+    private String mode(String key) { return night() ? key + "_DARK" : key; }
+
     private void drawAlternates(Canvas c, NavSession s) {
         if (!showAlternates(s)) return;
         FlyoverRules r = FlyoverRules.INSTANCE;
         for (Paint p : new Paint[]{altRoute, altCasing}) { p.setStyle(Paint.Style.STROKE); p.setStrokeCap(Paint.Cap.ROUND); p.setStrokeJoin(Paint.Join.ROUND); }
-        altCasing.setStrokeWidth(casing.getStrokeWidth()); altCasing.setColor((int) (long) r.dbl("NAV_ALT_ROUTE_CASING_COLOR", (double) 0xFF3896F6L));
-        altRoute.setStrokeWidth(route.getStrokeWidth()); altRoute.setColor((int) (long) r.dbl("NAV_ALT_ROUTE_COLOR", (double) 0xFF6EC1FCL));
+        altCasing.setStrokeWidth(casing.getStrokeWidth()); altCasing.setColor((int) (long) r.dbl(mode("NAV_ALT_ROUTE_CASING_COLOR"), (double) (night() ? 0xFF508BCEL : 0xFF3896F6L)));
+        altRoute.setStrokeWidth(route.getStrokeWidth()); altRoute.setColor((int) (long) r.dbl(mode("NAV_ALT_ROUTE_COLOR"), (double) (night() ? 0xFF5584BDL : 0xFF6EC1FCL)));
         for (NavRoute a : s.alternates) strokeRange(c, a.polyline, 0, a.polyline.size(), altCasing);
         for (NavRoute a : s.alternates) strokeRange(c, a.polyline, 0, a.polyline.size(), altRoute);
     }
@@ -420,8 +490,15 @@ final class NavMapOverlay extends View {
             // routeHiddenPart colours (iOS occluded styles 5438-5443 light: fill #006DDC, casing #0031AC a0.4); the overall
             // faintness 0.2 is MEASURED from the real iOS capture simrc-0070 (line behind the building at The Embarcadero),
             // so defaults are fill 0x33006DDC and casing 0x140031AC (0.4 x 0.2). Only the main route and its casing.
-            int hidden = p == route ? puckColor("NAV_ROUTE_OCCLUDED_COLOR", 0x33006DDCL)
-                    : p == casing ? puckColor("NAV_ROUTE_OCCLUDED_CASING_COLOR", 0x140031ACL) : 0;
+            boolean dark = night();   // dark: occluded 5441 #106AC9 / #0B7BE3 a0.4, alternate 5452 #4975AD / #4896EF a0.2 (x0.2 alike)
+            int hidden = p == route ? puckColor(mode("NAV_ROUTE_OCCLUDED_COLOR"), dark ? 0x33106AC9L : 0x33006DDCL)
+                    : p == casing ? puckColor(mode("NAV_ROUTE_OCCLUDED_CASING_COLOR"), dark ? 0x140B7BE3L : 0x140031ACL)
+                    // Alternate routes (user 2026-12-07: "secondary line colour thru buildings"). VERIFIED by Codex from the
+                    // native stylesheet bytes (/tmp/navscreens/altocc/out/answer.md): Route-Line-Unselected.Nav-Occluded-Light
+                    // (style 5481 -> 5451) fill #3FA6EE a1, casing #1B7ADB a0.4; same Greater pass + zoom>15 gate as the main
+                    // route. The extra x0.2 faintness is the main route's measured on-screen factor (simrc-0070), applied alike.
+                    : p == altRoute ? puckColor(mode("NAV_ALT_ROUTE_OCCLUDED_COLOR"), dark ? 0x334975ADL : 0x333FA6EEL)
+                    : p == altCasing ? puckColor(mode("NAV_ALT_ROUTE_OCCLUDED_CASING_COLOR"), dark ? 0x0A4896EFL : 0x141B7ADBL) : 0;
             building.add(new NavGlLayer.Line(geo, from, to, p.getColor(), p.getStrokeWidth(), 0, 0, hidden));
             return;
         }
@@ -550,10 +627,19 @@ final class NavMapOverlay extends View {
         if (recording()) {
             float box = puckBox();   // square holding the iOS 192px puck art (disc + shadow + ring + arrow)
             String look = Math.round(box) + ":" + puckColor("NAV_PUCK_CIRCLE_COLOR", 0xFF007AFFL) + ":" + puckColor("NAV_PUCK_ARROW_COLOR", 0xFFFFFFFFL);
+            // behind a building: iOS occluded puck styles (REA arrowpuck answer, z16+, light and dark): circle #719DDF,
+            // circle and arrow opacity 0.6. Hooks NAV_PUCK_OCCLUDED_CIRCLE_COLOR / NAV_PUCK_OCCLUDED_ALPHA.
+            int occCircle = puckColor("NAV_PUCK_OCCLUDED_CIRCLE_COLOR", 0xFF719DDFL);
+            int occAlpha = Math.round(255f * (float) Math.max(0d, Math.min(1d, FlyoverRules.INSTANCE.dbl("NAV_PUCK_OCCLUDED_ALPHA", 0.6d))));
+            String occ = ":occ:" + occCircle + ":" + occAlpha;
             recordMarker("car-disc:" + look, lat, lng, box, box, 0.5f, 0.5f, Double.NaN,
-                    canvas -> drawCarDisc(canvas, rasterX, rasterY));
+                    canvas -> drawCarDisc(canvas, rasterX, rasterY), "car-disc:" + look + occ,
+                    canvas -> { int save = canvas.saveLayerAlpha(null, occAlpha);
+                        drawCarDisc(canvas, rasterX, rasterY, occCircle); canvas.restoreToCount(save); });
             recordMarker("car-arrow:" + look, lat, lng, box, box, 0.5f, 0.5f, courseDeg,
-                    canvas -> drawCarArrow(canvas, rasterX, rasterY));
+                    canvas -> drawCarArrow(canvas, rasterX, rasterY), "car-arrow:" + look + occ,
+                    canvas -> { int save = canvas.saveLayerAlpha(null, occAlpha);
+                        drawCarArrow(canvas, rasterX, rasterY); canvas.restoreToCount(save); });
             return;
         }
         if (!map.latLngToScreen(lat, lng, xy)) return;
@@ -597,12 +683,15 @@ final class NavMapOverlay extends View {
     /** Purpose/Visual: carPuckDisc — iOS blue (#007AFF) disc with its soft drop shadow, never rotated.
      * Invocation: Canvas path or one-time UI rasterization. Verification: javac + offline composite only. */
     private void drawCarDisc(Canvas c, float x, float y) {
+        drawCarDisc(c, x, y, puckColor("NAV_PUCK_CIRCLE_COLOR", 0xFF007AFFL));
+    }
+    private void drawCarDisc(Canvas c, float x, float y, int circle) {
         if (puckCircleArt == null) puckCircleArt = puckArt("ios_puck_circle.png");
         drawPuckArt(c, x, y, puckCircleArt, null);   // white disc + its soft shadow, as drawn
         // blue face only up to the middle of the white rim (r77 of 192): tinting the whole disc left a blue
         // anti-aliased sliver outside the rim (offline composite /tmp/navscreens/puck-android-preview.png)
         fill.setStyle(Paint.Style.FILL);
-        fill.setColor(puckColor("NAV_PUCK_CIRCLE_COLOR", 0xFF007AFFL));
+        fill.setColor(circle);
         c.drawCircle(x, y, puckBox() * 77f / 192f, fill);
     }
 
@@ -652,6 +741,20 @@ final class NavMapOverlay extends View {
      * Verification: ownership review/javac; Canvas-vs-texture filtering requires device comparison. */
     private void recordMarker(String key, double lat, double lng, float width, float height,
                               float ax, float ay, double course, java.util.function.Consumer<Canvas> painter) {
+        recordMarker(key, lat, lng, width, height, ax, ay, course, painter, null, null);
+    }
+    /** occKey/occPainter: optional "behind a building" artwork (same size/anchor), drawn by NavGlLayer's depth test. */
+    private void recordMarker(String key, double lat, double lng, float width, float height, float ax, float ay,
+                              double course, java.util.function.Consumer<Canvas> painter,
+                              String occKey, java.util.function.Consumer<Canvas> occPainter) {
+        Bitmap image = artworkFor(key, width, height, ax, ay, painter);
+        Bitmap occluded = occKey == null ? null : artworkFor(occKey, width, height, ax, ay, occPainter);
+        // the car puck (car-disc / car-arrow) lies on the map like the iOS badge; every other marker stays upright
+        building.add(new NavGlLayer.Marker(image, lat, lng, ax, ay, 0, 0, course,
+                key.startsWith("car-") && FlyoverRules.INSTANCE.dbl("NAV_PUCK_ON_GROUND", 1d) > 0d, occluded));
+    }
+    private Bitmap artworkFor(String key, float width, float height, float ax, float ay,
+                              java.util.function.Consumer<Canvas> painter) {
         usedArtwork.add(key);
         Bitmap image = artwork.get(key);
         if (image == null) {
@@ -664,7 +767,7 @@ final class NavMapOverlay extends View {
             if (image == null) throw new IllegalStateException("Navigation artwork allocation failed");
             artwork.put(key, image);
         }
-        building.add(new NavGlLayer.Marker(image, lat, lng, ax, ay, 0, 0, course));
+        return image;
     }
 
     @Override protected void onAttachedToWindow() {

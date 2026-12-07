@@ -293,7 +293,7 @@ void main() {
         if (item.count == 0) return;
         uploadedBytes += item.buffer.upload();
         if (!buildingsOn_) {
-            setStencil(false); setMask(true);
+            markBuildingStencil(); setMask(true);
             glEnable(GL_DEPTH_TEST); glDepthFunc(GL_LESS); glDepthMask(GL_TRUE);
             glUseProgram(buildingProgram_); buildingsOn_ = true;
             glUniformMatrix4fv(buildingMVP_, 1, GL_FALSE, mvpNdc_);
@@ -443,6 +443,7 @@ void main() {
         if (!buildingsOn_) return;
         if (treeVao_) glBindVertexArray(0);
         glDisable(GL_DEPTH_TEST); glUseProgram(program_); buildingsOn_ = false; treesOn_ = false;
+        glStencilMask(0xff); glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);   // bit 0x80 stays set for the nav route pass
         check("Draw buildings");
     }
     // iOS 3D trees (Claude 2026-12-04). Library models (dvas.cpp) drawn instanced in the building pass with the same
@@ -484,7 +485,7 @@ void main() {
         Item& mi = *m->second; Item& ii = *in->second;
         uploadedBytes += mi.buffer.upload(); uploadedBytes += ii.buffer.upload();
         if (!buildingsOn_) {
-            setStencil(false); setMask(true);
+            markBuildingStencil(); setMask(true);
             glEnable(GL_DEPTH_TEST); glDepthFunc(GL_LESS); glDepthMask(GL_TRUE); buildingsOn_ = true;
         }
         if (!treesOn_) {
@@ -1181,6 +1182,20 @@ void main() { vec4 t = texture(uLayer, vUv); colour = vec4(t.rgb, t.a > 0.0 ? uA
     GLint compositeLayer_ = -1, compositeAlpha_ = -1;
     int layerWidth_ = 0, layerHeight_ = 0;
     bool stencilOn_ = true, maskOn_ = true; int coverShadow_ = -1;
+    // Purpose (Claude 2026-12-07, user screenshots: route on open road drawn pale): every building/tree fragment that
+    // wins the depth test sets stencil bit 0x80, so NavGlLayer hides the route only where a building or tree is in
+    // front of it - never where raised kerbs/sidewalks/bridge decks (detailed surfaces) also write depth. The flat
+    // passes are finished before the 3D pass and begin() clears the stencil, so the bit lives until the nav layer.
+    static constexpr GLuint kBuildingStencilBit = 0x80;
+    // TILE-HEIGHT REWORK (2026-12-07): route occlusion ignores detailed surfaces only because they are re-based on a per-cell ground
+    // minimum (DetailedSurface.onGround) while the route is flat. With real terrain, route and surfaces share one ground,
+    // so surfaces could join the depth test again and this building-only stencil may be revisited.
+    void markBuildingStencil() {
+        setStencil(true);
+        glStencilMask(kBuildingStencilBit);
+        glStencilFunc(GL_ALWAYS, kBuildingStencilBit, kBuildingStencilBit);
+        glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
+    }
     void setStencil(bool on) { if (on != stencilOn_) { if (on) glEnable(GL_STENCIL_TEST); else glDisable(GL_STENCIL_TEST); stencilOn_ = on; } }
     void setMask(bool on) { if (on != maskOn_) { const GLboolean v = on ? GL_TRUE : GL_FALSE; glColorMask(v, v, v, v); maskOn_ = on; } }
     void setCover(int mode) { if (mode != coverShadow_) { glUniform1i(coverMode_, mode); coverShadow_ = mode; } }
