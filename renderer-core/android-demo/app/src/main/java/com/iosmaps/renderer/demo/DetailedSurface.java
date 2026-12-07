@@ -225,6 +225,26 @@ final class DetailedSurface {
         }
         return out;
     }
+    // Purpose (Claude 2026-12-07, Map-mode tile load): pass over the fresh-wire 3D surface section without building it.
+    // Why: phone log db60d05 (DBG/decode section 8) - readWire was the largest part of every tile's Java parse
+    // (86-698 ms) and Map mode discards its result (TileStore publishes without3d()). Reference: QGIS 789eccb skips
+    // layers the renderer does not draw; mlt-core leaves undecoded columns raw until used. 3D re-reads the tile in full.
+    // Contract: consumes exactly the bytes readWire consumes, with the same count checks, so the stream stays aligned.
+    static void skipWire(DataInputStream in) throws IOException {
+        int records = count(in, 1 << 16);
+        for (int r = 0; r < records; r++) {
+            attrs(in); in.readInt(); NativeMapGeometry.skipFully(in, 16);
+            int n = count(in, 1 << 22);
+            if (n % 9 != 0) throw new IOException("Detailed triangle XYZ count");
+            NativeMapGeometry.skipFully(in, 4L * n);
+            int strips = count(in, 1 << 20);
+            for (int s = 0; s < strips; s++) {
+                int size = count(in, 1 << 22);
+                if (size % 3 != 0) throw new IOException("Detailed lane XYZ count");
+                NativeMapGeometry.skipFully(in, 4L * size);
+            }
+        }
+    }
     // Purpose (Claude 2026-12-07, OOM fix): pass over the cached 3D surface section without keeping its vertex bytes.
     // Why: phone crashes 2026-12-06/07 (Java heap 512 MB full) — flat Map mode loaded every tile's 3D surfaces and
     // never drew them. Invocation: NativeMapGeometry.readCache when the map is not in 3D mode.

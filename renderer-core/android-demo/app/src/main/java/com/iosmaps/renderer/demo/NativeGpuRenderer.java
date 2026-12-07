@@ -91,6 +91,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         int[] buildingColours;
         long[] detailedIds;  // float source surfaces; same upload budget and LRU as other geometry
         long[] treeInstanceIds;   // iOS trees: one retained instance buffer per (model, material map) group, null = not uploaded
+        long treeBytes;           // bytes of treeInstanceIds (freed when the tile's 3D content changes)
         // 3D layers (Claude 2026-12-07, OOM + loading fix): uploaded only in 3D mode, freed when 3D is left. A tile's
         // flat and 3D copies share one gpuId, so the 3D ids remember WHICH arrays they were made from.
         Object token3dFor;      // NativeMapGeometry.token3d whose 3D layers these GPU ids hold (step 2: copies share it)
@@ -847,6 +848,11 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             item.bytes -= item.bytes3d; gpuBytes -= item.bytes3d; item.bytes3d = 0;
             item.detailedIds = null; item.buildingMaterials = null; item.buildingColours = null;
             item.ready3d = false; item.releaseSent = false; item.token3dFor = null;
+            // New 3D content may carry a fuller tree set (a Map-mode base lacks finer tree tiles): re-upload trees.
+            if (item.treeInstanceIds != null) {
+                for (long id : item.treeInstanceIds) remove(owner, id);
+                item.treeInstanceIds = null; item.bytes -= item.treeBytes; gpuBytes -= item.treeBytes; item.treeBytes = 0;
+            }
             if (g.cpu3dReleased) {
                 // Step 2: the Java copy was dropped after an earlier upload and the GPU no longer holds it (evicted).
                 // Ask TileStore to re-read the 3D layers (disk cache, else network); draw the tile flat meanwhile.
@@ -1088,7 +1094,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             long[] ids = new long[t.groupBytes.length];
             for (int i = 0; i < ids.length; i++) {
                 ids[i] = addTreeInstances(owner, t.groupBytes[i]);
-                item.bytes += t.groupBytes[i].length; gpuBytes += t.groupBytes[i].length;
+                item.bytes += t.groupBytes[i].length; gpuBytes += t.groupBytes[i].length; item.treeBytes += t.groupBytes[i].length;
             }
             item.treeInstanceIds = ids;
         }

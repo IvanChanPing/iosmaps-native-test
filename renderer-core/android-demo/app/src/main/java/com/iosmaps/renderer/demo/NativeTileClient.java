@@ -197,6 +197,8 @@ public final class NativeTileClient {
     }
 
     /** Versions of the three tilesets once the manifest is known; null before. Part of every decoded-cache entry. */
+    /** Suffix on a decoded-cache entry's version line: written from a Map-mode (keep3d=false) fetch. */
+    private static final String FLAT_ONLY = "|flat";
     String versionKey() {
         Manifest current = manifest;
         return current == null ? null : current.identity;
@@ -229,6 +231,11 @@ public final class NativeTileClient {
         try (java.io.DataInputStream in = new java.io.DataInputStream(new java.io.BufferedInputStream(
                 new java.io.FileInputStream(file), 1 << 16))) {
             String stored = in.readUTF();
+            // Flat-only entry (Map-mode load fix 2026-12-07): usable for flat modes; in 3D it counts as absent so the
+            // tile is fetched in full (its 3D surfaces and finer trees were never built).
+            boolean flatOnly = stored.endsWith(FLAT_ONLY);
+            if (flatOnly) stored = stored.substring(0, stored.length() - FLAT_ONLY.length());
+            if (flatOnly && keep3d) { decodedDiagnostic(0, diagnosticStarted); return null; }
             String current = versionKey();
             if (current != null && !current.equals(stored)) { decodedDiagnostic(2, diagnosticStarted); return null; }
             NativeMapGeometry g = NativeMapGeometry.readCache(in, styles, keep3d);
@@ -273,7 +280,7 @@ public final class NativeTileClient {
         java.io.File temp = new java.io.File(file.getPath() + "." + Thread.currentThread().getId() + ".tmp");
         try (java.io.DataOutputStream out = new java.io.DataOutputStream(new java.io.BufferedOutputStream(
                 new java.io.FileOutputStream(temp), 1 << 16))) {
-            out.writeUTF(current); g.writeCache(out);
+            out.writeUTF(g.has3d ? current : current + FLAT_ONLY); g.writeCache(out);
         } catch (IOException | RuntimeException failed) { temp.delete(); return; }
         if (!current.equals(versionKey()) || !temp.renameTo(file)) { temp.delete(); return; }
         if (decodedWrites.incrementAndGet() % 32 == 0) trimDisk(file.getParentFile(), ".nmg", DECODED_BUDGET);
@@ -403,12 +410,18 @@ public final class NativeTileClient {
     // stillWanted (Claude 2026-12-01 perf): decoding costs ~10x the download on the phone (trace: decode avg 223 ms,
     // network ~50 ms per tileset), so a tile the camera has left is not decoded; a later visit reads it from disk.
     public NativeMapGeometry fetch(TileKey key, java.util.function.BooleanSupplier stillWanted) throws IOException {
+        return fetch(key, stillWanted, true);
+    }
+    /** keep3d=false (Claude 2026-12-07, Map-mode tile load): no 3D street surfaces and no finer tree tiles - both are
+     *  drawn only in 3D, and they were the slowest parse (DBG/decode section 8) and a 46-367 ms network wait per tile.
+     *  The result is flat (has3d=false), disk-cached with a flat marker; 3D mode fetches the tile again in full. */
+    public NativeMapGeometry fetch(TileKey key, java.util.function.BooleanSupplier stillWanted, boolean keep3d) throws IOException {
         interest.set(stillWanted);
-        try { return fetchGeometry(key, stillWanted); }
+        try { return fetchGeometry(key, stillWanted, keep3d); }
         finally { interest.remove(); }
     }
 
-    private NativeMapGeometry fetchGeometry(TileKey key, java.util.function.BooleanSupplier stillWanted) throws IOException {
+    private NativeMapGeometry fetchGeometry(TileKey key, java.util.function.BooleanSupplier stillWanted, boolean keep3d) throws IOException {
         if (closed) throw new IOException("Tile source closed");
         if (!stillWanted.getAsBoolean()) throw new TileSkipped();
         ensureDecoder();
@@ -430,7 +443,7 @@ public final class NativeTileClient {
         IosRoadStyles styles = IosRoadStyles.load(assets);   // decode needs the styles (usually loaded by now)
         IosBuildingAppearance.load(assets);
         long t = System.nanoTime();
-        NativeMapGeometry tile = read(response, styles, split, key.z);
+        NativeMapGeometry tile = read(response, styles, split, key.z, keep3d);
         decodeNanos += System.nanoTime() - t;
         Tileset roadSet = manifest.roads;
         if (roadSet != null && roadSet.zooms.contains(key.z)) {
@@ -440,7 +453,7 @@ public final class NativeTileClient {
             catch (AuthenticationExpired expired) { if (!refreshIfStale(seen)) throw expired; roadResponse = request(20, key, trace); }
             if (!stillWanted.getAsBoolean()) throw new TileSkipped();
             t = System.nanoTime();
-            tile = tile.withRoads(read(roadResponse, styles, split, key.z));
+            tile = tile.withRoads(read(roadResponse, styles, split, key.z, keep3d));
             decodeNanos += System.nanoTime() - t;
         }
         // Crosswalks: style-58 street-surface tile of the same key (box-side: z17/38592/49264 HTTP200, 14 crosswalk meshes).
@@ -453,7 +466,7 @@ public final class NativeTileClient {
             catch (AuthenticationExpired expired) { if (!refreshIfStale(seen)) throw expired; surfaceResponse = request(58, key, trace); }
             if (!stillWanted.getAsBoolean()) throw new TileSkipped();
             t = System.nanoTime();
-            tile = tile.withSurface(read(surfaceResponse, styles, split, key.z));
+            tile = tile.withSurface(read(surfaceResponse, styles, split, key.z, keep3d));
             decodeNanos += System.nanoTime() - t;
             // iOS 3D trees from finer style-58 tiles (Claude 2026-12-04; phone: "not a lot of trees"). The same Central Park
             // area carries 540 trees at z15, 1250 in its 4 z16 children, 1394 in its 16 z17 children (host count,
@@ -462,7 +475,7 @@ public final class NativeTileClient {
             // loses only its own trees and keeps the tile out of the decoded disk cache (retried next time).
             int treeDelta = (int) Math.round(com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_TREE_ZOOM_DELTA", 2d));
             int treeZ = Math.min(surfaceSet.zooms.last(), key.z + Math.max(0, Math.min(3, treeDelta)));
-            if (treeZ > key.z && surfaceSet.zooms.contains(treeZ)) {
+            if (keep3d && treeZ > key.z && surfaceSet.zooms.contains(treeZ)) {   // finer trees: 3D only
                 long dbgTreeStart = System.nanoTime();   // DBG/decode
                 final int scale = 1 << (treeZ - key.z);
                 java.util.List<java.util.concurrent.Future<NativeMapGeometry.TreeInstances>> jobs = new java.util.ArrayList<>();
@@ -601,6 +614,7 @@ public final class NativeTileClient {
         }
         if (!java.util.Objects.equals(sourceIdentity, versionKey())) throw new TileSkipped();
         tile.sourceVersion = sourceIdentity;
+        tile.has3d = keep3d;   // flat-only result (Map-mode load fix): TileStore re-fetches it in full for 3D
         tile.diskCacheable = !buildingsIncomplete && !treesIncomplete;   // retry missing buildings next time instead of saving the gap
         long[] dbgSec = NativeMapGeometry.DBG_DECODE.get();   // DBG/decode
         trace.append(" DBG/decode javaSecMs=");   // DBG/decode
@@ -708,11 +722,14 @@ public final class NativeTileClient {
     }
 
     private static NativeMapGeometry read(byte[] response, IosRoadStyles styles, long[] split, int zoom) throws IOException {
+        return read(response, styles, split, zoom, true);
+    }
+    private static NativeMapGeometry read(byte[] response, IosRoadStyles styles, long[] split, int zoom, boolean keep3d) throws IOException {
         long t = System.nanoTime();
         byte[] geometry = decode(response, zoom);   // zoom selects Apple's curve LOD tolerance
         long t2 = System.nanoTime();
         if (geometry == null) throw new IOException("Native decoder returned no geometry");
-        NativeMapGeometry g = NativeMapGeometry.read(new ByteArrayInputStream(geometry), styles);
+        NativeMapGeometry g = NativeMapGeometry.read(new ByteArrayInputStream(geometry), styles, keep3d);
         split[0] += t2 - t; split[1] += System.nanoTime() - t2;
         return g;
     }

@@ -481,6 +481,7 @@ public final class NativeMapGeometry {
     NativeMapGeometry with3dFrom(NativeMapGeometry full) {
         NativeMapGeometry copy = new NativeMapGeometry(this, places);
         copy.detailed = full.detailed; copy.terrainBuildings = full.terrainBuildings; copy.has3d = true;
+        copy.trees = full.trees;   // a Map-mode base lacks the finer tree tiles (Map-mode load fix); 3D takes the full set
         copy.token3d = new Object(); copy.cpu3dReleased = false; copy.terrainReleased = false;
         return copy;
     }
@@ -582,6 +583,11 @@ public final class NativeMapGeometry {
         long now = System.nanoTime(); dbg[section] += now - since; return now;   // DBG/decode
     }   // DBG/decode
     public static NativeMapGeometry read(InputStream stream, IosRoadStyles styles) throws IOException {
+        return read(stream, styles, true);
+    }
+    /** keep3d=false (Claude 2026-12-07, Map-mode tile load): the 3D street-surface section is skipped, not built, and the
+     *  result is marked flat (has3d=false); 3D mode re-reads the tile in full. */
+    public static NativeMapGeometry read(InputStream stream, IosRoadStyles styles, boolean keep3d) throws IOException {
         DataInputStream input = new DataInputStream(stream);
         long[] dbg = DBG_DECODE.get(); long dbgT = System.nanoTime();   // DBG/decode
         int version;
@@ -859,7 +865,8 @@ public final class NativeMapGeometry {
         dbgT = dbgLap(dbg, 6, dbgT);   // DBG/decode
         TreeInstances trees = version >= 9 ? TreeInstances.readWire(input) : TreeInstances.EMPTY;
         dbgT = dbgLap(dbg, 7, dbgT);   // DBG/decode
-        DetailedSurface[] detailed = version >= 10 ? DetailedSurface.readWire(input, styles) : DetailedSurface.EMPTY;
+        DetailedSurface[] detailed = DetailedSurface.EMPTY;
+        if (version >= 10) { if (keep3d) detailed = DetailedSurface.readWire(input, styles); else DetailedSurface.skipWire(input); }
         dbgT = dbgLap(dbg, 8, dbgT);   // DBG/decode
         if (version >= 11) trees = trees.readElevations(input);
         dbgT = dbgLap(dbg, 9, dbgT);   // DBG/decode
@@ -872,6 +879,7 @@ public final class NativeMapGeometry {
                 sortedSurfaces(surfaceGroups), laneGroups.values().toArray(new LaneGroup[0]), NO_BUILDINGS);
         result.trees = trees;
         result.detailed = detailed;
+        result.has3d = keep3d;
         dbgLap(dbg, 10, dbgT);   // DBG/decode
         return result;
     }

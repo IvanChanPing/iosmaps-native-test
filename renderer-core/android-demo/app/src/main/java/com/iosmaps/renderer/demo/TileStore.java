@@ -442,7 +442,7 @@ public final class TileStore {
                     if (geometry != null && upgradeBase != null && geometry.has3d) geometry = upgradeBase.with3dFrom(geometry);
                     fromDecodedCache = geometry != null;
                     if (geometry == null) {
-                        geometry = source.fetch(key, () -> wantedSnapshot.contains(key));
+                        geometry = source.fetch(key, () -> wantedSnapshot.contains(key), keep3d);
                         long t = System.nanoTime(); geometry.prepareGpu(); prepared = System.nanoTime() - t;
                     }
                 } catch (NativeTileClient.TileSkipped skip) { skippedTile = true; error = "skipped";
