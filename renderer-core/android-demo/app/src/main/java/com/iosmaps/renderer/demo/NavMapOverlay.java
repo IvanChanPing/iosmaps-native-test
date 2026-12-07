@@ -44,6 +44,7 @@ final class NavMapOverlay extends View {
     private boolean flat;
     private Runnable onFollowChanged;
     private Runnable onCamera;            // compass redraw on every camera move
+    private float publishedZoom = Float.NaN;   // zoom level the current GL draw list's route widths were built for
     private ValueAnimator glide;
     private boolean entering; private double eLat, eLng, eBear;   // nav entry glide running + its newest target (enterGlide)
     private double camLat = Double.NaN, camLng, camBearing;   // where the follow camera currently is (deg)
@@ -84,6 +85,8 @@ final class NavMapOverlay extends View {
             if (onCamera != null) onCamera.run();
             if (FlyoverRules.INSTANCE.getCurrent() != lastRules) {
                 lastRules = FlyoverRules.INSTANCE.getCurrent(); publishNavigation();
+            } else if (glLayer && session != null && !(Math.abs(zoomLevel() - publishedZoom) <= 0.05f)) {   // NaN-safe: republish if never published
+                publishNavigation();   // route width follows zoom (iOS style table); GL list carries baked widths
             }
             if (!glLayer) postInvalidateOnAnimation();
         });
@@ -277,11 +280,19 @@ final class NavMapOverlay extends View {
         FlyoverRules r = FlyoverRules.INSTANCE;
         NavSession s = session;
         if (s != null && s.route != null && !s.isEnded()) {
-            float w = (float) r.dbl("NAV_ROUTE_WIDTH_DP", 5.8d) * dp;   // Apple web blue line: width 5.8, stroke 1.5 outside
+            // iOS 26 native route width (VectorKit 24B156, REA md::RouteLineSection::halfWidthAtZoom 0x1b6aa460c):
+            // W = P94(z) * P437(z) * (1 + clamp((z - 16) * 0.35, 0, 2)); casing = P97(z) per side. Values per zoom from the
+            // decoded native stylesheet (/tmp/navscreens/routeline/out/width-table.json). They are STYLE units: the final
+            // style-unit -> on-screen point step is UNVERIFIED, so NAV_ROUTE_STYLE_UNIT_DP (1.0) maps them to dp
+            // (1.0 keeps the old 5.8 / 1.5 look up to zoom 16). NAV_ROUTE_WIDTH_MODE: 0 flat, 1 elevated, 2 windshield.
+            float unit = (float) r.dbl("NAV_ROUTE_STYLE_UNIT_DP", 1d) * dp;
+            float[] wc = routeStyleWidth(zoomLevel(), (int) r.dbl("NAV_ROUTE_WIDTH_MODE", 0d));
+            float w = wc[0] * unit;
             // (int)(long): a plain (int) cast of an opaque ARGB colour stored as a double (> Integer.MAX_VALUE) clamps to
             // 0x7FFFFFFF = half-transparent white, which made the route line invisible against the roads (2026-12-06).
-            casing.setStrokeWidth(w + 2 * (float) r.dbl("NAV_ROUTE_CASING_DP", 1.5d) * dp); casing.setColor((int) (long) r.dbl("NAV_ROUTE_CASING_COLOR", (double) 0xFF004DE9L));   // Apple web blue line stroke
-            route.setStrokeWidth(w); route.setColor((int) (long) r.dbl("NAV_ROUTE_COLOR", (double) 0xFF00A1FEL));   // Apple web blue line fill
+            // Colours: iOS native style 5430 Route-Line-Base-Nav-Light, P92 fill #1197FF, P93 casing #004DE9 (REA-decoded STYL).
+            casing.setStrokeWidth(w + 2 * wc[1] * unit); casing.setColor((int) (long) r.dbl("NAV_ROUTE_CASING_COLOR", (double) 0xFF004DE9L));   // iOS nav casing
+            route.setStrokeWidth(w); route.setColor((int) (long) r.dbl("NAV_ROUTE_COLOR", (double) 0xFF1197FFL));   // iOS nav fill
             done.setStrokeWidth(w); done.setColor((int) (long) r.dbl("NAV_ROUTE_DONE_COLOR", (double) 0xFF9AA0A6L));
             List<double[]> pl = s.route.polyline;
             int carIdx = 0;
@@ -307,6 +318,40 @@ final class NavMapOverlay extends View {
         }
     }
 
+    // iOS native route-line style tables (style 5421 Route-Line-Widths, decoded from native-default-58552.styl): index = zoom
+    // 0..23; P94 base width, P437 windshield gain, P97 casing per side. Rows: flat (65617=0), elevated (65617=1), windshield.
+    private static final float[][] ROUTE_P94 = {
+        {5.8f,5.8f,5.8f,5.8f,5.8f,5.8f,5.8f,5.8f,5.9f,6.0f,6.1f,6.2f,6.3f,7.4f,7.5f,8.6f,8.8f,8.8f,8.8f,8.8f,8.8f,8.8f,8.8f,8.8f},
+        {6.8f,6.8f,6.8f,6.8f,6.8f,6.8f,6.8f,6.8f,6.9f,7.0f,7.1f,7.2f,7.3f,8.4f,8.5f,9.6f,9.8f,10.9f,12f,13f,14f,15f,15f,15f},
+        {6.8f,6.8f,6.8f,6.8f,6.8f,6.8f,6.8f,6.8f,6.9f,7.0f,7.1f,7.2f,7.3f,8.4f,8.5f,9.6f,9.8f,10.9f,12f,13f,14f,15f,15f,15f}};
+    private static final float[][] ROUTE_P437 = {
+        {1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1},
+        {1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1},
+        {1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1.5f,1.7f,1.7f,1.7f,1.7f,1.7f,1.7f}};
+    private static final float[][] ROUTE_P97 = {
+        {1.5f,1.5f,1.5f,1.5f,1.5f,1.5f,1.5f,1.5f,1.5f,1.5f,2,2,2,2,2,2,2.5f,2.5f,2.5f,3,3,3,3,3},
+        {2,2,2,2,2,2,2,2,2,2,2.5f,2.5f,2.5f,2.5f,2.5f,2.5f,3,3,3,4,4,4,4,4},
+        {2,2,2,2,2,2,2,2,2,2,2.5f,2.5f,2.5f,2.5f,2.5f,2.5f,3,3,6,6,6,6,6,6}};
+
+    /** Current map zoom level: setNavCamera scale = 2^(z-17) * 16 * dp (same mapping as NAV_FOLLOW_ZOOM_Z). */
+    private float zoomLevel() {
+        return 17f + (float) (Math.log(Math.max(1e-6f, map.zoomValue()) / (16f * dp)) / Math.log(2));
+    }
+
+    /** {full fill width, casing per side} in style units at fractional zoom z (linear between the integer-zoom rows —
+     * the native sampler is styleSampledValueForKeyAtZ; its exact in-between curve is UNVERIFIED). */
+    static float[] routeStyleWidth(float z, int mode) {
+        int m = Math.max(0, Math.min(2, mode));
+        float zc = Math.max(0f, Math.min(23f, z));
+        int i = (int) Math.floor(zc), j = Math.min(23, i + 1);
+        float f = zc - i;
+        float p94 = ROUTE_P94[m][i] + (ROUTE_P94[m][j] - ROUTE_P94[m][i]) * f;
+        float p437 = ROUTE_P437[m][i] + (ROUTE_P437[m][j] - ROUTE_P437[m][i]) * f;
+        float p97 = ROUTE_P97[m][i] + (ROUTE_P97[m][j] - ROUTE_P97[m][i]) * f;
+        float gain = 1f + Math.max(0f, Math.min(2f, (z - 16f) * 0.35f));   // P243 16, P244 0.35, P245 2 (style 5420)
+        return new float[]{p94 * p437 * gain, p97};
+    }
+
     private final Paint altRoute = new Paint(Paint.ANTI_ALIAS_FLAG), altCasing = new Paint(Paint.ANTI_ALIAS_FLAG);
     private boolean showAlternates(NavSession s) {
         return FlyoverRules.INSTANCE.dbl("NAV_ALT_ROUTES", 1d) > 0 && s.phase != NavSession.Phase.ARRIVED && !s.alternates.isEmpty();
@@ -314,15 +359,16 @@ final class NavMapOverlay extends View {
 
     /**
      * Alternate routes (2026-12-06, user: "alternative routes ... clicking the line"): the other routes from the same reply,
-     * under the main line in a paler blue; tap one to drive it (onMapTap). Colours STAND-IN (iOS alternate-route style not
-     * read yet): hooks NAV_ALT_ROUTE_COLOR 0xFF9CCBF5, NAV_ALT_ROUTE_CASING_COLOR 0xFF5E9BD6, NAV_ALT_ROUTES (1 on / 0 off).
+     * under the main line in a paler blue; tap one to drive it (onMapTap). Colours = iOS native style 5449 "unselected nav
+     * light" (REA-decoded STYL): P92 fill #6EC1FC, P93 casing #3896F6; hooks NAV_ALT_ROUTE_COLOR, NAV_ALT_ROUTE_CASING_COLOR,
+     * NAV_ALT_ROUTES (1 on / 0 off).
      */
     private void drawAlternates(Canvas c, NavSession s) {
         if (!showAlternates(s)) return;
         FlyoverRules r = FlyoverRules.INSTANCE;
         for (Paint p : new Paint[]{altRoute, altCasing}) { p.setStyle(Paint.Style.STROKE); p.setStrokeCap(Paint.Cap.ROUND); p.setStrokeJoin(Paint.Join.ROUND); }
-        altCasing.setStrokeWidth(casing.getStrokeWidth()); altCasing.setColor((int) (long) r.dbl("NAV_ALT_ROUTE_CASING_COLOR", (double) 0xFF5E9BD6L));
-        altRoute.setStrokeWidth(route.getStrokeWidth()); altRoute.setColor((int) (long) r.dbl("NAV_ALT_ROUTE_COLOR", (double) 0xFF9CCBF5L));
+        altCasing.setStrokeWidth(casing.getStrokeWidth()); altCasing.setColor((int) (long) r.dbl("NAV_ALT_ROUTE_CASING_COLOR", (double) 0xFF3896F6L));
+        altRoute.setStrokeWidth(route.getStrokeWidth()); altRoute.setColor((int) (long) r.dbl("NAV_ALT_ROUTE_COLOR", (double) 0xFF6EC1FCL));
         for (NavRoute a : s.alternates) strokeRange(c, a.polyline, 0, a.polyline.size(), altCasing);
         for (NavRoute a : s.alternates) strokeRange(c, a.polyline, 0, a.polyline.size(), altRoute);
     }
@@ -542,6 +588,7 @@ final class NavMapOverlay extends View {
         if (building != null) return;
         glLayer = FlyoverRules.INSTANCE.dbl("NAV_GL_LAYER", 1d) > 0d;
         if (!glLayer) { map.setNavDrawList(NavGlLayer.DrawList.CANVAS); return; }
+        publishedZoom = zoomLevel();
         building = new java.util.ArrayList<>();
         usedArtwork = new java.util.HashSet<>();
         usedLines = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
