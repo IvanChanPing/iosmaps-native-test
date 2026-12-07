@@ -90,6 +90,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         long[] buildingMaterials;
         int[] buildingColours;
         long[] detailedIds;  // float source surfaces; same upload budget and LRU as other geometry
+        boolean roadbedUnder; // 3D close-up: this frame drew the road surface with the ground, under the land fills
         // iOS ground material raster (Claude 2026-12-07): GL_R8 index texture of this tile's style-58 chapter 155
         // (0 = none / not uploaded) and its stack colours for groundZoom (null = materials still loading).
         long groundId;
@@ -703,8 +704,15 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         // groundUnder (Claude 2026-12-07, user: cemetery beige again in 3D): the ground already carries the land-use and
         // land-cover colours, so their flat fills (e.g. style 2947 #fff6e3 over the cemetery) are skipped on top of it;
         // water, roads and paths still draw over the ground.
+        // Road surface under the land fills (Claude 2026-12-07, user: grey blob over the little park at Cooper Ave): Apple's
+        // PID104 order is terrain 0 < road surface 1 (style 7205, #999999 from z16) < parks 60 < land cover 105 < water 251,
+        // and small junction parks lie wholly inside the road-surface mesh (host: s1+s58 14/4829-4830/6158-6160, park
+        // 2786 / land cover 8161 100% under 7205; same at s58 z16). Close up (where the land outlines are drawn) the road
+        // surface goes down with the ground so the parks draw over it; the detailed pass then skips it (which 4).
+        boolean closeUp = g.ground.span > 1 || z >= 16f;
         boolean groundUnder = terrain && s.mode == NativeMapView.MODE_3D && styles != null && item.detailedIds != null
-                && drawDetailedTile(s, tile, styles, z, item, 1) > 0;
+                && drawDetailedTile(s, tile, styles, z, item, closeUp ? 3 : 1) > 0;
+        item.roadbedUnder = groundUnder && closeUp;
         // Purpose: replace only the same detailed source records in 3D, never roads
         // beneath a bridge. Contract: MAP/Flyover and older XY-only streams unchanged.
         // Visual: no duplicate flat bridge/paint. Verification: real-tile source checks.
@@ -734,10 +742,25 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         // Gate on the view zoom, not only span (95ad6d4 phone test still wavy): base style-1 tiles stop at z14 (manifest
         // zoom ranges ... 12, 14), so close up the app draws z14 tiles with their OWN raster (log: every upload cell=1/0/0)
         // magnified 32-64x. iOS stops using the raster from z16 (ch155 only at z14/z15), so switch to outlines there.
-        boolean outlinesOverGround = groundUnder && (g.ground.span > 1 || z >= 16f);
+        boolean outlinesOverGround = groundUnder && closeUp;
+        // Map mode: style-58 surfaces whose PID104 order is below a land fill's (the road surface, 1) are drawn just before
+        // that fill instead of after everything, so parks inside the road surface stay visible (see closeUp above).
+        // surfacesUnder = how many of item.surfaces (ascending PID104) were drawn here; the late surfaces loop skips them.
+        int surfacesUnder = 0;
         if (s.appleColors && styles != null && g.polygons.length > 0 && (!groundUnder || outlinesOverGround)) {
             for (int index : item.polygons) {
                 NativeMapGeometry.PolygonGroup polygon = g.polygons[index];
+                if (!detailed3d) {
+                    int order = styles.appleOrder(polygon.style, s.mode == NativeMapView.MODE_MAP ? polygon.mapVariant : polygon.variant, z);
+                    for (; surfacesUnder < g.surfaces.length; surfacesUnder++) {
+                        NativeMapGeometry.SurfaceGroup surface = g.surfaces[item.surfaces[surfacesUnder]];
+                        int surfaceOrder = styles.appleOrder(surface.style, surface.variant, z);
+                        if (surfaceOrder < 0 || surfaceOrder >= order) break;
+                        if (Integer.valueOf(3).equals(surface.attrs.get(100))) continue;   // ground: already drawn above
+                        int under = styles.appleFill(surface.style, surface.variant, z);
+                        if ((under >>> 24) != 0) path(item, surface.path, tile, tx, ty, unit, 0, under, 0, 0, 0, 0);
+                    }
+                }
                 // GROUND-RASTER REWORK (user 2026-12-07): mapVariant keeps Kittyhawk parks/cemeteries green in Map mode only
                 // by UN-HIDING the fills iOS hides, until Map mode draws the iOS ground raster; then undo the un-hide:
                 // go back to polygon.variant here (see PolygonGroup). The close-up 3D outlines use it too.
@@ -786,6 +809,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             for (int i = 0; i < g.surfaces.length; i++) {
                 NativeMapGeometry.SurfaceGroup surface = g.surfaces[s.appleColors ? item.surfaces[i] : i];
                 if (detailed3d || Integer.valueOf(3).equals(surface.attrs.get(100))) continue;   // ground: drawn first above
+                if (s.appleColors && i < surfacesUnder) continue;   // already drawn under the land fills
                 int color = s.appleColors ? styles.appleFill(surface.style, surface.variant, z)
                         : styles.fill(surface.style, z);
                 if ((color >>> 24) != 0) path(item, surface.path, tile, tx, ty, unit, 0, color, 0, 0, 0, 0);
@@ -871,12 +895,13 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             Cached item = cache.get(tile.geometry.gpuId);
             if (item == null || item.detailedIds == null) continue;
             // 3D draws the ground (PINETerrain) first, inside drawPrepared; this pass adds everything else on top.
-            drawDetailedTile(s, tile, styles, z, item, s.mode == NativeMapView.MODE_3D ? 2 : 0);
+            drawDetailedTile(s, tile, styles, z, item, s.mode == NativeMapView.MODE_3D ? (item.roadbedUnder ? 4 : 2) : 0);
         }
     }
 
     // Purpose (Claude 2026-12-07, user: paths and roads vanished under the new 3D ground green): one tile's detailed
-    // surfaces. which = 0 all, 1 only the ground (PINETerrain, 5=19 100=3), 2 all but the ground. iOS draws the ground
+    // surfaces. which = 0 all, 1 only the ground (PINETerrain, 5=19 100=3), 2 all but the ground; 3/4 the same with the road
+    // surface (100=0) counted as ground. iOS draws the ground
     // first and the map's roads/paths/water over it; 3D now does the same (drawPrepared -> 1 before the flat layers,
     // drawDetailedPass -> 2), so paths with no style-58 road bed (cemetery and park paths) stay visible.
     private int drawDetailedTile(Scene s, Tile tile, IosRoadStyles styles, float z, Cached item, int which) {
@@ -898,7 +923,9 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
                 DetailedSurface d = g.detailed[i];
                 if (d.style < 0 || item.detailedIds[i] == 0) continue;
                 boolean ground = Integer.valueOf(3).equals(d.attrs.get(100));
-                if ((which == 1 && !ground) || (which == 2 && ground)) continue;
+                // which 3/4 = 1/2 with the road surface (100=0) counted as ground (close-up 3D, see drawPrepared closeUp).
+                boolean under = ground || (which >= 3 && Integer.valueOf(0).equals(d.attrs.get(100)));
+                if (which != 0 && (which % 2 == 1) != under) continue;
                 // Purpose: fetched ordinary-day white/zoom alpha, with original
                 // source stripe direction retained. Loading/failure keeps old white.
                 // Verification: actual DvMt PNG has 960 transparent/960 white pixels;
