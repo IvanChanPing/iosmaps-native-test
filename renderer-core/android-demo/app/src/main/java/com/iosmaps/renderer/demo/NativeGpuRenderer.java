@@ -714,6 +714,18 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         // Contract: reuse stable PID104 index order; paths and tile geometry remain immutable.
         // Visual: parks, sand and other native polygon colors use conditional PID92.
         // Verification: real-tile/STYL host comparison; Android pixels pending.
+        // Flat ground first (Claude 2026-12-07, user: Map mode cemetery beige when zoomed in): the style-58 ground surface
+        // (100=3 PINETerrain, style 7263) covers the whole tile and is #e7e1dc from z16; drawn after the land fills it
+        // painted over every park/cemetery green (host: s58 14/4828/6161 -> SURF 7263 z14 f9f5ed, z16 e7e1dc). Like 3D,
+        // the ground goes under the land fills; the surfaces loop below skips it.
+        if (!detailed3d && styles != null) {
+            for (int i = 0; i < g.surfaces.length; i++) {
+                NativeMapGeometry.SurfaceGroup surface = g.surfaces[s.appleColors ? item.surfaces[i] : i];
+                if (!Integer.valueOf(3).equals(surface.attrs.get(100))) continue;
+                int color = s.appleColors ? styles.appleFill(surface.style, surface.variant, z) : styles.fill(surface.style, z);
+                if ((color >>> 24) != 0) path(item, surface.path, tile, tx, ty, unit, 0, color, 0, 0, 0, 0);
+            }
+        }
         if (s.appleColors && styles != null && g.polygons.length > 0 && !groundUnder) {
             for (int index : item.polygons) {
                 NativeMapGeometry.PolygonGroup polygon = g.polygons[index];
@@ -763,7 +775,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             }
             for (int i = 0; i < g.surfaces.length; i++) {
                 NativeMapGeometry.SurfaceGroup surface = g.surfaces[s.appleColors ? item.surfaces[i] : i];
-                if (detailed3d) continue;
+                if (detailed3d || Integer.valueOf(3).equals(surface.attrs.get(100))) continue;   // ground: drawn first above
                 int color = s.appleColors ? styles.appleFill(surface.style, surface.variant, z)
                         : styles.fill(surface.style, z);
                 if ((color >>> 24) != 0) path(item, surface.path, tile, tx, ty, unit, 0, color, 0, 0, 0, 0);
