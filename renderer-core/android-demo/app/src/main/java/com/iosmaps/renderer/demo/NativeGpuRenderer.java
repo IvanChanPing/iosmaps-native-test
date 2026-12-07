@@ -700,8 +700,11 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         float ty = (float) ((tile.y + tile.span - s.y) * s.unit + height / 2.0);
         if (s.appleColors && styles != null) item.prepareOrder(g, styles, z);
         // 3D ground first, then the flat map's water/landcover/roads/paths over it (see drawDetailedTile).
-        if (terrain && s.mode == NativeMapView.MODE_3D && styles != null && item.detailedIds != null)
-            drawDetailedTile(s, tile, styles, z, item, 1);
+        // groundUnder (Claude 2026-12-07, user: cemetery beige again in 3D): the ground already carries the land-use and
+        // land-cover colours, so their flat fills (e.g. style 2947 #fff6e3 over the cemetery) are skipped on top of it;
+        // water, roads and paths still draw over the ground.
+        boolean groundUnder = terrain && s.mode == NativeMapView.MODE_3D && styles != null && item.detailedIds != null
+                && drawDetailedTile(s, tile, styles, z, item, 1) > 0;
         // Purpose: replace only the same detailed source records in 3D, never roads
         // beneath a bridge. Contract: MAP/Flyover and older XY-only streams unchanged.
         // Visual: no duplicate flat bridge/paint. Verification: real-tile source checks.
@@ -711,7 +714,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         // Contract: reuse stable PID104 index order; paths and tile geometry remain immutable.
         // Visual: parks, sand and other native polygon colors use conditional PID92.
         // Verification: real-tile/STYL host comparison; Android pixels pending.
-        if (s.appleColors && styles != null && g.polygons.length > 0) {
+        if (s.appleColors && styles != null && g.polygons.length > 0 && !groundUnder) {
             for (int index : item.polygons) {
                 NativeMapGeometry.PolygonGroup polygon = g.polygons[index];
                 // GROUND-RASTER REWORK (user 2026-12-07): mapVariant keeps Kittyhawk parks/cemeteries green in Map mode only
@@ -865,7 +868,8 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
     // surfaces. which = 0 all, 1 only the ground (PINETerrain, 5=19 100=3), 2 all but the ground. iOS draws the ground
     // first and the map's roads/paths/water over it; 3D now does the same (drawPrepared -> 1 before the flat layers,
     // drawDetailedPass -> 2), so paths with no style-58 road bed (cemetery and park paths) stay visible.
-    private void drawDetailedTile(Scene s, Tile tile, IosRoadStyles styles, float z, Cached item, int which) {
+    private int drawDetailedTile(Scene s, Tile tile, IosRoadStyles styles, float z, Cached item, int which) {
+        int drawnSurfaces = 0;
         com.iosmaps.rea.flyover.FlyoverRules rules = com.iosmaps.rea.flyover.FlyoverRules.INSTANCE;
         float factor = (float) rules.dbl("TESTAPP_SURFACE_STEEPNESS_FACTOR", 0);
         float minimum = (float) rules.dbl("TESTAPP_SURFACE_STEEPNESS_MIN", 0.05);
@@ -911,8 +915,10 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
                         d.stripe[0], d.stripe[1], d.stripe[2], d.stripe[3], factor, minimum, maximum,
                         groundColours != null ? item.groundId : 0, groundColours,
                         g.ground.span, g.ground.col, g.ground.row);
+                drawnSurfaces++;
             }
         }
+        return drawnSurfaces;
     }
     private long dbgGroundWindow; private int dbgTerrain, dbgWithGround, dbgNoGround, dbgNoColours;   // DBG/ground
 
