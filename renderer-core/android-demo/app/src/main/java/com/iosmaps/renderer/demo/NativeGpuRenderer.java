@@ -726,13 +726,20 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
                 if ((color >>> 24) != 0) path(item, surface.path, tile, tx, ty, unit, 0, color, 0, 0, 0, 0);
             }
         }
-        if (s.appleColors && styles != null && g.polygons.length > 0 && !groundUnder) {
+        // Close-up 3D outlines (Claude 2026-12-07, user: park edges by the sidewalk jagged/wavy when zoomed in). Apple ships
+        // the ground raster (~1-2 m squares) only at z14/z15; a closer tile borrows its ancestor's (span > 1), so a straight
+        // park edge becomes a magnified staircase (host: s58 14/4828/6161 raster vs our 4-tap blend, /tmp/cem/park-cmp.png).
+        // iOS has no raster there and draws exact shapes. So over a borrowed raster, draw the land fills from their real
+        // outlines (the Map-mode set, mapVariant) on top of the ground; water, roads and paths still draw after them.
+        boolean outlinesOverGround = groundUnder && g.ground.span > 1;
+        if (s.appleColors && styles != null && g.polygons.length > 0 && (!groundUnder || outlinesOverGround)) {
             for (int index : item.polygons) {
                 NativeMapGeometry.PolygonGroup polygon = g.polygons[index];
                 // GROUND-RASTER REWORK (user 2026-12-07): mapVariant keeps Kittyhawk parks/cemeteries green in Map mode only
                 // by UN-HIDING the fills iOS hides, until Map mode draws the iOS ground raster; then undo the un-hide:
-                // go back to polygon.variant here (see PolygonGroup).
-                int color = styles.appleFill(polygon.style, s.mode == NativeMapView.MODE_MAP ? polygon.mapVariant : polygon.variant, z);
+                // go back to polygon.variant here (see PolygonGroup). The close-up 3D outlines use it too.
+                boolean unhide = s.mode == NativeMapView.MODE_MAP || outlinesOverGround;
+                int color = styles.appleFill(polygon.style, unhide ? polygon.mapVariant : polygon.variant, z);
                 if ((color >>> 24) != 0) path(item, polygon.path, tile, tx, ty, unit, 0, color, 0, 0, 0, 0);
             }
         }
