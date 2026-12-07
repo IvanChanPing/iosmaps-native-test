@@ -172,7 +172,13 @@ final class NavGlLayer {
                         depthStroke(path, line.color, line.width, GLES20.GL_ALWAYS, camera, list.occlusionLiftPx, width, height);
                         GLES20.glStencilFunc(GLES20.GL_EQUAL, BUILDING_STENCIL_BIT, BUILDING_STENCIL_BIT);
                         depthStroke(path, line.color, line.width, GLES20.GL_LEQUAL, camera, list.occlusionLiftPx, width, height);
+                        // Hidden colour is see-through: round joins/caps overlap, so each pixel takes it once (bit 0x40
+                        // set on first draw; user shots 8:34 showed stacked dark circles at turns). Cleared per line.
+                        GLES20.glStencilMask(DRAWN_STENCIL_BIT);
+                        GLES20.glStencilFunc(GLES20.GL_EQUAL, BUILDING_STENCIL_BIT, BUILDING_STENCIL_BIT | DRAWN_STENCIL_BIT);
+                        GLES20.glStencilOp(GLES20.GL_KEEP, GLES20.GL_KEEP, GLES20.GL_INVERT);
                         depthStroke(path, line.occludedColor, line.width, GLES20.GL_GREATER, camera, list.occlusionLiftPx, width, height);
+                        GLES20.glClear(GLES20.GL_STENCIL_BUFFER_BIT);   // mask 0x40: clears only the drawn bit
                         GLES20.glDisable(GLES20.GL_STENCIL_TEST); GLES20.glStencilMask(0xff);
                         GLES20.glDisable(GLES20.GL_DEPTH_TEST); GLES20.glUseProgram(program);
                         lines++;
@@ -300,6 +306,7 @@ final class NavGlLayer {
     }
 
     private static final int BUILDING_STENCIL_BIT = 0x80;   // = TileGpuRenderer::kBuildingStencilBit
+    private static final int DRAWN_STENCIL_BIT = 0x40;      // hidden-route pixel already painted this line
     private final float[] inverse = new float[16];
     private int depthProgram, dSize, dCam, dInv, dLift, dColor, dRadius;
     private static final String DVS = "#version 300 es\nlayout(location=0) in vec2 aPos; layout(location=1) in vec2 aAux;"

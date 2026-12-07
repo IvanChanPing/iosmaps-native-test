@@ -1,6 +1,7 @@
 # Changelog
 
 ## 2026-12-07
+- The faint see-through part of the route (behind buildings) no longer shows dark stacked circles at turns and corners.
 - Fixed the blue route line turning pale on open streets when zoomed in close. Only a building or tree standing in front of the route now fades it; raised kerbs, sidewalks and bridges no longer do.
 
 ## 2026-12-06
