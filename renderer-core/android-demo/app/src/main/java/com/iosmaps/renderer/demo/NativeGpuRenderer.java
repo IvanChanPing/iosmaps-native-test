@@ -714,6 +714,8 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         if (s.appleColors && styles != null && g.polygons.length > 0) {
             for (int index : item.polygons) {
                 NativeMapGeometry.PolygonGroup polygon = g.polygons[index];
+                // GROUND-RASTER REWORK (user 2026-12-07): mapVariant keeps Kittyhawk parks/cemeteries green in Map mode only
+                // until Map mode draws the iOS ground raster; then go back to polygon.variant here (see PolygonGroup).
                 int color = styles.appleFill(polygon.style, s.mode == NativeMapView.MODE_MAP ? polygon.mapVariant : polygon.variant, z);
                 if ((color >>> 24) != 0) path(item, polygon.path, tile, tx, ty, unit, 0, color, 0, 0, 0, 0);
             }
