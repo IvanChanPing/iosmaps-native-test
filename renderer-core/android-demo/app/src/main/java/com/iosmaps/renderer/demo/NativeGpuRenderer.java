@@ -322,7 +322,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
                 if (satGround) {   // opaque photo ground over the vector pass; drawLive restores the native GL state
                     copyCamera(owner, labelCamera);
                     raster.draw(value, labelCamera);
-                    GLES30.glEnable(GLES30.GL_BLEND); GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA);
+                    android.opengl.GLES30.glEnable(android.opengl.GLES30.GL_BLEND); android.opengl.GLES30.glBlendFunc(android.opengl.GLES30.GL_SRC_ALPHA, android.opengl.GLES30.GL_ONE_MINUS_SRC_ALPHA);
                 }
                 liveAgain = live.glFrame(new LiveFlyover.Cam(value.x, value.y, value.unit, value.pitch, value.bearing, width, height), liveGl);
             } else {
