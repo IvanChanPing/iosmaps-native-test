@@ -146,6 +146,9 @@ final class NavMapOverlay extends View {
      * decoded "turn = centred 0.5" did not show on screen, so the observed rows are the defaults; the near row is
      * interpolated (0.9). Pitch steep far / flat at the turn matches the recording.
      */
+    // TILE-HEIGHT REWORK (2026-12-07): preset pitch/zoom and the puck row (followCarY / viewable fraction) assume the car and the
+    // camera target are on flat ground. With terrain the target must include ground height, else the puck drifts off
+    // its row on slopes. overview() fits the route on the flat plane for the same reason.
     private double[] cameraPreset() {
         FlyoverRules r = FlyoverRules.INSTANCE;
         double to = session != null && session.status != null ? session.status.toManeuver : Double.POSITIVE_INFINITY;

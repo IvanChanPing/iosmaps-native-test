@@ -254,6 +254,8 @@ public final class NativeMapView extends GLSurfaceView {
             // where no Flyover mesh exists or has loaded yet the ground is imagery, never the standard map. Live hook
             // FLYOVER_SATELLITE_GROUND (1 on, 0 = old vector ground). Vector tiles still load below for road names.
             // Raster placements use the satellite manifest level and are sent centre-first like pure Satellite.
+            // TILE-HEIGHT REWORK (2026-12-07): the raster tile window is the flat-ground footprint of the screen (exL..exB); with terrain
+            // high ground near the horizon can need tiles outside it.
             if (mode == MODE_FLYOVER && satellite != null && flyoverSatelliteGround()) {
                 int sz = satellite.levelFor(desired), sExtent = 1 << sz;
                 double sSpan = Math.scalb(1.0, 12 - sz);

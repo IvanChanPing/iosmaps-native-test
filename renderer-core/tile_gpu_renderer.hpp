@@ -1100,6 +1100,9 @@ void main() { vec4 t = texture(uLayer, vUv); colour = vec4(t.rgb, t.a > 0.0 ? uA
     // front of it - never where raised kerbs/sidewalks/bridge decks (detailed surfaces) also write depth. The flat
     // passes are finished before the 3D pass and begin() clears the stencil, so the bit lives until the nav layer.
     static constexpr GLuint kBuildingStencilBit = 0x80;
+    // TILE-HEIGHT REWORK (2026-12-07): route occlusion ignores detailed surfaces only because they are re-based on a per-cell ground
+    // minimum (DetailedSurface.onGround) while the route is flat. With real terrain, route and surfaces share one ground,
+    // so surfaces could join the depth test again and this building-only stencil may be revisited.
     void markBuildingStencil() {
         setStencil(true);
         glStencilMask(kBuildingStencilBit);

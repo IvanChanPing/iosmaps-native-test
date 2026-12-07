@@ -210,6 +210,8 @@ final class NavGlLayer {
      * Pixel positions remain camera-relative floats; no tile/world float precision loss.
      * Reject segments whose bounds miss the stroke-expanded viewport before tessellation,
      * so a long intercity route does not allocate offscreen quads every camera frame. */
+    // TILE-HEIGHT REWORK (2026-12-07): the route is projected onto a FLAT map plane (z = 0). Once tiles carry ground height the
+    // polyline must be draped on the terrain (per-vertex ground height) before projecting.
     private StrokeMesh projectLine(Line line, NativeGpuRenderer.Scene s, int w, int h) {
         TilePath path = new TilePath();
         boolean have = false, open = false;
@@ -289,6 +291,9 @@ final class NavGlLayer {
      * fragment shader recovers the ground depth of each pixel: it intersects the pixel's ray (inverse camera) with the
      * map plane lifted by liftPx, re-projects that point with the same camera and writes gl_FragDepth. Depth writes
      * stay off, so the scene depth is only read. Verification: javac only; GPU/device behaviour UNVERIFIED. */
+    // TILE-HEIGHT REWORK (2026-12-07): DFS recovers each route pixel's depth by intersecting its ray with the flat plane z = liftPx.
+    // With terrain the route sits at ground height, so this flat-plane depth (and the px lift) must come from the
+    // terrain surface instead, or the hidden/visible split will be wrong on hills.
     private void depthStroke(StrokeMesh path, int argb, float width, int func, float[] camera, float liftPx, int w, int h) {
         if (!(width > 0) || (argb >>> 24) == 0) return;
         if (depthProgram == 0) initDepth();
@@ -339,6 +344,8 @@ final class NavGlLayer {
      * Contract: GLUtils uploads retained premultiplied software bitmaps on GL only; GL_ONE blending.
      * UV top row is v=0 (Android bitmap upload). Retired textures are deleted, bitmaps never recycled.
      * Verification: Android GLUtils contract and javac; no rendered texture test. */
+    // TILE-HEIGHT REWORK (2026-12-07): markers (car puck, traffic lights, pin) are anchored at z = 0, and the ground puck is squashed
+    // by cos(pitch) assuming LEVEL ground. With terrain: anchor at ground height and tilt by the local slope.
     private void drawMarker(Marker m, NativeGpuRenderer.Scene s, int w, int h) {
         if (!project(m.lat, m.lng, s, w, h)) return;
         float x = xy[0] + m.offsetX, y = xy[1] + m.offsetY;

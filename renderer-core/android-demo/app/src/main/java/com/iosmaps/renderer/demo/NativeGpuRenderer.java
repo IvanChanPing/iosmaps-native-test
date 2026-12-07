@@ -317,6 +317,8 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             LiveFlyover live = this.live;
             boolean liveAgain = false;
             if (value.mode == NativeMapView.MODE_FLYOVER && live != null) {
+                // TILE-HEIGHT REWORK (2026-12-07): satellite photos are a flat raster at z = 0 under Flyover meshes that have real heights,
+                // so photo ground and Flyover terrain can visibly step at coverage edges. Drape the raster on terrain.
                 if (satGround) {   // opaque photo ground over the vector pass; drawLive restores the native GL state
                     copyCamera(owner, labelCamera);
                     raster.draw(value, labelCamera);
