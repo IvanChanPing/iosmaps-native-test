@@ -374,7 +374,6 @@ void main() {
         ensureSurfaceProgram();
         auto item = std::make_unique<Item>(false);
         item->ground = true; item->groundWidth = raster.width; item->groundHeight = raster.height;
-        for (const auto v : raster.pixels) { if (v) ++item->groundNonZero; if (v > item->groundMax) item->groundMax = v; }   // DBG/ground
         glGenTextures(1, &item->groundTex);
         glActiveTexture(GL_TEXTURE2); glBindTexture(GL_TEXTURE_2D, item->groundTex);
         glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
@@ -430,18 +429,6 @@ void main() {
         geometry(item);
         glDisable(GL_DEPTH_TEST); glUseProgram(program_);
         check("Draw detailed surfaces");
-    }
-    // DBG/ground (Claude 2026-12-07): raster stats of an uploaded ground item and one RGBA pixel of the current target.
-    std::array<int, 4> groundInfo(std::uint64_t id) const {
-        auto it = items_.find(id);
-        if (it == items_.end() || !it->second->ground) return {0, 0, -1, -1};
-        const Item& g = *it->second; return {g.groundWidth, g.groundHeight, g.groundNonZero, g.groundMax};
-    }
-    std::uint32_t readPixel(int x, int y) {
-        std::uint8_t px[4] = {0, 0, 0, 0};
-        glReadPixels(x, height_ - 1 - y, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
-        while (glGetError() != GL_NO_ERROR) {}
-        return std::uint32_t(px[3]) << 24 | std::uint32_t(px[0]) << 16 | std::uint32_t(px[1]) << 8 | px[2];
     }
     void endBuildings() {
         if (!buildingsOn_) return;
@@ -773,7 +760,6 @@ private:
         bool surface = false;    // float XYZ/expansion/face normal, drawDetailed only
         // iOS ground material raster (Claude 2026-12-07): GL_R8 stack-index image of one style-58 tile, row 0 = north.
         bool ground = false; GLuint groundTex = 0; int groundWidth = 0, groundHeight = 0;
-        int groundNonZero = 0, groundMax = 0;   // DBG/ground: index stats of the uploaded raster
         std::vector<std::uint64_t> materials;
         std::vector<std::array<unsigned, 3>> batches; // first vertex, count, material palette index
         bool tree = false, treeInstances = false;   // iOS tree mesh (28 B/vertex) / instances (24 B), drawTrees only

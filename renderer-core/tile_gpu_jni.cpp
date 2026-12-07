@@ -134,24 +134,6 @@ Java_com_iosmaps_renderer_demo_NativeGpuRenderer_addGround(JNIEnv* env, jclass, 
         return static_cast<jlong>(owner(handle).addGround(bytes));
     } catch (const std::exception& error) { fail(env, error); return 0; }
 }
-// DBG/ground (Claude 2026-12-07): {width, height, nonzero pixels, max index} of an uploaded ground raster.
-extern "C" JNIEXPORT jintArray JNICALL
-Java_com_iosmaps_renderer_demo_NativeGpuRenderer_groundInfo(JNIEnv* env, jclass, jlong handle, jlong item) {
-    try {
-        const auto info = owner(handle).groundInfo(static_cast<std::uint64_t>(item));
-        jintArray out = env->NewIntArray(4);
-        if (!out) return nullptr;
-        const jint values[4] = {info[0], info[1], info[2], info[3]};
-        env->SetIntArrayRegion(out, 0, 4, values);
-        return out;
-    } catch (const std::exception& error) { fail(env, error); return nullptr; }
-}
-// DBG/ground: one ARGB pixel of the current render target, y from the top.
-extern "C" JNIEXPORT jint JNICALL
-Java_com_iosmaps_renderer_demo_NativeGpuRenderer_readPixel(JNIEnv* env, jclass, jlong handle, jint x, jint y) {
-    try { return static_cast<jint>(owner(handle).readPixel(x, y)); }
-    catch (const std::exception& error) { fail(env, error); return 0; }
-}
 // ground = 0 keeps the flat stylesheet colour; otherwise colours holds 4 floats (r, g, b, a) per material stack.
 extern "C" JNIEXPORT void JNICALL
 Java_com_iosmaps_renderer_demo_NativeGpuRenderer_drawDetailed(JNIEnv* env, jclass, jlong handle, jlong item,
