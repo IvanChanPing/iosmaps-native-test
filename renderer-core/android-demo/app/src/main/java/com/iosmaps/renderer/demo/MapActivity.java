@@ -26,6 +26,8 @@ public final class MapActivity extends Activity {
     private NavMapOverlay navOverlay;        // route line / car / pins over the map, follow camera
     private LinearLayout droppedPinCard, resumeBanner;
     private TextView droppedPinText, droppedPinTitle;
+    private TextView stepsBtn;            // 'Steps' capsule: shown only on the after-trip place card (user 2026-12-07)
+    private boolean cardAfterTrip;        // true while droppedPinCard is the after-trip place card, not a fresh long-press pin
     private boolean pendingSteps;            // the trip about to start is an iOS 'Steps' trip (browse, no voice)
     private FrameLayout rootRef;
     private boolean insetsLogged;
@@ -287,6 +289,8 @@ public final class MapActivity extends Activity {
         if (recentsCard.getVisibility() == android.view.View.VISIBLE) IosNavView.fade(recentsCard, false);
         navOverlay.setDroppedPin(new double[]{lat, lng});
         pendingDest = new double[]{lat, lng}; pendingName = "Dropped Pin";
+        // User 2026-12-07 "if I drop pin the dir button only to start": a dropped pin offers only Directions.
+        cardAfterTrip = false; stepsBtn.setVisibility(android.view.View.GONE);
         droppedPinTitle.setText("Dropped Pin");
         droppedPinText.setText(String.format(java.util.Locale.US, "%.5f, %.5f", lat, lng));
         if (resumeBanner.getVisibility() == android.view.View.VISIBLE) IosNavView.fade(resumeBanner, false);
@@ -316,7 +320,7 @@ public final class MapActivity extends Activity {
         droppedPinCard.addView(go);
         // stepsButton — blue capsule 'Steps' beside Directions. iOS shows 'Steps' on route cards when guidance is not offered
         // (rc1 simrc-0010 'StepsLabel'); it opens the same Steps view: the route maneuver by maneuver, no voice.
-        TextView stepsBtn = new TextView(this); stepsBtn.setText("Steps"); stepsBtn.setTextSize(17); stepsBtn.setTypeface(null, android.graphics.Typeface.BOLD);
+        stepsBtn = new TextView(this); stepsBtn.setText("Steps"); stepsBtn.setTextSize(17); stepsBtn.setTypeface(null, android.graphics.Typeface.BOLD);
         stepsBtn.setTextColor(0xFFFFFFFF); stepsBtn.setGravity(Gravity.CENTER); stepsBtn.setPadding((int) (16 * d), (int) (10 * d), (int) (16 * d), (int) (10 * d));
         android.graphics.drawable.GradientDrawable sb = new android.graphics.drawable.GradientDrawable(); sb.setColor(0xFF007AFF); sb.setCornerRadius(22 * d); stepsBtn.setBackground(sb);
         stepsBtn.setOnClickListener(v -> { DiagLog.log("iosnav steps tapped"); pendingSteps = true; requestTrip(pendingDest, pendingName); });
@@ -326,7 +330,8 @@ public final class MapActivity extends Activity {
             IosNavView.fade(droppedPinCard, false);
             navOverlay.setDroppedPin(null);
             pendingDest = null; pendingName = null;   // closing discards the selection so Real Nav cannot start it
-            showRecents();
+            // User 2026-12-07 "only as post nav": Recents shows only when closing the after-trip card, not a dropped pin.
+            if (cardAfterTrip) showRecents();
         }));
         FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM);
         lp.setMargins((int) (12 * d), 0, (int) (12 * d), (int) (170 * d));
@@ -466,6 +471,7 @@ public final class MapActivity extends Activity {
      */
     private void showPlaceCard(double lat, double lng, String name) {
         pendingDest = new double[]{lat, lng}; pendingName = name;
+        cardAfterTrip = true; stepsBtn.setVisibility(android.view.View.VISIBLE);   // after-trip card keeps Steps + Recents
         navOverlay.setDroppedPin(pendingDest);
         droppedPinTitle.setText(name);
         droppedPinText.setText(String.format(java.util.Locale.US, "%.5f, %.5f", lat, lng));
