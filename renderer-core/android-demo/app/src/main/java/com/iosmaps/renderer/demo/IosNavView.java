@@ -639,13 +639,16 @@ final class IosNavView extends FrameLayout {
             boolean open = endRow.getVisibility() != VISIBLE;
             // etaTray open/close: card height change uses the CardAnimation default curve (IOS_CARD_MS / IOS_CARD_CURVE);
             // NavTrayHeaderView -_updateLayout fades header parts between alpha 0.3 and 1 as it expands.
-            ChangeBounds grow = new ChangeBounds();
-            grow.setDuration(IOS_CARD_MS);
-            grow.setInterpolator(IOS_CARD_CURVE);
-            TransitionManager.beginDelayedTransition(IosNavView.this, grow);
-            endRow.setVisibility(open ? VISIBLE : GONE);
+            // Same per-frame height animation as the drag (settleTray), NOT a ChangeBounds transition: ChangeBounds holds
+            // this view's layout still until it ends, so the road pill and Recenter (placed from the tray height in
+            // updateBottomLayout) froze and then jumped (user video 2026-12-07, frames 45-77).
+            endRow.animate().cancel();
+            trayFullH = trayRowsFullHeight();
+            setTrayRowsHeight(open ? 0 : endRow.getHeight());
+            endRow.setVisibility(VISIBLE);
             endRow.setAlpha(open ? 0.3f : 1f);
             if (open) endRow.animate().alpha(1f).setDuration(IOS_CARD_MS).setInterpolator(IOS_CARD_CURVE).start();
+            settleTray(open);
             DiagLog.log("iosnav tray " + (open ? "expanded" : "collapsed"));
         });
         header.setOnTouchListener(this::dragTray);   // drag the grabber/ETA row up or down; a plain tap still toggles

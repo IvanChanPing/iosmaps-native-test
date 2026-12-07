@@ -1,6 +1,7 @@
 # Changelog
 
 ## 2026-12-06
+- Opening or closing the bottom trip panel with a tap now moves the road-name pill and the recenter button smoothly along with it, instead of leaving them in place and then jumping when the panel stops.
 - The blue route line now uses the iPhone's own navigation blue and dark-blue outline, and gets wider as you zoom in, the same way it does on iPhone. Other suggested routes use the iPhone's paler blue.
 - When the "Then" turn hint under the big sign goes away, the sign now shrinks smoothly and the compass and round buttons slide up with it, instead of leaving a frosted gap and then jumping up.
 - The blue route line, the car, traffic lights and the destination pin are now drawn together with the map itself, so they stay stuck to the road while you pan, zoom or turn the map instead of lagging behind it.
