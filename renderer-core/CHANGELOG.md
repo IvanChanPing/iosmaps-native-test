@@ -1,6 +1,7 @@
 # Changelog
 
 ## 2026-12-06
+- In the navigation Map card, choosing Satellite with 3D Map on now shows the 3D Flyover view, like on iPhone. Satellite with 3D off stays flat satellite, and tapping Standard leaves Flyover.
 - Opening or closing the bottom trip panel with a tap now moves the road-name pill and the recenter button smoothly along with it, instead of leaving them in place and then jumping when the panel stops.
 - The blue route line now uses the iPhone's own navigation blue and dark-blue outline, and gets wider as you zoom in, the same way it does on iPhone. Other suggested routes use the iPhone's paler blue.
 - When the "Then" turn hint under the big sign goes away, the sign now shrinks smoothly and the compass and round buttons slide up with it, instead of leaving a frosted gap and then jumping up.

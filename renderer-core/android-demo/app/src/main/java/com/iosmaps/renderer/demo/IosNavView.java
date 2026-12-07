@@ -1073,10 +1073,14 @@ final class IosNavView extends FrameLayout {
         // A choice counts only once made in the nav Map card (key saved); until then the browse mode stays, as before
         // 8b7afb7: plain Map -> 3D (iOS nav is the tilted 3D map), 3D / Flyover / Satellite kept (user 2026-12-05).
         boolean sat = p.contains("navSatellite") ? p.getBoolean("navSatellite", false) : current == NativeMapView.MODE_SATELLITE;
-        if (sat) return NativeMapView.MODE_SATELLITE;
-        if (!p.contains("nav3D")) return current == NativeMapView.MODE_FLYOVER ? current : NativeMapView.MODE_3D;
-        return !p.getBoolean("nav3D", true) ? NativeMapView.MODE_MAP
-                : current == NativeMapView.MODE_FLYOVER ? current : NativeMapView.MODE_3D;
+        // Satellite + 3D Map = Flyover (photo-3D), Satellite alone = flat imagery (user 2026-12-07 "this combo should be
+        // Flyover"). A browse-mode Flyover is kept only until a Standard/Satellite choice is saved, so tapping Standard
+        // after Satellite+3D leaves Flyover.
+        boolean threeD = p.getBoolean("nav3D", true);
+        if (sat) return threeD ? NativeMapView.MODE_FLYOVER : NativeMapView.MODE_SATELLITE;
+        boolean keepFlyover = current == NativeMapView.MODE_FLYOVER && !p.contains("navSatellite");
+        if (!p.contains("nav3D")) return keepFlyover ? current : NativeMapView.MODE_3D;
+        return !threeD ? NativeMapView.MODE_MAP : keepFlyover ? current : NativeMapView.MODE_3D;
     }
 
     private static float mapTune(String key, double fallback) {
@@ -1348,7 +1352,9 @@ final class IosNavView extends FrameLayout {
      * knob animation is explicit ease-in-out, canceled before reuse. Verification: javac/source only. */
     private void refreshMapSheet(boolean animate) {
         int label = isNight() ? NIGHT_LABEL : LABEL, secondary = isNight() ? NIGHT_SECONDARY : SECONDARY_LABEL;
-        boolean satellite = glassMap != null ? glassMap.mode() == NativeMapView.MODE_SATELLITE : prefs.getBoolean("navSatellite", false);
+        boolean satellite = glassMap != null ? glassMap.mode() == NativeMapView.MODE_SATELLITE
+                || (glassMap.mode() == NativeMapView.MODE_FLYOVER && prefs.getBoolean("navSatellite", false))   // Satellite + 3D = Flyover
+                : prefs.getBoolean("navSatellite", false);
         boolean on = prefs.getBoolean("nav3D", true);   // segments show the map actually on screen (browse mode may be kept)
         for (int i = 0; i < mapSegs.size(); i++) {
             boolean chosen = satellite == (i == 1); FrameLayout cell = mapSegs.get(i);
