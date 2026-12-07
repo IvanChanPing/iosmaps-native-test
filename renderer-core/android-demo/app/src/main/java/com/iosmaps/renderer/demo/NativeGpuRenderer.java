@@ -56,11 +56,12 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         // Visual: selected polygon, water, road and surface colors; geometry is retained.
         // Verification: source/Java parsing; device pixels remain UNVERIFIED.
         final boolean appleColors;
+        final boolean lanes;      // bottom "Lanes" switch: draw lane markings (3D strips + flat lines); Claude 2026-12-07
         final SatelliteTiles.Placement[] satelliteTiles;
         Scene(Tile[] tiles, double x, double y, double unit, float density, float pitch, int mode, float bearing,
-                boolean appleColors, SatelliteTiles.Placement[] satelliteTiles) {
+                boolean appleColors, boolean lanes, SatelliteTiles.Placement[] satelliteTiles) {
             this.tiles = tiles; this.x = x; this.y = y; this.unit = unit; this.density = density;
-            this.pitch = pitch; this.mode = mode; this.bearing = bearing; this.appleColors = appleColors;
+            this.pitch = pitch; this.mode = mode; this.bearing = bearing; this.appleColors = appleColors; this.lanes = lanes;
             this.satelliteTiles = satelliteTiles;
             demand = tiles.length == 0 ? TileStore.currentSceneDemand() : tiles[0].demand;
             required = new Tile[demand == null ? 0 : demand.requested.length];
@@ -76,7 +77,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             this.tiles = tiles; demand = camera.demand; required = camera.required;
             x = camera.x; y = camera.y; unit = camera.unit; density = camera.density;
             pitch = camera.pitch; mode = camera.mode; bearing = camera.bearing;
-            appleColors = camera.appleColors; satelliteTiles = camera.satelliteTiles;
+            appleColors = camera.appleColors; lanes = camera.lanes; satelliteTiles = camera.satelliteTiles;
         }
     }
     private static final class Cached {
@@ -818,7 +819,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             double lat = Math.atan(Math.sinh(Math.PI * (1 - 2 * yc / 4096.0)));
             double metres = tile.span * 40075016.686 / 4096.0 * Math.cos(lat);
             for (NativeMapGeometry.LaneGroup lane : g.lanes) {
-                if (detailed3d) continue;
+                if (detailed3d || !s.lanes) continue;
                 if (styles.widths(lane.style, z, widths)) path(item, lane.path, tile, tx, ty, unit,
                         (float) (widths[0] / (2 * metres)), lane.color, 0, 0, 0, 0);
             }
@@ -922,6 +923,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             for (int i : item.detailed) {
                 DetailedSurface d = g.detailed[i];
                 if (d.style < 0 || item.detailedIds[i] == 0) continue;
+                if (d.lane && !s.lanes) continue;   // "Lanes" switch off
                 boolean ground = Integer.valueOf(3).equals(d.attrs.get(100));
                 // which 3/4 = 1/2 with the road surface (100=0) counted as ground (close-up 3D, see drawPrepared closeUp).
                 boolean under = ground || (which >= 3 && Integer.valueOf(0).equals(d.attrs.get(100)));

@@ -475,6 +475,20 @@ public final class NativeMapGeometry {
         return next;
     }
 
+    /** This tile plus ONLY the lane markings (flat lane lines + 3D lane strips) of finer style-58 tiles already placed
+     *  in this tile's units (read(..., scale, off)). Null parts add nothing; all other layers stay this tile's own. */
+    NativeMapGeometry withLanes(NativeMapGeometry[] parts) {
+        java.util.ArrayList<LaneGroup> ln = new java.util.ArrayList<>(java.util.Arrays.asList(lanes));
+        java.util.ArrayList<DetailedSurface> det = new java.util.ArrayList<>(java.util.Arrays.asList(detailed));
+        for (NativeMapGeometry part : parts) {
+            if (part == null) continue;
+            ln.addAll(java.util.Arrays.asList(part.lanes));
+            for (DetailedSurface d : part.detailed) if (d.lane) det.add(d);
+        }
+        return keepTrees(new NativeMapGeometry(lines, outlines, points, water, polygons, roads, labels, places, unmatchedRoads,
+                crosswalks, surfaces, ln.toArray(new LaneGroup[0]), buildings), trees, det.toArray(DetailedSurface.EMPTY));
+    }
+
     /** This tile with Apple 3D building triangles (decoded from the style-73 tiles covering it). */
     NativeMapGeometry withBuildings(byte[] mesh) {
         return keepTrees(new NativeMapGeometry(lines, outlines, points, water, polygons, roads, labels, places, unmatchedRoads, crosswalks, surfaces, lanes,
@@ -521,6 +535,14 @@ public final class NativeMapGeometry {
     }
 
     public static NativeMapGeometry read(InputStream stream, IosRoadStyles styles) throws IOException {
+        return read(stream, styles, 1f, 0f, 0f);
+    }
+
+    // Purpose (Claude 2026-12-07, Lanes switch): read a finer style-58 tile already placed inside the map tile that shows
+    // it. Contract: flat lane strips and every detailed record (XYZ, tile units, y up) map x' = x*scale+offX,
+    // y' = y*scale+offY, z' = z*scale; other layers are read unplaced (callers take only the lanes from such a tile).
+    static NativeMapGeometry read(InputStream stream, IosRoadStyles styles, float scale, float offX, float offY)
+            throws IOException {
         DataInputStream input = new DataInputStream(stream);
         int version;
         if (input.readInt() != 0x4e585950 || ((version = input.readInt()) < 1 || version > 12)
@@ -679,6 +701,7 @@ public final class NativeMapGeometry {
                         int n = input.readInt();
                         if (n < 0 || n % 2 != 0 || n > (1 << 22)) throw new IOException("Invalid lane strip size");
                         float[] xy = readFloats(input, n);
+                        place(xy, scale, offX, offY);
                         if (lane == null || n < 4) continue;   // no Apple style / colour: not drawn
                         lane.path.moveTo(xy[0], xy[1]);
                         for (int i = 2; i < n; i += 2) lane.path.lineTo(xy[i], xy[i + 1]);
@@ -790,6 +813,8 @@ public final class NativeMapGeometry {
         }
         TreeInstances trees = version >= 9 ? TreeInstances.readWire(input) : TreeInstances.EMPTY;
         DetailedSurface[] detailed = version >= 10 ? DetailedSurface.readWire(input, styles) : DetailedSurface.EMPTY;
+        if (scale != 1f || offX != 0f || offY != 0f)
+            for (int i = 0; i < detailed.length; i++) detailed[i] = detailed[i].placed(scale, offX, offY);
         if (version >= 11) trees = trees.readElevations(input);
         GroundRaster ground = version >= 12 ? GroundRaster.readWire(input) : GroundRaster.EMPTY;
         if (input.read() != -1) throw new IOException("Trailing map geometry data");
@@ -857,6 +882,11 @@ public final class NativeMapGeometry {
         gpuPrepared = true;
     }
 
+    private static void place(float[] xy, float scale, float offX, float offY) {
+        if (scale == 1f && offX == 0f && offY == 0f) return;
+        for (int i = 0; i + 1 < xy.length; i += 2) { xy[i] = xy[i] * scale + offX; xy[i + 1] = xy[i + 1] * scale + offY; }
+    }
+
     // Bulk big-endian float read (Claude 2026-12-01 perf): one readFully + one buffer copy instead of four
     // single-byte stream calls per float. Same byte order and values as DataInputStream.readFloat.
     // Phone trace: decode of 12/1205/1539 took 1323 ms; the s58 part alone is 7.9 MB of floats.
@@ -874,7 +904,8 @@ public final class NativeMapGeometry {
     // Appearance group style/attrs are serialized explicitly: composed base-label groups may not be drawn roads.
     // Readback interns groups within a tile; no per-label 24-row appearance array is allocated.
     // Verification: source/reader order and real NXYP/7 labels checked; Android presentation remains separate.
-    static final int CACHE_FORMAT = 21;   // 21 (2026-12-07): ground raster cell (span/col/row) for rasters borrowed from an ancestor.
+    static final int CACHE_FORMAT = 22;   // 22 (2026-12-07): z14 tiles carry their z15 children's lane markings.
+    // was 21   // 21 (2026-12-07): ground raster cell (span/col/row) for rasters borrowed from an ancestor.
     // was 20   // 20 (2026-12-07): iOS ground material raster (GroundRaster) after terrain buildings.
     // was 19   // 19 (2026-12-05): detailed ground re-based onto the flat map (no floating).
     // was 18   // 18 (2026-12-05): native building materials, AO base and normals in 3D vertices.

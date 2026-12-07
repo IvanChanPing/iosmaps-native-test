@@ -66,6 +66,7 @@ public final class NativeMapView extends GLSurfaceView {
     private boolean rotating; private float rotateAccum, lastAngle;
     private int mode = MODE_MAP;
     private boolean appleColors = true; // UI-owned palette choice, copied into every immutable GL scene.
+    private boolean lanes = true;       // UI-owned "Lanes" switch, copied into every immutable GL scene.
     private boolean resourceLoading;
     private LiveFlyover live;   // created by the first setMode(MODE_FLYOVER)
     private SatelliteTiles satellite;
@@ -589,7 +590,7 @@ public final class NativeMapView extends GLSurfaceView {
             sceneTiles = scene;
         }
         NativeGpuRenderer.Scene snapshot = new NativeGpuRenderer.Scene(sceneTiles, centerX, centerY, unit(),
-                getResources().getDisplayMetrics().density, pitch, mode, bearing, appleColors, satelliteScene);
+                getResources().getDisplayMetrics().density, pitch, mode, bearing, appleColors, lanes, satelliteScene);
         gpu.submit(snapshot);
         if (planFlyover && mode == MODE_FLYOVER && live != null)   // palette taps do not replan Flyover tiles
             live.plan(new LiveFlyover.Cam(centerX, centerY, unit(), pitch, bearing, getWidth(), getHeight()));
@@ -744,6 +745,13 @@ public final class NativeMapView extends GLSurfaceView {
     public void setAppleColors(boolean enabled) {
         if (appleColors == enabled) return;
         appleColors = enabled;
+        publishFrame(false);
+    }
+    /** Purpose (Claude 2026-12-07): show/hide lane markings. Invocation: MapActivity's bottom "Lanes" switch.
+     * Contract: UI-thread flag copied into each immutable GL scene; drawing only, no refetch. */
+    public void setLanes(boolean enabled) {
+        if (lanes == enabled) return;
+        lanes = enabled;
         publishFrame(false);
     }
     /** Purpose: retain loader choice before lazy creation and switch without resetting camera/GPU.

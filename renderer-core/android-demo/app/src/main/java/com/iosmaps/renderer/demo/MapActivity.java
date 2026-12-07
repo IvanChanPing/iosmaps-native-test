@@ -146,6 +146,23 @@ public final class MapActivity extends Activity {
         LinearLayout.LayoutParams loaderLayout = new LinearLayout.LayoutParams(-2, -2);
         loaderLayout.gravity = Gravity.CENTER_HORIZONTAL;
         controls.addView(loaderToggle, loaderLayout);
+        // lanesToggle (Claude 2026-12-07, user: "another switch ... to turn Lanes on and off"): centered system switch
+        // below the loader switch, reads "Lanes: ON" / "Lanes: OFF"; shows/hides lane markings in Map mode and 3D.
+        // Saved across launches (prefs "map-layers"/"lanes", default on). Device tap path UNVERIFIED.
+        android.content.SharedPreferences layerPrefs = getSharedPreferences("map-layers", MODE_PRIVATE);
+        Switch lanesToggle = new Switch(this);
+        lanesToggle.setChecked(layerPrefs.getBoolean("lanes", true));
+        showLanes(lanesToggle, lanesToggle.isChecked());
+        map.setLanes(lanesToggle.isChecked());
+        lanesToggle.setOnCheckedChangeListener((button, checked) -> {
+            map.setLanes(checked);
+            layerPrefs.edit().putBoolean("lanes", checked).apply();
+            showLanes(lanesToggle, checked);
+            DiagLog.log("lanes switch=" + (checked ? "on" : "off"));
+        });
+        LinearLayout.LayoutParams lanesLayout = new LinearLayout.LayoutParams(-2, -2);
+        lanesLayout.gravity = Gravity.CENTER_HORIZONTAL;
+        controls.addView(lanesToggle, lanesLayout);
         controls.addView(modeRow, new LinearLayout.LayoutParams(-1, -2));
         controls.addView(zoomRow, new LinearLayout.LayoutParams(-1, -2));
         // Bottom row (Claude 5zer 2026-12-02): "+", "−", "Reset", then the three map mode buttons "Map", "3D", "Flyover"
@@ -602,6 +619,11 @@ public final class MapActivity extends Activity {
         toggle.setText(resource ? "iOS-style queue (experimental)" : "Current Flyover loader");
         toggle.setContentDescription(resource ? "iOS-style resource queue; switch to current loader"
                 : "Current Flyover loader; switch to experimental iOS-style resource queue");
+    }
+
+    private static void showLanes(Switch toggle, boolean on) {
+        toggle.setText(on ? "Lanes: ON" : "Lanes: OFF");
+        toggle.setContentDescription(on ? "Lane markings shown; switch off to hide them" : "Lane markings hidden; switch on to show them");
     }
 
     // Mode buttons look: the active one bold + opaque, the others normal + 55% opaque.
