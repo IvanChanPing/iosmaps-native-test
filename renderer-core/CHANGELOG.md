@@ -1,6 +1,7 @@
 # Changelog
 
 ## 2026-12-07 3D ground shows its real colours (green cemeteries and parks)
+- 3D: the ground colour edges were jagged (square steps) when zoomed in, because the ground colour map is magnified past the zoom iOS uses it at. Each point now looks at the 4 nearest map pixels and draws the border between two colours as a smooth line with a soft edge, instead of squares. Checked on the computer (8x magnified render: steps became straight edges); not yet checked on the phone.
 - Map mode: zoomed in, parks and cemeteries still turned grey-beige. The detailed map pieces carry a whole-tile ground layer that turns #e7e1dc from zoom 16, and it was drawn on top of the park and cemetery greens. It is now drawn first, under them (same order as 3D). Checked on the computer with the real cemetery tile; not yet checked on the phone.
 - 3D: the cemetery went beige again inside after paths were moved on top of the ground, because beige land-use areas from the flat map now also drew on top. Where the 3D ground colours are shown, those flat land fills are skipped again (the ground already has those colours); roads, paths and water still draw on top. Not yet checked on the phone.
 - 3D: paths and small roads inside parks and cemeteries were hidden under the new ground colours. The 3D ground is now drawn first and the map's paths, roads and water on top of it, like iOS. Flat ground also now shows exactly its own colour (the earlier dimming made the cemetery green darker than the parks next to it); slopes and kerbs keep their shading. Not yet checked on the phone.

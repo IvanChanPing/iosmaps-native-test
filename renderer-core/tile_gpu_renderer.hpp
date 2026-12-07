@@ -991,8 +991,37 @@ void main() {
     vec4 albedo = uColour;
     if (uGround == 1) {
         vec2 cell = (uGroundCell.yz + vec2(vTile.x, 1.0 - vTile.y)) / uGroundCell.x;
-        int i = int(floor(texture(uGroundIndex, cell).r * 255.0 + 0.5));
-        albedo = i < uGroundCount ? vec4(uGroundColours[i].rgb, 1.0) : vec4(1.0, 0.0, 1.0, 1.0);
+        // Smooth edges (Claude 2026-12-07, user: "jagged, possible to do with triangles?"): iOS reads one texel
+        // (ground_fragment: rint(sample.r*255)) but only shows the raster at z14-15; we magnify it (ancestor raster
+        // at z16+), so one-texel steps show. Read the 4 texels around the point, give each stack its bilinear
+        // weight, keep the heaviest stack and blend it with the runner-up across a ~1 screen-pixel band, so stack
+        // borders follow the bilinear contour (marching-squares-like curve) instead of texel squares.
+        ivec2 size = textureSize(uGroundIndex, 0);
+        vec2 p = cell * vec2(size) - 0.5;
+        ivec2 i0 = ivec2(floor(p));
+        vec2 f = p - floor(p);
+        int idx[4]; float wt[4];
+        for (int t = 0; t < 4; t++) {
+            ivec2 q = clamp(i0 + ivec2(t & 1, t >> 1), ivec2(0), size - 1);
+            idx[t] = int(floor(texelFetch(uGroundIndex, q, 0).r * 255.0 + 0.5));
+            wt[t] = ((t & 1) == 1 ? f.x : 1.0 - f.x) * ((t >> 1) == 1 ? f.y : 1.0 - f.y);
+        }
+        int best = idx[0], second = -1; float wBest = -1.0, wSecond = -1.0;
+        for (int t = 0; t < 4; t++) {
+            float w = 0.0;
+            for (int u = 0; u < 4; u++) if (idx[u] == idx[t]) w += wt[u];
+            if (idx[t] == best && w <= wBest) continue;
+            if (w > wBest) { if (idx[t] != best) { second = best; wSecond = wBest; } best = idx[t]; wBest = w; }
+            else if (idx[t] != best && idx[t] != second && w > wSecond) { second = idx[t]; wSecond = w; }
+        }
+        vec3 cBest = best < uGroundCount ? uGroundColours[best].rgb : vec3(1.0, 0.0, 1.0);
+        if (second >= 0 && wSecond >= 0.0) {
+            vec3 cSecond = second < uGroundCount ? uGroundColours[second].rgb : vec3(1.0, 0.0, 1.0);
+            float d = wBest - wSecond;
+            float t = clamp(0.5 + d / (2.0 * max(fwidth(d), 1e-4)), 0.0, 1.0);
+            cBest = mix(cSecond, cBest, t);
+        }
+        albedo = vec4(cBest, 1.0);
     }
     vec3 n = dot(vNormal,vNormal) > 0.0 ? normalize(vNormal) : vec3(0.0,0.0,1.0);
     // Ground/roads: normalised so flat ground shows exactly its colour (matches the flat map layers drawn next to it,
