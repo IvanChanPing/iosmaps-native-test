@@ -41,3 +41,5 @@
 - Publishes the main-latest build as the repository's latest release instead of a prerelease.
 
 - 2026-12-05 16:53 Reduce repeated local tile loading by remembering actual tile sizes, bounding prefetch admission and retaining visible coverage during cache trimming; host policy/source checks passed, phone validation pending.
+
+- Adds decode_material_raster for the iOS ground material raster (chapter 155) so 3D ground can take per-pixel material colours; it matches the python reference on host checks but has not been tested on a device.
