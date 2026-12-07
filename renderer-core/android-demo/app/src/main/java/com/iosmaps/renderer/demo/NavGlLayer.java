@@ -71,9 +71,17 @@ final class NavGlLayer {
             this(image, lat, lng, ax, ay, ox, oy, course, false);
         }
         Marker(Bitmap image, double lat, double lng, float ax, float ay, float ox, float oy, double course, boolean ground) {
+            this(image, lat, lng, ax, ay, ox, oy, course, ground, null);
+        }
+        /** occluded: artwork drawn instead of image where a building/tree is in front (iOS occluded puck styles, user
+         * 2026-12-07 "nav puck colour behind buildings"); null = always draw image. Same 3-pass test as the route. */
+        final Bitmap occluded;
+        Marker(Bitmap image, double lat, double lng, float ax, float ay, float ox, float oy, double course, boolean ground,
+               Bitmap occluded) {
             if (image.isMutable() || image.isRecycled()) throw new IllegalArgumentException("Immutable live artwork required");
+            if (occluded != null && (occluded.isMutable() || occluded.isRecycled())) throw new IllegalArgumentException("Immutable occluded artwork required");
             this.image = image; this.lat = lat; this.lng = lng; anchorX = ax; anchorY = ay;
-            offsetX = ox; offsetY = oy; this.course = course; this.ground = ground;
+            offsetX = ox; offsetY = oy; this.course = course; this.ground = ground; this.occluded = occluded;
         }
     }
 
@@ -108,7 +116,7 @@ final class NavGlLayer {
      * names in a new context; fresh shaders/buffers/textures are created lazily on the next draw.
      * Verification: source lifecycle checks; actual pause/resume requires device acceptance. */
     void contextLost() {
-        program = vao = vbo = ebo = 0; depthProgram = 0; textures.clear(); loggedAt = 0;
+        program = vao = vbo = ebo = 0; depthProgram = 0; markerDepthProgram = 0; textures.clear(); loggedAt = 0;
     }
 
     /** Purpose: execute ordered commands with explicit frame-camera values.
@@ -148,6 +156,7 @@ final class NavGlLayer {
             float zoom = (float) (Math.log(16.0 * s.unit / s.density) / Math.log(2));
             boolean occlusion = camera != null && !Float.isNaN(list.occlusionMinZ) && zoom > list.occlusionMinZ
                     && s.pitch > 0f && android.opengl.Matrix.invertM(inverse, 0, camera, 0);
+            markerOcclusion = occlusion; frameCamera = camera; frameLift = list.occlusionLiftPx;
             // Same polyline/range is shared by casing and fill. Project/tessellate once per range/frame.
             IdentityHashMap<Polyline, Map<Long, StrokeMesh>> projected = new IdentityHashMap<>();
             for (Item item : list.items) {
@@ -363,7 +372,24 @@ final class NavGlLayer {
             minX = Math.min(minX, sx); maxX = Math.max(maxX, sx); minY = Math.min(minY, sy); maxY = Math.max(maxY, sy);
         }
         if (maxX < 0 || maxY < 0 || minX > w || minY > h) return;
-        Integer texture = textures.get(m.image);
+        int texture = textureFor(m.image);
+        ensureScratch(80); scratch.clear(); scratch.asFloatBuffer().put(quad); scratch.limit(80);
+        GLES20.glBufferData(GLES20.GL_ARRAY_BUFFER, 80, scratch, GLES20.GL_STREAM_DRAW);
+        GLES20.glVertexAttribPointer(0, 2, GLES20.GL_FLOAT, false, 20, 0);
+        GLES20.glVertexAttribPointer(1, 2, GLES20.GL_FLOAT, false, 20, 8);
+        GLES20.glVertexAttribPointer(2, 1, GLES20.GL_FLOAT, false, 20, 16);
+        if (markerOcclusion && m.occluded != null) {
+            depthMarker(texture, textureFor(m.occluded), w, h);
+            vertices += 4; markers++;
+            return;
+        }
+        GLES20.glUniform1i(uMode, 1);
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4); vertices += 4; markers++;
+    }
+
+    /** Purpose: GL texture for retained marker artwork (created once, bound to unit 0). */
+    private int textureFor(Bitmap image) {
+        Integer texture = textures.get(image);
         if (texture == null) {
             int[] name = new int[1]; GLES20.glGenTextures(1, name, 0); texture = name[0];
             GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texture);
@@ -372,21 +398,68 @@ final class NavGlLayer {
             GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE);
             GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE);
             GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 4);
-            GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, m.image, 0);
-            textures.put(m.image, texture);
+            GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, image, 0);
+            textures.put(image, texture);
         } else GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texture);
-        ensureScratch(80); scratch.clear(); scratch.asFloatBuffer().put(quad); scratch.limit(80);
-        GLES20.glBufferData(GLES20.GL_ARRAY_BUFFER, 80, scratch, GLES20.GL_STREAM_DRAW);
-        GLES20.glVertexAttribPointer(0, 2, GLES20.GL_FLOAT, false, 20, 0);
-        GLES20.glVertexAttribPointer(1, 2, GLES20.GL_FLOAT, false, 20, 8);
-        GLES20.glVertexAttribPointer(2, 1, GLES20.GL_FLOAT, false, 20, 16);
-        GLES20.glUniform1i(uMode, 1);
-        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4); vertices += 4; markers++;
+        return texture;
+    }
+
+    /** Purpose: ground marker (car puck) behind buildings. Same stencil/depth contract as the route: no building pixel ->
+     * normal art; building pixel -> normal art where the puck is in front (LEQUAL), occluded art where a building is in
+     * front (GREATER). The quad's ground depth is recovered per fragment by MFS (the puck lies on the map).
+     * Verification: javac only; GPU/device behaviour UNVERIFIED. */
+    private void depthMarker(int normal, int hidden, int w, int h) {
+        if (markerDepthProgram == 0) initMarkerDepth();
+        GLES20.glUseProgram(markerDepthProgram);
+        GLES20.glUniform2f(mSize, w, h); GLES20.glUniform1f(mRadius, 0f); GLES20.glUniform1i(mTex, 0);
+        GLES20.glUniformMatrix4fv(mCam, 1, false, frameCamera, 0);
+        GLES20.glUniformMatrix4fv(mInv, 1, false, inverse, 0);
+        GLES20.glUniform1f(mLift, frameLift);
+        GLES20.glEnable(GLES20.GL_DEPTH_TEST); GLES20.glDepthMask(false);
+        GLES20.glEnable(GLES20.GL_STENCIL_TEST); GLES20.glStencilMask(0);
+        GLES20.glStencilOp(GLES20.GL_KEEP, GLES20.GL_KEEP, GLES20.GL_KEEP);
+        GLES20.glStencilFunc(GLES20.GL_EQUAL, 0, BUILDING_STENCIL_BIT);
+        GLES20.glDepthFunc(GLES20.GL_ALWAYS);
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, normal); GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
+        GLES20.glStencilFunc(GLES20.GL_EQUAL, BUILDING_STENCIL_BIT, BUILDING_STENCIL_BIT);
+        GLES20.glDepthFunc(GLES20.GL_LEQUAL); GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
+        GLES20.glDepthFunc(GLES20.GL_GREATER);
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, hidden); GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
+        GLES20.glDisable(GLES20.GL_STENCIL_TEST); GLES20.glStencilMask(0xff);
+        GLES20.glDisable(GLES20.GL_DEPTH_TEST); GLES20.glUseProgram(program);
+    }
+    private boolean markerOcclusion;
+    private float[] frameCamera;
+    private float frameLift;
+    private int markerDepthProgram, mSize, mCam, mInv, mLift, mRadius, mTex;
+    private static final String MFS = "#version 300 es\nprecision highp float; uniform sampler2D uTex; uniform vec2 uSize;"
+            + "uniform mat4 uCam; uniform mat4 uInv; uniform float uLift; in vec2 vAux; in float vDisk; out vec4 o;"
+            + "void main(){ vec4 t=texture(uTex,vAux); if(t.a<=0.0) discard;"
+            + "vec2 n=gl_FragCoord.xy/uSize*2.0-1.0; vec4 a=uInv*vec4(n,-1.0,1.0); vec4 b=uInv*vec4(n,1.0,1.0);"
+            + "a/=a.w; b/=b.w; float d=b.z-a.z; float tt=abs(d)<1e-6?1.0:(uLift-a.z)/d;"
+            + "vec4 c=uCam*vec4(mix(a.xyz,b.xyz,tt),1.0); gl_FragDepth=clamp(c.z/c.w*0.5+0.5,0.0,1.0); o=t; }";
+    private void initMarkerDepth() {
+        int vs = shader(GLES30.GL_VERTEX_SHADER, DVS), fs = 0;
+        try { fs = shader(GLES30.GL_FRAGMENT_SHADER, MFS); }
+        catch (RuntimeException error) { GLES20.glDeleteShader(vs); throw error; }
+        int p = GLES20.glCreateProgram();
+        GLES20.glAttachShader(p, vs); GLES20.glAttachShader(p, fs); GLES20.glLinkProgram(p);
+        GLES20.glDeleteShader(vs); GLES20.glDeleteShader(fs);
+        int[] ok = new int[1]; GLES20.glGetProgramiv(p, GLES20.GL_LINK_STATUS, ok, 0);
+        if (ok[0] == 0) throw new IllegalStateException("Nav marker depth link: " + GLES20.glGetProgramInfoLog(p));
+        mSize = GLES20.glGetUniformLocation(p, "uSize"); mCam = GLES20.glGetUniformLocation(p, "uCam");
+        mInv = GLES20.glGetUniformLocation(p, "uInv"); mLift = GLES20.glGetUniformLocation(p, "uLift");
+        mRadius = GLES20.glGetUniformLocation(p, "uRadius"); mTex = GLES20.glGetUniformLocation(p, "uTex");
+        markerDepthProgram = p;
+        DiagLog.log("iosnav gl-layer puck-behind-buildings program ready");
     }
 
     private void retireTextures(DrawList list) {
         IdentityHashMap<Bitmap, Boolean> retained = new IdentityHashMap<>();
-        for (Item item : list.items) if (item instanceof Marker) retained.put(((Marker) item).image, Boolean.TRUE);
+        for (Item item : list.items) if (item instanceof Marker) {
+            retained.put(((Marker) item).image, Boolean.TRUE);
+            if (((Marker) item).occluded != null) retained.put(((Marker) item).occluded, Boolean.TRUE);
+        }
         Iterator<Map.Entry<Bitmap, Integer>> it = textures.entrySet().iterator();
         while (it.hasNext()) {
             Map.Entry<Bitmap, Integer> entry = it.next();

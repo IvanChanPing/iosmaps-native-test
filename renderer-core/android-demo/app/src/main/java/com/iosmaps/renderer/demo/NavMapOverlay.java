@@ -627,10 +627,19 @@ final class NavMapOverlay extends View {
         if (recording()) {
             float box = puckBox();   // square holding the iOS 192px puck art (disc + shadow + ring + arrow)
             String look = Math.round(box) + ":" + puckColor("NAV_PUCK_CIRCLE_COLOR", 0xFF007AFFL) + ":" + puckColor("NAV_PUCK_ARROW_COLOR", 0xFFFFFFFFL);
+            // behind a building: iOS occluded puck styles (REA arrowpuck answer, z16+, light and dark): circle #719DDF,
+            // circle and arrow opacity 0.6. Hooks NAV_PUCK_OCCLUDED_CIRCLE_COLOR / NAV_PUCK_OCCLUDED_ALPHA.
+            int occCircle = puckColor("NAV_PUCK_OCCLUDED_CIRCLE_COLOR", 0xFF719DDFL);
+            int occAlpha = Math.round(255f * (float) Math.max(0d, Math.min(1d, FlyoverRules.INSTANCE.dbl("NAV_PUCK_OCCLUDED_ALPHA", 0.6d))));
+            String occ = ":occ:" + occCircle + ":" + occAlpha;
             recordMarker("car-disc:" + look, lat, lng, box, box, 0.5f, 0.5f, Double.NaN,
-                    canvas -> drawCarDisc(canvas, rasterX, rasterY));
+                    canvas -> drawCarDisc(canvas, rasterX, rasterY), "car-disc:" + look + occ,
+                    canvas -> { int save = canvas.saveLayerAlpha(null, occAlpha);
+                        drawCarDisc(canvas, rasterX, rasterY, occCircle); canvas.restoreToCount(save); });
             recordMarker("car-arrow:" + look, lat, lng, box, box, 0.5f, 0.5f, courseDeg,
-                    canvas -> drawCarArrow(canvas, rasterX, rasterY));
+                    canvas -> drawCarArrow(canvas, rasterX, rasterY), "car-arrow:" + look + occ,
+                    canvas -> { int save = canvas.saveLayerAlpha(null, occAlpha);
+                        drawCarArrow(canvas, rasterX, rasterY); canvas.restoreToCount(save); });
             return;
         }
         if (!map.latLngToScreen(lat, lng, xy)) return;
@@ -674,12 +683,15 @@ final class NavMapOverlay extends View {
     /** Purpose/Visual: carPuckDisc — iOS blue (#007AFF) disc with its soft drop shadow, never rotated.
      * Invocation: Canvas path or one-time UI rasterization. Verification: javac + offline composite only. */
     private void drawCarDisc(Canvas c, float x, float y) {
+        drawCarDisc(c, x, y, puckColor("NAV_PUCK_CIRCLE_COLOR", 0xFF007AFFL));
+    }
+    private void drawCarDisc(Canvas c, float x, float y, int circle) {
         if (puckCircleArt == null) puckCircleArt = puckArt("ios_puck_circle.png");
         drawPuckArt(c, x, y, puckCircleArt, null);   // white disc + its soft shadow, as drawn
         // blue face only up to the middle of the white rim (r77 of 192): tinting the whole disc left a blue
         // anti-aliased sliver outside the rim (offline composite /tmp/navscreens/puck-android-preview.png)
         fill.setStyle(Paint.Style.FILL);
-        fill.setColor(puckColor("NAV_PUCK_CIRCLE_COLOR", 0xFF007AFFL));
+        fill.setColor(circle);
         c.drawCircle(x, y, puckBox() * 77f / 192f, fill);
     }
 
@@ -729,6 +741,20 @@ final class NavMapOverlay extends View {
      * Verification: ownership review/javac; Canvas-vs-texture filtering requires device comparison. */
     private void recordMarker(String key, double lat, double lng, float width, float height,
                               float ax, float ay, double course, java.util.function.Consumer<Canvas> painter) {
+        recordMarker(key, lat, lng, width, height, ax, ay, course, painter, null, null);
+    }
+    /** occKey/occPainter: optional "behind a building" artwork (same size/anchor), drawn by NavGlLayer's depth test. */
+    private void recordMarker(String key, double lat, double lng, float width, float height, float ax, float ay,
+                              double course, java.util.function.Consumer<Canvas> painter,
+                              String occKey, java.util.function.Consumer<Canvas> occPainter) {
+        Bitmap image = artworkFor(key, width, height, ax, ay, painter);
+        Bitmap occluded = occKey == null ? null : artworkFor(occKey, width, height, ax, ay, occPainter);
+        // the car puck (car-disc / car-arrow) lies on the map like the iOS badge; every other marker stays upright
+        building.add(new NavGlLayer.Marker(image, lat, lng, ax, ay, 0, 0, course,
+                key.startsWith("car-") && FlyoverRules.INSTANCE.dbl("NAV_PUCK_ON_GROUND", 1d) > 0d, occluded));
+    }
+    private Bitmap artworkFor(String key, float width, float height, float ax, float ay,
+                              java.util.function.Consumer<Canvas> painter) {
         usedArtwork.add(key);
         Bitmap image = artwork.get(key);
         if (image == null) {
@@ -741,9 +767,7 @@ final class NavMapOverlay extends View {
             if (image == null) throw new IllegalStateException("Navigation artwork allocation failed");
             artwork.put(key, image);
         }
-        // the car puck (car-disc / car-arrow) lies on the map like the iOS badge; every other marker stays upright
-        building.add(new NavGlLayer.Marker(image, lat, lng, ax, ay, 0, 0, course,
-                key.startsWith("car-") && FlyoverRules.INSTANCE.dbl("NAV_PUCK_ON_GROUND", 1d) > 0d));
+        return image;
     }
 
     @Override protected void onAttachedToWindow() {
