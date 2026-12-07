@@ -995,8 +995,11 @@ void main() {
         albedo = i < uGroundCount ? vec4(uGroundColours[i].rgb, 1.0) : vec4(1.0, 0.0, 1.0, 1.0);
     }
     vec3 n = dot(vNormal,vNormal) > 0.0 ? normalize(vNormal) : vec3(0.0,0.0,1.0);
+    // Ground/roads: normalised so flat ground shows exactly its colour (matches the flat map layers drawn next to it,
+    // user 2026-12-07 "the green doesn't match"); slopes and kerbs keep the relative sun shading of the flat look.
     vec3 lit = uFlatLook.x > 0.5 && uLightingEnabled != 0
-        ? vec3(uFlatLook.y + uFlatLook.z * clamp(dot(uLightDirection,n),0.0,1.0))
+        ? vec3((uFlatLook.y + uFlatLook.z * clamp(dot(uLightDirection,n),0.0,1.0))
+               / max(uFlatLook.y + uFlatLook.z * clamp(uLightDirection.z,0.0,1.0), 1e-3))
         : daVinciLight(vNormal,0.0);
     colour = vec4(albedo.rgb * lit * light,albedo.a);
 })";

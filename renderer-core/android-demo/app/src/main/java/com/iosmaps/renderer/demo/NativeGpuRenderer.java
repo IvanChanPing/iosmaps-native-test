@@ -699,6 +699,9 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         float tx = (float) ((tile.x - s.x) * s.unit + width / 2.0);
         float ty = (float) ((tile.y + tile.span - s.y) * s.unit + height / 2.0);
         if (s.appleColors && styles != null) item.prepareOrder(g, styles, z);
+        // 3D ground first, then the flat map's water/landcover/roads/paths over it (see drawDetailedTile).
+        if (terrain && s.mode == NativeMapView.MODE_3D && styles != null && item.detailedIds != null)
+            drawDetailedTile(s, tile, styles, z, item, 1);
         // Purpose: replace only the same detailed source records in 3D, never roads
         // beneath a bridge. Contract: MAP/Flyover and older XY-only streams unchanged.
         // Visual: no duplicate flat bridge/paint. Verification: real-tile source checks.
@@ -839,14 +842,33 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         IosRoadStyles styles = IosRoadStyles.loaded();
         if (styles == null) return;
         float z = (float) (Math.log(16.0 * s.unit / s.density) / Math.log(2));
+        for (Tile tile : drawn) {
+            Cached item = cache.get(tile.geometry.gpuId);
+            if (item == null || item.detailedIds == null) continue;
+            // 3D draws the ground (PINETerrain) first, inside drawPrepared; this pass adds everything else on top.
+            drawDetailedTile(s, tile, styles, z, item, s.mode == NativeMapView.MODE_3D ? 2 : 0);
+        }
+        long now = android.os.SystemClock.uptimeMillis();   // DBG/ground: once per second, plus the centre pixel colour
+        if (dbgTerrain > 0 && now - dbgGroundWindow >= 1000) {
+            dbgGroundWindow = now;
+            int centre = readPixel(owner, width / 2, height / 2);
+            DiagLog.log("DBG/ground draw z=" + z + " terrain=" + dbgTerrain + " withGround=" + dbgWithGround + " noGroundId=" + dbgNoGround
+                    + " noColours=" + dbgNoColours + " centre=" + String.format("%08x", centre));
+            dbgTerrain = dbgWithGround = dbgNoGround = dbgNoColours = 0;
+        }
+    }
+
+    // Purpose (Claude 2026-12-07, user: paths and roads vanished under the new 3D ground green): one tile's detailed
+    // surfaces. which = 0 all, 1 only the ground (PINETerrain, 5=19 100=3), 2 all but the ground. iOS draws the ground
+    // first and the map's roads/paths/water over it; 3D now does the same (drawPrepared -> 1 before the flat layers,
+    // drawDetailedPass -> 2), so paths with no style-58 road bed (cemetery and park paths) stay visible.
+    private void drawDetailedTile(Scene s, Tile tile, IosRoadStyles styles, float z, Cached item, int which) {
         com.iosmaps.rea.flyover.FlyoverRules rules = com.iosmaps.rea.flyover.FlyoverRules.INSTANCE;
         float factor = (float) rules.dbl("TESTAPP_SURFACE_STEEPNESS_FACTOR", 0);
         float minimum = (float) rules.dbl("TESTAPP_SURFACE_STEEPNESS_MIN", 0.05);
         float maximum = (float) rules.dbl("TESTAPP_SURFACE_STEEPNESS_MAX", 0.3);
-        for (Tile tile : drawn) {
+        {
             NativeMapGeometry g = tile.geometry;
-            Cached item = cache.get(g.gpuId);
-            if (item == null || item.detailedIds == null) continue;
             item.prepareOrder(g, styles, z);
             float unit = (float) (s.unit * tile.span);
             float tx = (float) ((tile.x - s.x) * s.unit + width / 2.0);
@@ -857,6 +879,8 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             for (int i : item.detailed) {
                 DetailedSurface d = g.detailed[i];
                 if (d.style < 0 || item.detailedIds[i] == 0) continue;
+                boolean ground = Integer.valueOf(3).equals(d.attrs.get(100));
+                if ((which == 1 && !ground) || (which == 2 && ground)) continue;
                 // Purpose: fetched ordinary-day white/zoom alpha, with original
                 // source stripe direction retained. Loading/failure keeps old white.
                 // Verification: actual DvMt PNG has 960 transparent/960 white pixels;
@@ -885,14 +909,6 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
                         groundColours != null ? item.groundId : 0, groundColours,
                         g.ground.span, g.ground.col, g.ground.row);
             }
-        }
-        long now = android.os.SystemClock.uptimeMillis();   // DBG/ground: once per second, plus the centre pixel colour
-        if (dbgTerrain > 0 && now - dbgGroundWindow >= 1000) {
-            dbgGroundWindow = now;
-            int centre = readPixel(owner, width / 2, height / 2);
-            DiagLog.log("DBG/ground draw z=" + z + " terrain=" + dbgTerrain + " withGround=" + dbgWithGround + " noGroundId=" + dbgNoGround
-                    + " noColours=" + dbgNoColours + " centre=" + String.format("%08x", centre));
-            dbgTerrain = dbgWithGround = dbgNoGround = dbgNoColours = 0;
         }
     }
     private long dbgGroundWindow; private int dbgTerrain, dbgWithGround, dbgNoGround, dbgNoColours;   // DBG/ground
