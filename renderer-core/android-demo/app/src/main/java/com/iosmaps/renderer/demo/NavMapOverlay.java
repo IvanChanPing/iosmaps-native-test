@@ -482,11 +482,12 @@ final class NavMapOverlay extends View {
             // so defaults are fill 0x33006DDC and casing 0x140031AC (0.4 x 0.2). Only the main route and its casing.
             int hidden = p == route ? puckColor("NAV_ROUTE_OCCLUDED_COLOR", 0x33006DDCL)
                     : p == casing ? puckColor("NAV_ROUTE_OCCLUDED_CASING_COLOR", 0x140031ACL)
-                    // Alternate routes (user 2026-12-07: "secondary line colour thru buildings"): iOS runs alternate items
-                    // through the same depth passes (REA routeline4 section 2) but their occluded colour is NOT recovered, so
-                    // these defaults are OUR choice: the alternate blues at the main route's hidden faintness (0.2 / 0.08).
-                    : p == altRoute ? puckColor("NAV_ALT_ROUTE_OCCLUDED_COLOR", 0x336EC1FCL)
-                    : p == altCasing ? puckColor("NAV_ALT_ROUTE_OCCLUDED_CASING_COLOR", 0x143896F6L) : 0;
+                    // Alternate routes (user 2026-12-07: "secondary line colour thru buildings"). VERIFIED by Codex from the
+                    // native stylesheet bytes (/tmp/navscreens/altocc/out/answer.md): Route-Line-Unselected.Nav-Occluded-Light
+                    // (style 5481 -> 5451) fill #3FA6EE a1, casing #1B7ADB a0.4; same Greater pass + zoom>15 gate as the main
+                    // route. The extra x0.2 faintness is the main route's measured on-screen factor (simrc-0070), applied alike.
+                    : p == altRoute ? puckColor("NAV_ALT_ROUTE_OCCLUDED_COLOR", 0x333FA6EEL)
+                    : p == altCasing ? puckColor("NAV_ALT_ROUTE_OCCLUDED_CASING_COLOR", 0x141B7ADBL) : 0;
             building.add(new NavGlLayer.Line(geo, from, to, p.getColor(), p.getStrokeWidth(), 0, 0, hidden));
             return;
         }

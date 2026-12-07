@@ -1,6 +1,7 @@
 # Changelog
 
 ## 2026-12-07
+- The faint part of the other routes behind buildings now uses the iPhone's own colours for it.
 - The paler other-route lines now also hide behind buildings and show only faintly through them, instead of being drawn on top.
 - Flyover (Satellite with 3D) now shows satellite photos as the ground wherever the 3D city has not loaded or does not exist, instead of the standard map.
 - The faint see-through part of the route (behind buildings) no longer shows dark stacked circles at turns and corners.
