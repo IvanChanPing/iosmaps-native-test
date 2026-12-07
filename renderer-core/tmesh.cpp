@@ -681,4 +681,278 @@ TMesh decode_tmesh(const std::uint8_t* data, std::size_t size) {
     }
     return out;
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// iOS DaVinci ground material raster (style-58 VMP4 chapter 155) — Claude 2026-12-07.
+// What: mgcl::ints::IntDecompressor (GeoServices 0x1981304a4) with its four stage modes — 1 = gcl attribute stream
+// (iarray bool for 1-bit stages, polyline attribute residuals otherwise), 2 = mgcl::muid, 3 = varints, 4 = bit-level
+// fixed/Rice — and mgcl::raster::PolygonRasterDecoder<uint8_t>::decode (0x198132e68): region start + value + chain
+// codes, then row-major fill. Line-for-line port of the python references /tmp/spr-re/intcodec.py + mraster.py
+// (lev/vmp4-mesh ground spec), reusing this file's AC / ACContext / attr_residual (identical to tmesh_ref.py).
+// Why: iOS colours the 3D ground (PINETerrain) per pixel from this raster -> material stack -> DvMt colours
+// (md::MaterialRaster::updateStyleTextureIfNecessary 0x1b64d36bc; shader DaVinci::ground_fragment). Without it parks
+// and cemeteries in Kittyhawk regions draw as the flat terrain colour (white).
+// Verification: decode_material_raster == mraster.decode_chapter on real tiles (/tmp/cem host check); device UNVERIFIED.
+namespace {
+struct RasterBytes {
+    const std::uint8_t* d; std::size_t n, p = 0;
+    std::uint8_t u8() { if (p >= n) throw DecodeError("ground raster truncated"); return d[p++]; }
+    std::uint64_t varint() {
+        std::uint64_t v = 0;
+        for (unsigned s = 0; s < 70; s += 7) { const auto c = u8(); v |= std::uint64_t(c & 0x7fu) << s; if (c < 0x80) return v; }
+        throw DecodeError("ground raster varint");
+    }
+    std::pair<const std::uint8_t*, std::size_t> blob() {
+        const auto len = varint();
+        if (len > n - p) throw DecodeError("ground raster blob extent");
+        const std::pair<const std::uint8_t*, std::size_t> out{d + p, std::size_t(len)};
+        p += std::size_t(len);
+        return out;
+    }
+};
+
+std::uint32_t le32u(const std::uint8_t* b) { return std::uint32_t(b[0]) | std::uint32_t(b[1]) << 8 | std::uint32_t(b[2]) << 16 | std::uint32_t(b[3]) << 24; }
+
+// mgcl::muid::Decoder::decEgk: EG0 whose unary prefix walks ctx[4], ctx[3], .., ctx[0], ctx[0], ...
+std::uint64_t muid_egk(AC& ac, std::uint16_t* ctx) {
+    int n = 0, ci = 5; std::uint64_t v = 0;
+    for (;;) {
+        ci = std::max(ci - 1, 0);
+        if (!ac.bit(ctx[ci]) || n == 31) break;
+        v += std::uint64_t(1) << n; ++n;
+    }
+    std::uint64_t s = 0;
+    while (n) { --n; s |= std::uint64_t(ac.bypass()) << n; }
+    return v + s;
+}
+
+std::vector<std::uint64_t> muid_decompress(const std::uint8_t* b, std::size_t n, std::size_t count) {
+    if (n == 0) throw DecodeError("ground raster muid empty");
+    const bool flag = b[0] & 1;
+    AC ac; ac.init(b + 1, n - 1);
+    std::uint16_t cIdx[5], cLen[5], tree[64], pz[2] = {0x8000, 0x10};
+    std::fill(cIdx, cIdx + 5, std::uint16_t(0x8000)); std::fill(cLen, cLen + 5, std::uint16_t(0x8000));
+    std::fill(tree, tree + 64, std::uint16_t(0x8000));
+    std::vector<std::uint64_t> out(count, 0);
+    std::int64_t idx = -1; std::uint64_t val = 0;
+    for (std::size_t k = 0; k < count; ++k) {
+        const auto d = muid_egk(ac, cIdx);
+        idx += ac.bit(pz[0]) == 0 ? std::int64_t(d + 1) : -std::int64_t(d + 1);
+        if (idx < 0 || std::uint64_t(idx) >= count) throw DecodeError("ground raster muid index");
+        std::uint64_t v = 0;
+        if (ac.bit(pz[1]) != 0) {
+            const int len = int(muid_egk(ac, cLen) & 0x3f);
+            v = 1;
+            for (int j = len - 1; j >= 0; --j) v = v * 2 + std::uint64_t(ac.bit(tree[j]));
+        }
+        if (flag && (v & ~std::uint64_t(0xfffff))) val &= ~std::uint64_t(0xfffff);
+        val += v;
+        out[std::size_t(idx)] = val;
+    }
+    return out;
+}
+
+std::vector<std::uint64_t> iarray_bool(const std::uint8_t* b, std::size_t n, std::size_t count, int binz, int pred, int B) {
+    if (pred != 0) throw DecodeError("ground raster iarray prediction");
+    if (binz > 3) binz = 1;
+    if (B == 1) {
+        if (n < 4) throw DecodeError("ground raster iarray length");
+        const auto len = le32u(b);
+        if (len > n - 4) throw DecodeError("ground raster iarray extent");
+        b += 4; n = len;
+    }
+    AC ac; ac.init(b, n);
+    std::vector<std::uint64_t> out(count, 0);
+    if (binz == 1) {
+        std::uint16_t ctx = 0x8000;
+        for (auto& v : out) v = std::uint64_t(ac.bit(ctx));
+        return out;
+    }
+    if (binz != 3) throw DecodeError("ground raster iarray binarization");
+    std::uint16_t ctx[2] = {0x8000, 0x8000}; int k[2] = {0, 0};
+    std::int64_t run = -1; int cur = 1; bool first = true;
+    for (auto& o : out) {
+        if (run < 0) {
+            if (first) { cur = ac.bypass(); first = false; } else cur ^= 1;
+            const int kk = k[cur]; int len = kk; std::uint64_t v = 0;
+            for (;;) {
+                if (!ac.bit(ctx[cur]) || len > 30) break;
+                v |= std::uint64_t(1) << len; ++len;
+            }
+            std::uint64_t s = 0;
+            while (len) { --len; s |= std::uint64_t(ac.bypass()) << len; }
+            const std::uint64_t value = v + s, t = value >> kk;
+            if (kk == 0 || t != 0) { if (t > 1) k[cur] = kk + 1; } else k[cur] = kk - 1;
+            run = std::int64_t(value);
+        }
+        o = std::uint64_t(cur); --run;
+    }
+    return out;
+}
+
+std::vector<std::int64_t> poly_attr1(const std::uint8_t* b, std::size_t n, std::size_t count, int binz, int pred, int A, int B) {
+    if (pred != 0 && pred != 1) throw DecodeError("ground raster attribute prediction");
+    if (n < 5) throw DecodeError("ground raster attribute header");
+    const std::int32_t off = std::int32_t(le32u(b));
+    const std::uint8_t width = b[4];
+    const std::uint8_t* data = b + 5; std::size_t dn = n - 5;
+    if (A == 0 && B == 1) {
+        if (dn < 4) throw DecodeError("ground raster attribute length");
+        const auto len = le32u(data);
+        if (len > dn - 4) throw DecodeError("ground raster attribute extent");
+        data += 4; dn = len;
+    }
+    AC ac; ac.init(data, dn);
+    ACContext acc;
+    const int rb = binz == 0 ? 0 : binz == 1 ? 4 : binz == 2 ? 2 : -1;
+    if (rb < 0) throw DecodeError("ground raster attribute binarization");
+    std::vector<std::int64_t> out(count);
+    std::int64_t prev = 0;
+    for (auto& o : out) {
+        std::int64_t r = attr_residual(ac, rb, &acc, &width, 1)[0];
+        if (pred == 1) { r = prev + r; prev = r; }
+        o = r + off;
+    }
+    return out;
+}
+
+std::uint64_t stage_merge(std::uint64_t acc, std::uint64_t v, int code) {
+    if (code >= 0x40) return v;
+    const std::uint64_t mask = (std::uint64_t(1) << code) - 1;
+    return (acc << code) | (v & mask);
+}
+
+// Bit-level stage (mode 4): MSB-first reader, sub 0 fixed width, 1 Rice, 2 two-Rice pair. Returns bytes consumed.
+std::size_t bit_stage(const std::uint8_t* b, std::size_t n, std::size_t count, std::uint64_t off, int code, std::vector<std::uint64_t>& out) {
+    std::size_t p = 0; const std::size_t total = n * 8;
+    auto bit = [&]() -> std::uint64_t { if (p >= total) return 0; const auto v = (b[p >> 3] >> (7 - (p & 7))) & 1u; ++p; return v; };
+    auto bits = [&](int k) { std::uint64_t v = 0; for (int i = 0; i < k; ++i) v = (v << 1) | bit(); return v; };
+    auto unary = [&]() { std::uint64_t q = 0; while (p < total && bit() == 1) ++q; return q; };
+    const auto sub = bits(3);
+    if (sub == 0) {
+        const int w = int(bits(5)) + 1;
+        for (auto& o : out) o = stage_merge(o, off + bits(w), code);
+    } else if (sub == 1) {
+        const int k = int(bits(5));
+        for (auto& o : out) { const auto q = unary(); o = stage_merge(o, off + ((q << k) | bits(k)), code); }
+    } else if (sub == 2) {
+        const int s = int(bits(5)), k1 = int(bits(5)), k2 = int(bits(5));
+        for (auto& o : out) {
+            auto q = unary(); const auto a = (q << k1) | bits(k1);
+            q = unary(); const auto c = (q << k2) | bits(k2);
+            o = stage_merge(o, off + ((a << s) + c), code);
+        }
+    } else throw DecodeError("ground raster bit stage");
+    (void)count;
+    return (p + 7) / 8;
+}
+
+std::vector<std::uint64_t> int_decompress(std::pair<const std::uint8_t*, std::size_t> in, std::size_t count, int A, int B) {
+    RasterBytes r{in.first, in.second};
+    const int stages = r.u8();
+    if (stages < 1 || stages > 0x41) throw DecodeError("ground raster stage count");
+    std::vector<int> codes(static_cast<std::size_t>(stages));
+    for (auto& c : codes) c = r.u8();
+    std::vector<std::uint64_t> out(count, 0);
+    for (const int code : codes) {
+        const int mode = r.u8();
+        if (code == 0) throw DecodeError("ground raster sign stage not ported");
+        // Every mode carries offset + length varints first (intcodec.py); modes 3/4 then consume their own bytes.
+        const auto off = r.varint();
+        const auto len = r.varint();
+        if (mode == 4) {
+            r.p += bit_stage(r.d + r.p, r.n - r.p, count, off, code, out);
+            continue;
+        }
+        if (mode == 3) {
+            for (auto& o : out) o = stage_merge(o, r.varint() + off, code);
+            continue;
+        }
+        if (len > r.n - r.p) throw DecodeError("ground raster stage extent");
+        const std::uint8_t* pay = r.d + r.p; r.p += std::size_t(len);
+        if (mode == 1) {
+            if (len < 2) throw DecodeError("ground raster stage header");
+            const int binz = pay[0], pred = pay[1];
+            if (code == 1) {
+                const auto vals = iarray_bool(pay + 2, std::size_t(len) - 2, count, binz, pred, B);
+                for (std::size_t i = 0; i < count; ++i) out[i] = (out[i] << 1) | ((off + vals[i]) & 1u);
+            } else {
+                const auto vals = poly_attr1(pay + 2, std::size_t(len) - 2, count, binz, pred, A, B);
+                for (std::size_t i = 0; i < count; ++i) out[i] = stage_merge(out[i], off + std::uint64_t(vals[i]), code);
+            }
+        } else if (mode == 2) {
+            const auto vals = muid_decompress(pay, std::size_t(len), count);
+            for (std::size_t i = 0; i < count; ++i) out[i] = stage_merge(out[i], off + vals[i], code);
+        } else throw DecodeError("ground raster stage mode");
+    }
+    return out;
+}
+}  // namespace
+
+MaterialRaster decode_material_raster(const std::uint8_t* data, std::size_t size) {
+    RasterBytes r{data, size};
+    const int A = int(r.varint()), B = int(r.varint());
+    MaterialRaster out;
+    out.kind = r.u8();
+    const auto nCounts = r.varint(), nIdsDeclared = r.varint(), nIds = r.varint(), nList = r.varint();
+    (void)nIdsDeclared;
+    if (nCounts > 256 || nIds > 65535 || nList > (1u << 20)) throw DecodeError("ground raster table size");
+    const auto blobIds = r.blob(), blobCounts = r.blob(), blobList = r.blob();
+    if (r.u8() != 2) throw DecodeError("ground raster encoding not ported");   // 2 = PolygonRasterDecoder
+    const auto raster = r.blob();
+    const auto ids = int_decompress(blobIds, std::size_t(nIds), A, B);
+    const auto counts = int_decompress(blobCounts, std::size_t(nCounts), A, B);
+    const auto list = int_decompress(blobList, std::size_t(nList), A, B);
+    out.material_ids = ids;
+    std::size_t at = 0;
+    for (const auto c : counts) {
+        if (c > list.size() - at) throw DecodeError("ground raster stack extent");
+        std::vector<std::uint16_t> stack;
+        for (std::uint64_t i = 0; i < c; ++i, ++at) {
+            if (list[at] >= ids.size()) throw DecodeError("ground raster stack material index");
+            stack.push_back(std::uint16_t(list[at]));
+        }
+        out.stacks.push_back(std::move(stack));
+    }
+    // PolygonRasterDecoder<uint8_t>::decode: header varints version, A, B, rows, stride, bits; regions; codes; 3 blobs.
+    RasterBytes h{raster.first, raster.second};
+    h.varint();
+    const int rA = int(h.varint()), rB = int(h.varint());
+    const auto H = h.varint(), W = h.varint(), bits = h.varint();
+    const auto nReg = h.varint(), nCode = h.varint();
+    if (W == 0 || H == 0 || W > 4096 || H > 4096 || bits != 8) throw DecodeError("ground raster dimensions");
+    if (nReg > W * H || nCode > W * H * 4) throw DecodeError("ground raster region count");
+    const auto sStarts = h.blob(), sVals = h.blob(), sCodes = h.blob();
+    const auto starts = int_decompress(sStarts, std::size_t(nReg), rA, rB);
+    const auto vals = int_decompress(sVals, std::size_t(nReg), rA, rB);
+    const auto codes = int_decompress(sCodes, std::size_t(nCode), rA, rB);
+    const std::size_t w = std::size_t(W), hgt = std::size_t(H), area = w * hgt;
+    std::vector<std::uint8_t> img(area, 0), mark(area, 0);
+    const std::int64_t step[8] = {0, std::int64_t(w), std::int64_t(w) - 1, std::int64_t(w) + 1,
+                                  std::int64_t(w) - 2, std::int64_t(w) + 2, std::int64_t(w) - 3, std::int64_t(w) + 3};
+    std::size_t ci = 0;
+    for (std::size_t k = 0; k < starts.size(); ++k) {
+        std::uint64_t pos = starts[k];
+        for (;;) {
+            if (pos >= area) throw DecodeError("ground raster chain position");
+            img[pos] = std::uint8_t(vals[k] & 0xffu); mark[pos] = 1;
+            if (ci >= codes.size()) throw DecodeError("ground raster chain codes");
+            const auto c = codes[ci++];
+            if (c == 0) break;
+            if (c > 7) throw DecodeError("ground raster chain code");
+            pos = std::uint64_t(std::int64_t(pos) + step[c]);
+        }
+    }
+    for (std::size_t y = 0; y < hgt; ++y) {
+        const std::size_t row = y * w;
+        if (!mark[row] && y > 0) img[row] = img[row - w];
+        std::uint8_t cur = img[row];
+        for (std::size_t x = 1; x < w; ++x) {
+            if (mark[row + x]) cur = img[row + x]; else img[row + x] = cur;
+        }
+    }
+    for (const auto v : img) if (v >= out.stacks.size()) throw DecodeError("ground raster value without stack");
+    out.width = int(w); out.height = int(hgt); out.pixels = std::move(img);
+    return out;
+}
 }  // namespace iosmaps

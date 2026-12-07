@@ -20,7 +20,7 @@ struct DaVinciLighting {
     bool enabled = true, aoEnabled = true;
     // Plain-building look measured from the iPhone (iOS Simulator, Columbus Circle z17, 2026-12-05): roofs show
     // ~0.92 of the material colour, walls facing away from the sun ~0.745, never clipped to white. Buildings use
-    // albedo * (flatAmbient + flatSun * sunLambert) when flatLook is on; ground and roads keep daVinciLight.
+    // albedo * (flatAmbient + flatSun * sunLambert) when flatLook is on; detailed ground/roads use the same look (Claude 2026-12-07: x1.46 clipped the ground raster to white).
     bool flatLook = true;
     // 3D placement (Claude 2026-12-05, user: objects float): true = every building/tree starts on the flat map
     // ground (own height above its base); false = absolute source heights (real terrain, needs hilly ground).

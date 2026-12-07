@@ -59,3 +59,4 @@
 - Tapping 3D now shows the buildings first and then tilts the camera; if loading takes longer than 1.5 seconds, the tilt starts anyway.
 
 - 3D mode uses much less memory: once a tile's 3D buildings and streets are on the GPU, the app drops its own copy and reloads it from the saved copy only if needed again.
+- Adds decode_material_raster for the iOS ground material raster (chapter 155) so 3D ground can take per-pixel material colours; it matches the python reference on host checks but has not been tested on a device.

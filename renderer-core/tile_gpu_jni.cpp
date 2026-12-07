@@ -121,14 +121,42 @@ Java_com_iosmaps_renderer_demo_NativeGpuRenderer_addDetailed(JNIEnv* env, jclass
         return static_cast<jlong>(id);
     } catch (const std::exception& error) { fail(env, error); return 0; }
 }
+// Purpose: iOS ground material raster upload (Claude 2026-12-07): decoded style-58 tag-155 chapter bytes in,
+// retained GL_R8 index-texture resource ID out. Invocation: Java upload budget, GL thread. Contract: decode errors use
+// the existing renderer failure route; Java LRU owns remove/context loss. Verification: decoder host-exact; GL on device.
+extern "C" JNIEXPORT jlong JNICALL
+Java_com_iosmaps_renderer_demo_NativeGpuRenderer_addGround(JNIEnv* env, jclass, jlong handle, jbyteArray chapter) {
+    try {
+        if (!chapter) throw std::invalid_argument("Missing ground chapter");
+        std::vector<std::uint8_t> bytes(static_cast<std::size_t>(env->GetArrayLength(chapter)));
+        if (!bytes.empty()) env->GetByteArrayRegion(chapter, 0, static_cast<jsize>(bytes.size()), reinterpret_cast<jbyte*>(bytes.data()));
+        if (env->ExceptionCheck()) return 0;
+        return static_cast<jlong>(owner(handle).addGround(bytes));
+    } catch (const std::exception& error) { fail(env, error); return 0; }
+}
+// ground = 0 keeps the flat stylesheet colour; otherwise colours holds 4 floats (r, g, b, a) per material stack.
 extern "C" JNIEXPORT void JNICALL
 Java_com_iosmaps_renderer_demo_NativeGpuRenderer_drawDetailed(JNIEnv* env, jclass, jlong handle, jlong item,
         jfloat tx, jfloat ty, jfloat unit, jfloat left, jfloat bottom, jfloat right, jfloat top,
         jfloat radius, jint color, jfloat a, jfloat b, jfloat c, jfloat stripe,
-        jfloat factor, jfloat minimum, jfloat maximum) {
+        jfloat factor, jfloat minimum, jfloat maximum, jlong ground, jfloatArray colours,
+        jfloat groundSpan, jfloat groundCol, jfloat groundRow) {
     try {
         const float clip[] = {left,bottom,right,top}, mapping[] = {a,b,c,stripe}, steep[] = {factor,minimum,maximum};
-        owner(handle).drawDetailed(static_cast<std::uint64_t>(item),tx,ty,unit,clip,radius,color,mapping,steep);
+        const float cell[] = {groundSpan, groundCol, groundRow};   // GroundRaster span/col/row (ancestor raster cell)
+        if (ground != 0 && (groundSpan < 1 || groundCol < 0 || groundRow < 0 || groundCol >= groundSpan || groundRow >= groundSpan))
+            throw std::invalid_argument("Ground raster cell");
+        std::vector<float> table;
+        if (ground != 0) {
+            if (!colours) throw std::invalid_argument("Missing ground colours");
+            table.resize(static_cast<std::size_t>(env->GetArrayLength(colours)));
+            if (table.empty() || table.size() % 4 != 0) throw std::invalid_argument("Ground colour table");
+            env->GetFloatArrayRegion(colours, 0, static_cast<jsize>(table.size()), table.data());
+            if (env->ExceptionCheck()) return;
+        }
+        owner(handle).drawDetailed(static_cast<std::uint64_t>(item),tx,ty,unit,clip,radius,color,mapping,steep,
+                                   static_cast<std::uint64_t>(ground), table.empty() ? nullptr : table.data(),
+                                   static_cast<int>(table.size() / 4), cell);
     } catch (const std::exception& error) { fail(env,error); }
 }
 // 3D buildings (Claude 2026-12-01): retain/upload one building mesh, draw it, close the building pass.

@@ -84,6 +84,126 @@ final class TreeAssets {
         volatile long failedAt;
     }
 
+    /** One DvMt ground material resolved for every integer zoom 0..26 (Claude 2026-12-07, iOS ground raster):
+     *  rgb = DvMt key 27 albedoFactorRGB (ARGB, alpha byte ff), alpha = key 26 (default 1), z = key 9 zIndex (default 0).
+     *  Keys proven from VectorKit getMaterialFromCodec 0x1b6927f18 (9 -> addZIndex, 26 -> addAlpha, 27 -> addAlbedoFactorRGB). */
+    static final class GroundMaterial {
+        final int[] rgb = new int[27]; final float[] alpha = new float[27]; final int[] z = new int[27];
+    }
+    private static final class GroundEntry {
+        volatile GroundMaterial value;
+        volatile boolean queued;
+        volatile long failedAt;
+    }
+    private final ConcurrentHashMap<String, GroundEntry> groundMaterials = new ConcurrentHashMap<>();
+
+    /** Purpose: asynchronously resolve one iOS ground material (style-60 DvMt) for the 3D ground raster.
+     * Invocation: NativeGpuRenderer 3D detailed pass (GL thread, never blocks). Contract: null while loading, unavailable
+     * or failed (30 s retry); the caller keeps the flat terrain colour until every material of the tile is ready.
+     * Verification: host parse of 18 real ground materials == /tmp/cem/blend.py; device UNVERIFIED. */
+    GroundMaterial groundMaterial(long id) {
+        String version = version60;
+        if (version == null || token == null) return null;
+        GroundEntry e = groundMaterials.computeIfAbsent(version + ":" + Long.toUnsignedString(id), k -> new GroundEntry());
+        GroundMaterial ready = e.value;
+        if (ready != null) return ready;
+        if (e.queued || e.failedAt != 0 && System.nanoTime() - e.failedAt < RETRY_NS) return null;
+        e.queued = true;
+        worker.execute(() -> {
+            try {
+                e.value = nativeGround(fetch("material", id, version, 60));
+                e.failedAt = 0;
+                DiagLog.log("groundMaterial id=" + Long.toHexString(id) + " z16 rgb=" + Integer.toHexString(e.value.rgb[16])
+                        + " a=" + e.value.alpha[16] + " z=" + e.value.z[16]);
+                Runnable again = renderAgain;
+                if (again != null) again.run();
+            } catch (IOException | RuntimeException error) {
+                e.failedAt = System.nanoTime();
+                DiagLog.log("groundMaterial id=" + Long.toHexString(id) + " fail " + error.getClass().getSimpleName()
+                        + ":" + error.getMessage());
+            } finally { e.queued = false; }
+        });
+        return null;
+    }
+
+    /** DvMt ground values for zooms 0..26 with nativeColour's variant choice (day 0, emphasis 1: keys 0/1 -> 0, 69/81 -> 1,
+     *  most specific match) and one-based parent inheritance falling back to the sheet; half-open zoom ranges. */
+    static GroundMaterial nativeGround(byte[] data) throws IOException {
+        GroundMaterial out = new GroundMaterial();
+        for (int zoom = 0; zoom < 27; zoom++) {
+            ByteBuffer in = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN);
+            try {
+                if (data.length < 20 || in.getInt() != 0x744d7644) throw new IOException("Not a DvMt material");
+                int version = in.getInt(); in.getLong(); in.getShort();
+                long[] sheet = scalars(in, version, zoom);   // consumes the sheet block
+                int count = in.getShort() & 65535;
+                int[] parents = new int[count]; long[][] values = new long[count][];
+                int chosen = -1, specificity = -1;
+                for (int m = 0; m < count; m++) {
+                    parents[m] = version >= 19 ? (in.getShort() & 65535) - 1 : -1;
+                    if (parents[m] >= count) throw new IOException("DvMt parent index");
+                    int pairs = in.getShort() & 65535;
+                    boolean matches = true;
+                    for (int p = 0; p < pairs; p++) {
+                        int key = in.getShort() & 65535, value = in.getInt();
+                        int wanted = key == 1 || key == 0 ? 0 : key == 69 || key == 81 ? 1 : -1;
+                        if (wanted < 0 || wanted != value) matches = false;
+                    }
+                    values[m] = scalars(in, version, zoom);
+                    if (version >= 20) varint(in);
+                    if (matches && pairs > specificity) { chosen = m; specificity = pairs; }
+                }
+                long rgb = inheritedScalar(values, parents, chosen, sheet, 0);
+                long alpha = inheritedScalar(values, parents, chosen, sheet, 1);
+                long z = inheritedScalar(values, parents, chosen, sheet, 2);
+                out.rgb[zoom] = rgb != Long.MIN_VALUE ? (int) rgb | 0xff000000 : 0xffffffff;
+                out.alpha[zoom] = alpha != Long.MIN_VALUE ? Float.intBitsToFloat((int) alpha) : 1f;
+                out.z[zoom] = z != Long.MIN_VALUE ? (int) z : 0;
+            } catch (java.nio.BufferUnderflowException | IllegalArgumentException bad) {
+                throw new IOException("Truncated DvMt material", bad);
+            }
+        }
+        return out;
+    }
+
+    private static long inheritedScalar(long[][] values, int[] parents, int selected, long[] sheet, int slot) throws IOException {
+        for (int hops = 0; selected >= 0; hops++, selected = parents[selected]) {
+            if (hops >= values.length) throw new IOException("DvMt parent cycle");
+            if (values[selected][slot] != Long.MIN_VALUE) return values[selected][slot];
+        }
+        return sheet[slot];
+    }
+
+    /** One property block: {key 27 RGB (0x00RRGGBB), key 26 alpha float bits, key 9 int}; Long.MIN_VALUE = absent.
+     *  Same grammar and half-open zoom-range rule as {@link #properties}; consumes the block. */
+    private static long[] scalars(ByteBuffer in, int version, int zoom) throws IOException {
+        long[] out = {Long.MIN_VALUE, Long.MIN_VALUE, Long.MIN_VALUE};
+        int count = in.getShort() & 0xffff;
+        for (int p = 0; p < count; p++) {
+            int kind = in.get() & 0xff;
+            long size = version >= 21 ? varint(in) : 0;
+            if (kind >= 10) { in.position(in.position() + (int) size); continue; }
+            int key = in.get() & 0xff, flag = in.get() & 0xff;
+            int ranges = flag == 0 ? 1 : in.get() & 0xff;
+            long first = Long.MIN_VALUE, inRange = Long.MIN_VALUE;
+            for (int r = 0; r < ranges; r++) {
+                int start = 0, end = 24;
+                if (flag != 0) { start = in.get() & 0xff; end = in.get() & 0xff; }
+                long raw;
+                if (kind == 7) { int rr = in.get() & 0xff, g = in.get() & 0xff, b = in.get() & 0xff; raw = (rr << 16) | (g << 8) | b; }
+                else if (kind == 2 || kind == 3) raw = in.getInt();
+                else { value(in, kind); continue; }
+                if (r == 0) first = raw;
+                if (inRange == Long.MIN_VALUE && zoom >= start && (zoom < end || zoom == end && r == ranges - 1)) inRange = raw;
+            }
+            long v = inRange != Long.MIN_VALUE ? inRange : first;
+            if (key == 27 && kind == 7) out[0] = v;
+            else if (key == 26 && kind == 3) out[1] = v;
+            else if (key == 9 && kind == 2) out[2] = v;
+        }
+        return out;
+    }
+
     /** Purpose: asynchronously resolve native building/crosswalk albedo through the existing signed cache.
      * Invocation: 3D renderer only; zero means retain the old colour while loading or after failure.
      * Contract: version-qualified cache, one worker, 30-second retry, no GL-thread IO or parsing.

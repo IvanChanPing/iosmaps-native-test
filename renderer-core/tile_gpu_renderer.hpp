@@ -4,6 +4,8 @@
 #include "flyover_scene.hpp"
 #include "live_flyover.hpp"
 #include "davinci_lighting.hpp"
+#include "tmesh.hpp"
+#include "native_tile.hpp"
 #include <array>
 #include <cmath>
 #include <cstring>
@@ -147,6 +149,7 @@ void main() {
         if (it == items_.end()) throw std::invalid_argument("Unknown tile resource");
         if (it->second->vao) glDeleteVertexArrays(1, &it->second->vao);
         dropTreeTexture(*it->second);
+        if (it->second->groundTex) glDeleteTextures(1, &it->second->groundTex);
         it->second->buffer.release(); it->second->indices.release(); items_.erase(it);
     }
 
@@ -360,22 +363,69 @@ void main() {
     // global pass policy. Each call restores the flat program/depth state.
     // Visual: stylesheet albedo with linear-light, face-steepness darkening and
     // source crosswalk stripes; underside and bevel triangles are not culled.
+    // Purpose: iOS ground material raster as a GL_R8 stack-index texture (Claude 2026-12-07).
+    // Invocation: JNI addGround with the decoded style-58 tag-155 chapter, inside the Java upload budget.
+    // Contract: decode_material_raster (tmesh.cpp) on the GL thread; NEAREST + clamp, row 0 = north so the surface shader
+    // samples (x, 1 - y) like DaVinci::ground_base_vertex; texture unit 2 (0 = tree atlas, 1 = ambient cube).
+    // The index image is not kept in native memory after upload; context loss re-uploads from Java's chapter bytes.
+    // Verification: decoder == mraster.py on 13 real tiles; GL upload/draw UNVERIFIED on device.
+    std::uint64_t addGround(const std::vector<std::uint8_t>& chapter) {
+        const auto raster = decode_material_raster(chapter.data(), chapter.size());
+        ensureSurfaceProgram();
+        auto item = std::make_unique<Item>(false);
+        item->ground = true; item->groundWidth = raster.width; item->groundHeight = raster.height;
+        glGenTextures(1, &item->groundTex);
+        glActiveTexture(GL_TEXTURE2); glBindTexture(GL_TEXTURE_2D, item->groundTex);
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_R8, raster.width, raster.height, 0, GL_RED, GL_UNSIGNED_BYTE, raster.pixels.data());
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glActiveTexture(GL_TEXTURE0);
+        uploadedBytes += raster.pixels.size();
+        check("Upload ground raster");
+        const auto id = ++next_; items_.emplace(id, std::move(item)); return id;
+    }
+
     void drawDetailed(std::uint64_t id, float tx, float ty, float unit, const float* clip,
-                      float radius, std::uint32_t argb, const float* stripe, const float* steep) {
+                      float radius, std::uint32_t argb, const float* stripe, const float* steep,
+                      std::uint64_t groundId = 0, const float* groundColours = nullptr, int groundCount = 0,
+                      const float* groundCell = nullptr) {
         auto it = items_.find(id);
         if (it == items_.end() || !it->second->surface) throw std::invalid_argument("Missing detailed resource");
         Item& item = *it->second;
+        Item* ground = nullptr;
+        if (groundId) {
+            auto g = items_.find(groundId);
+            if (g == items_.end() || !g->second->ground || !g->second->groundTex) throw std::invalid_argument("Missing ground raster");
+            if (groundCount < 1 || groundCount > kGroundColours || !groundColours) throw std::invalid_argument("Ground colour count");
+            ground = g->second.get();
+        }
         uploadedBytes += item.buffer.upload();
         setStencil(false); setMask(true); glDisable(GL_SCISSOR_TEST); glDisable(GL_CULL_FACE);
         glEnable(GL_DEPTH_TEST); glDepthFunc(GL_LEQUAL); glDepthMask(GL_TRUE);
         glUseProgram(surfaceProgram_);
         applyDaVinciLighting(surfaceProgram_);
+        // Same iPhone-measured flat look as buildings (davinci_lighting.hpp): the DaVinci sum lights flat ground x1.46,
+        // which clipped the ground raster colours (cemetery green) to white on the phone (Claude 2026-12-07).
+        glUniform3f(glGetUniformLocation(surfaceProgram_, "uFlatLook"), lighting_.flatLook ? 1.f : 0.f,
+                    lighting_.flatAmbient, lighting_.flatSun);
         glUniformMatrix4fv(surfaceMVP_, 1, GL_FALSE, mvpNdc_);
         glUniform4f(surfaceTransform_, 2*unit/width_, 2*unit/height_, 2*tx/width_-1, 1-2*ty/height_);
         glUniform1f(surfaceUnit_, unit); glUniform1f(surfaceRadius_, radius);
         glUniform4fv(surfaceClip_, 1, clip); glUniform4fv(surfaceStripe_, 1, stripe);
         glUniform3fv(surfaceSteep_, 1, steep);
         glUniform4f(surfaceColour_, ((argb>>16)&255)/255.f, ((argb>>8)&255)/255.f, (argb&255)/255.f, (argb>>24)/255.f);
+        glUniform1i(surfaceGround_, ground ? 1 : 0);
+        if (ground) {
+            glActiveTexture(GL_TEXTURE2); glBindTexture(GL_TEXTURE_2D, ground->groundTex); glActiveTexture(GL_TEXTURE0);
+            glUniform1i(surfaceGroundCount_, groundCount);
+            glUniform4fv(surfaceGroundColours_, groundCount, groundColours);
+            // span, col, row of an ancestor raster (GroundRaster.inAncestor); (1,0,0) = this tile's own raster.
+            if (groundCell) glUniform3fv(surfaceGroundCell_, 1, groundCell); else glUniform3f(surfaceGroundCell_, 1.f, 0.f, 0.f);
+        }
         geometry(item);
         glDisable(GL_DEPTH_TEST); glUseProgram(program_);
         check("Draw detailed surfaces");
@@ -596,6 +646,8 @@ void main() {
             if (current && pair.second->vao) glDeleteVertexArrays(1, &pair.second->vao);
             pair.second->vao = 0;
             pair.second->tex = 0;   // tree atlases are owned by sharedTreeTextures_ (deleted below)
+            if (current && pair.second->groundTex) glDeleteTextures(1, &pair.second->groundTex);
+            pair.second->groundTex = 0;
             if (current) { pair.second->buffer.release(); pair.second->indices.release(); }
             else { pair.second->buffer.contextLost(); pair.second->indices.contextLost(); }
         }
@@ -706,6 +758,8 @@ private:
         bool building = false;   // 12-byte building vertices (bldg142.hpp), drawn only by drawBuildings
         bool absolute = false;   // optional source-Z building/instance layout
         bool surface = false;    // float XYZ/expansion/face normal, drawDetailed only
+        // iOS ground material raster (Claude 2026-12-07): GL_R8 stack-index image of one style-58 tile, row 0 = north.
+        bool ground = false; GLuint groundTex = 0; int groundWidth = 0, groundHeight = 0;
         std::vector<std::uint64_t> materials;
         std::vector<std::array<unsigned, 3>> batches; // first vertex, count, material palette index
         bool tree = false, treeInstances = false;   // iOS tree mesh (28 B/vertex) / instances (24 B), drawTrees only
@@ -869,6 +923,8 @@ void main() {
     GLuint surfaceProgram_ = 0;
     GLint surfaceMVP_ = -1, surfaceTransform_ = -1, surfaceUnit_ = -1, surfaceRadius_ = -1;
     GLint surfaceClip_ = -1, surfaceColour_ = -1, surfaceStripe_ = -1, surfaceSteep_ = -1;
+    GLint surfaceGround_ = -1, surfaceGroundCount_ = -1, surfaceGroundColours_ = -1, surfaceGroundCell_ = -1;
+    static constexpr int kGroundColours = 64;   // per-tile material stacks seen on real tiles: <= 40
     // Purpose: dedicated float surface shader; buildings keep their existing format.
     // Contract: shared native diffuse/ambient/AO model; optional steepness keys are
     // retained but default off because the native scene disables stylized shading.
@@ -898,6 +954,14 @@ in vec3 vExpansion;
 flat in vec3 vNormal;
 uniform vec4 uClip, uColour, uStripe;
 uniform vec3 uSteep;
+// iOS ground material raster (DaVinci::ground_fragment land-cover branch, FC10): stack index = rint(r * 255) of
+// styleIndexTexture at textureCoord = (x, 1 - y); albedo = that stack's blended colour (styleTexture row), alpha 1;
+// an index past the table is magenta, as on iOS.
+uniform int uGround, uGroundCount;
+uniform highp sampler2D uGroundIndex;
+uniform vec4 uGroundColours[64];
+uniform vec3 uGroundCell;   // span, col, row: this tile's cell in a (possibly ancestor) raster, rows from the north
+uniform vec3 uFlatLook;     // on, ambient, sun: iPhone-measured flat look shared with buildings (davinci_lighting.hpp)
 out vec4 colour;
 )" ) + daVinciShader + R"(
 void main() {
@@ -910,7 +974,49 @@ void main() {
         float t = clamp((s-uSteep.y)/(uSteep.z-uSteep.y),0.0,1.0);
         light *= 1.0-uSteep.x*t;
     }
-    colour = vec4(uColour.rgb * daVinciLight(vNormal,0.0) * light,uColour.a);
+    vec4 albedo = uColour;
+    if (uGround == 1) {
+        vec2 cell = (uGroundCell.yz + vec2(vTile.x, 1.0 - vTile.y)) / uGroundCell.x;
+        // Smooth edges (Claude 2026-12-07, user: "jagged, possible to do with triangles?"): iOS reads one texel
+        // (ground_fragment: rint(sample.r*255)) but only shows the raster at z14-15; we magnify it (ancestor raster
+        // at z16+), so one-texel steps show. Read the 4 texels around the point, give each stack its bilinear
+        // weight, keep the heaviest stack and blend it with the runner-up across a ~1 screen-pixel band, so stack
+        // borders follow the bilinear contour (marching-squares-like curve) instead of texel squares.
+        ivec2 size = textureSize(uGroundIndex, 0);
+        vec2 p = cell * vec2(size) - 0.5;
+        ivec2 i0 = ivec2(floor(p));
+        vec2 f = p - floor(p);
+        int idx[4]; float wt[4];
+        for (int t = 0; t < 4; t++) {
+            ivec2 q = clamp(i0 + ivec2(t & 1, t >> 1), ivec2(0), size - 1);
+            idx[t] = int(floor(texelFetch(uGroundIndex, q, 0).r * 255.0 + 0.5));
+            wt[t] = ((t & 1) == 1 ? f.x : 1.0 - f.x) * ((t >> 1) == 1 ? f.y : 1.0 - f.y);
+        }
+        int best = idx[0], second = -1; float wBest = -1.0, wSecond = -1.0;
+        for (int t = 0; t < 4; t++) {
+            float w = 0.0;
+            for (int u = 0; u < 4; u++) if (idx[u] == idx[t]) w += wt[u];
+            if (idx[t] == best && w <= wBest) continue;
+            if (w > wBest) { if (idx[t] != best) { second = best; wSecond = wBest; } best = idx[t]; wBest = w; }
+            else if (idx[t] != best && idx[t] != second && w > wSecond) { second = idx[t]; wSecond = w; }
+        }
+        vec3 cBest = best < uGroundCount ? uGroundColours[best].rgb : vec3(1.0, 0.0, 1.0);
+        if (second >= 0 && wSecond >= 0.0) {
+            vec3 cSecond = second < uGroundCount ? uGroundColours[second].rgb : vec3(1.0, 0.0, 1.0);
+            float d = wBest - wSecond;
+            float t = clamp(0.5 + d / (2.0 * max(fwidth(d), 1e-4)), 0.0, 1.0);
+            cBest = mix(cSecond, cBest, t);
+        }
+        albedo = vec4(cBest, 1.0);
+    }
+    vec3 n = dot(vNormal,vNormal) > 0.0 ? normalize(vNormal) : vec3(0.0,0.0,1.0);
+    // Ground/roads: normalised so flat ground shows exactly its colour (matches the flat map layers drawn next to it,
+    // user 2026-12-07 "the green doesn't match"); slopes and kerbs keep the relative sun shading of the flat look.
+    vec3 lit = uFlatLook.x > 0.5 && uLightingEnabled != 0
+        ? vec3((uFlatLook.y + uFlatLook.z * clamp(dot(uLightDirection,n),0.0,1.0))
+               / max(uFlatLook.y + uFlatLook.z * clamp(uLightDirection.z,0.0,1.0), 1e-3))
+        : daVinciLight(vNormal,0.0);
+    colour = vec4(albedo.rgb * lit * light,albedo.a);
 })";
         GLuint vs = shader(GL_VERTEX_SHADER, vertex), fs = 0;
         try { fs = shader(GL_FRAGMENT_SHADER, fragment.c_str()); } catch (...) { glDeleteShader(vs); throw; }
@@ -931,6 +1037,14 @@ void main() {
         surfaceColour_ = glGetUniformLocation(surfaceProgram_, "uColour");
         surfaceStripe_ = glGetUniformLocation(surfaceProgram_, "uStripe");
         surfaceSteep_ = glGetUniformLocation(surfaceProgram_, "uSteep");
+        surfaceGround_ = glGetUniformLocation(surfaceProgram_, "uGround");
+        surfaceGroundCount_ = glGetUniformLocation(surfaceProgram_, "uGroundCount");
+        surfaceGroundColours_ = glGetUniformLocation(surfaceProgram_, "uGroundColours");
+        surfaceGroundCell_ = glGetUniformLocation(surfaceProgram_, "uGroundCell");
+        glUseProgram(surfaceProgram_);
+        glUniform1i(glGetUniformLocation(surfaceProgram_, "uGroundIndex"), 2);
+        glUseProgram(program_);
+        if (surfaceGround_ < 0) throw std::runtime_error("Missing ground uniform");
     }
     static void bindSurface(GLuint name) {
         glBindBuffer(GL_ARRAY_BUFFER, name);

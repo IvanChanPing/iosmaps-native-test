@@ -90,6 +90,12 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         long[] buildingMaterials;
         int[] buildingColours;
         long[] detailedIds;  // float source surfaces; same upload budget and LRU as other geometry
+        // iOS ground material raster (Claude 2026-12-07): GL_R8 index texture of this tile's style-58 chapter 155
+        // (0 = none / not uploaded) and its stack colours for groundZoom (null = materials still loading).
+        long groundId;
+        int groundZoom = -1;
+        float[] groundColours;
+        boolean groundLogged;
         long[] treeInstanceIds;   // iOS trees: one retained instance buffer per (model, material map) group, null = not uploaded
         long treeBytes;           // bytes of treeInstanceIds (freed when the tile's 3D content changes)
         // 3D layers (Claude 2026-12-07, OOM + loading fix): uploaded only in 3D mode, freed when 3D is left. A tile's
@@ -428,6 +434,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         if (item.terrainBuildingsId != 0) remove(owner, item.terrainBuildingsId);
         if (item.detailedIds != null) for (long id : item.detailedIds) if (id != 0) remove(owner, id);
         if (item.treeInstanceIds != null) for (long id : item.treeInstanceIds) remove(owner, id);
+        if (item.groundId != 0) remove(owner, item.groundId);
         gpuBytes -= item.bytes;
     }
     // Purpose (Claude 2026-12-07, OOM fix): Android onTrimMemory -> next frame drops every GPU tile not drawn in it
@@ -443,6 +450,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             if (item.buildingsId != 0) { remove(owner, item.buildingsId); item.buildingsId = 0; }
             if (item.terrainBuildingsId != 0) { remove(owner, item.terrainBuildingsId); item.terrainBuildingsId = 0; }
             if (item.detailedIds != null) for (long id : item.detailedIds) if (id != 0) remove(owner, id);
+            if (item.groundId != 0) { remove(owner, item.groundId); item.groundId = 0; }
             item.detailedIds = null; item.token3dFor = null; item.ready3d = false; item.releaseSent = false;
             item.buildingMaterials = null; item.buildingColours = null;
             item.bytes -= item.bytes3d; gpuBytes -= item.bytes3d; freed += item.bytes3d; item.bytes3d = 0;
@@ -737,6 +745,12 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         float tx = (float) ((tile.x - s.x) * s.unit + width / 2.0);
         float ty = (float) ((tile.y + tile.span - s.y) * s.unit + height / 2.0);
         if (s.appleColors && styles != null) item.prepareOrder(g, styles, z);
+        // 3D ground first, then the flat map's water/landcover/roads/paths over it (see drawDetailedTile).
+        // groundUnder (Claude 2026-12-07, user: cemetery beige again in 3D): the ground already carries the land-use and
+        // land-cover colours, so their flat fills (e.g. style 2947 #fff6e3 over the cemetery) are skipped on top of it;
+        // water, roads and paths still draw over the ground.
+        boolean groundUnder = terrain && s.mode == NativeMapView.MODE_3D && styles != null && detailedReady(item, g)
+                && drawDetailedTile(s, tile, styles, z, item, 1) > 0;
         // Purpose: replace only the same detailed source records in 3D, never roads
         // beneath a bridge. Contract: MAP/Flyover and older XY-only streams unchanged.
         // Visual: no duplicate flat bridge/paint. Verification: real-tile source checks.
@@ -746,10 +760,35 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         // Contract: reuse stable PID104 index order; paths and tile geometry remain immutable.
         // Visual: parks, sand and other native polygon colors use conditional PID92.
         // Verification: real-tile/STYL host comparison; Android pixels pending.
-        if (s.appleColors && styles != null && g.polygons.length > 0) {
+        // Flat ground first (Claude 2026-12-07, user: Map mode cemetery beige when zoomed in): the style-58 ground surface
+        // (100=3 PINETerrain, style 7263) covers the whole tile and is #e7e1dc from z16; drawn after the land fills it
+        // painted over every park/cemetery green (host: s58 14/4828/6161 -> SURF 7263 z14 f9f5ed, z16 e7e1dc). Like 3D,
+        // the ground goes under the land fills; the surfaces loop below skips it.
+        if (!detailed3d && styles != null) {
+            for (int i = 0; i < g.surfaces.length; i++) {
+                NativeMapGeometry.SurfaceGroup surface = g.surfaces[s.appleColors ? item.surfaces[i] : i];
+                if (!Integer.valueOf(3).equals(surface.attrs.get(100))) continue;
+                int color = s.appleColors ? styles.appleFill(surface.style, surface.variant, z) : styles.fill(surface.style, z);
+                if ((color >>> 24) != 0) path(item, surface.path, tile, tx, ty, unit, 0, color, 0, 0, 0, 0);
+            }
+        }
+        // Close-up 3D outlines (Claude 2026-12-07, user: park edges by the sidewalk jagged/wavy when zoomed in). Apple ships
+        // the ground raster (~1-2 m squares) only at z14/z15; a closer tile borrows its ancestor's (span > 1), so a straight
+        // park edge becomes a magnified staircase (host: s58 14/4828/6161 raster vs our 4-tap blend, /tmp/cem/park-cmp.png).
+        // iOS has no raster there and draws exact shapes. So over a borrowed raster, draw the land fills from their real
+        // outlines (the Map-mode set, mapVariant) on top of the ground; water, roads and paths still draw after them.
+        // Gate on the view zoom, not only span (95ad6d4 phone test still wavy): base style-1 tiles stop at z14 (manifest
+        // zoom ranges ... 12, 14), so close up the app draws z14 tiles with their OWN raster (log: every upload cell=1/0/0)
+        // magnified 32-64x. iOS stops using the raster from z16 (ch155 only at z14/z15), so switch to outlines there.
+        boolean outlinesOverGround = groundUnder && (g.ground.span > 1 || z >= 16f);
+        if (s.appleColors && styles != null && g.polygons.length > 0 && (!groundUnder || outlinesOverGround)) {
             for (int index : item.polygons) {
                 NativeMapGeometry.PolygonGroup polygon = g.polygons[index];
-                int color = styles.appleFill(polygon.style, polygon.variant, z);
+                // GROUND-RASTER REWORK (user 2026-12-07): mapVariant keeps Kittyhawk parks/cemeteries green in Map mode only
+                // by UN-HIDING the fills iOS hides, until Map mode draws the iOS ground raster; then undo the un-hide:
+                // go back to polygon.variant here (see PolygonGroup). The close-up 3D outlines use it too.
+                boolean unhide = s.mode == NativeMapView.MODE_MAP || outlinesOverGround;
+                int color = styles.appleFill(polygon.style, unhide ? polygon.mapVariant : polygon.variant, z);
                 if ((color >>> 24) != 0) path(item, polygon.path, tile, tx, ty, unit, 0, color, 0, 0, 0, 0);
             }
         }
@@ -792,7 +831,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             }
             for (int i = 0; i < g.surfaces.length; i++) {
                 NativeMapGeometry.SurfaceGroup surface = g.surfaces[s.appleColors ? item.surfaces[i] : i];
-                if (detailed3d) continue;
+                if (detailed3d || Integer.valueOf(3).equals(surface.attrs.get(100))) continue;   // ground: drawn first above
                 int color = s.appleColors ? styles.appleFill(surface.style, surface.variant, z)
                         : styles.fill(surface.style, z);
                 if ((color >>> 24) != 0) path(item, surface.path, tile, tx, ty, unit, 0, color, 0, 0, 0, 0);
@@ -845,6 +884,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             if (item.detailedIds != null) for (long id : item.detailedIds) if (id != 0) remove(owner, id);
             if (item.terrainBuildingsId != 0) { remove(owner, item.terrainBuildingsId); item.terrainBuildingsId = 0; }
             if (item.buildingsId != 0) { remove(owner, item.buildingsId); item.buildingsId = 0; }
+            if (item.groundId != 0) { remove(owner, item.groundId); item.groundId = 0; }
             item.bytes -= item.bytes3d; gpuBytes -= item.bytes3d; item.bytes3d = 0;
             item.detailedIds = null; item.buildingMaterials = null; item.buildingColours = null;
             item.ready3d = false; item.releaseSent = false; item.token3dFor = null;
@@ -871,6 +911,16 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             long t = System.nanoTime();
             item.detailedIds[i] = addDetailed(owner, g.detailed[i].vertices);
             long bytes = g.detailed[i].vertices.length / 24L * 36L; // includes native face normals
+            item.bytes += bytes; item.bytes3d += bytes; gpuBytes += bytes; uploadedThisFrame += bytes;
+            uploadNanosFrame += System.nanoTime() - t; uploadPiecesFrame++;
+        }
+        // iOS ground raster (main 2026-12-07, one R8 texture per style-58 tile): 3D-only here, uploaded with the tile's other
+        // 3D layers and freed with them (release3dAll / 3D content change). Map mode has no detailed surfaces, so no raster.
+        if (g.ground.present() && item.groundId == 0 && g.detailed.length > 0) {
+            if (uploadPiecesFrame > 0 && uploadNanosFrame >= UPLOAD_TIME_BUDGET_NS) return false;
+            long t = System.nanoTime();
+            item.groundId = addGround(owner, g.ground.chapter);
+            long bytes = (long) g.ground.width * g.ground.height;
             item.bytes += bytes; item.bytes3d += bytes; gpuBytes += bytes; uploadedThisFrame += bytes;
             uploadNanosFrame += System.nanoTime() - t; uploadPiecesFrame++;
         }
@@ -934,20 +984,35 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
     // fractional stylesheet sampling, no IO/geometry rebuilding on the GL thread.
     // Visual: source-shaped pale bridge deck and elevated paint, with bevel shading.
     // Verification: host data/GLES tests; Android click path remains separate.
+    /** The GPU holds this geometry's own detailed surfaces (same 3D content token, same record count) - OOM step 2. */
+    private static boolean detailedReady(Cached item, NativeMapGeometry g) {
+        return item.detailedIds != null && item.token3dFor == g.token3d && item.detailedIds.length == g.detailed.length;
+    }
     private void drawDetailedPass(Scene s, java.util.List<Tile> drawn) {
         if (!terrain) return;
         IosRoadStyles styles = IosRoadStyles.loaded();
         if (styles == null) return;
         float z = (float) (Math.log(16.0 * s.unit / s.density) / Math.log(2));
+        for (Tile tile : drawn) {
+            Cached item = cache.get(tile.geometry.gpuId);
+            if (item == null || !detailedReady(item, tile.geometry)) continue;
+            // 3D draws the ground (PINETerrain) first, inside drawPrepared; this pass adds everything else on top.
+            drawDetailedTile(s, tile, styles, z, item, s.mode == NativeMapView.MODE_3D ? 2 : 0);
+        }
+    }
+
+    // Purpose (Claude 2026-12-07, user: paths and roads vanished under the new 3D ground green): one tile's detailed
+    // surfaces. which = 0 all, 1 only the ground (PINETerrain, 5=19 100=3), 2 all but the ground. iOS draws the ground
+    // first and the map's roads/paths/water over it; 3D now does the same (drawPrepared -> 1 before the flat layers,
+    // drawDetailedPass -> 2), so paths with no style-58 road bed (cemetery and park paths) stay visible.
+    private int drawDetailedTile(Scene s, Tile tile, IosRoadStyles styles, float z, Cached item, int which) {
+        int drawnSurfaces = 0;
         com.iosmaps.rea.flyover.FlyoverRules rules = com.iosmaps.rea.flyover.FlyoverRules.INSTANCE;
         float factor = (float) rules.dbl("TESTAPP_SURFACE_STEEPNESS_FACTOR", 0);
         float minimum = (float) rules.dbl("TESTAPP_SURFACE_STEEPNESS_MIN", 0.05);
         float maximum = (float) rules.dbl("TESTAPP_SURFACE_STEEPNESS_MAX", 0.3);
-        for (Tile tile : drawn) {
+        {
             NativeMapGeometry g = tile.geometry;
-            Cached item = cache.get(g.gpuId);
-            if (item == null || item.detailedIds == null || item.token3dFor != g.token3d
-                    || item.detailedIds.length != g.detailed.length) continue;
             item.prepareOrder(g, styles, z);
             float unit = (float) (s.unit * tile.span);
             float tx = (float) ((tile.x - s.x) * s.unit + width / 2.0);
@@ -958,6 +1023,8 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             for (int i : item.detailed) {
                 DetailedSurface d = g.detailed[i];
                 if (d.style < 0 || item.detailedIds[i] == 0) continue;
+                boolean ground = Integer.valueOf(3).equals(d.attrs.get(100));
+                if ((which == 1 && !ground) || (which == 2 && ground)) continue;
                 // Purpose: fetched ordinary-day white/zoom alpha, with original
                 // source stripe direction retained. Loading/failure keeps old white.
                 // Verification: actual DvMt PNG has 960 transparent/960 white pixels;
@@ -972,11 +1039,19 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
                     if (!styles.widths(d.style, d.variant, z, widths)) continue;
                     radius = (float) (widths[0] / (2 * metres));
                 }
+                // iOS ground colours (Claude 2026-12-07): PINETerrain (5=19, 100=3) takes its albedo per pixel from the
+                // tile's ground material raster once every stack material is loaded; until then the flat colour stays.
+                boolean terrainGround = item.groundId != 0 && Integer.valueOf(3).equals(d.attrs.get(100));
+                float[] groundColours = terrainGround ? groundColours(item, g.ground, (int) Math.floor(z)) : null;
                 drawDetailed(owner, item.detailedIds[i], tx, ty, unit,
                         tile.left, 1-tile.bottom, tile.right, 1-tile.top, radius, color,
-                        d.stripe[0], d.stripe[1], d.stripe[2], d.stripe[3], factor, minimum, maximum);
+                        d.stripe[0], d.stripe[1], d.stripe[2], d.stripe[3], factor, minimum, maximum,
+                        groundColours != null ? item.groundId : 0, groundColours,
+                        g.ground.span, g.ground.col, g.ground.row);
+                drawnSurfaces++;
             }
         }
+        return drawnSurfaces;
     }
 
     // 3D buildings pass (Claude 2026-12-01). Runs once per frame after every tile's 2D layers, so a tall building's
@@ -1084,6 +1159,57 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
     private final long[] treeLodDraws = new long[TreeAssets.LODS];
     private String treeFirstError = "";
     private final java.util.Set<NativeMapGeometry> treeTilesNoted = java.util.Collections.newSetFromMap(new java.util.WeakHashMap<>());
+    // Purpose: iOS ground stack colours for one tile at an integer zoom ("3D ground colours", Claude 2026-12-07).
+    // What: port of md::MaterialRaster::updateStyleTextureIfNecessary 0x1b64d36bc (no climate tint): for each raster
+    // stack, sort its materials ascending by DvMt zIndex (introsort 0x1b6844b04 compares entry+0x20), then
+    // colour = colour * (1 - alpha) + albedoFactorRGB * alpha from the start colour (0.094, 0.663, 0.949).
+    // Invocation: GL thread, 3D detailed pass; cached per tile until the zoom changes. Contract: null while any
+    // material is loading/failed (caller keeps the flat terrain colour); returns r, g, b, 1 per stack.
+    // Observability: one "ground" DiagLog line per tile when colours first resolve (or stay pending).
+    // Verification: same rules as /tmp/cem/blend.py, host-rendered green cemetery; device UNVERIFIED.
+    private static float[] groundColours(Cached item, GroundRaster raster, int zoom) {
+        int z = Math.max(0, Math.min(26, zoom));
+        if (item.groundColours != null && item.groundZoom == z) return item.groundColours;
+        if (raster.stacks.length > 64) {   // native uniform table size (tile_gpu_renderer kGroundColours); real tiles <= 40
+            if (!item.groundLogged) { item.groundLogged = true; DiagLog.log("ground skipped stacks=" + raster.stacks.length + " > 64"); }
+            return null;
+        }
+        TreeAssets assets = TreeAssets.INSTANCE;
+        TreeAssets.GroundMaterial[] materials = new TreeAssets.GroundMaterial[raster.materialIds.length];
+        int pending = 0;
+        for (int i = 0; i < materials.length; i++) if ((materials[i] = assets.groundMaterial(raster.materialIds[i])) == null) pending++;
+        if (pending > 0) {
+            if (!item.groundLogged) { item.groundLogged = true; DiagLog.log("ground pending materials=" + pending + "/" + materials.length + " stacks=" + raster.stacks.length); }
+            return null;
+        }
+        float[] out = new float[raster.stacks.length * 4];
+        for (int s = 0; s < raster.stacks.length; s++) {
+            short[] stack = raster.stacks[s].clone();
+            // stable insertion sort, ascending zIndex (iOS sorts the same indices; ties keep source order here)
+            for (int a = 1; a < stack.length; a++) {
+                short v = stack[a]; int b = a - 1;
+                while (b >= 0 && materials[stack[b]].z[z] > materials[v].z[z]) { stack[b + 1] = stack[b]; b--; }
+                stack[b + 1] = v;
+            }
+            float r = 0.094f, gr = 0.663f, bl = 0.949f;
+            for (short k : stack) {
+                int rgb = materials[k].rgb[z]; float alpha = Math.max(0f, Math.min(1f, materials[k].alpha[z]));
+                r = r * (1 - alpha) + ((rgb >> 16) & 255) / 255f * alpha;
+                gr = gr * (1 - alpha) + ((rgb >> 8) & 255) / 255f * alpha;
+                bl = bl * (1 - alpha) + (rgb & 255) / 255f * alpha;
+            }
+            out[s * 4] = r; out[s * 4 + 1] = gr; out[s * 4 + 2] = bl; out[s * 4 + 3] = 1f;
+        }
+        if (item.groundColours == null)
+            DiagLog.log("ground ready stacks=" + raster.stacks.length + " materials=" + materials.length + " zoom=" + z
+                    + " stack0=" + Integer.toHexString(packRgb(out, 0)));
+        item.groundColours = out; item.groundZoom = z;
+        return out;
+    }
+    private static int packRgb(float[] c, int s) {
+        return Math.round(c[s * 4] * 255) << 16 | Math.round(c[s * 4 + 1] * 255) << 8 | Math.round(c[s * 4 + 2] * 255);
+    }
+
     private void noteTreeTile(NativeMapGeometry g) {
         if (!treeTilesNoted.add(g)) return;
         treeTilesSeen++;
@@ -1306,7 +1432,9 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
     private static native long addDetailed(long owner, byte[] vertices);
     private static native void drawDetailed(long owner, long item, float tx, float ty, float unit,
             float left, float bottom, float right, float top, float radius, int color,
-            float a, float b, float c, float stripe, float factor, float minimum, float maximum);
+            float a, float b, float c, float stripe, float factor, float minimum, float maximum,
+            long ground, float[] groundColours, float groundSpan, float groundCol, float groundRow);
+    private static native long addGround(long owner, byte[] chapter);
     private static native long[] buildingMaterials(long owner, long item);
     private static native void setDaVinciLighting(long owner, float[] values);
     private static native void drawBuildings(long owner, long item, float tx, float ty, float unit, float lift, int[] colours);

@@ -26,4 +26,16 @@ struct Polyline {  // mgcl::polyline (DaVinci3D lane markings), see tmesh.cpp
 };
 // One mgcl polyline blob (magic 0xEE79C389). Throws DecodeError on malformed / unsupported input.
 Polyline decode_polyline(const std::uint8_t* data, std::size_t size);
+
+// iOS DaVinci ground material raster (style-58 VMP4 chapter 155, Claude 2026-12-07), see tmesh.cpp.
+// pixels: width*height stack indices, row 0 = NORTH edge (ground_base_vertex textureCoord = (x, 1 - y));
+// stacks[i]: indices into material_ids for raster value i, in source order (iOS sorts them by DvMt zIndex later).
+struct MaterialRaster {
+    int width = 0, height = 0, kind = 0;
+    std::vector<std::uint64_t> material_ids;            // external DvMt material keys (style-60 assets)
+    std::vector<std::vector<std::uint16_t>> stacks;
+    std::vector<std::uint8_t> pixels;
+};
+// Decoded chapter-155 bytes (compression byte already removed). Throws DecodeError on malformed / unsupported input.
+MaterialRaster decode_material_raster(const std::uint8_t* data, std::size_t size);
 }  // namespace iosmaps
