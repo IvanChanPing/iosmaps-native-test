@@ -238,6 +238,44 @@ public final class TileStore {
     // stops and fewer tiles decode at once. Visible tiles always still load. Numbers go to memDiag each second.
     private int memoryPressure;
     private long pinnedOutsideBytes;
+    /** Last heap pressure (0/1/2) for the GL thread: at 2 the renderer drops its held/fading old tiles (OOM fix 2026-12-07). */
+    private static volatile int pressureLevel;
+    static int pressureLevel() { return pressureLevel; }
+    // Purpose (Claude 2026-12-07, OOM fix + loading speed): tiles carry their 3D-only layers only while the map is in 3D.
+    // Why: Map-mode tiles were 4-25 MB on the Java heap, mostly 3D meshes never drawn there (crash 2 = 14.8 MB terrain
+    // mesh). References: iOS VectorKit requests data per layer (LayerDataRequestKey, per-layer budgets in World::purge);
+    // MapLibre keeps per-layer buckets. Leaving 3D strips resident tiles (same gpuId, no flat re-upload); entering 3D
+    // re-reads only tiles that lack it (pump), keeping the flat tile drawn meanwhile.
+    private volatile boolean mode3d;
+    public void setMode3d(boolean value) {
+        if (closed || value == mode3d) return;
+        mode3d = value;
+        if (!value) {
+            for (Map.Entry<TileKey, NativeMapGeometry> e : cache.snapshot().entrySet())
+                if (e.getValue().has3d) cache.put(e.getKey(), e.getValue().without3d());
+            for (Map.Entry<TileKey, NativeMapGeometry> e : pinned.entrySet()) e.setValue(e.getValue().without3d());
+            dataGeneration++;
+        }
+        DiagLog.log("memMode v=1 mode3d=" + value);
+        pump();
+    }
+    // Purpose (Claude 2026-12-07, OOM fix): Android memory signal -> drop every decoded tile not on screen.
+    // References: MapLibre MapView.onLowMemory -> TilePyramid::reduceMemoryUse (cache.clear); Google Maps SDK docs
+    // require forwarding onTrimMemory; iOS didReceiveMemoryWarning -> MapEngine::prune -> World::purge. UI thread.
+    /** Diagnostics only (once per second): bytes of 3D-only layers held by resident tiles; should be 0 outside 3D mode. */
+    private long resident3dBytes() {
+        java.util.IdentityHashMap<NativeMapGeometry, Boolean> seen = new java.util.IdentityHashMap<>();
+        long total = 0;
+        for (NativeMapGeometry g : cache.snapshot().values()) if (seen.put(g, Boolean.TRUE) == null) total += g.bytes3d();
+        for (NativeMapGeometry g : pinned.values()) if (seen.put(g, Boolean.TRUE) == null) total += g.bytes3d();
+        return total;
+    }
+    public void trimMemory(int level) {
+        if (closed) return;
+        long before = cache.size();
+        cache.evictAll();
+        DiagLog.log("memTrim v=1 level=" + level + " lruFreedMB=" + (before >> 20) + " pinned=" + pinned.size());
+    }
     private void fitMemoryBudget() {
         java.util.Map<TileKey, NativeMapGeometry> lru = cache.snapshot();
         long outside = 0;
@@ -247,8 +285,13 @@ public final class TileStore {
         Runtime rt = Runtime.getRuntime();
         long used = rt.totalMemory() - rt.freeMemory(), max = rt.maxMemory();
         memoryPressure = used > max * 0.85 ? 2 : used > max * 0.70 ? 1 : 0;
+        pressureLevel = memoryPressure;
         long base = memoryPressure == 2 ? CACHE_BYTES / 4 : memoryPressure == 1 ? CACHE_BYTES / 2 : CACHE_BYTES;
-        int target = (int) Math.max(8L << 20, base - outside);
+        // Floor (Claude 2026-12-07, loading speed): an 8 MB floor is smaller than one tile, so every tile panned off was
+        // evicted at once and reloaded on the way back (reloadAfterEvict 26 in 10 s, phone log 12-07). Keep at least
+        // ~6 recently seen tiles (MapLibre keeps a viewport-sized cache) unless the heap is critical.
+        long floor = memoryPressure == 2 ? 8L << 20 : Math.max(8L << 20, Math.min(CACHE_BYTES / 2, 6 * typicalTileBytes));
+        int target = (int) Math.max(floor, base - outside);
         if (target != cache.maxSize()) cache.resize(target);
     }
     /** Purpose: reserve visible-first decoded bytes without changing LRU recency while planning.
@@ -304,7 +347,7 @@ public final class TileStore {
                     + " heapMaxMB=" + (rt.maxMemory() >> 20) + " pressure=" + memoryPressure
                     + " lruMB=" + (cache.size() >> 20) + " lruMaxMB=" + (cache.maxSize() >> 20)
                     + " pinned=" + pinned.size() + " pinnedOutsideMB=" + (pinnedOutsideBytes >> 20)
-                    + " inFlight=" + inFlight.size());
+                    + " inFlight=" + inFlight.size() + " mode3d=" + mode3d + " resident3dMB=" + (resident3dBytes() >> 20));
             prefetchHeld = 0;
         }
         main.removeCallbacks(retry);
@@ -328,7 +371,11 @@ public final class TileStore {
             if (!admitted.contains(key)) { prefetchHeld++; continue; }
             NativeMapGeometry resident = get(key);
             String expected = source.versionKey();
-            if (resident != null && (expected == null || expected.equals(resident.sourceVersion))) continue;
+            boolean currentRevision = resident != null && (expected == null || expected.equals(resident.sourceVersion));
+            boolean keep3d = mode3d;
+            if (currentRevision && (!keep3d || resident.has3d)) continue;
+            // 3D mode, flat-only resident tile: add just its 3D layers to it (same gpuId; flat stays drawn meanwhile).
+            NativeMapGeometry upgradeBase = currentRevision ? resident : null;
             if (inFlight.contains(key)) { if (isVisible) visiblePending = true; continue; }
             TileRetryPolicy priorFailure = failures.get(key);
             long until = priorFailure == null ? 0 : priorFailure.until;
@@ -353,7 +400,8 @@ public final class TileStore {
                 boolean fromDecodedCache = false;
                 try {
                     // Permanent decoded cache first (Claude 2026-12-01): no download, no decode, already GPU-packed.
-                    geometry = source.readDecoded(key);
+                    geometry = source.readDecoded(key, keep3d);
+                    if (geometry != null && upgradeBase != null && geometry.has3d) geometry = upgradeBase.with3dFrom(geometry);
                     fromDecodedCache = geometry != null;
                     if (geometry == null) {
                         geometry = source.fetch(key, () -> wantedSnapshot.contains(key));
@@ -370,9 +418,10 @@ public final class TileStore {
                 String failure = error;
                 boolean skipped = skippedTile;
                 long retryAfter = serverRetryAfter;
-                DiagLog.log(String.format(java.util.Locale.US, "done %d/%d/%d %s wait=%dms total=%dms prepMs=%.1f bytes=%d %s",
+                DiagLog.log(String.format(java.util.Locale.US, "done %d/%d/%d %s wait=%dms total=%dms prepMs=%.1f bytes=%d b3d=%d up3d=%b %s",
                         key.z, key.x, key.y, visibleAtStart ? "visible" : "prefetch", started - queued,
                         SystemClock.uptimeMillis() - queued, prepared / 1e6, result == null ? 0 : result.byteSize(),
+                        result == null ? 0 : result.bytes3d(), upgradeBase != null,
                         failure == null ? (fromDecodedCache ? "ok decodedCache" : "ok") : skipped ? "SKIP" : "FAIL " + failure));
                 main.post(() -> {
                     inFlight.remove(key);
@@ -387,9 +436,11 @@ public final class TileStore {
                             admission.clear();
                             placeFailures.clear();
                         }
-                        typicalTileBytes = (typicalTileBytes * 7 + result.byteSize()) / 8;
+                        // Not in 3D now: publish the flat-only copy (the full tile still goes to the disk cache below).
+                        NativeMapGeometry shown = mode3d ? result : result.without3d();
+                        typicalTileBytes = (typicalTileBytes * 7 + shown.byteSize()) / 8;
                         failures.remove(key);
-                        if (publish(key, result))
+                        if (publish(key, shown))
                             listener.changed(visibleWanted.contains(key) ? "Native map · drag to pan, pinch to zoom" : null);
                     } else if (result == null && !skipped && wantedSnapshot.contains(key)) {
                         failures.put(key, new TileRetryPolicy(failures.get(key), TileRetryPolicy.now(), retryAfter));

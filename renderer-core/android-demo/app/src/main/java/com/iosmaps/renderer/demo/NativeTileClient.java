@@ -207,7 +207,8 @@ public final class NativeTileClient {
     }
     /** A cached decoded tile, or null. Before the manifest is known any cached copy is used (offline reopen);
      *  once known, only a copy made from the same tileset versions. */
-    NativeMapGeometry readDecoded(TileKey key) {
+    /** keep3d=false (Claude 2026-12-07 OOM fix): flat-map modes skip the 3D-only sections instead of loading them. */
+    NativeMapGeometry readDecoded(TileKey key, boolean keep3d) {
         long diagnosticStarted = System.nanoTime();
         java.io.File file = decodedFile(key);
         if (file == null || !file.isFile()) { decodedDiagnostic(0, diagnosticStarted); return null; }
@@ -230,7 +231,7 @@ public final class NativeTileClient {
             String stored = in.readUTF();
             String current = versionKey();
             if (current != null && !current.equals(stored)) { decodedDiagnostic(2, diagnosticStarted); return null; }
-            NativeMapGeometry g = NativeMapGeometry.readCache(in, styles);
+            NativeMapGeometry g = NativeMapGeometry.readCache(in, styles, keep3d);
             g.sourceVersion = stored;
             file.setLastModified(System.currentTimeMillis());
             decodedDiagnostic(3, diagnosticStarted);

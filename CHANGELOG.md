@@ -53,3 +53,5 @@
 - 2026-12-06 15:02 — Built and delivered test APK with separate Real Nav and Sim Nav buttons from 6e3e539 (Actions 47664151220), diagnostics enabled. APK 15152985 bytes SHA256 464b8aaaa5e25a35506a0dc5d81514166a2c0a3326227dc65bff4d68406ff475; signing and HTTPS download checks passed; phone UI untested.
 
 - 2026-12-06 15:32 — Add bounded GPS registration, cache-age, callback/session and fix-decision diagnostics with automatic upload; retain existing navigation behavior. Source parsing 2/2 and whitespace checks passed, Sol reviewed; APK not rebuilt and root cause not yet proven.
+
+- Fixes out-of-memory crashes on the flat map by loading 3D building and street data only in 3D mode, and frees map memory when Android asks for it.

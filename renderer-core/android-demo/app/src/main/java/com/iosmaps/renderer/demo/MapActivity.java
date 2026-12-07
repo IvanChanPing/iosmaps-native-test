@@ -649,6 +649,15 @@ public final class MapActivity extends Activity {
         if (navView != null && navView.closeSettingsForBack()) return;
         super.onBackPressed();
     }
+    // Purpose (Claude 2026-12-07, OOM fix): Android memory signal (UI hidden / background / low) -> drop decoded tiles and
+    // GPU tiles not on screen. The app never handled this before; the phone crashed at the 512 MB heap three times.
+    // References: Google Maps SDK memory best practices (forward onTrimMemory to the map view), MapLibre onLowMemory.
+    @Override public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        if (level < TRIM_MEMORY_UI_HIDDEN && level != TRIM_MEMORY_RUNNING_LOW && level != TRIM_MEMORY_RUNNING_CRITICAL) return;
+        if (tiles != null) tiles.trimMemory(level);
+        if (map != null) map.trimMemory(level);
+    }
     @Override protected void onDestroy() {
         if (tiles != null) tiles.close();
         if (navView != null) navView.release();   // drop the demo clock and shut down text-to-speech

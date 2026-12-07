@@ -91,11 +91,16 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         int[] buildingColours;
         long[] detailedIds;  // float source surfaces; same upload budget and LRU as other geometry
         long[] treeInstanceIds;   // iOS trees: one retained instance buffer per (model, material map) group, null = not uploaded
+        // 3D layers (Claude 2026-12-07, OOM + loading fix): uploaded only in 3D mode, freed when 3D is left. A tile's
+        // flat and 3D copies share one gpuId, so the 3D ids remember WHICH arrays they were made from.
+        Object detailedFor, terrainFor;
+        long bytes3d;
         BuildingFootprints footprints;   // flat-map fill/outline taken from the geometry once built (Java arrays freed after upload)
         boolean footprintsUploaded;
         boolean drawFootprints;   // set by prepare(): this frame's draw includes the building fill/outline
         IosRoadStyles orderStyles;
         float orderZoom = Float.NaN;
+        Object orderDetailed;
         int[] polygons, roads, surfaces, detailed;
 
         // Purpose: reuse style-sorted index arrays across camera-only redraws.
@@ -103,7 +108,8 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         // Contract: stable original tie order, primitive indices only; never retain tile/path arrays.
         // Visual: identical draw order and zoom-dependent styles. Verification: host stable-sort check.
         void prepareOrder(NativeMapGeometry g, IosRoadStyles styles, float z) {
-            if (orderStyles == styles && Float.floatToIntBits(orderZoom) == Float.floatToIntBits(z)) return;
+            if (orderStyles == styles && Float.floatToIntBits(orderZoom) == Float.floatToIntBits(z) && orderDetailed == g.detailed) return;
+            orderDetailed = g.detailed;   // a tile's 3D copy (same gpuId) brings a different detailed array
             polygons = TileDrawOrder.sorted(g.polygons.length, i -> styles.appleOrder(g.polygons[i].style, g.polygons[i].variant, z));
             roads = TileDrawOrder.sorted(g.roads.length, i -> styles.appleOrder(g.roads[i].style, g.roads[i].variant, z));
             surfaces = TileDrawOrder.sorted(g.surfaces.length, i -> styles.appleOrder(g.surfaces[i].style, g.surfaces[i].variant, z));
@@ -259,6 +265,13 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             double fadeMs = com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_TILE_FADE_MS", 300d);
             sceneFadeEnabled = Double.isFinite(fadeMs) && fadeMs > 0d;
             fadeNs = sceneFadeEnabled ? Math.max(1L, (long) (Math.min(fadeMs, 5000d) * 1_000_000d)) : FADE_NS;
+            // OOM fix (Claude 2026-12-07): leaving 3D frees every tile's 3D GPU buffers (Map/Flyover never draw them), and at
+            // critical heap pressure the held/fading old tiles are let go (they kept tile objects alive outside TileStore).
+            if (value.mode != NativeMapView.MODE_3D && lastMode3d) release3dAll();
+            lastMode3d = value.mode == NativeMapView.MODE_3D;
+            if (TileStore.pressureLevel() >= 2 && (complete != null || transitionFrom != null || prevTiles != null || !fades.isEmpty())) {
+                resetSceneHold(); perfPressureResets++;
+            }
             value = holdOrSwitch(value);
             long now = System.nanoTime(); // sample after holdOrSwitch can commit the shared transition start
             // Flyover photo ground (NativeMapView.flyoverSatelliteGround): the raster replaces the vector ground, so
@@ -395,18 +408,42 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             Runnable again = renderAgain;
             if ((deferredThisFrame > 0 || animating || liveAgain || labelsAgain) && again != null) again.run();
             Iterator<Map.Entry<Long, Cached>> entries = cache.entrySet().iterator();
-            while ((cache.size() > GPU_TILES || gpuBytes > GPU_BUDGET_BYTES) && entries.hasNext()) {
+            while ((cache.size() > GPU_TILES || gpuBytes > GPU_BUDGET_BYTES || trimRequested) && entries.hasNext()) {
                 Cached item = entries.next().getValue();
                 if (item.frame == frame) continue;
-                item.paths.forEachValue(id -> remove(owner, id));
-                if (item.buildingsId != 0) remove(owner, item.buildingsId);
-                if (item.terrainBuildingsId != 0) remove(owner, item.terrainBuildingsId);
-                if (item.detailedIds != null) for (long id : item.detailedIds) if (id != 0) remove(owner, id);
-                if (item.treeInstanceIds != null) for (long id : item.treeInstanceIds) remove(owner, id);
-                gpuBytes -= item.bytes;
+                evict(item);
                 entries.remove(); perfEvicted++;
             }
+            if (trimRequested) { trimRequested = false; DiagLog.log("memTrim v=1 gpu gpuMB=" + (gpuBytes >> 20) + " gpuTiles=" + cache.size()); }
         } catch (RuntimeException error) { fail(error); }
+    }
+    private void evict(Cached item) {
+        item.paths.forEachValue(id -> remove(owner, id));
+        if (item.buildingsId != 0) remove(owner, item.buildingsId);
+        if (item.terrainBuildingsId != 0) remove(owner, item.terrainBuildingsId);
+        if (item.detailedIds != null) for (long id : item.detailedIds) if (id != 0) remove(owner, id);
+        if (item.treeInstanceIds != null) for (long id : item.treeInstanceIds) remove(owner, id);
+        gpuBytes -= item.bytes;
+    }
+    // Purpose (Claude 2026-12-07, OOM fix): Android onTrimMemory -> next frame drops every GPU tile not drawn in it
+    // (MapLibre Renderer::reduceMemoryUse; iOS didReceiveMemoryWarning -> TextureManager::purge). Any thread.
+    private volatile boolean trimRequested;
+    void trimMemory() { trimRequested = true; Runnable again = renderAgain; if (again != null) again.run(); }
+    private boolean lastMode3d;
+    private long perfPressureResets, perf3dReleasedMB;
+    /** Frees the 3D-only GPU buffers of every resident tile (GL thread, on leaving 3D). Flat buffers stay. */
+    private void release3dAll() {
+        long freed = 0;
+        for (Cached item : cache.values()) {
+            if (item.buildingsId != 0) { remove(owner, item.buildingsId); item.buildingsId = 0; }
+            if (item.terrainBuildingsId != 0) { remove(owner, item.terrainBuildingsId); item.terrainBuildingsId = 0; }
+            if (item.detailedIds != null) for (long id : item.detailedIds) if (id != 0) remove(owner, id);
+            item.detailedIds = null; item.detailedFor = null; item.terrainFor = null;
+            item.buildingMaterials = null; item.buildingColours = null;
+            item.bytes -= item.bytes3d; gpuBytes -= item.bytes3d; freed += item.bytes3d; item.bytes3d = 0;
+        }
+        perf3dReleasedMB += freed >> 20;
+        DiagLog.log("mem3d v=1 released3dMB=" + (freed >> 20) + " gpuMB=" + (gpuBytes >> 20));
     }
 
     // Purpose: preserve retained GPU geometry while sampling the selected palette and units.
@@ -651,6 +688,9 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             if (!uploadSome(item, g)) { deferredThisFrame++; return false; }
             item.uploaded = true;
         }
+        // 3D layers only in 3D mode (Claude 2026-12-07): before, every mode uploaded them and a Map tile waited for 3D
+        // meshes it never draws (~18 MB GPU/tile, phone log). In 3D the tile still appears together with its buildings.
+        if (s.mode == NativeMapView.MODE_3D && !upload3d(item, g)) { deferredThisFrame++; return false; }
         // Buildings are part of the tile (user 2026-12-03: "the buildings layer is also async"): in Map mode with the
         // iOS look, a tile is not drawn until its building fill/outline is built and on the GPU. Until then the
         // caller keeps showing what was there (held tiles / tile fade), so tile and buildings appear together.
@@ -778,35 +818,61 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         for (NativeMapGeometry.SurfaceGroup x : g.surfaces) done = done && upload(item, x.path);
         for (NativeMapGeometry.LaneGroup x : g.lanes) done = done && upload(item, x.path);
         for (NativeMapGeometry.Crosswalk x : g.crosswalks) done = done && upload(item, x.path);
-        if (item.detailedIds == null) item.detailedIds = new long[g.detailed.length];
-        for (int i = 0; done && i < g.detailed.length; i++) {
+        return done;
+    }
+    /** 3D-mode layers for one tile, same per-frame time budget (Claude 2026-12-07: split from uploadSome so Map mode never
+     *  uploads them). terrain on: detailed surfaces + float-Z building mesh; terrain off: legacy building mesh. True = ready. */
+    private boolean upload3d(Cached item, NativeMapGeometry g) {
+        if (!terrain) {
+            if (g.buildings.length > 0 && item.buildingsId == 0) {
+                if (uploadPiecesFrame > 0 && uploadNanosFrame >= UPLOAD_TIME_BUDGET_NS) return false;
+                long t = System.nanoTime();
+                item.buildingsId = addBuildings(owner, g.buildings, false);
+                item.bytes += g.buildings.length; item.bytes3d += g.buildings.length; gpuBytes += g.buildings.length;
+                uploadNanosFrame += System.nanoTime() - t;
+                uploadedThisFrame += g.buildings.length; uploadPiecesFrame++;
+            }
+            return true;
+        }
+        if (item.detailedFor != g.detailed) {   // first 3D upload, or this gpuId now carries a different (3D) copy
+            if (item.detailedIds != null) {
+                DetailedSurface[] old = (DetailedSurface[]) item.detailedFor;
+                for (int i = 0; i < item.detailedIds.length; i++) if (item.detailedIds[i] != 0) {
+                    remove(owner, item.detailedIds[i]);
+                    long bytes = old == null || i >= old.length ? 0 : old[i].vertices.length / 24L * 36L;
+                    item.bytes -= bytes; item.bytes3d -= bytes; gpuBytes -= bytes;
+                }
+            }
+            item.detailedIds = new long[g.detailed.length]; item.detailedFor = g.detailed;
+        }
+        for (int i = 0; i < g.detailed.length; i++) {
             if (item.detailedIds[i] != 0) continue;
             if (uploadPiecesFrame > 0 && uploadNanosFrame >= UPLOAD_TIME_BUDGET_NS) return false;
             long t = System.nanoTime();
             item.detailedIds[i] = addDetailed(owner, g.detailed[i].vertices);
             long bytes = g.detailed[i].vertices.length / 24L * 36L; // includes native face normals
-            item.bytes += bytes; gpuBytes += bytes; uploadedThisFrame += bytes;
+            item.bytes += bytes; item.bytes3d += bytes; gpuBytes += bytes; uploadedThisFrame += bytes;
             uploadNanosFrame += System.nanoTime() - t; uploadPiecesFrame++;
         }
-        if (done && g.buildings.length > 0 && item.buildingsId == 0) {   // 3D buildings: same per-frame time budget
-            if (uploadPiecesFrame > 0 && uploadNanosFrame >= UPLOAD_TIME_BUDGET_NS) return false;
-            long t = System.nanoTime();
-            item.buildingsId = addBuildings(owner, g.buildings, false);
-            item.bytes += g.buildings.length; gpuBytes += g.buildings.length;
-            uploadNanosFrame += System.nanoTime() - t;
-            uploadedThisFrame += g.buildings.length; uploadPiecesFrame++;
+        if (item.terrainFor != g.terrainBuildings) {
+            if (item.terrainBuildingsId != 0) {
+                remove(owner, item.terrainBuildingsId); item.terrainBuildingsId = 0;
+                long bytes = ((byte[]) item.terrainFor).length;
+                item.bytes -= bytes; item.bytes3d -= bytes; gpuBytes -= bytes;
+            }
+            item.buildingMaterials = null; item.buildingColours = null; item.terrainFor = g.terrainBuildings;
         }
-        if (done && g.terrainBuildings.length > 0 && item.terrainBuildingsId == 0) {
+        if (g.terrainBuildings.length > 0 && item.terrainBuildingsId == 0) {
             if (uploadPiecesFrame > 0 && uploadNanosFrame >= UPLOAD_TIME_BUDGET_NS) return false;
             long t = System.nanoTime();
             item.terrainBuildingsId = addBuildings(owner, g.terrainBuildings, true);
             item.buildingMaterials = buildingMaterials(owner, item.terrainBuildingsId);
             item.buildingColours = new int[item.buildingMaterials.length];
-            item.bytes += g.terrainBuildings.length; gpuBytes += g.terrainBuildings.length;
+            item.bytes += g.terrainBuildings.length; item.bytes3d += g.terrainBuildings.length; gpuBytes += g.terrainBuildings.length;
             uploadedThisFrame += g.terrainBuildings.length;
             uploadNanosFrame += System.nanoTime() - t; uploadPiecesFrame++;
         }
-        return done;
+        return true;
     }
 
     // Purpose: draw source XYZ/material/mapping, ordered by PID104 and clipped to
@@ -827,7 +893,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         for (Tile tile : drawn) {
             NativeMapGeometry g = tile.geometry;
             Cached item = cache.get(g.gpuId);
-            if (item == null || item.detailedIds == null) continue;
+            if (item == null || item.detailedIds == null || item.detailedFor != g.detailed) continue;
             item.prepareOrder(g, styles, z);
             float unit = (float) (s.unit * tile.span);
             float tx = (float) ((tile.x - s.x) * s.unit + width / 2.0);
@@ -886,7 +952,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
                 treeNanosFrame += System.nanoTime() - treeStart;
             }
             long buildingId = terrain ? item.terrainBuildingsId : item.buildingsId;
-            if (buildingId == 0) continue;
+            if (buildingId == 0 || (terrain && item.terrainFor != g.terrainBuildings)) continue;
             float unit = (float) (s.unit * tile.span);
             float tx = (float) ((tile.x - s.x) * s.unit + width / 2.0);
             float ty = (float) ((tile.y + tile.span - s.y) * s.unit + height / 2.0);

@@ -214,4 +214,17 @@ final class DetailedSurface {
         }
         return out;
     }
+    // Purpose (Claude 2026-12-07, OOM fix): pass over the cached 3D surface section without keeping its vertex bytes.
+    // Why: phone crashes 2026-12-06/07 (Java heap 512 MB full) — flat Map mode loaded every tile's 3D surfaces and
+    // never drew them. Invocation: NativeMapGeometry.readCache when the map is not in 3D mode.
+    // Contract: reads exactly the bytes readCache reads, with the same checks, so the stream stays aligned.
+    static void skipCache(DataInputStream in) throws IOException {
+        int records = count(in, 1 << 20);
+        for (int i = 0; i < records; i++) {
+            attrs(in); in.readBoolean(); floats(in, 4);
+            int n = count(in, 64 << 20);
+            if (n % 72 != 0) throw new IOException("Cached detailed triangle stride");
+            NativeMapGeometry.skipFully(in, n);
+        }
+    }
 }

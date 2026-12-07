@@ -159,6 +159,7 @@ public final class NativeMapView extends GLSurfaceView {
     // Verification: source/parse checks; provider replacement on-device unverified.
     public void setTileStore(TileStore value) {
         tiles = value;
+        if (value != null) value.setMode3d(mode == MODE_3D);
         coverageLevel = -1;
         lastCoverage = null;
         refreshVisible();
@@ -505,6 +506,12 @@ public final class NativeMapView extends GLSurfaceView {
         super.onAttachedToWindow();
         refreshVisible();
     }
+    // Purpose (Claude 2026-12-07, OOM fix): forward Android's memory signal to the GPU tile cache (decoded tiles are
+    // trimmed by MapActivity via TileStore). Same contract as MapLibre MapView.onLowMemory / Google MapView.onTrimMemory.
+    void trimMemory(int level) {
+        DiagLog.log("memTrim v=1 level=" + level + " mode=" + MODE_NAMES[mode]);
+        gpu.trimMemory();
+    }
     @Override protected void onDetachedFromWindow() {
         stopMotion();
         removeCallbacks(frameRefresh);
@@ -778,6 +785,7 @@ public final class NativeMapView extends GLSurfaceView {
         if (mode == MODE_FLYOVER && value != MODE_FLYOVER && live != null) live.clearDiskCache();   // Flyover off -> free its disk cache
         int previous = mode;
         mode = value;
+        if (tiles != null) tiles.setMode3d(value == MODE_3D);   // OOM fix 2026-12-07: 3D layers loaded only in 3D
         stopMotion();
         float target = modePitch(value);
         boolean animated = (value == MODE_3D && previous == MODE_MAP) || (value == MODE_MAP && previous == MODE_3D);

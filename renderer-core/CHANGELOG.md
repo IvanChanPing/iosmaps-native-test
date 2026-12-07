@@ -11,6 +11,9 @@
 - Flyover (Satellite with 3D) now shows satellite photos as the ground wherever the 3D city has not loaded or does not exist, instead of the standard map.
 - The faint see-through part of the route (behind buildings) no longer shows dark stacked circles at turns and corners.
 - Fixed the blue route line turning pale on open streets when zoomed in close. Only a building or tree standing in front of the route now fades it; raised kerbs, sidewalks and bridges no longer do.
+- Fixed the app running out of memory and closing after a while on the map. The flat map no longer keeps the 3D building and 3D street data in memory or on the graphics chip; that data now loads only when you switch to 3D, and is let go again when you leave 3D.
+- Map tiles show up sooner in the flat map, because each tile no longer waits for 3D data it doesn't draw, and tiles you just panned away from stay ready instead of reloading.
+- The app now frees map memory when Android asks it to (for example when you switch to another app).
 
 ## 2026-12-06
 - The car marker now lies flat on the map and tilts with the 3D view, like the iPhone badge, instead of always facing the screen.
