@@ -53,3 +53,4 @@
 - 2026-12-06 15:02 — Built and delivered test APK with separate Real Nav and Sim Nav buttons from 6e3e539 (Actions 47664151220), diagnostics enabled. APK 15152985 bytes SHA256 464b8aaaa5e25a35506a0dc5d81514166a2c0a3326227dc65bff4d68406ff475; signing and HTTPS download checks passed; phone UI untested.
 
 - 2026-12-06 15:32 — Add bounded GPS registration, cache-age, callback/session and fix-decision diagnostics with automatic upload; retain existing navigation behavior. Source parsing 2/2 and whitespace checks passed, Sol reviewed; APK not rebuilt and root cause not yet proven.
+- Adds decode_material_raster for the iOS ground material raster (chapter 155) so 3D ground can take per-pixel material colours; it matches the python reference on host checks but has not been tested on a device.
