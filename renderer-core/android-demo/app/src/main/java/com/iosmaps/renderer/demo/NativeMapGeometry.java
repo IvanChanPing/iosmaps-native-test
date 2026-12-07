@@ -166,10 +166,19 @@ public final class NativeMapGeometry {
         final int style;
         final Map<Integer, Integer> attrs;
         final IosRoadStyles.Variant variant;
+        // Map mode (Claude 2026-12-07, user: parks/cemeteries must stay green when zoomed in): iOS hides Park/Cemetery
+        // fills where 184 = InKittyhawkRegion (PID92 alpha 0 from z14) and lets the 3D ground raster carry the green.
+        // Flat Map mode has no ground raster, so it resolves the same style without 184 (host check: park c0e89e,
+        // cemetery d6f0bd at z14-18, same draw order). 3D keeps the iOS variant. Deliberate difference from iOS.
+        final IosRoadStyles.Variant mapVariant;
         final TilePath path = new TilePath();
         PolygonGroup(int style, Map<Integer, Integer> attrs, IosRoadStyles styles) {
             this.style = style; this.attrs = new TreeMap<>(attrs);
             this.variant = styles.variant(style, this.attrs);
+            if (Integer.valueOf(1).equals(this.attrs.get(184))) {
+                Map<Integer, Integer> outside = new TreeMap<>(this.attrs); outside.remove(184);
+                this.mapVariant = styles.variant(style, outside);
+            } else this.mapVariant = this.variant;
         }
     }
 

@@ -711,7 +711,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         if (s.appleColors && styles != null && g.polygons.length > 0) {
             for (int index : item.polygons) {
                 NativeMapGeometry.PolygonGroup polygon = g.polygons[index];
-                int color = styles.appleFill(polygon.style, polygon.variant, z);
+                int color = styles.appleFill(polygon.style, s.mode == NativeMapView.MODE_MAP ? polygon.mapVariant : polygon.variant, z);
                 if ((color >>> 24) != 0) path(item, polygon.path, tile, tx, ty, unit, 0, color, 0, 0, 0, 0);
             }
         }
