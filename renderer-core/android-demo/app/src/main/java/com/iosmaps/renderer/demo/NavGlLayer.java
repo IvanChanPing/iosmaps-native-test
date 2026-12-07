@@ -65,10 +65,15 @@ final class NavGlLayer {
         final Bitmap image;
         final double lat, lng, course;
         final float anchorX, anchorY, offsetX, offsetY;
+        /** groundBadge: lies flat on the map (iOS nav puck), so camera pitch foreshortens it; false = upright billboard. */
+        final boolean ground;
         Marker(Bitmap image, double lat, double lng, float ax, float ay, float ox, float oy, double course) {
+            this(image, lat, lng, ax, ay, ox, oy, course, false);
+        }
+        Marker(Bitmap image, double lat, double lng, float ax, float ay, float ox, float oy, double course, boolean ground) {
             if (image.isMutable() || image.isRecycled()) throw new IllegalArgumentException("Immutable live artwork required");
             this.image = image; this.lat = lat; this.lng = lng; anchorX = ax; anchorY = ay;
-            offsetX = ox; offsetY = oy; this.course = course;
+            offsetX = ox; offsetY = oy; this.course = course; this.ground = ground;
         }
     }
 
@@ -323,11 +328,14 @@ final class NavGlLayer {
         float x = xy[0] + m.offsetX, y = xy[1] + m.offsetY;
         double radians = Double.isNaN(m.course) ? 0 : Math.toRadians(m.course) - s.bearing;
         double cos = Math.cos(radians), sin = Math.sin(radians);
+        // ground badge (iOS puck lies on the map and tilts with the camera, real capture native-nav-t966/t1330): rotate in
+        // the ground plane, then foreshorten the screen-vertical axis by cos(pitch); upright billboards skip the squash
+        double squash = m.ground ? Math.cos(s.pitch) : 1d;
         float minX = Float.POSITIVE_INFINITY, minY = minX, maxX = Float.NEGATIVE_INFINITY, maxY = maxX;
         for (int i = 0; i < 4; i++) {
             float u = (i & 1), v = (i >> 1);
             float lx = (u - m.anchorX) * m.image.getWidth(), ly = (v - m.anchorY) * m.image.getHeight();
-            float sx = (float) (x + lx * cos - ly * sin), sy = (float) (y + lx * sin + ly * cos);
+            float sx = (float) (x + lx * cos - ly * sin), sy = (float) (y + (lx * sin + ly * cos) * squash);
             int j = i * 5; quad[j] = sx; quad[j + 1] = sy; quad[j + 2] = u; quad[j + 3] = v; quad[j + 4] = 0;
             minX = Math.min(minX, sx); maxX = Math.max(maxX, sx); minY = Math.min(minY, sy); maxY = Math.max(maxY, sy);
         }

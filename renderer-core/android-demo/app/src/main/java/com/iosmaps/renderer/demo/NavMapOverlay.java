@@ -721,7 +721,9 @@ final class NavMapOverlay extends View {
             if (image == null) throw new IllegalStateException("Navigation artwork allocation failed");
             artwork.put(key, image);
         }
-        building.add(new NavGlLayer.Marker(image, lat, lng, ax, ay, 0, 0, course));
+        // the car puck (car-disc / car-arrow) lies on the map like the iOS badge; every other marker stays upright
+        building.add(new NavGlLayer.Marker(image, lat, lng, ax, ay, 0, 0, course,
+                key.startsWith("car-") && FlyoverRules.INSTANCE.dbl("NAV_PUCK_ON_GROUND", 1d) > 0d));
     }
 
     @Override protected void onAttachedToWindow() {
