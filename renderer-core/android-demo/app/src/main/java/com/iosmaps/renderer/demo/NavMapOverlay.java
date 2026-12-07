@@ -27,8 +27,8 @@ import java.util.List;
  * STAND-IN: iOS draws the route/puck in VectorKit with its own styles and nav camera (VKNavCameraController pitch/distance
  *   from style values not read yet). Colours, widths, zoom, pitch and the car's screen position here are live-tunable
  *   keys (FlyoverRules): NAV_ROUTE_WIDTH_DP 5.8 + NAV_ROUTE_CASING_DP 1.5, NAV_ROUTE_COLOR 0xFF00A1FE / NAV_ROUTE_CASING_COLOR 0xFF004DE9 (the blue-line
- *   fill/stroke measured from maps.apple.com, memory reference_apple_directions_route_spec_2026_07_14) ... NAV_FOLLOW_ZOOM_Z 17, NAV_FOLLOW_PITCH_DEG 45,
- *   NAV_FOLLOW_CAR_Y 0.68, NAV_FOLLOW_GLIDE_MS 1000.
+ *   fill/stroke measured from maps.apple.com, memory reference_apple_directions_route_spec_2026_07_14) ... follow camera = iOS presets NAV_CAM_* (cameraPreset),
+ *   NAV_FOLLOW_GLIDE_MS 1000.
  * Logging: DiagLog "iosnav overlay ..." on follow / recenter / overview changes. Status: compile-only; phone UNVERIFIED.
  */
 final class NavMapOverlay extends View {
@@ -126,9 +126,45 @@ final class NavMapOverlay extends View {
     }
 
     private float followPitch() {
-        return (float) Math.toRadians(session != null && session.phase == NavSession.Phase.ARRIVED
-                ? FlyoverRules.INSTANCE.dbl("NAV_ARRIVAL_PITCH_DEG", 0d)
-                : flat ? 0d : FlyoverRules.INSTANCE.dbl("NAV_FOLLOW_PITCH_DEG", 45d));
+        if (session != null && session.phase == NavSession.Phase.ARRIVED)   // iOS arrived styles 20/21: 0 deg (VERIFIED)
+            return (float) Math.toRadians(FlyoverRules.INSTANCE.dbl("NAV_ARRIVAL_PITCH_DEG", 0d));
+        if (flat) return 0f;
+        return (float) Math.toRadians(cameraPreset()[0]);
+    }
+
+    /**
+     * iOS navigation camera presets by distance to the next maneuver, decoded from the phone scene stylesheets
+     * (scene-1152.styl / scene-1061@3x.styl, VectorKit 24B156; /tmp/navscreens/navcam2/out/answer.md):
+     *   far  (> 310 m): pitch 58 deg, ideal puck Y 0  -> bottom of the viewable rect, height 420-440 m (~z17.92)
+     *   near (100-310 m): pitch 20 deg, ideal Y 0.15 -> 85 % down the viewable rect
+     *   turn (<= 100 m): pitch 0 deg, ideal Y 0.5 (centred), fallback camera distance 650 m (~z18.24)
+     * Returns {pitchDeg, zoomLevel, viewableFraction}. Zoom for "near" keeps the far height: iOS fits the maneuver points
+     * there (height 500-1600 m), which is NOT ported. All values are live hooks NAV_CAM_*.
+     */
+    private double[] cameraPreset() {
+        FlyoverRules r = FlyoverRules.INSTANCE;
+        double to = session != null && session.status != null ? session.status.toManeuver : Double.POSITIVE_INFINITY;
+        if (to <= r.dbl("NAV_CAM_TURN_M", 100d))
+            return new double[]{r.dbl("NAV_CAM_TURN_PITCH_DEG", 0d), r.dbl("NAV_CAM_TURN_Z", 18.24d), r.dbl("NAV_CAM_TURN_Y", 0.5d)};
+        if (to <= r.dbl("NAV_CAM_NEAR_M", 310d))
+            return new double[]{r.dbl("NAV_CAM_NEAR_PITCH_DEG", 20d), r.dbl("NAV_CAM_NEAR_Z", 17.92d), r.dbl("NAV_CAM_NEAR_Y", 0.85d)};
+        return new double[]{r.dbl("NAV_CAM_FAR_PITCH_DEG", 58d), r.dbl("NAV_CAM_FAR_Z", 17.92d), r.dbl("NAV_CAM_FAR_Y", 1d)};
+    }
+
+    // Viewable rect (iOS calculateViewableScreenRectForEdgeInsets): between the bottom of the top sign and the top of the
+    // road-name pill / bottom card, in px; set by IosNavView on every layout. 0/0 = unknown -> whole view.
+    private float chromeTop, chromeBottom;
+    private double lastPresetPitch = Double.NaN;
+    void setChromeInsets(float top, float bottom) { chromeTop = top; chromeBottom = bottom; }
+
+    /** iOS puck row: y = top + f*(bottom-top), clamped by half the puck (VectorKit puckScreenPoint 0x1b74bdddc). */
+    private float followCarY(double fraction) {
+        float h = getHeight();
+        if (h <= 0) return 0.68f;
+        float top = chromeTop > 0 ? chromeTop : 0, bottom = chromeBottom > top ? chromeBottom : h, half = puckBox() / 2f;
+        float y = top + (float) fraction * (bottom - top);
+        y = Math.max(top + half, Math.min(bottom - half, y));
+        return y / h;
     }
 
     /**
@@ -185,8 +221,17 @@ final class NavMapOverlay extends View {
         if (getWidth() <= 0) return;
         // a straight north-south (or east-west) route has zero width (review B29): give each axis a minimum span
         double spanX = Math.max(maxX - minX, 1e-4) * 512, spanY = Math.max(maxY - minY, 1e-4) * 512;   // px at zoom 1
-        float zoom = (float) Math.min(getWidth() * 0.8 / spanX, getHeight() * 0.55 / spanY);
-        map.setNavCamera(NativeMapView.latOf((minY + maxY) / 2), NativeMapView.lngOf((minX + maxX) / 2), zoom, 0f, 0f, 0.5f);
+        // iOS overview scene (default 0x10018 branch): fixed insets L/R 50, T/B 40 pt, proportional L/R/B 0.0039216,
+        // T 0.0901961, plus the client chrome (sign above, card below); pitch 0, north up. Hooks NAV_OVERVIEW_*.
+        FlyoverRules r = FlyoverRules.INSTANCE;
+        float w = getWidth(), h = getHeight();
+        float left = (float) (r.dbl("NAV_OVERVIEW_SIDE_PT", 50d) * dp + 0.0039216 * w);
+        float top = chromeTop + (float) (r.dbl("NAV_OVERVIEW_TOP_PT", 40d) * dp + r.dbl("NAV_OVERVIEW_TOP_FRAC", 0.0901961d) * h);
+        float bottom = (chromeBottom > chromeTop ? chromeBottom : h) - (float) (r.dbl("NAV_OVERVIEW_BOTTOM_PT", 40d) * dp + 0.0039216 * h);
+        if (bottom - top < h * 0.2f) { top = h * 0.2f; bottom = h * 0.8f; }   // chrome unknown / tiny screen: stay usable
+        float zoom = (float) Math.min((w - 2 * left) / spanX, (bottom - top) / spanY);
+        map.setNavCamera(NativeMapView.latOf((minY + maxY) / 2), NativeMapView.lngOf((minX + maxX) / 2), zoom, 0f, 0f,
+                ((top + bottom) / 2f) / h);
     }
 
     private void setFollowing(boolean f, String why) {
@@ -205,10 +250,17 @@ final class NavMapOverlay extends View {
         if (s == null || !following || s.status == null || getWidth() <= 0) return;
         FlyoverRules r = FlyoverRules.INSTANCE;
         double toLat = s.status.lat, toLng = s.status.lng, toBearing = s.status.course;
-        float zoom = (float) (Math.pow(2, r.dbl("NAV_FOLLOW_ZOOM_Z", 17d) - 17) * 16 * dp);   // z17 at 256-pt tiles = 16*density
-        // arrival: iOS goes flat top-down (simrc-0096); hook NAV_ARRIVAL_PITCH_DEG 0
+        double[] preset = cameraPreset();   // iOS distance-to-maneuver camera (see cameraPreset)
+        boolean arrived = s.phase == NavSession.Phase.ARRIVED;
+        float zoom = (float) (Math.pow(2, (arrived ? 18.24d : preset[1]) - 17) * 16 * dp);   // z17 at 256-pt tiles = 16*density
         float pitch = followPitch();
-        float carY = (float) r.dbl("NAV_FOLLOW_CAR_Y", 0.68d);
+        // car row: iOS viewable-rect formula; arrived styles use the centred ideal (0.5); flat 2D keeps the preset row
+        float carY = followCarY(arrived ? 0.5d : preset[2]);
+        if (lastPresetPitch != preset[0]) {   // log each preset change (far / near / turn) with its inputs
+            DiagLog.log("iosnav cam preset pitch=" + preset[0] + " z=" + preset[1] + " f=" + preset[2] + " carY=" + carY
+                    + " toManeuver=" + Math.round(s.status.toManeuver) + " chrome=" + Math.round(chromeTop) + "/" + Math.round(chromeBottom));
+            lastPresetPitch = preset[0];
+        }
         long ms = (long) r.dbl("NAV_FOLLOW_GLIDE_MS", 1000d);
         if (entering) { eLat = toLat; eLng = toLng; eBear = toBearing; return; }   // entry glide steers to the newest fix
         long enterMs = (long) r.dbl("NAV_ENTER_CAMERA_MS", 1000d);

@@ -1155,6 +1155,11 @@ final class IosNavView extends FrameLayout {
             int rcBottom = margin + tray.getHeight() + px(mapTune("NAV_RECENTER_TRAY_GAP_PT", 16.3));
             if (rcLp.bottomMargin != rcBottom) { rcLp.bottomMargin = rcBottom; recenterPill.setLayoutParams(rcLp); }
         }
+        // iOS viewable rect for the follow camera: below the top sign, above the road-name pill (or the card when hidden)
+        if (overlay != null && tray.getHeight() > 0) {
+            float viewBottom = roadPill.getVisibility() == VISIBLE && roadPill.getHeight() > 0 ? roadPill.getTop() : tray.getTop();
+            overlay.setChromeInsets(signTop.getBottom(), viewBottom);
+        }
         if (!trayInsetLogged) {
             trayInsetLogged = true;
             DiagLog.log("iosnav tray bottom px=" + bottom + " navInset=" + navBottomInset);
