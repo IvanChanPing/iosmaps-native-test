@@ -481,7 +481,12 @@ final class NavMapOverlay extends View {
             // faintness 0.2 is MEASURED from the real iOS capture simrc-0070 (line behind the building at The Embarcadero),
             // so defaults are fill 0x33006DDC and casing 0x140031AC (0.4 x 0.2). Only the main route and its casing.
             int hidden = p == route ? puckColor("NAV_ROUTE_OCCLUDED_COLOR", 0x33006DDCL)
-                    : p == casing ? puckColor("NAV_ROUTE_OCCLUDED_CASING_COLOR", 0x140031ACL) : 0;
+                    : p == casing ? puckColor("NAV_ROUTE_OCCLUDED_CASING_COLOR", 0x140031ACL)
+                    // Alternate routes (user 2026-12-07: "secondary line colour thru buildings"): iOS runs alternate items
+                    // through the same depth passes (REA routeline4 section 2) but their occluded colour is NOT recovered, so
+                    // these defaults are OUR choice: the alternate blues at the main route's hidden faintness (0.2 / 0.08).
+                    : p == altRoute ? puckColor("NAV_ALT_ROUTE_OCCLUDED_COLOR", 0x336EC1FCL)
+                    : p == altCasing ? puckColor("NAV_ALT_ROUTE_OCCLUDED_CASING_COLOR", 0x143896F6L) : 0;
             building.add(new NavGlLayer.Line(geo, from, to, p.getColor(), p.getStrokeWidth(), 0, 0, hidden));
             return;
         }
