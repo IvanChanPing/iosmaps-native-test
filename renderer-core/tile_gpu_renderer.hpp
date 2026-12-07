@@ -409,6 +409,10 @@ void main() {
         glEnable(GL_DEPTH_TEST); glDepthFunc(GL_LEQUAL); glDepthMask(GL_TRUE);
         glUseProgram(surfaceProgram_);
         applyDaVinciLighting(surfaceProgram_);
+        // Same iPhone-measured flat look as buildings (davinci_lighting.hpp): the DaVinci sum lights flat ground x1.46,
+        // which clipped the ground raster colours (cemetery green) to white on the phone (Claude 2026-12-07).
+        glUniform3f(glGetUniformLocation(surfaceProgram_, "uFlatLook"), lighting_.flatLook ? 1.f : 0.f,
+                    lighting_.flatAmbient, lighting_.flatSun);
         glUniformMatrix4fv(surfaceMVP_, 1, GL_FALSE, mvpNdc_);
         glUniform4f(surfaceTransform_, 2*unit/width_, 2*unit/height_, 2*tx/width_-1, 1-2*ty/height_);
         glUniform1f(surfaceUnit_, unit); glUniform1f(surfaceRadius_, radius);
@@ -971,6 +975,7 @@ uniform int uGround, uGroundCount;
 uniform highp sampler2D uGroundIndex;
 uniform vec4 uGroundColours[64];
 uniform vec3 uGroundCell;   // span, col, row: this tile's cell in a (possibly ancestor) raster, rows from the north
+uniform vec3 uFlatLook;     // on, ambient, sun: iPhone-measured flat look shared with buildings (davinci_lighting.hpp)
 out vec4 colour;
 )" ) + daVinciShader + R"(
 void main() {
@@ -989,7 +994,11 @@ void main() {
         int i = int(floor(texture(uGroundIndex, cell).r * 255.0 + 0.5));
         albedo = i < uGroundCount ? vec4(uGroundColours[i].rgb, 1.0) : vec4(1.0, 0.0, 1.0, 1.0);
     }
-    colour = vec4(albedo.rgb * daVinciLight(vNormal,0.0) * light,albedo.a);
+    vec3 n = dot(vNormal,vNormal) > 0.0 ? normalize(vNormal) : vec3(0.0,0.0,1.0);
+    vec3 lit = uFlatLook.x > 0.5 && uLightingEnabled != 0
+        ? vec3(uFlatLook.y + uFlatLook.z * clamp(dot(uLightDirection,n),0.0,1.0))
+        : daVinciLight(vNormal,0.0);
+    colour = vec4(albedo.rgb * lit * light,albedo.a);
 })";
         GLuint vs = shader(GL_VERTEX_SHADER, vertex), fs = 0;
         try { fs = shader(GL_FRAGMENT_SHADER, fragment.c_str()); } catch (...) { glDeleteShader(vs); throw; }

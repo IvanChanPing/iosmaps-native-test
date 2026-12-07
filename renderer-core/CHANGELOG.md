@@ -1,6 +1,7 @@
 # Changelog
 
 ## 2026-12-07 3D ground shows its real colours (green cemeteries and parks)
+- In 3D, zoomed-in ground (like the cemetery) turned white. The 3D lighting made flat ground about 1.5 times too bright, so its colours went to pure white. Ground now uses the same brightness measured on the iPhone that 3D buildings already use, so the cemetery stays green and roads and sidewalks are no longer washed out. Not yet checked on the phone.
 - Zooming out no longer shows big cream patches. While you were zoomed in, the app threw away the zoomed-out map pieces to save memory, so zooming back out showed nothing until they reloaded (about half a second to a second). Now the zoomed-out pieces covering what is on screen are kept (at most 8, about 48 MB, and dropped when memory is really tight), so there is always something to show. Not yet checked on the phone.
 - Test build only: extra logging for the 3D ground colours (what each ground map holds and the colour actually drawn in the middle of the screen once a second), because the phone still shows cream in 3D when zoomed in.
 - In 3D, some parks and cemeteries (for example Cemetery of the Evergreens, Queens) were plain white while Map mode showed them green. In these detailed-map areas, iOS hides the flat park fill and colours the 3D ground pixel by pixel from Apple's ground map that ships in each tile. The test app now does the same thing, so these areas show grass green, paving and so on. This also covers every other place that uses the same ground map.
