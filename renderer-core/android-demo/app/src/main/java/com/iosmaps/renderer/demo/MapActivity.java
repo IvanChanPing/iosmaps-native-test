@@ -226,8 +226,9 @@ public final class MapActivity extends Activity {
             IosNavView.fade(navView, false);
             IosNavView.fade(controls, true);
             IosNavView.fade(status, true);
-            if (ended != null) showPlaceCard(ended.destLat, ended.destLng, ended.destName);
-            else showPlaceCard(IosNavView.DEST_LL[0], IosNavView.DEST_LL[1], IosNavView.DEST);   // demo trip: its destination's card
+            // User 2026-12-07: "I don't want any cards after the trip ends" -> End Route returns to the plain map
+            // (no place card, so no Recents either). showPlaceCard is kept unused for now.
+            DiagLog.log("iosnav end -> plain map (no after-trip card) dest=" + (ended != null ? ended.destName : IosNavView.DEST));
         });
         controlsRef = controls; statusRef = status;
         buildTripCards(ui);   // rootRef and every later card/alert insertion now target the safe-area UI layer
