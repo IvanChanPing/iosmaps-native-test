@@ -789,6 +789,9 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             if (uploadPiecesFrame > 0 && uploadNanosFrame >= UPLOAD_TIME_BUDGET_NS) return false;
             long t = System.nanoTime();
             item.groundId = addGround(owner, g.ground.chapter);
+            int[] info = groundInfo(owner, item.groundId);   // DBG/ground
+            if (info != null) DiagLog.log("DBG/ground upload gpu=" + g.gpuId + " " + info[0] + "x" + info[1] + " nonzero=" + info[2]
+                    + " maxIndex=" + info[3] + " stacks=" + g.ground.stacks.length + " cell=" + g.ground.span + "/" + g.ground.col + "/" + g.ground.row);
             long bytes = (long) g.ground.width * g.ground.height;
             item.bytes += bytes; gpuBytes += bytes; uploadedThisFrame += bytes;
             uploadNanosFrame += System.nanoTime() - t; uploadPiecesFrame++;
@@ -861,6 +864,10 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
                 // tile's ground material raster once every stack material is loaded; until then the flat colour stays.
                 boolean terrainGround = item.groundId != 0 && Integer.valueOf(3).equals(d.attrs.get(100));
                 float[] groundColours = terrainGround ? groundColours(item, g.ground, (int) Math.floor(z)) : null;
+                if (Integer.valueOf(3).equals(d.attrs.get(100))) {   // DBG/ground counters
+                    dbgTerrain++;
+                    if (item.groundId == 0) dbgNoGround++; else if (groundColours == null) dbgNoColours++; else dbgWithGround++;
+                }
                 drawDetailed(owner, item.detailedIds[i], tx, ty, unit,
                         tile.left, 1-tile.bottom, tile.right, 1-tile.top, radius, color,
                         d.stripe[0], d.stripe[1], d.stripe[2], d.stripe[3], factor, minimum, maximum,
@@ -868,7 +875,16 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
                         g.ground.span, g.ground.col, g.ground.row);
             }
         }
+        long now = android.os.SystemClock.uptimeMillis();   // DBG/ground: once per second, plus the centre pixel colour
+        if (dbgTerrain > 0 && now - dbgGroundWindow >= 1000) {
+            dbgGroundWindow = now;
+            int centre = readPixel(owner, width / 2, height / 2);
+            DiagLog.log("DBG/ground draw z=" + z + " terrain=" + dbgTerrain + " withGround=" + dbgWithGround + " noGroundId=" + dbgNoGround
+                    + " noColours=" + dbgNoColours + " centre=" + String.format("%08x", centre));
+            dbgTerrain = dbgWithGround = dbgNoGround = dbgNoColours = 0;
+        }
     }
+    private long dbgGroundWindow; private int dbgTerrain, dbgWithGround, dbgNoGround, dbgNoColours;   // DBG/ground
 
     // 3D buildings pass (Claude 2026-12-01). Runs once per frame after every tile's 2D layers, so a tall building's
     // walls/roof are drawn over neighbouring tiles' roads instead of under them; depth test sorts the buildings.
@@ -1244,6 +1260,8 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             float a, float b, float c, float stripe, float factor, float minimum, float maximum,
             long ground, float[] groundColours, float groundSpan, float groundCol, float groundRow);
     private static native long addGround(long owner, byte[] chapter);
+    private static native int[] groundInfo(long owner, long item);   // DBG/ground
+    private static native int readPixel(long owner, int x, int y);   // DBG/ground
     private static native long[] buildingMaterials(long owner, long item);
     private static native void setDaVinciLighting(long owner, float[] values);
     private static native void drawBuildings(long owner, long item, float tx, float ty, float unit, float lift, int[] colours);

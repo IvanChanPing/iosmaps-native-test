@@ -182,6 +182,7 @@ public final class TileStore {
                 nextPins.put(key, geometry);
             }
         }
+        if (!closed && memoryPressure < 2) keepAncestors(requested, resident, nextPins);
         pinned = nextPins;
         sceneKeys = new ArrayList<>(requested);
         sceneGeneration = dataGeneration;
@@ -237,6 +238,32 @@ public final class TileStore {
     // when the Java heap itself runs high (70 % / 85 % of max) the LRU drops to 1/2 / 1/4 of its size, prefetch
     // stops and fewer tiles decode at once. Visible tiles always still load. Numbers go to memDiag each second.
     private int memoryPressure;
+    // Zoom-out fallback (Claude 2026-12-07, user video 09:18: cream diamonds while zooming out). Phone log session
+    // 2c3d0d1: zoomed in, 9-14 visible z14 tiles were pinned OUTSIDE the LRU (142-220 MB), so fitMemoryBudget shrank the
+    // LRU to its 8 MB floor and evicted the coarser tiles still wanted (12/1206/1540 evicted at 3.82 s, reloaded 595 ms
+    // later when it became visible; holdNoCover 27-81/s, blankRefreshes up to 58/86). Now coarser tiles that are
+    // already resident and cover the current view stay pinned as the stand-ins coverage() picks first on zoom-out:
+    // nearest ancestors first, at most MAX_ANCESTOR_PINS tiles / ANCESTOR_PIN_BYTES, never under heap pressure 2.
+    private static final int MAX_ANCESTOR_PINS = 8;
+    private static final long ANCESTOR_PIN_BYTES = 48L << 20;
+    private int ancestorPins; private long ancestorPinBytes;
+    private void keepAncestors(List<TileKey> requested, Map<TileKey, NativeMapGeometry> resident,
+                               Map<TileKey, NativeMapGeometry> pins) {
+        int count = 0; long bytes = 0;
+        for (int up = 1; up <= 5 && count < MAX_ANCESTOR_PINS; up++) {
+            for (TileKey key : requested) {
+                if (key.z - up < 0 || count >= MAX_ANCESTOR_PINS) continue;
+                TileKey parent = new TileKey(key.z - up, key.x >> up, key.y >> up);
+                if (pins.containsKey(parent)) continue;
+                NativeMapGeometry geometry = resident.get(parent);
+                if (geometry == null) continue;
+                long size = Math.max(1, geometry.byteSize());
+                if (bytes + size > ANCESTOR_PIN_BYTES) continue;
+                pins.put(parent, geometry); count++; bytes += size;
+            }
+        }
+        ancestorPins = count; ancestorPinBytes = bytes;
+    }
     private long pinnedOutsideBytes;
     private void fitMemoryBudget() {
         java.util.Map<TileKey, NativeMapGeometry> lru = cache.snapshot();
@@ -304,7 +331,7 @@ public final class TileStore {
                     + " heapMaxMB=" + (rt.maxMemory() >> 20) + " pressure=" + memoryPressure
                     + " lruMB=" + (cache.size() >> 20) + " lruMaxMB=" + (cache.maxSize() >> 20)
                     + " pinned=" + pinned.size() + " pinnedOutsideMB=" + (pinnedOutsideBytes >> 20)
-                    + " inFlight=" + inFlight.size());
+                    + " inFlight=" + inFlight.size() + " ancestorPins=" + ancestorPins + " ancestorPinMB=" + (ancestorPinBytes >> 20));
             prefetchHeld = 0;
         }
         main.removeCallbacks(retry);
