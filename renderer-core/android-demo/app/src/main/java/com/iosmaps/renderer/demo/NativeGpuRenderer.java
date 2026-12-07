@@ -731,7 +731,10 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         // park edge becomes a magnified staircase (host: s58 14/4828/6161 raster vs our 4-tap blend, /tmp/cem/park-cmp.png).
         // iOS has no raster there and draws exact shapes. So over a borrowed raster, draw the land fills from their real
         // outlines (the Map-mode set, mapVariant) on top of the ground; water, roads and paths still draw after them.
-        boolean outlinesOverGround = groundUnder && g.ground.span > 1;
+        // Gate on the view zoom, not only span (95ad6d4 phone test still wavy): base style-1 tiles stop at z14 (manifest
+        // zoom ranges ... 12, 14), so close up the app draws z14 tiles with their OWN raster (log: every upload cell=1/0/0)
+        // magnified 32-64x. iOS stops using the raster from z16 (ch155 only at z14/z15), so switch to outlines there.
+        boolean outlinesOverGround = groundUnder && (g.ground.span > 1 || z >= 16f);
         if (s.appleColors && styles != null && g.polygons.length > 0 && (!groundUnder || outlinesOverGround)) {
             for (int index : item.polygons) {
                 NativeMapGeometry.PolygonGroup polygon = g.polygons[index];
