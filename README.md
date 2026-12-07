@@ -1,7 +1,7 @@
 # iOS Maps Native Test
 
-Standalone Android native map test application (`com.iosmaps.renderer.demo`).
-The application uses the existing native renderer, label atlas and raster worker, tile cache, and Flyover implementation.
+A standalone Android test app (`com.iosmaps.renderer.demo`) for trying out our iOS-style map engine on a real phone.
+It runs the same native code as the main project: drawing the map and its labels, loading map images in the background, saving tiles so they don't download again, and the 3D Flyover view.
 
 The iOS Maps behaviour it reproduces comes from the decompiled iOS Maps research in [IvanChanPing/ios-maps-research](https://github.com/IvanChanPing/ios-maps-research).
 
