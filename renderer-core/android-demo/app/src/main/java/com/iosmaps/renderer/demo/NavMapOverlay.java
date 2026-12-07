@@ -19,7 +19,7 @@ import java.util.List;
  * 0 retains the original Canvas drawing path for A/B. Also owns the pre-trip dropped pin.
  *
  *  routeLine        — blue line (darker blue edge) along the route ahead; the part already driven is grey.
- *  carMarker        — white disc with a blue arrow pointing the way the car drives (at the snapped position).
+ *  carMarker        — iOS puck: blue #007AFF disc + shadow, white rim and rounded arrow pointing the way the car drives.
  *  destinationPin   — red circle with a white centre at the destination; the dropped pin is the same, before a trip.
  * Follow camera: heading-up, tilted, the car in the lower part of the screen; every new position glides there in one
  *   second (linear tween, no physics). Touching the map pauses following (the nav screen then shows "Recenter");
@@ -543,9 +543,11 @@ final class NavMapOverlay extends View {
 
     private void drawCar(Canvas c, double lat, double lng, double courseDeg) {
         if (recording()) {
-            recordMarker("car-disc", lat, lng, 40 * dp, 40 * dp, 0.5f, 0.5f, Double.NaN,
+            float box = puckBox();   // square holding the iOS 192px puck art (disc + shadow + ring + arrow)
+            String look = Math.round(box) + ":" + puckColor("NAV_PUCK_CIRCLE_COLOR", 0xFF007AFFL) + ":" + puckColor("NAV_PUCK_ARROW_COLOR", 0xFFFFFFFFL);
+            recordMarker("car-disc:" + look, lat, lng, box, box, 0.5f, 0.5f, Double.NaN,
                     canvas -> drawCarDisc(canvas, rasterX, rasterY));
-            recordMarker("car-arrow", lat, lng, 24 * dp, 24 * dp, 0.5f, 0.5f, courseDeg,
+            recordMarker("car-arrow:" + look, lat, lng, box, box, 0.5f, 0.5f, courseDeg,
                     canvas -> drawCarArrow(canvas, rasterX, rasterY));
             return;
         }
@@ -560,23 +562,51 @@ final class NavMapOverlay extends View {
         c.restore();
     }
 
-    /** Purpose/Visual: unchanged white puck disc with its offset shadow, separate from the blue arrow.
-     * Invocation: Canvas path or one-time UI rasterization. Contract: no rotation of the disc shadow.
-     * Verification: original Canvas statements retained; javac only. */
-    private void drawCarDisc(Canvas c, float x, float y) {
-        fill.setStyle(Paint.Style.FILL);
-        fill.setColor(0x40000000); c.drawCircle(x, y + 2 * dp, 17 * dp, fill);
-        fill.setColor(0xFFFFFFFF); c.drawCircle(x, y, 16 * dp, fill);
+    // iOS navigation puck (VectorKit 24B156 fallback art, decoded in /tmp/navscreens/arrowpuck/out):
+    //   assets/ios_puck_circle.png = puckCircle_3x (white disc r84/192 px + soft drop shadow outside it),
+    //   assets/ios_puck_arrow.png  = drivingPuckArrowMask_3x alpha (white rim r70..84 + rounded notched arrow).
+    // iOS styles Puck-Light/Dark-Base: circle #007AFF, arrow #FFFFFF (both modes). The disc art is tinted by MULTIPLY
+    // (white -> blue, black shadow stays black); the mask is filled with the arrow colour (SRC_IN, alpha-only as the
+    // TextureAlphaMask shader does). Size: real iOS capture simrc-0061 blue disc 115 px @3x = 38.3 pt -> full disc
+    // (r84 vs blue r70) ~46 pt = hook NAV_PUCK_DP. Still flat on screen: the iOS 3D badge tilt is not ported yet.
+    private Bitmap puckCircleArt, puckArrowArt;
+    private Bitmap puckArt(String name) {
+        try (java.io.InputStream in = getContext().getAssets().open(name)) {
+            return android.graphics.BitmapFactory.decodeStream(in);
+        } catch (java.io.IOException e) {
+            DiagLog.log("nav puck art missing " + name + " " + e);
+            return null;
+        }
+    }
+    private int puckColor(String key, long fallback) { return (int) (long) FlyoverRules.INSTANCE.dbl(key, (double) fallback); }
+    /** Side of the square the 192 px art fills: the white disc edge (r84) spans NAV_PUCK_DP. */
+    private float puckBox() { return (float) FlyoverRules.INSTANCE.dbl("NAV_PUCK_DP", 46d) * dp * 192f / 168f; }
+    private void drawPuckArt(Canvas c, float x, float y, Bitmap art, android.graphics.ColorFilter tint) {
+        if (art == null) return;
+        float h = puckBox() / 2f;
+        Paint p = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+        p.setColorFilter(tint);
+        c.drawBitmap(art, null, new android.graphics.RectF(x - h, y - h, x + h, y + h), p);
     }
 
-    /** Purpose/Visual: unchanged blue car arrow. Invocation: original Canvas rotation or GL marker quad.
-     * Contract: GL rotates only this artwork by course minus the captured Scene bearing.
-     * Verification: source and javac only; UI rotation not exercised. */
-    private void drawCarArrow(Canvas c, float x, float y) {
+    /** Purpose/Visual: carPuckDisc — iOS blue (#007AFF) disc with its soft drop shadow, never rotated.
+     * Invocation: Canvas path or one-time UI rasterization. Verification: javac + offline composite only. */
+    private void drawCarDisc(Canvas c, float x, float y) {
+        if (puckCircleArt == null) puckCircleArt = puckArt("ios_puck_circle.png");
+        drawPuckArt(c, x, y, puckCircleArt, null);   // white disc + its soft shadow, as drawn
+        // blue face only up to the middle of the white rim (r77 of 192): tinting the whole disc left a blue
+        // anti-aliased sliver outside the rim (offline composite /tmp/navscreens/puck-android-preview.png)
         fill.setStyle(Paint.Style.FILL);
-        Path a = new Path();
-        a.moveTo(x, y - 10 * dp); a.lineTo(x + 8 * dp, y + 8 * dp); a.lineTo(x, y + 4 * dp); a.lineTo(x - 8 * dp, y + 8 * dp); a.close();
-        fill.setColor(0xFF00A1FE); c.drawPath(a, fill);
+        fill.setColor(puckColor("NAV_PUCK_CIRCLE_COLOR", 0xFF007AFFL));
+        c.drawCircle(x, y, puckBox() * 77f / 192f, fill);
+    }
+
+    /** Purpose/Visual: carPuckArrow — white rim ring + rounded notched white arrow; GL rotates it by course.
+     * Invocation: original Canvas rotation or GL marker quad. Verification: javac + offline composite only. */
+    private void drawCarArrow(Canvas c, float x, float y) {
+        if (puckArrowArt == null) puckArrowArt = puckArt("ios_puck_arrow.png");
+        drawPuckArt(c, x, y, puckArrowArt, new android.graphics.PorterDuffColorFilter(
+                puckColor("NAV_PUCK_ARROW_COLOR", 0xFFFFFFFFL), android.graphics.PorterDuff.Mode.SRC_IN));
     }
 
     /** Purpose: publish an immutable, ordered draw list and wake the on-demand GL surface.
