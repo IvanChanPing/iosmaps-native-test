@@ -140,15 +140,20 @@ final class NavMapOverlay extends View {
      *   turn (<= 100 m): pitch 0 deg, ideal Y 0.5 (centred), fallback camera distance 650 m (~z18.24)
      * Returns {pitchDeg, zoomLevel, viewableFraction}. Zoom for "near" keeps the far height: iOS fits the maneuver points
      * there (height 500-1600 m), which is NOT ported. All values are live hooks NAV_CAM_*.
+     * PUCK ROW OVERRIDE (real iOS 26 nav recording /tmp/navtrk/rcvideo/x/session.mp4, frames 1316 s "0.4 mi" and 1342 s
+     * "200 ft", saved captures/user-2026-12-07/frames/g1316.png, g1342.png): the car sits just above the road-name pill in
+     * BOTH (screen 0.77 far, 0.74 at the turn; rect 0.206..0.81 of the screen) -> viewable fractions 0.93 / 0.885. The
+     * decoded "turn = centred 0.5" did not show on screen, so the observed rows are the defaults; the near row is
+     * interpolated (0.9). Pitch steep far / flat at the turn matches the recording.
      */
     private double[] cameraPreset() {
         FlyoverRules r = FlyoverRules.INSTANCE;
         double to = session != null && session.status != null ? session.status.toManeuver : Double.POSITIVE_INFINITY;
         if (to <= r.dbl("NAV_CAM_TURN_M", 100d))
-            return new double[]{r.dbl("NAV_CAM_TURN_PITCH_DEG", 0d), r.dbl("NAV_CAM_TURN_Z", 18.24d), r.dbl("NAV_CAM_TURN_Y", 0.5d)};
+            return new double[]{r.dbl("NAV_CAM_TURN_PITCH_DEG", 0d), r.dbl("NAV_CAM_TURN_Z", 18.24d), r.dbl("NAV_CAM_TURN_Y", 0.885d)};
         if (to <= r.dbl("NAV_CAM_NEAR_M", 310d))
-            return new double[]{r.dbl("NAV_CAM_NEAR_PITCH_DEG", 20d), r.dbl("NAV_CAM_NEAR_Z", 17.92d), r.dbl("NAV_CAM_NEAR_Y", 0.85d)};
-        return new double[]{r.dbl("NAV_CAM_FAR_PITCH_DEG", 58d), r.dbl("NAV_CAM_FAR_Z", 17.92d), r.dbl("NAV_CAM_FAR_Y", 1d)};
+            return new double[]{r.dbl("NAV_CAM_NEAR_PITCH_DEG", 20d), r.dbl("NAV_CAM_NEAR_Z", 17.92d), r.dbl("NAV_CAM_NEAR_Y", 0.9d)};
+        return new double[]{r.dbl("NAV_CAM_FAR_PITCH_DEG", 58d), r.dbl("NAV_CAM_FAR_Z", 17.92d), r.dbl("NAV_CAM_FAR_Y", 0.93d)};
     }
 
     // Viewable rect (iOS calculateViewableScreenRectForEdgeInsets): between the bottom of the top sign and the top of the
