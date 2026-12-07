@@ -288,7 +288,15 @@ public final class NativeMapView extends GLSurfaceView {
             // rule (TileLod). Flat camera = identical grid. Live hooks TESTAPP_TILE_LOD (1 on / 0 = old single level),
             // TESTAPP_TILE_LOD_BIAS (0 = iOS default; higher = coarser). Satellite keeps its own single raster level.
             int[] lodKeys = null;
-            if (mode != MODE_SATELLITE && com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_TILE_LOD", 1d) >= 0.5) {
+            // Buildings to the horizon (Claude 2026-12-07, user choice): buildings exist only on the finest (z14) tiles, so
+            // coarse far tiles cut them off mid-screen. In 3D at style zoom >= TESTAPP_BUILDINGS_HORIZON_Z (default 15, the
+            // same scale as Google's zoom; Google shows 3D buildings from 17) every visible tile stays at the finest level -
+            // host count: <= 10 tiles at zoom 15+ pitch 60 (vs 30-48 at ~13.6, the lag case, which keeps per-tile LOD).
+            double styleZoom = Math.log(16.0 * unit() / getResources().getDisplayMetrics().density) / Math.log(2);
+            boolean buildingsToHorizon = mode == MODE_3D
+                    && styleZoom >= com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_BUILDINGS_HORIZON_Z", 15d);
+            if (mode != MODE_SATELLITE && !buildingsToHorizon
+                    && com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_TILE_LOD", 1d) >= 0.5) {
                 java.util.TreeSet<Integer> available = new java.util.TreeSet<>();
                 for (int d = 0; d <= z; d++) { int lv = tiles.levelFor(d); if (lv <= z) available.add(lv); }
                 available.add(z);
