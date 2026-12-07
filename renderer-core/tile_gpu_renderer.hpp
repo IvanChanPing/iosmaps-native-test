@@ -391,7 +391,8 @@ void main() {
 
     void drawDetailed(std::uint64_t id, float tx, float ty, float unit, const float* clip,
                       float radius, std::uint32_t argb, const float* stripe, const float* steep,
-                      std::uint64_t groundId = 0, const float* groundColours = nullptr, int groundCount = 0) {
+                      std::uint64_t groundId = 0, const float* groundColours = nullptr, int groundCount = 0,
+                      const float* groundCell = nullptr) {
         auto it = items_.find(id);
         if (it == items_.end() || !it->second->surface) throw std::invalid_argument("Missing detailed resource");
         Item& item = *it->second;
@@ -418,6 +419,8 @@ void main() {
             glActiveTexture(GL_TEXTURE2); glBindTexture(GL_TEXTURE_2D, ground->groundTex); glActiveTexture(GL_TEXTURE0);
             glUniform1i(surfaceGroundCount_, groundCount);
             glUniform4fv(surfaceGroundColours_, groundCount, groundColours);
+            // span, col, row of an ancestor raster (GroundRaster.inAncestor); (1,0,0) = this tile's own raster.
+            if (groundCell) glUniform3fv(surfaceGroundCell_, 1, groundCell); else glUniform3f(surfaceGroundCell_, 1.f, 0.f, 0.f);
         }
         geometry(item);
         glDisable(GL_DEPTH_TEST); glUseProgram(program_);
@@ -915,7 +918,7 @@ void main() {
     GLuint surfaceProgram_ = 0;
     GLint surfaceMVP_ = -1, surfaceTransform_ = -1, surfaceUnit_ = -1, surfaceRadius_ = -1;
     GLint surfaceClip_ = -1, surfaceColour_ = -1, surfaceStripe_ = -1, surfaceSteep_ = -1;
-    GLint surfaceGround_ = -1, surfaceGroundCount_ = -1, surfaceGroundColours_ = -1;
+    GLint surfaceGround_ = -1, surfaceGroundCount_ = -1, surfaceGroundColours_ = -1, surfaceGroundCell_ = -1;
     static constexpr int kGroundColours = 64;   // per-tile material stacks seen on real tiles: <= 40
     // Purpose: dedicated float surface shader; buildings keep their existing format.
     // Contract: shared native diffuse/ambient/AO model; optional steepness keys are
@@ -952,6 +955,7 @@ uniform vec3 uSteep;
 uniform int uGround, uGroundCount;
 uniform highp sampler2D uGroundIndex;
 uniform vec4 uGroundColours[64];
+uniform vec3 uGroundCell;   // span, col, row: this tile's cell in a (possibly ancestor) raster, rows from the north
 out vec4 colour;
 )" ) + daVinciShader + R"(
 void main() {
@@ -966,7 +970,8 @@ void main() {
     }
     vec4 albedo = uColour;
     if (uGround == 1) {
-        int i = int(floor(texture(uGroundIndex, vec2(vTile.x, 1.0 - vTile.y)).r * 255.0 + 0.5));
+        vec2 cell = (uGroundCell.yz + vec2(vTile.x, 1.0 - vTile.y)) / uGroundCell.x;
+        int i = int(floor(texture(uGroundIndex, cell).r * 255.0 + 0.5));
         albedo = i < uGroundCount ? vec4(uGroundColours[i].rgb, 1.0) : vec4(1.0, 0.0, 1.0, 1.0);
     }
     colour = vec4(albedo.rgb * daVinciLight(vNormal,0.0) * light,albedo.a);
@@ -993,6 +998,7 @@ void main() {
         surfaceGround_ = glGetUniformLocation(surfaceProgram_, "uGround");
         surfaceGroundCount_ = glGetUniformLocation(surfaceProgram_, "uGroundCount");
         surfaceGroundColours_ = glGetUniformLocation(surfaceProgram_, "uGroundColours");
+        surfaceGroundCell_ = glGetUniformLocation(surfaceProgram_, "uGroundCell");
         glUseProgram(surfaceProgram_);
         glUniform1i(glGetUniformLocation(surfaceProgram_, "uGroundIndex"), 2);
         glUseProgram(program_);

@@ -139,9 +139,13 @@ extern "C" JNIEXPORT void JNICALL
 Java_com_iosmaps_renderer_demo_NativeGpuRenderer_drawDetailed(JNIEnv* env, jclass, jlong handle, jlong item,
         jfloat tx, jfloat ty, jfloat unit, jfloat left, jfloat bottom, jfloat right, jfloat top,
         jfloat radius, jint color, jfloat a, jfloat b, jfloat c, jfloat stripe,
-        jfloat factor, jfloat minimum, jfloat maximum, jlong ground, jfloatArray colours) {
+        jfloat factor, jfloat minimum, jfloat maximum, jlong ground, jfloatArray colours,
+        jfloat groundSpan, jfloat groundCol, jfloat groundRow) {
     try {
         const float clip[] = {left,bottom,right,top}, mapping[] = {a,b,c,stripe}, steep[] = {factor,minimum,maximum};
+        const float cell[] = {groundSpan, groundCol, groundRow};   // GroundRaster span/col/row (ancestor raster cell)
+        if (ground != 0 && (groundSpan < 1 || groundCol < 0 || groundRow < 0 || groundCol >= groundSpan || groundRow >= groundSpan))
+            throw std::invalid_argument("Ground raster cell");
         std::vector<float> table;
         if (ground != 0) {
             if (!colours) throw std::invalid_argument("Missing ground colours");
@@ -152,7 +156,7 @@ Java_com_iosmaps_renderer_demo_NativeGpuRenderer_drawDetailed(JNIEnv* env, jclas
         }
         owner(handle).drawDetailed(static_cast<std::uint64_t>(item),tx,ty,unit,clip,radius,color,mapping,steep,
                                    static_cast<std::uint64_t>(ground), table.empty() ? nullptr : table.data(),
-                                   static_cast<int>(table.size() / 4));
+                                   static_cast<int>(table.size() / 4), cell);
     } catch (const std::exception& error) { fail(env,error); }
 }
 // 3D buildings (Claude 2026-12-01): retain/upload one building mesh, draw it, close the building pass.

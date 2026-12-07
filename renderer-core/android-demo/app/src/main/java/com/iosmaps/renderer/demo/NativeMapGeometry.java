@@ -861,7 +861,8 @@ public final class NativeMapGeometry {
     // Appearance group style/attrs are serialized explicitly: composed base-label groups may not be drawn roads.
     // Readback interns groups within a tile; no per-label 24-row appearance array is allocated.
     // Verification: source/reader order and real NXYP/7 labels checked; Android presentation remains separate.
-    static final int CACHE_FORMAT = 20;   // 20 (2026-12-07): iOS ground material raster (GroundRaster) after terrain buildings.
+    static final int CACHE_FORMAT = 21;   // 21 (2026-12-07): ground raster cell (span/col/row) for rasters borrowed from an ancestor.
+    // was 20   // 20 (2026-12-07): iOS ground material raster (GroundRaster) after terrain buildings.
     // was 19   // 19 (2026-12-05): detailed ground re-based onto the flat map (no floating).
     // was 18   // 18 (2026-12-05): native building materials, AO base and normals in 3D vertices.
     // 11: drops tiles saved without buildings after a failed building child (2026-12-04)

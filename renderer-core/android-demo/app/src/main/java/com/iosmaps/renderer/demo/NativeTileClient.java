@@ -47,6 +47,11 @@ public final class NativeTileClient {
     static final long PAUSE_FIRST_MS = 10_000, PAUSE_MAX_MS = 300_000, PAUSE_PROBE_WAIT_MS = 2_000;
     private static final class PauseState { long pauseUntil; int strikes, skipped; boolean probeInFlight; }
     private static final java.util.HashMap<String, PauseState> PAUSES = new java.util.HashMap<>();
+    /** Decoded ground rasters of ancestor style-58 tiles (z/x/y), shared by their children; ~3 KB each, 64 kept. */
+    private static final java.util.LinkedHashMap<String, GroundRaster> ANCESTOR_GROUND =
+            new java.util.LinkedHashMap<String, GroundRaster>(16, 0.75f, true) {
+                @Override protected boolean removeEldestEntry(java.util.Map.Entry<String, GroundRaster> eldest) { return size() > 64; }
+            };
     private static PauseState pauseFor(String style) {
         return PAUSES.computeIfAbsent(style == null ? "" : style, k -> new PauseState());
     }
@@ -453,6 +458,46 @@ public final class NativeTileClient {
             t = System.nanoTime();
             tile = tile.withSurface(read(surfaceResponse, styles, split, key.z));
             decodeNanos += System.nanoTime() - t;
+            // Ground raster from an ancestor (Claude 2026-12-07, user: "I want ones like that to be green"). Apple ships the
+            // chapter-155 ground raster only at z14/z15 (Queens probe: z16/z17 style-58 tiles colour PINETerrain with one flat
+            // direct material 0x..df, so iOS itself turns parks/cemeteries beige when zooming in). Deliberate test-app choice,
+            // not iOS behaviour: a tile with 3D ground but no raster borrows the nearest ancestor style-58 tile's raster (up to
+            // 3 levels). Parents are decoded once and kept in a small cache shared by their children. A failed parent leaves
+            // the flat colour and keeps this tile out of the decoded disk cache so it is retried.
+            if (!tile.ground.present() && tile.detailed.length > 0) {
+                for (int up = 1; up <= 3; up++) {
+                    int pz = key.z - up;
+                    if (!surfaceSet.zooms.contains(pz)) break;
+                    TileKey parent = new TileKey(pz, key.x >> up, key.y >> up);
+                    String id = pz + "/" + parent.x + "/" + parent.y;
+                    GroundRaster found;
+                    synchronized (ANCESTOR_GROUND) { found = ANCESTOR_GROUND.get(id); }
+                    if (found == null) {
+                        try {
+                            StringBuilder parentTrace = new StringBuilder();
+                            byte[] parentResponse;
+                            int parentSeen = generation;
+                            try { parentResponse = request(58, parent, parentTrace); }
+                            catch (AuthenticationExpired expired) { if (!refreshIfStale(parentSeen)) throw expired; parentResponse = request(58, parent, parentTrace); }
+                            if (!stillWanted.getAsBoolean()) throw new TileSkipped();
+                            found = read(parentResponse, styles, new long[2], pz).ground;
+                            synchronized (ANCESTOR_GROUND) { ANCESTOR_GROUND.put(id, found); }
+                        } catch (TileSkipped skipped) { throw skipped; }
+                        catch (Exception failed) {
+                            treesIncomplete = true;
+                            trace.append(" groundParentFail=").append(id).append(':').append(failed);
+                            DiagLog.log("ground parent failed tile=" + key.z + "/" + key.x + "/" + key.y + " parent=" + id + " " + failed);
+                            break;
+                        }
+                    }
+                    if (found.present()) {
+                        int span = 1 << up;
+                        tile.ground = found.inAncestor(span, key.x - (parent.x << up), key.y - (parent.y << up));
+                        trace.append(" groundFrom=").append(id);
+                        break;
+                    }
+                }
+            }
             // iOS 3D trees from finer style-58 tiles (Claude 2026-12-04; phone: "not a lot of trees"). The same Central Park
             // area carries 540 trees at z15, 1250 in its 4 z16 children, 1394 in its 16 z17 children (host count,
             // claude-review/rea-trees/TREES_JOURNAL.md). Trees are taken TESTAPP_TREE_ZOOM_DELTA levels finer (default 2,

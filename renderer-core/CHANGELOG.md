@@ -3,6 +3,7 @@
 ## 2026-12-07 3D ground shows its real colours (green cemeteries and parks)
 - In 3D, some parks and cemeteries (for example Cemetery of the Evergreens, Queens) were plain white while Map mode showed them green. In these detailed-map areas, iOS hides the flat park fill and colours the 3D ground pixel by pixel from Apple's ground map that ships in each tile. The test app now does the same thing, so these areas show grass green, paving and so on. This also covers every other place that uses the same ground map.
 - The ground map is unpacked in native code when the tile is drawn, so it adds no memory pressure in Java. While the ground colours are still loading, the ground keeps its old flat colour. Checked on the computer with real tiles; not yet checked on the phone.
+- Zooming in no longer turns those areas beige. Apple only sends the ground map with zoom 14 and 15 tiles; closer tiles get one plain beige ground colour, so on a real iPhone the cemetery also goes from green to beige as you zoom in. On request, the test app now keeps the colours from the nearest zoomed-out tile that has a ground map, lined up exactly with it (computer check: zoom-16 ground matched its zoom-15 parent on 97.8% of pixels). This one is on purpose different from iPhone. Not yet checked on the phone.
 
 ## 2026-12-06
 - Where a building stands in front of the route in 3D, the blue line now hides behind it and shows only as a faint thin line through the building, like on iPhone (when zoomed in to street level).

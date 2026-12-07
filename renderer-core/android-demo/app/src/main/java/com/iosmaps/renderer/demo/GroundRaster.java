@@ -23,10 +23,26 @@ final class GroundRaster {
     final short[][] stacks;       // per raster value: indices into materialIds, source order (iOS sorts by zIndex)
     final byte[] chapter;         // decoded chapter-155 bytes, re-decoded natively at GPU upload
     final String error;           // non-empty when the native decode failed (NXYP/12 status 2)
+    // Which part of the raster this tile covers (user 2026-12-07: "I want ones like that to be green"). Apple ships
+    // chapter 155 only at z14/z15 (Queens cemetery probe); z16/z17 style-58 tiles colour PINETerrain with one flat direct
+    // material, so iOS itself turns those areas beige when zooming in. Deliberate test-app choice (NOT iOS behaviour):
+    // a tile without its own raster borrows the nearest ancestor's (NativeTileClient), covering cell (col,row) of a
+    // span x span grid, rows counted from the north like tile y. span 1 = the tile's own raster.
+    final int span, col, row;
 
     private GroundRaster(int width, int height, long[] materialIds, short[][] stacks, byte[] chapter, String error) {
+        this(width, height, materialIds, stacks, chapter, error, 1, 0, 0);
+    }
+    private GroundRaster(int width, int height, long[] materialIds, short[][] stacks, byte[] chapter, String error,
+                         int span, int col, int row) {
         this.width = width; this.height = height; this.materialIds = materialIds; this.stacks = stacks;
-        this.chapter = chapter; this.error = error;
+        this.chapter = chapter; this.error = error; this.span = span; this.col = col; this.row = row;
+    }
+
+    /** This ancestor raster as seen from a descendant tile at cell (col,row) of a span x span grid. */
+    GroundRaster inAncestor(int span, int col, int row) {
+        if (span < 1 || col < 0 || row < 0 || col >= span || row >= span) throw new IllegalArgumentException("Bad ground cell");
+        return new GroundRaster(width, height, materialIds, stacks, chapter, error, span, col, row);
     }
 
     boolean present() { return chapter.length > 0 && stacks.length > 0; }
@@ -72,7 +88,7 @@ final class GroundRaster {
         return new GroundRaster(width, height, materialIds, stacks, chapter, "");
     }
 
-    /** Decoded-tile cache (NativeMapGeometry CACHE_FORMAT 20): same body as the wire, errors cached as absent. */
+    /** Decoded-tile cache (NativeMapGeometry CACHE_FORMAT 21): wire body + span/col/row, errors cached as absent. */
     void writeCache(DataOutputStream out) throws IOException {
         if (!present()) { out.writeInt(0); return; }
         out.writeInt(1);
@@ -82,12 +98,16 @@ final class GroundRaster {
         out.writeInt(stacks.length);
         for (short[] stack : stacks) { out.writeInt(stack.length); for (short k : stack) out.writeInt(k); }
         out.writeInt(chapter.length); out.write(chapter);
+        out.writeInt(span); out.writeInt(col); out.writeInt(row);
     }
 
     static GroundRaster readCache(DataInputStream in) throws IOException {
         int status = in.readInt();
         if (status == 0) return EMPTY;
         if (status != 1) throw new IOException("Bad cached ground raster");
-        return readBody(in);
+        GroundRaster body = readBody(in);
+        int span = in.readInt(), col = in.readInt(), row = in.readInt();
+        if (span < 1 || span > 8 || col < 0 || row < 0 || col >= span || row >= span) throw new IOException("Bad cached ground cell");
+        return span == 1 ? body : body.inAncestor(span, col, row);
     }
 }

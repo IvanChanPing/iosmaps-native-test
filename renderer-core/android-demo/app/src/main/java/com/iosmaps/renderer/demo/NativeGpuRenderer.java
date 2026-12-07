@@ -864,7 +864,8 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
                 drawDetailed(owner, item.detailedIds[i], tx, ty, unit,
                         tile.left, 1-tile.bottom, tile.right, 1-tile.top, radius, color,
                         d.stripe[0], d.stripe[1], d.stripe[2], d.stripe[3], factor, minimum, maximum,
-                        groundColours != null ? item.groundId : 0, groundColours);
+                        groundColours != null ? item.groundId : 0, groundColours,
+                        g.ground.span, g.ground.col, g.ground.row);
             }
         }
     }
@@ -1241,7 +1242,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
     private static native void drawDetailed(long owner, long item, float tx, float ty, float unit,
             float left, float bottom, float right, float top, float radius, int color,
             float a, float b, float c, float stripe, float factor, float minimum, float maximum,
-            long ground, float[] groundColours);
+            long ground, float[] groundColours, float groundSpan, float groundCol, float groundRow);
     private static native long addGround(long owner, byte[] chapter);
     private static native long[] buildingMaterials(long owner, long item);
     private static native void setDaVinciLighting(long owner, float[] values);
