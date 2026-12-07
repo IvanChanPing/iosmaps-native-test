@@ -417,7 +417,12 @@ final class NavMapOverlay extends View {
             NavGlLayer.Polyline geo = lineCache.get(pl);
             if (geo == null) { geo = new NavGlLayer.Polyline(pl); lineCache.put(pl, geo); }
             usedLines.add(pl);
-            building.add(new NavGlLayer.Line(geo, from, to, p.getColor(), p.getStrokeWidth(), 0, 0));
+            // routeHiddenPart colours (iOS occluded styles 5438-5443 light: fill #006DDC, casing #0031AC a0.4); the overall
+            // faintness 0.2 is MEASURED from the real iOS capture simrc-0070 (line behind the building at The Embarcadero),
+            // so defaults are fill 0x33006DDC and casing 0x140031AC (0.4 x 0.2). Only the main route and its casing.
+            int hidden = p == route ? puckColor("NAV_ROUTE_OCCLUDED_COLOR", 0x33006DDCL)
+                    : p == casing ? puckColor("NAV_ROUTE_OCCLUDED_CASING_COLOR", 0x140031ACL) : 0;
+            building.add(new NavGlLayer.Line(geo, from, to, p.getColor(), p.getStrokeWidth(), 0, 0, hidden));
             return;
         }
         path.reset();
@@ -624,7 +629,11 @@ final class NavMapOverlay extends View {
         usedLines = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
         try {
             drawItems(new Canvas());
-            map.setNavDrawList(new NavGlLayer.DrawList(true, building));
+            // route-behind-buildings: on above zoom NAV_ROUTE_OCCLUDED_MIN_Z (iOS: off at zoom <= 15), NAV_ROUTE_OCCLUSION 0 = off
+            boolean hide = FlyoverRules.INSTANCE.dbl("NAV_ROUTE_OCCLUSION", 1d) > 0d;
+            map.setNavDrawList(new NavGlLayer.DrawList(true, building,
+                    hide ? (float) FlyoverRules.INSTANCE.dbl("NAV_ROUTE_OCCLUDED_MIN_Z", 15d) : Float.NaN,
+                    (float) FlyoverRules.INSTANCE.dbl("NAV_ROUTE_DEPTH_LIFT_PX", 2d)));
             artwork.keySet().retainAll(usedArtwork);
             lineCache.keySet().retainAll(usedLines);
         } finally { building = null; usedArtwork = null; usedLines = null; }

@@ -213,7 +213,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         NavGlLayer.DrawList navigation = nav.snapshot();
         drawMapFrame(gl, s);
         if (failed || owner == 0 || width <= 0 || height <= 0) return;
-        try { nav.draw(s, navigation, width, height); }
+        try { nav.draw(s, navigation, width, height, labelCamera); }   // same camera that produced this frame's building depth
         catch (RuntimeException error) { DiagLog.log("iosnav gl-layer failed: " + error); fail(error); return; }
         glass.draw(width, height, s == null ? 3f : s.density);
     }

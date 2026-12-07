@@ -1,6 +1,7 @@
 # Changelog
 
 ## 2026-12-06
+- Where a building stands in front of the route in 3D, the blue line now hides behind it and shows only as a faint thin line through the building, like on iPhone (when zoomed in to street level).
 - The car marker during navigation now looks like the iPhone one: a blue disc with a white rim and a rounded white arrow, with a soft shadow, and a little bigger than before.
 - In the navigation Map card, choosing Satellite with 3D Map on now shows the 3D Flyover view, like on iPhone. Satellite with 3D off stays flat satellite, and tapping Standard leaves Flyover.
 - Opening or closing the bottom trip panel with a tap now moves the road-name pill and the recenter button smoothly along with it, instead of leaving them in place and then jumping when the panel stops.

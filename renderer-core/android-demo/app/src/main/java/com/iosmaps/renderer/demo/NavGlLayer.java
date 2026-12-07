@@ -47,9 +47,15 @@ final class NavGlLayer {
         final Polyline points;
         final int from, to, color, casingColor;
         final float width, casingWidth;
+        /** routeHiddenColor: colour drawn only where a 3D building is in front of this line (0 = no depth handling). */
+        final int occludedColor;
         Line(Polyline points, int from, int to, int color, float width, int casingColor, float casingWidth) {
+            this(points, from, to, color, width, casingColor, casingWidth, 0);
+        }
+        Line(Polyline points, int from, int to, int color, float width, int casingColor, float casingWidth, int occludedColor) {
             this.points = points; this.from = Math.max(0, from); this.to = Math.min(points.size(), to);
             this.color = color; this.width = width; this.casingColor = casingColor; this.casingWidth = casingWidth;
+            this.occludedColor = occludedColor;
         }
     }
 
@@ -71,8 +77,12 @@ final class NavGlLayer {
         static final DrawList CANVAS = new DrawList(false, Collections.emptyList());
         final boolean enabled;
         private final List<Item> items;
-        DrawList(boolean enabled, List<Item> items) {
+        /** Route-behind-buildings: active above this map zoom (NaN = off); ground lift in px for the depth test. */
+        final float occlusionMinZ, occlusionLiftPx;
+        DrawList(boolean enabled, List<Item> items) { this(enabled, items, Float.NaN, 0f); }
+        DrawList(boolean enabled, List<Item> items, float occlusionMinZ, float occlusionLiftPx) {
             this.enabled = enabled; this.items = Collections.unmodifiableList(new ArrayList<>(items));
+            this.occlusionMinZ = occlusionMinZ; this.occlusionLiftPx = occlusionLiftPx;
         }
     }
 
@@ -93,7 +103,7 @@ final class NavGlLayer {
      * names in a new context; fresh shaders/buffers/textures are created lazily on the next draw.
      * Verification: source lifecycle checks; actual pause/resume requires device acceptance. */
     void contextLost() {
-        program = vao = vbo = ebo = 0; textures.clear(); loggedAt = 0;
+        program = vao = vbo = ebo = 0; depthProgram = 0; textures.clear(); loggedAt = 0;
     }
 
     /** Purpose: execute ordered commands with explicit frame-camera values.
@@ -101,7 +111,12 @@ final class NavGlLayer {
      * Timing is CPU projection/upload/submission wall time, not GPU completion time.
      * Errors propagate to the renderer's existing visible failure path; no silent missing layer.
      * Verification: javac and source checks, not a GL runtime test. */
-    void draw(NativeGpuRenderer.Scene s, DrawList list, int width, int height) {
+    void draw(NativeGpuRenderer.Scene s, DrawList list, int width, int height) { draw(s, list, width, height, null); }
+
+    /** camera = the native owner's cameraPx matrix for this frame (NativeGpuRenderer.labelCamera, the same one that
+     * produced the 3D building depth). Route lines carrying an occludedColor are then drawn in two depth-tested passes,
+     * like iOS RouteLine passes LessEqual (visible part) and Greater (hidden part, VectorKit 0x1b6b8cb20 pass 17/18). */
+    void draw(NativeGpuRenderer.Scene s, DrawList list, int width, int height, float[] camera) {
         if (s == null) return;
         checkError("before navigation"); // retain attribution: an earlier pass error must not be silently consumed
         long start = System.nanoTime();
@@ -124,6 +139,10 @@ final class NavGlLayer {
             GLES20.glBindBuffer(GLES20.GL_ELEMENT_ARRAY_BUFFER, ebo);
             GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
             GLES20.glUniform1i(uTex, 0); GLES20.glUniform2f(uSize, width, height);
+            // Route-behind-buildings gate: iOS clears the hidden-route pass at zoom <= 15 (context+0x90, 0x1b6ad1a0c).
+            float zoom = (float) (Math.log(16.0 * s.unit / s.density) / Math.log(2));
+            boolean occlusion = camera != null && !Float.isNaN(list.occlusionMinZ) && zoom > list.occlusionMinZ
+                    && s.pitch > 0f && android.opengl.Matrix.invertM(inverse, 0, camera, 0);
             // Same polyline/range is shared by casing and fill. Project/tessellate once per range/frame.
             IdentityHashMap<Polyline, Map<Long, StrokeMesh>> projected = new IdentityHashMap<>();
             for (Item item : list.items) {
@@ -137,6 +156,15 @@ final class NavGlLayer {
                     if (path == null || path.margin < margin) { path = projectLine(line, s, width, height); ranges.put(key, path); }
                     if (path.vertices.length == 0) continue;
                     uploadLine(path);
+                    if (occlusion && line.occludedColor != 0) {
+                        // routeVisiblePart: normal colour only where nothing is in front (depth LEQUAL);
+                        // routeHiddenPart: faint iOS #006DDC only where a building is in front (depth GREATER).
+                        depthStroke(path, line.color, line.width, GLES20.GL_LEQUAL, camera, list.occlusionLiftPx, width, height);
+                        depthStroke(path, line.occludedColor, line.width, GLES20.GL_GREATER, camera, list.occlusionLiftPx, width, height);
+                        GLES20.glDisable(GLES20.GL_DEPTH_TEST); GLES20.glUseProgram(program);
+                        lines++;
+                        continue;
+                    }
                     if (line.casingWidth > 0) stroke(path, line.casingColor, line.casingWidth);
                     stroke(path, line.color, line.width);
                     lines++;
@@ -236,6 +264,54 @@ final class NavGlLayer {
         GLES20.glDrawElements(GLES20.GL_TRIANGLE_STRIP, path.count,
                 path.wide ? GLES20.GL_UNSIGNED_INT : GLES20.GL_UNSIGNED_SHORT, 0);
         vertices += path.count;
+    }
+
+    /** Purpose: one route stroke tested against the scene's building depth. The stroke mesh is in screen pixels, so the
+     * fragment shader recovers the ground depth of each pixel: it intersects the pixel's ray (inverse camera) with the
+     * map plane lifted by liftPx, re-projects that point with the same camera and writes gl_FragDepth. Depth writes
+     * stay off, so the scene depth is only read. Verification: javac only; GPU/device behaviour UNVERIFIED. */
+    private void depthStroke(StrokeMesh path, int argb, float width, int func, float[] camera, float liftPx, int w, int h) {
+        if (!(width > 0) || (argb >>> 24) == 0) return;
+        if (depthProgram == 0) initDepth();
+        GLES20.glUseProgram(depthProgram);
+        GLES20.glEnable(GLES20.GL_DEPTH_TEST); GLES20.glDepthMask(false); GLES20.glDepthFunc(func);
+        GLES20.glUniform2f(dSize, w, h);
+        GLES20.glUniformMatrix4fv(dCam, 1, false, camera, 0);
+        GLES20.glUniformMatrix4fv(dInv, 1, false, inverse, 0);
+        GLES20.glUniform1f(dLift, liftPx);
+        float a = (argb >>> 24) / 255f;
+        GLES20.glUniform4f(dColor, ((argb >> 16) & 255) / 255f * a, ((argb >> 8) & 255) / 255f * a, (argb & 255) / 255f * a, a);
+        GLES20.glUniform1f(dRadius, width / 2);
+        GLES20.glDrawElements(GLES20.GL_TRIANGLE_STRIP, path.count, path.wide ? GLES20.GL_UNSIGNED_INT : GLES20.GL_UNSIGNED_SHORT, 0);
+        vertices += path.count;
+    }
+
+    private final float[] inverse = new float[16];
+    private int depthProgram, dSize, dCam, dInv, dLift, dColor, dRadius;
+    private static final String DVS = "#version 300 es\nlayout(location=0) in vec2 aPos; layout(location=1) in vec2 aAux;"
+            + "layout(location=2) in float aDisk; uniform vec2 uSize; uniform float uRadius; out vec2 vAux; out float vDisk;"
+            + "void main(){ vec2 p=aPos+aAux*uRadius;"
+            + "gl_Position=vec4(p.x/uSize.x*2.0-1.0,1.0-p.y/uSize.y*2.0,0.0,1.0); vAux=aAux; vDisk=aDisk; }";
+    private static final String DFS = "#version 300 es\nprecision highp float; uniform vec4 uColor; uniform vec2 uSize;"
+            + "uniform mat4 uCam; uniform mat4 uInv; uniform float uLift; in vec2 vAux; in float vDisk; out vec4 o;"
+            + "void main(){ if(vDisk>0.5 && dot(vAux,vAux)>1.0) discard;"
+            + "vec2 n=gl_FragCoord.xy/uSize*2.0-1.0; vec4 a=uInv*vec4(n,-1.0,1.0); vec4 b=uInv*vec4(n,1.0,1.0);"
+            + "a/=a.w; b/=b.w; float d=b.z-a.z; float t=abs(d)<1e-6?1.0:(uLift-a.z)/d;"
+            + "vec4 c=uCam*vec4(mix(a.xyz,b.xyz,t),1.0); gl_FragDepth=clamp(c.z/c.w*0.5+0.5,0.0,1.0); o=uColor; }";
+    private void initDepth() {
+        int vs = shader(GLES30.GL_VERTEX_SHADER, DVS), fs = 0;
+        try { fs = shader(GLES30.GL_FRAGMENT_SHADER, DFS); }
+        catch (RuntimeException error) { GLES20.glDeleteShader(vs); throw error; }
+        int p = GLES20.glCreateProgram();
+        GLES20.glAttachShader(p, vs); GLES20.glAttachShader(p, fs); GLES20.glLinkProgram(p);
+        GLES20.glDeleteShader(vs); GLES20.glDeleteShader(fs);
+        int[] ok = new int[1]; GLES20.glGetProgramiv(p, GLES20.GL_LINK_STATUS, ok, 0);
+        if (ok[0] == 0) throw new IllegalStateException("Nav depth link: " + GLES20.glGetProgramInfoLog(p));
+        dSize = GLES20.glGetUniformLocation(p, "uSize"); dCam = GLES20.glGetUniformLocation(p, "uCam");
+        dInv = GLES20.glGetUniformLocation(p, "uInv"); dLift = GLES20.glGetUniformLocation(p, "uLift");
+        dColor = GLES20.glGetUniformLocation(p, "uColor"); dRadius = GLES20.glGetUniformLocation(p, "uRadius");
+        depthProgram = p;
+        DiagLog.log("iosnav gl-layer route-behind-buildings program ready");
     }
 
     /** Purpose/Visual: textured billboard around the frame-projected geographic anchor.
@@ -346,7 +422,8 @@ final class NavGlLayer {
         final int srcRGB = get(GLES20.GL_BLEND_SRC_RGB), dstRGB = get(GLES20.GL_BLEND_DST_RGB);
         final int srcA = get(GLES20.GL_BLEND_SRC_ALPHA), dstA = get(GLES20.GL_BLEND_DST_ALPHA);
         final int eqRGB = get(GLES20.GL_BLEND_EQUATION_RGB), eqA = get(GLES20.GL_BLEND_EQUATION_ALPHA);
-        final int unpack = get(GLES20.GL_UNPACK_ALIGNMENT);
+        final int unpack = get(GLES20.GL_UNPACK_ALIGNMENT), depthFunc = get(GLES20.GL_DEPTH_FUNC);
+        final boolean[] depthMask = new boolean[1];
         final int[] viewport = new int[4];
         final boolean[] mask = new boolean[4];
         final int[] caps = {GLES20.GL_BLEND, GLES20.GL_DEPTH_TEST, GLES20.GL_STENCIL_TEST, GLES20.GL_SCISSOR_TEST, GLES20.GL_CULL_FACE};
@@ -355,6 +432,7 @@ final class NavGlLayer {
         State() {
             GLES20.glGetIntegerv(GLES20.GL_VIEWPORT, viewport, 0); GLES20.glGetBooleanv(GLES20.GL_COLOR_WRITEMASK, mask, 0);
             for (int i = 0; i < caps.length; i++) enabled[i] = GLES20.glIsEnabled(caps[i]);
+            GLES20.glGetBooleanv(GLES20.GL_DEPTH_WRITEMASK, depthMask, 0);
             GLES20.glActiveTexture(GLES20.GL_TEXTURE0); texture = get(GLES20.GL_TEXTURE_BINDING_2D);
         }
         void restore() {
@@ -364,6 +442,7 @@ final class NavGlLayer {
             GLES20.glActiveTexture(active); GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, unpack);
             GLES20.glViewport(viewport[0], viewport[1], viewport[2], viewport[3]);
             GLES20.glColorMask(mask[0], mask[1], mask[2], mask[3]);
+            GLES20.glDepthMask(depthMask[0]); GLES20.glDepthFunc(depthFunc);
             GLES20.glBlendEquationSeparate(eqRGB, eqA); GLES20.glBlendFuncSeparate(srcRGB, dstRGB, srcA, dstA);
             for (int i = 0; i < caps.length; i++) { if (enabled[i]) GLES20.glEnable(caps[i]); else GLES20.glDisable(caps[i]); }
         }
