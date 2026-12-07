@@ -1,6 +1,7 @@
 # Changelog
 
 ## 2026-12-06
+- When the "Then" turn hint under the big sign goes away, the sign now shrinks smoothly and the compass and round buttons slide up with it, instead of leaving a frosted gap and then jumping up.
 - The blue route line, the car, traffic lights and the destination pin are now drawn together with the map itself, so they stay stuck to the road while you pan, zoom or turn the map instead of lagging behind it.
 - Routes now come straight from Apple to the phone instead of through our server, so starting navigation is faster and no longer slows down when the server is busy.
 - During navigation the other suggested routes show as paler blue lines; tap one to switch to it.

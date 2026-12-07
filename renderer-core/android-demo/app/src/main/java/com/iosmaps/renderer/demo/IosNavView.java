@@ -210,6 +210,7 @@ final class IosNavView extends FrameLayout {
     private int previewStep = -1;             // step shown while the user swipes the sign; -1 = live step
     private final LinearLayout banner;          // MapsDesign Maneuver sign (dark navy, radius 38)
     private final LinearLayout thenRow;         // MapsDesign SecondaryManeuver ("Then" sign) under the main sign
+    private android.animation.ValueAnimator thenHeightAnim;   // "Then" row real height open/close (sign glass + buttons follow)
     private final ArrowView thenArrow; private final TextView thenText;
     private final LinearLayout stepList;        // MapsDesign ManeuverList expanded: every route step
     private boolean listExpanded;
@@ -2951,13 +2952,38 @@ final class IosNavView extends FrameLayout {
         banner.setBackground(show || listExpanded ? round(signGlass(), MD_SIGN_RADIUS, MD_SIGN_RADIUS, 0, 0)
                 : round(signGlass(), MD_SIGN_RADIUS, MD_SIGN_RADIUS, MD_SIGN_RADIUS, MD_SIGN_RADIUS));
         thenRow.animate().cancel();
+        if (thenHeightAnim != null) thenHeightAnim.cancel();
+        // The row's real layout height animates too (user 2026-12-07 video: the old fade kept the full height until the
+        // end, so the sign's frosted backdrop stayed tall and the compass/buttons jumped up in one frame). The sign stack
+        // now shrinks/grows every frame, so publishGlass and the signStack layout listener move with it on the same curve.
+        final LinearLayout.LayoutParams tlp = (LinearLayout.LayoutParams) thenRow.getLayoutParams();
+        int from, to;
         if (show) {
             thenRow.setVisibility(VISIBLE); thenRow.setAlpha(0f); thenRow.setScaleX(0.5f); thenRow.setScaleY(0.5f);
+            int w = signTop.getWidth();
+            thenRow.measure(w > 0 ? MeasureSpec.makeMeasureSpec(w, MeasureSpec.EXACTLY) : MeasureSpec.UNSPECIFIED,
+                    MeasureSpec.UNSPECIFIED);
+            from = 0; to = thenRow.getMeasuredHeight();
             thenRow.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(MD_SIGN_MS).setInterpolator(MD_SIGN_CURVE).start();
         } else {
-            thenRow.animate().alpha(0f).scaleX(0.5f).scaleY(0.5f).setDuration(MD_SIGN_MS).setInterpolator(MD_SIGN_CURVE)
-                    .withEndAction(() -> thenRow.setVisibility(GONE)).start();
+            from = thenRow.getHeight(); to = 0;
+            thenRow.animate().alpha(0f).scaleX(0.5f).scaleY(0.5f).setDuration(MD_SIGN_MS).setInterpolator(MD_SIGN_CURVE).start();
         }
+        tlp.height = from; thenRow.setLayoutParams(tlp);
+        thenHeightAnim = android.animation.ValueAnimator.ofInt(from, to);
+        thenHeightAnim.setDuration(MD_SIGN_MS);
+        thenHeightAnim.setInterpolator(MD_SIGN_CURVE);
+        thenHeightAnim.addUpdateListener(a -> { tlp.height = (int) a.getAnimatedValue(); thenRow.setLayoutParams(tlp); });
+        thenHeightAnim.addListener(new android.animation.AnimatorListenerAdapter() {
+            boolean canceled;
+            @Override public void onAnimationCancel(android.animation.Animator a) { canceled = true; }
+            @Override public void onAnimationEnd(android.animation.Animator a) {
+                if (canceled) return;
+                if (!show) thenRow.setVisibility(GONE);
+                tlp.height = LinearLayout.LayoutParams.WRAP_CONTENT; thenRow.setLayoutParams(tlp);
+            }
+        });
+        thenHeightAnim.start();
         DiagLog.log("iosnav then-sign " + (show ? "show " + next.arrow : "hide"));
     }
 
