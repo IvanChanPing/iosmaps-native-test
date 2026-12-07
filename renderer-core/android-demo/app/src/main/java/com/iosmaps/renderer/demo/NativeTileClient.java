@@ -421,6 +421,7 @@ public final class NativeTileClient {
         StringBuilder trace = new StringBuilder("tile ").append(key.z).append('/').append(key.x).append('/').append(key.y);
         long decodeNanos = 0;
         long[] split = new long[2];   // DEBUG perf: [0] native decode ns, [1] Java read ns
+        java.util.Arrays.fill(NativeMapGeometry.DBG_DECODE.get(), 0);   // DBG/decode
         byte[] response;
         int seen = generation;
         try { response = request(1, key, trace); }
@@ -462,6 +463,7 @@ public final class NativeTileClient {
             int treeDelta = (int) Math.round(com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_TREE_ZOOM_DELTA", 2d));
             int treeZ = Math.min(surfaceSet.zooms.last(), key.z + Math.max(0, Math.min(3, treeDelta)));
             if (treeZ > key.z && surfaceSet.zooms.contains(treeZ)) {
+                long dbgTreeStart = System.nanoTime();   // DBG/decode
                 final int scale = 1 << (treeZ - key.z);
                 java.util.List<java.util.concurrent.Future<NativeMapGeometry.TreeInstances>> jobs = new java.util.ArrayList<>();
                 for (int row = 0; row < scale; row++) for (int col = 0; col < scale; col++) {
@@ -497,6 +499,7 @@ public final class NativeTileClient {
                 if (!stillWanted.getAsBoolean()) throw new TileSkipped();
                 tile = tile.withTrees(NativeMapGeometry.TreeInstances.merge(parts));
                 treesIncomplete = childFails > 0;
+                trace.append(" DBG/decode treeWaitMs=").append((System.nanoTime() - dbgTreeStart) / 1_000_000);   // DBG/decode
                 trace.append(" trees=z").append(treeZ).append(':').append(tile.trees.count())
                         .append(" treeChildFail=").append(childFails);
                 if (firstFail != null) trace.append(" treeChildErr=").append(firstFail.length() > 120 ? firstFail.substring(0, 120) : firstFail);
@@ -505,6 +508,7 @@ public final class NativeTileClient {
         boolean buildingsIncomplete = false;   // local: tile workers fetch in parallel
         Tileset buildingSet = manifest.buildings;
         if (buildingSet != null && key.z == BUILDING_MAP_LEVEL && buildingSet.zooms.contains(key.z + 1)) {
+            long dbgBuildStart = System.nanoTime();   // DBG/decode
             byte[][] parts = new byte[4][];
             double[] placement = new double[12];
             int got = 0;
@@ -591,12 +595,16 @@ public final class NativeTileClient {
                 tile = tile.withBuildings(mesh.length == 0 ? null : mesh);
                 tile.terrainBuildings = joinedTerrain.toByteArray(); // worker-owned, before publication; slabs stay flat-fallback only
                 trace.append(" buildings=").append(mesh.length / 12).append("v");
+                trace.append(" DBG/decode buildWaitMs=").append((System.nanoTime() - dbgBuildStart) / 1_000_000);   // DBG/decode
                 decodeNanos += System.nanoTime() - t;
             }
         }
         if (!java.util.Objects.equals(sourceIdentity, versionKey())) throw new TileSkipped();
         tile.sourceVersion = sourceIdentity;
         tile.diskCacheable = !buildingsIncomplete && !treesIncomplete;   // retry missing buildings next time instead of saving the gap
+        long[] dbgSec = NativeMapGeometry.DBG_DECODE.get();   // DBG/decode
+        trace.append(" DBG/decode javaSecMs=");   // DBG/decode
+        for (int i = 0; i < dbgSec.length; i++) trace.append(i == 0 ? "" : ",").append(dbgSec[i] / 1_000_000);   // DBG/decode
         DiagLog.log(trace.append(String.format(java.util.Locale.US, " decodeMs=%.1f nativeMs=%.1f javaMs=%.1f",
                 decodeNanos / 1e6, split[0] / 1e6, split[1] / 1e6)).toString());
         return tile;

@@ -36,6 +36,7 @@ public final class NativeMapView extends GLSurfaceView {
     private NativeGpuRenderer.Tile[] sceneTiles;
     private List<TileStore.DrawTile> lastCoverage;
     private int coverageLevel = -1, coverageLeft, coverageRight, coverageTop, coverageBottom;
+    private int[] coverageLod;   // TileLod {z,rawX,y} triples of the current visible set; null = single-level path
     private boolean refreshQueued;
     private long uiNanosSum, uiNanosMax;   // DEBUG perf: declared before frameRefresh (JLS 8.3.3 forward-reference rule)
     private final Runnable frameRefresh = () -> {
@@ -163,7 +164,7 @@ public final class NativeMapView extends GLSurfaceView {
     public void setTileStore(TileStore value) {
         tiles = value;
         if (value != null) value.setMode3d(mode == MODE_3D);
-        coverageLevel = -1;
+        coverageLevel = -1; coverageLod = null;
         lastCoverage = null;
         refreshVisible();
     }
@@ -283,14 +284,45 @@ public final class NativeMapView extends GLSurfaceView {
             int right = (int) Math.floor((centerX + exR / unit()) / span);
             int top = Math.max(0, (int) Math.floor((centerY + exT / unit()) / span));
             int bottom = Math.min(extent - 1, (int) Math.floor((centerY + exB / unit()) / span));
-            boolean windowChanged = z != coverageLevel || left != coverageLeft
+            // Per-tile detail (Claude 2026-12-07, user: "the lag"): tilted far ground uses coarser tiles, iOS FlatTileSelector
+            // rule (TileLod). Flat camera = identical grid. Live hooks TESTAPP_TILE_LOD (1 on / 0 = old single level),
+            // TESTAPP_TILE_LOD_BIAS (0 = iOS default; higher = coarser). Satellite keeps its own single raster level.
+            int[] lodKeys = null;
+            if (mode != MODE_SATELLITE && com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_TILE_LOD", 1d) >= 0.5) {
+                java.util.TreeSet<Integer> available = new java.util.TreeSet<>();
+                for (int d = 0; d <= z; d++) { int lv = tiles.levelFor(d); if (lv <= z) available.add(lv); }
+                available.add(z);
+                int[] levels = new int[available.size()];
+                int li = 0; for (int lv : available) levels[li++] = lv;
+                List<int[]> picked = TileLod.select(levels, centerX, centerY, unit(), getWidth(), getHeight(), pitch, bearing,
+                        NativeGpuRenderer.BUILDING_FOV_DEG, centerX + exL / unit(), centerY + exT / unit(),
+                        centerX + exR / unit(), centerY + exB / unit(),
+                        com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_TILE_LOD_BIAS", 0d));
+                lodKeys = new int[picked.size() * 3];
+                int bl = Integer.MAX_VALUE, br = Integer.MIN_VALUE, bt = Integer.MAX_VALUE, bb = Integer.MIN_VALUE;
+                for (int i = 0; i < picked.size(); i++) {
+                    int[] p = picked.get(i);
+                    lodKeys[3 * i] = p[0]; lodKeys[3 * i + 1] = p[1]; lodKeys[3 * i + 2] = p[2];
+                    if (p[0] == z) { bl = Math.min(bl, p[1]); br = Math.max(br, p[1]); bt = Math.min(bt, p[2]); bb = Math.max(bb, p[2]); }
+                }
+                if (bl <= br) { left = bl; right = br; top = bt; bottom = bb; }   // neighbour prefetch rings only the finest tiles
+            }
+            boolean windowChanged = lodKeys != null ? !java.util.Arrays.equals(lodKeys, coverageLod)
+                    : coverageLod != null || z != coverageLevel || left != coverageLeft
                     || right != coverageRight || top != coverageTop || bottom != coverageBottom;
             if (windowChanged) {
                 visible.clear();
-                for (int y = top; y <= bottom; y++) for (int x = left; x <= right; x++) {
+                if (lodKeys != null) {
+                    for (int i = 0; i < lodKeys.length; i += 3) {
+                        int lz = lodKeys[i], lx = lodKeys[i + 1], ly = lodKeys[i + 2];
+                        double lspan = Math.scalb(1.0, 12 - lz);
+                        visible.add(new Placement(new TileKey(lz, Math.floorMod(lx, 1 << lz), ly), lx * lspan, ly * lspan, lspan));
+                    }
+                } else for (int y = top; y <= bottom; y++) for (int x = left; x <= right; x++) {
                     int wrapped = Math.floorMod(x, extent);
                     visible.add(new Placement(new TileKey(z, wrapped, y), x * span, y * span, span));
                 }
+                coverageLod = lodKeys;
                 coverageLevel = z;
                 coverageLeft = left; coverageRight = right;
                 coverageTop = top; coverageBottom = bottom;
@@ -356,7 +388,7 @@ public final class NativeMapView extends GLSurfaceView {
             drawable.clear();
             sceneTiles = null;
             lastCoverage = null;
-            coverageLevel = -1;
+            coverageLevel = -1; coverageLod = null;
         }
     }
 
@@ -389,7 +421,7 @@ public final class NativeMapView extends GLSurfaceView {
         if (traceWindow == 0) traceWindow = now;
         if (now - traceWindow >= 1000) {
             DiagLog.log("view z=" + z + " zoom=" + zoom + " refreshes=" + traceFrames + " blankRefreshes=" + traceBlankFrames
-                    + " maxBlankTiles=" + traceMaxBlank + "/" + visibleCount
+                    + " maxBlankTiles=" + traceMaxBlank + "/" + visibleCount + lodDiag()
                     + String.format(java.util.Locale.US, " uiAvgMs=%.2f uiMaxMs=%.2f",
                     uiNanosSum / 1e6 / Math.max(1, traceFrames), uiNanosMax / 1e6) + thermalDiag());
             traceWindow = now; traceFrames = traceBlankFrames = traceMaxBlank = 0; uiNanosSum = uiNanosMax = 0;
@@ -579,6 +611,17 @@ public final class NativeMapView extends GLSurfaceView {
     // or change style order. Repeated passes allow four child cells to become one tile.
     // Visual: identical geographic coverage with fewer complete geometry replays.
     // Verification: boundary review and Java parser; real-device timing awaits build.
+    /** TileLod diag for the view line: visible tiles per level, e.g. " lod=12:2,14:16" (" lod=off" = single level). */
+    private String lodDiag() {
+        if (coverageLod == null) return " lod=off";
+        java.util.TreeMap<Integer, Integer> perLevel = new java.util.TreeMap<>();
+        for (int i = 0; i < coverageLod.length; i += 3) perLevel.merge(coverageLod[i], 1, Integer::sum);
+        StringBuilder out = new StringBuilder(" lod=");
+        for (java.util.Map.Entry<Integer, Integer> e : perLevel.entrySet())
+            out.append(out.length() > 5 ? "," : "").append(e.getKey()).append(':').append(e.getValue());
+        return out.toString();
+    }
+
     private void mergeAdjacentCoverage() {
         boolean changed;
         do {
@@ -806,7 +849,7 @@ public final class NativeMapView extends GLSurfaceView {
         }
         if (value == MODE_SATELLITE && tiles != null)
             tiles.update(java.util.Collections.emptyList(), java.util.Collections.emptyList());
-        if (value == MODE_SATELLITE || mode == MODE_SATELLITE) coverageLevel = -1;
+        if (value == MODE_SATELLITE || mode == MODE_SATELLITE) { coverageLevel = -1; coverageLod = null; }
         if (value == MODE_FLYOVER && live == null) {
             live = new LiveFlyover(getContext(), () -> { requestRender(); return kotlin.Unit.INSTANCE; });
             live.setResourceLoading(resourceLoading);

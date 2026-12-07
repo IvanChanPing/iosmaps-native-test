@@ -874,6 +874,9 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             item.terrainBuildingsId = addBuildings(owner, g.terrainBuildings, true);
             item.buildingMaterials = buildingMaterials(owner, item.terrainBuildingsId);
             item.buildingColours = new int[item.buildingMaterials.length];
+            // Material prefetch (Claude 2026-12-07, dark-flash fix): queue every material colour at upload, not at the
+            // first draw, so it is usually resolved before the tile's buildings are shown. Non-blocking (TreeAssets worker).
+            for (long id : item.buildingMaterials) TreeAssets.INSTANCE.materialColour(id, 16f);
             item.bytes += g.terrainBuildings.length; item.bytes3d += g.terrainBuildings.length; gpuBytes += g.terrainBuildings.length;
             uploadedThisFrame += g.terrainBuildings.length;
             uploadNanosFrame += System.nanoTime() - t; uploadPiecesFrame++;
@@ -905,12 +908,19 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             NativeMapGeometry g = t.geometry;
             Cached c = g == null ? null : cache.get(g.gpuId);
             boolean ready = c != null && (terrain
-                    ? g.has3d && c.ready3d && c.token3dFor == g.token3d
+                    ? g.has3d && c.ready3d && c.token3dFor == g.token3d && !materialsLoading(c)
                     : g.buildings.length == 0 || c.buildingsId != 0);
             if (!ready) pending++;
         }
         pending3d = pending; frames3d++;
     }
+    /** 3D preload gate: a tile whose building colours are still downloading is not ready (dark-flash fix 2026-12-07). */
+    private static boolean materialsLoading(Cached c) {
+        if (c.buildingMaterials == null) return false;
+        for (long id : c.buildingMaterials) if (TreeAssets.INSTANCE.materialPending(id)) return true;
+        return false;
+    }
+    private int perfMaterialWait;   // gl line matWaitTiles: tile-frames whose buildings waited for material colours
 
     // Purpose: draw source XYZ/material/mapping, ordered by PID104 and clipped to
     // each visible tile region (including parent/child coverage), before buildings.
@@ -1003,8 +1013,14 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             // Verification: host material fixtures; phone presentation is separate.
             if (terrain && item.buildingMaterials != null) {
                 float zoom = (float) (Math.log(16.0 * s.unit / s.density) / Math.log(2));
-                for (int m = 0; m < item.buildingMaterials.length; m++)
+                boolean materialsLoading = false;
+                for (int m = 0; m < item.buildingMaterials.length; m++) {
                     item.buildingColours[m] = TreeAssets.INSTANCE.materialColour(item.buildingMaterials[m], zoom);
+                    if (item.buildingColours[m] == 0 && TreeAssets.INSTANCE.materialPending(item.buildingMaterials[m])) materialsLoading = true;
+                }
+                // Dark-flash fix (Claude 2026-12-07): hold this tile's buildings until their colours exist (iOS draws a
+                // render item only once its resources are ready); TreeAssets re-renders when a colour resolves.
+                if (materialsLoading) { perfMaterialWait++; continue; }
             }
             drawBuildings(owner, buildingId, tx, ty, unit, (float) (unit / metres / distance),
                     terrain ? item.buildingColours : null);
@@ -1190,13 +1206,14 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
                     + " holdWaitTiles=%d holdDataWaitTiles=%d holdGpuWaitTiles=%d holdTargets=%d sceneFades=%d"
                     + " avgMs=%.2f maxMs=%.2f tiles/f=%.1f direct/f=%.0f stencil/f=%.0f gpuCache=%d gpuMB=%d javaHeapMB=%d deferred=%d"
                     + " freshTiles=%d freshMaxMs=%.2f residentMaxMs=%.2f uploadMaxMs=%.2f stencilMaxMs=%.2f directMaxMs=%.2f"
-                    + " late=%d evicted=%d piecesMax=%d uploadKBMax=%d held=%d fadeUnderMiss=%d treeMaxMs=%.2f",
+                    + " late=%d evicted=%d piecesMax=%d uploadKBMax=%d held=%d fadeUnderMiss=%d treeMaxMs=%.2f matWaitTiles=%d",
                     perfFrames, perfHoldFrames, perfHoldSwitches, perfHoldTimeouts, perfHoldNoCover,
                     perfHoldWaitTiles, perfHoldDataWaitTiles, perfHoldGpuWaitTiles, perfHoldTargets, perfSceneFades,
                     perfNanos / 1e6 / perfFrames, perfMax / 1e6, (double) perfTiles / perfFrames,
                     (double) perfDirect / perfFrames, (double) perfStencil / perfFrames, cache.size(), gpuBytes >> 20, javaHeapMB, perfDeferred,
                     perfFreshTiles, perfFreshMaxNanos / 1e6, perfResidentMaxNanos / 1e6, perfUploadMax / 1e6,
-                    perfStencilMax / 1e6, perfDirectMax / 1e6, perfLate, perfEvicted, perfPiecesMax, perfUploadBytesMax >> 10, perfHeld, perfFadeUnderMiss, perfTreeMax / 1e6));
+                    perfStencilMax / 1e6, perfDirectMax / 1e6, perfLate, perfEvicted, perfPiecesMax, perfUploadBytesMax >> 10, perfHeld, perfFadeUnderMiss, perfTreeMax / 1e6, perfMaterialWait));
+            perfMaterialWait = 0;
             perfHeld = 0; perfFadeUnderMiss = 0; perfHoldFrames = perfHoldSwitches = perfHoldTimeouts = perfHoldNoCover = 0;
             perfHoldWaitTiles = perfHoldDataWaitTiles = perfHoldGpuWaitTiles = perfHoldTargets = perfSceneFades = 0;
             perfPiecesMax = perfUploadBytesMax = 0;

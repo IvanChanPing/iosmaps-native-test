@@ -121,6 +121,19 @@ final class TreeAssets {
         return 0;
     }
 
+    /** Purpose (Claude 2026-12-07, user video: buildings flash DARK BROWN ~0.5 s after the 3D tilt): true while this
+     * material's colour is still being fetched (never requested, or queued with no result and no failure yet).
+     * Why: materialColour returns 0 while loading and the native pass then keeps the mesh's own (dark) vertex colour;
+     * phone log fae5bad: nativeMaterial loading 29.643 -> resolved 30.017-30.126 = the flash. iOS sets a render item up
+     * only once its resources are ready (PendingRenderItemSetup). Failed / manifest-unavailable = false, so those
+     * buildings still draw with the old fallback colour instead of vanishing. Any thread; no IO. */
+    boolean materialPending(long id) {
+        String version = version60;
+        if (version == null || token == null) return false;
+        ColourEntry e = materialColours.get(version + ":" + Long.toUnsignedString(id));
+        return e == null || (e.colours == null && e.failedAt == 0);
+    }
+
     /** Purpose: select ordinary daytime DaVinci material colour, preserving one-based parent inheritance.
      * Invocation: material worker and host fixture probe. Contract: most-specific matching selector record;
      * absent RGB key 27 inherits independently of RGBA key 8; missing both resolves white. Parent cycles and

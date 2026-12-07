@@ -574,8 +574,16 @@ public final class NativeMapGeometry {
         return new NativeMapGeometry(this, joined.toArray(new PlaceLabel[0]));
     }
 
+    // DBG/decode (Claude 2026-12-07, tile-load debugging, REMOVE after diagnosis): per-section Java parse nanos of read(),
+    // accumulated per worker thread; NativeTileClient.fetchGeometry appends them to its auto-uploaded "tile" trace line.
+    // Sections: 0 layers 1 water 2 roads 3 surfaces 4 polygons 5 roadLabels 6 places 7 trees 8 detailed 9 elevations 10 build.
+    static final ThreadLocal<long[]> DBG_DECODE = ThreadLocal.withInitial(() -> new long[11]);   // DBG/decode
+    private static long dbgLap(long[] dbg, int section, long since) {   // DBG/decode
+        long now = System.nanoTime(); dbg[section] += now - since; return now;   // DBG/decode
+    }   // DBG/decode
     public static NativeMapGeometry read(InputStream stream, IosRoadStyles styles) throws IOException {
         DataInputStream input = new DataInputStream(stream);
+        long[] dbg = DBG_DECODE.get(); long dbgT = System.nanoTime();   // DBG/decode
         int version;
         if (input.readInt() != 0x4e585950 || ((version = input.readInt()) < 1 || version > 11)
                 || input.readInt() != 3) {
@@ -628,6 +636,7 @@ public final class NativeMapGeometry {
             if (layer == 1) { lineCounts = counts; lineXy = xy; }
             if (layer == 2) { polygonCounts = counts; polygonXy = xy; }
         }
+        dbgT = dbgLap(dbg, 0, dbgT);   // DBG/decode
         // NXYP/2 trailer: (attr3, attr71) per polygon shape; water shapes become closed fill rings.
         // All 845 shapes of the real z12/1205/1539 tile wind the same way (no hole rings), so each
         // shape is filled on its own with the default winding rule.
@@ -650,6 +659,7 @@ public final class NativeMapGeometry {
                 cursor += count;
             }
         }
+        dbgT = dbgLap(dbg, 1, dbgT);   // DBG/decode
         // NXYP/3 trailer: per line shape its cumulative attributes; matched to an Apple style here on the
         // tile worker (never on the UI thread). Distinct attribute sets keep their conditional colors.
         Map<String, RoadGroup> groups = new LinkedHashMap<>();
@@ -690,6 +700,7 @@ public final class NativeMapGeometry {
                 cursor += count;
             }
         }
+        dbgT = dbgLap(dbg, 2, dbgT);   // DBG/decode
         // NXYP/4 trailer: street-surface meshes. PINECrosswalk ({100:11}) keeps its stripe mapping; every other mesh is
         // matched to its Apple style (same matching graph as roads) and grouped by its full attributes.
         java.util.List<Crosswalk> crosswalks = new java.util.ArrayList<>();
@@ -762,6 +773,7 @@ public final class NativeMapGeometry {
                 crosswalks.add(c);
             }
         }
+        dbgT = dbgLap(dbg, 3, dbgT);   // DBG/decode
         // Purpose: preserve every tag-32 feature attribute for Apple conditional polygon colors.
         // Invocation: NXYP/6 trailer after all preexisting road/surface/lane fields.
         // Contract: bounded pair counts, style matching and color variants stay on the tile worker.
@@ -793,6 +805,7 @@ public final class NativeMapGeometry {
                 cursor += count;
             }
         }
+        dbgT = dbgLap(dbg, 4, dbgT);   // DBG/decode
         // Purpose: resolve every NXYP/7 label onto the longest source line shape, once on the tile worker.
         // Invocation: after all prior trailers; withRoads later joins base and style-20 names.
         // Contract: preserve native style bounds and valid offset-zero text; reject malformed UTF-8/ranges; locale 0 is the
@@ -820,6 +833,7 @@ public final class NativeMapGeometry {
                 if (label != null) labelList.add(label);
             }
         }
+        dbgT = dbgLap(dbg, 5, dbgT);   // DBG/decode
         java.util.List<PlaceLabel> placeList = new java.util.ArrayList<>();
         if (version >= 8) {
             int n = input.readInt();
@@ -842,9 +856,13 @@ public final class NativeMapGeometry {
                     placeList.add(new PlaceLabel(text, x, y, type, rank, type == 190 ? Math.max(16, minZoom) : minZoom));
             }
         }
+        dbgT = dbgLap(dbg, 6, dbgT);   // DBG/decode
         TreeInstances trees = version >= 9 ? TreeInstances.readWire(input) : TreeInstances.EMPTY;
+        dbgT = dbgLap(dbg, 7, dbgT);   // DBG/decode
         DetailedSurface[] detailed = version >= 10 ? DetailedSurface.readWire(input, styles) : DetailedSurface.EMPTY;
+        dbgT = dbgLap(dbg, 8, dbgT);   // DBG/decode
         if (version >= 11) trees = trees.readElevations(input);
+        dbgT = dbgLap(dbg, 9, dbgT);   // DBG/decode
         if (input.read() != -1) throw new IOException("Trailing map geometry data");
         NativeMapGeometry result = new NativeMapGeometry(paths[1], paths[2], points, water,
                 polygonGroups.values().toArray(new PolygonGroup[0]),
@@ -854,6 +872,7 @@ public final class NativeMapGeometry {
                 sortedSurfaces(surfaceGroups), laneGroups.values().toArray(new LaneGroup[0]), NO_BUILDINGS);
         result.trees = trees;
         result.detailed = detailed;
+        dbgLap(dbg, 10, dbgT);   // DBG/decode
         return result;
     }
 

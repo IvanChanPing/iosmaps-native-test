@@ -16,6 +16,8 @@
 - The app now frees map memory when Android asks it to (for example when you switch to another app).
 - 3D mode uses much less memory: once a tile's 3D buildings and streets are on the graphics chip, the app lets go of its own copy of them, and loads them back from the phone's saved copy only if they are needed again.
 - Tapping 3D now shows the buildings first and only then tilts the camera, so the city is already standing when the view leans over instead of buildings popping up mid-tilt. If loading takes longer than 1.5 seconds the tilt starts anyway.
+- 3D no longer lags when you zoom out over a big area: the far part of the tilted view now uses simpler map tiles, like on iPhone, so far fewer tiles and buildings are drawn at once.
+- Buildings no longer flash dark brown for a moment when they first appear in 3D; they now wait until their real colours have loaded.
 
 ## 2026-12-06
 - The car marker now lies flat on the map and tilts with the 3D view, like the iPhone badge, instead of always facing the screen.
