@@ -227,6 +227,7 @@ public final class TileStore {
         visibleWanted = new ArrayList<>(visible);
         visibleSnapshot = java.util.Collections.unmodifiableSet(new java.util.HashSet<>(visible));
         failures.keySet().retainAll(wantedSnapshot);
+        reload3dKeys.retainAll(wantedSnapshot);
         placeFailures.keySet().retainAll(visibleSnapshot);
         source.cancelObsolete();
         pump();
@@ -262,6 +263,41 @@ public final class TileStore {
     // Purpose (Claude 2026-12-07, OOM fix): Android memory signal -> drop every decoded tile not on screen.
     // References: MapLibre MapView.onLowMemory -> TilePyramid::reduceMemoryUse (cache.clear); Google Maps SDK docs
     // require forwarding onTrimMemory; iOS didReceiveMemoryWarning -> MapEngine::prune -> World::purge. UI thread.
+    // Purpose (Claude 2026-12-07, OOM step 2): MapLibre-style "drop the CPU copy once it is on the GPU" for 3D layers.
+    // Why: phone log 1618cba, 3D mode: heap 407-466/512 MB with resident3dMB up to 221 — the terrain meshes and detailed
+    // vertices stayed on the Java heap after upload. The GL thread reports (via NativeMapView) when a tile's 3D layers are
+    // all on the GPU; the resident copy is swapped for a light copy (same gpuId/token3d). The original object is never
+    // mutated, so an in-flight decoded-cache write still saves the full tile. If the GPU later loses them, reload3d marks
+    // the key and pump re-reads only the 3D part (disk cache, else network). UI thread only.
+    private final java.util.Set<TileKey> reload3dKeys = new java.util.HashSet<>();
+    private long released3dTiles, released3dBytes, reload3dRequests;
+    private TileKey residentKey(NativeMapGeometry g) {
+        for (Map.Entry<TileKey, NativeMapGeometry> e : pinned.entrySet())
+            if (e.getValue().gpuId == g.gpuId && e.getValue().token3d == g.token3d) return e.getKey();
+        for (Map.Entry<TileKey, NativeMapGeometry> e : cache.snapshot().entrySet())
+            if (e.getValue().gpuId == g.gpuId && e.getValue().token3d == g.token3d) return e.getKey();
+        return null;
+    }
+    public void release3dCpu(NativeMapGeometry g) {
+        if (closed || !mode3d) return;
+        TileKey key = residentKey(g);
+        if (key == null) return;   // replaced since (newer copy / revision / left 3D): nothing to drop
+        NativeMapGeometry cur = pinned.get(key);
+        if (cur == null || cur.gpuId != g.gpuId) cur = cache.snapshot().get(key);
+        if (cur == null || !cur.has3d || cur.cpu3dReleased) return;
+        NativeMapGeometry light = cur.released3dCopy();
+        released3dBytes += cur.bytes3d() - light.bytes3d(); released3dTiles++;
+        if (pinned.get(key) == cur) pinned.put(key, light);
+        if (cache.snapshot().get(key) == cur) cache.put(key, light);
+        dataGeneration++;
+    }
+    public void reload3d(NativeMapGeometry g) {
+        if (closed || !mode3d) return;
+        TileKey key = residentKey(g);
+        if (key == null) return;
+        reload3dKeys.add(key); reload3dRequests++;
+        pump();
+    }
     /** Diagnostics only (once per second): bytes of 3D-only layers held by resident tiles; should be 0 outside 3D mode. */
     private long resident3dBytes() {
         java.util.IdentityHashMap<NativeMapGeometry, Boolean> seen = new java.util.IdentityHashMap<>();
@@ -347,7 +383,8 @@ public final class TileStore {
                     + " heapMaxMB=" + (rt.maxMemory() >> 20) + " pressure=" + memoryPressure
                     + " lruMB=" + (cache.size() >> 20) + " lruMaxMB=" + (cache.maxSize() >> 20)
                     + " pinned=" + pinned.size() + " pinnedOutsideMB=" + (pinnedOutsideBytes >> 20)
-                    + " inFlight=" + inFlight.size() + " mode3d=" + mode3d + " resident3dMB=" + (resident3dBytes() >> 20));
+                    + " inFlight=" + inFlight.size() + " mode3d=" + mode3d + " resident3dMB=" + (resident3dBytes() >> 20)
+                    + " rel3dTiles=" + released3dTiles + " rel3dMB=" + (released3dBytes >> 20) + " reload3d=" + reload3dRequests);
             prefetchHeld = 0;
         }
         main.removeCallbacks(retry);
@@ -373,7 +410,8 @@ public final class TileStore {
             String expected = source.versionKey();
             boolean currentRevision = resident != null && (expected == null || expected.equals(resident.sourceVersion));
             boolean keep3d = mode3d;
-            if (currentRevision && (!keep3d || resident.has3d)) continue;
+            boolean needs3dReload = keep3d && currentRevision && resident.cpu3dReleased && reload3dKeys.contains(key);
+            if (currentRevision && (!keep3d || resident.has3d) && !needs3dReload) continue;
             // 3D mode, flat-only resident tile: add just its 3D layers to it (same gpuId; flat stays drawn meanwhile).
             NativeMapGeometry upgradeBase = currentRevision ? resident : null;
             if (inFlight.contains(key)) { if (isVisible) visiblePending = true; continue; }
@@ -440,6 +478,7 @@ public final class TileStore {
                         NativeMapGeometry shown = mode3d ? result : result.without3d();
                         typicalTileBytes = (typicalTileBytes * 7 + shown.byteSize()) / 8;
                         failures.remove(key);
+                        if (shown.has3d && !shown.cpu3dReleased) reload3dKeys.remove(key);
                         if (publish(key, shown))
                             listener.changed(visibleWanted.contains(key) ? "Native map · drag to pan, pinch to zoom" : null);
                     } else if (result == null && !skipped && wantedSnapshot.contains(key)) {

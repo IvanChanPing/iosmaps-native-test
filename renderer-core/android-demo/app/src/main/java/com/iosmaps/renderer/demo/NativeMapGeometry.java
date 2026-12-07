@@ -71,6 +71,14 @@ public final class NativeMapGeometry {
     // Why: phone crash 2 (2026-12-07 09:09) was a 14.8 MB terrainBuildings array read in flat Map mode, which never
     // draws it. TileStore reloads the 3D part (same gpuId, see with3dFrom) when 3D mode is switched on.
     boolean has3d = true;
+    // Purpose (Claude 2026-12-07, OOM step 2; MapLibre FillExtrusionBucket::upload releases CPU vertices once uploaded):
+    // token3d identifies this tile's 3D layer content (copies share it, a re-read 3D copy gets a new one), so the GPU
+    // knows it already holds them. cpu3dReleased = a light copy whose terrain mesh / detailed vertices were dropped
+    // after upload; if the GPU later loses them, TileStore re-reads them from the decoded disk cache (or network).
+    Object token3d = new Object();
+    boolean cpu3dReleased;
+    private boolean terrainReleased;   // the dropped terrainBuildings array was non-empty
+    boolean hasTerrainMesh() { return terrainBuildings.length > 0 || terrainReleased; }
     /** iOS 3D trees (Claude 2026-12-04, NXYP/9): instances placed by the style-58 tag-100 point cloud. Set only by the
      *  worker before publication (like sourceVersion); EMPTY when the tile has none or came from an older stream. */
     TreeInstances trees = TreeInstances.EMPTY;
@@ -451,6 +459,7 @@ public final class NativeMapGeometry {
         buildings = source.buildings;
         terrainBuildings = source.terrainBuildings;
         has3d = source.has3d;
+        token3d = source.token3d; cpu3dReleased = source.cpu3dReleased; terrainReleased = source.terrainReleased;
         trees = source.trees;
         detailed = source.detailed;
         sourceVersion = source.sourceVersion;
@@ -466,11 +475,22 @@ public final class NativeMapGeometry {
         if (!has3d) return this;
         NativeMapGeometry copy = new NativeMapGeometry(this, places);
         copy.detailed = DetailedSurface.EMPTY; copy.terrainBuildings = new byte[0]; copy.has3d = false;
+        copy.cpu3dReleased = false; copy.terrainReleased = false;
         return copy;
     }
     NativeMapGeometry with3dFrom(NativeMapGeometry full) {
         NativeMapGeometry copy = new NativeMapGeometry(this, places);
         copy.detailed = full.detailed; copy.terrainBuildings = full.terrainBuildings; copy.has3d = true;
+        copy.token3d = new Object(); copy.cpu3dReleased = false; copy.terrainReleased = false;
+        return copy;
+    }
+    /** Light copy after the GPU holds this tile's 3D layers: same gpuId/token3d, no terrain mesh or detailed vertices. */
+    NativeMapGeometry released3dCopy() {
+        NativeMapGeometry copy = new NativeMapGeometry(this, places);
+        copy.terrainReleased = hasTerrainMesh();
+        copy.terrainBuildings = new byte[0];
+        copy.detailed = DetailedSurface.withoutVertices(detailed);
+        copy.cpu3dReleased = true;
         return copy;
     }
     /** Bytes of the 3D-only layers (terrain building mesh + detailed surfaces); 0 for a flat-only copy. */

@@ -87,6 +87,9 @@ public final class NativeMapView extends GLSurfaceView {
         setPreserveEGLContextOnPause(false);
         setRenderer(gpu);
         gpu.setRenderAgain(this::requestRender);   // upload-budget follow-up frames (GLSurfaceView.requestRender is thread-safe)
+        // OOM step 2 (2026-12-07): GL thread -> UI thread notices; TileStore drops / re-reads a tile's Java 3D copy.
+        gpu.setTile3dCallbacks(g -> post(() -> { if (tiles != null) tiles.release3dCpu(g); }),
+                g -> post(() -> { if (tiles != null) tiles.reload3d(g); }));
         setRenderMode(RENDERMODE_WHEN_DIRTY);
         setContentDescription("Native map. Drag to pan. Pinch to zoom.");
         setFocusable(true);

@@ -35,6 +35,17 @@ final class DetailedSurface {
         this.lane = lane; this.stripe = stripe; this.vertices = vertices;
     }
 
+    // Purpose (Claude 2026-12-07, OOM step 2): same record without its vertex bytes, once they are on the GPU.
+    // Style/variant/stripe metadata stays: drawDetailedPass reads it every frame. Vertices are only an upload source.
+    private DetailedSurface(DetailedSurface s) {
+        attrs = s.attrs; style = s.style; variant = s.variant; lane = s.lane; stripe = s.stripe; vertices = new byte[0];
+    }
+    static DetailedSurface[] withoutVertices(DetailedSurface[] src) {
+        DetailedSurface[] out = new DetailedSurface[src.length];
+        for (int i = 0; i < src.length; i++) out[i] = new DetailedSurface(src[i]);
+        return out;
+    }
+
     static boolean selected(Map<Integer, Integer> attrs) {
         return Integer.valueOf(19).equals(attrs.get(5));
     }

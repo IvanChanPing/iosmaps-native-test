@@ -57,3 +57,5 @@
 - Fixes out-of-memory crashes on the flat map by loading 3D building and street data only in 3D mode, and frees map memory when Android asks for it.
 
 - Tapping 3D now shows the buildings first and then tilts the camera; if loading takes longer than 1.5 seconds, the tilt starts anyway.
+
+- 3D mode uses much less memory: once a tile's 3D buildings and streets are on the GPU, the app drops its own copy and reloads it from the saved copy only if needed again.

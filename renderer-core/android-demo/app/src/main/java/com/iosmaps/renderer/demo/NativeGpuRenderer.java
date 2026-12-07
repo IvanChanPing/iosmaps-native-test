@@ -93,9 +93,11 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         long[] treeInstanceIds;   // iOS trees: one retained instance buffer per (model, material map) group, null = not uploaded
         // 3D layers (Claude 2026-12-07, OOM + loading fix): uploaded only in 3D mode, freed when 3D is left. A tile's
         // flat and 3D copies share one gpuId, so the 3D ids remember WHICH arrays they were made from.
-        Object detailedFor, terrainFor;
+        Object token3dFor;      // NativeMapGeometry.token3d whose 3D layers these GPU ids hold (step 2: copies share it)
+        boolean releaseSent;    // TileStore was told once that this token is on the GPU (it then drops the Java copy)
+        Object reloadAskedFor;  // token whose re-read TileStore was asked for (GPU lost a released tile's 3D layers)
         long bytes3d;
-        boolean ready3d;   // every 3D layer of detailedFor/terrainFor is on the GPU (3D preload gate, 2026-12-07)
+        boolean ready3d;   // every 3D layer of token3dFor is on the GPU (3D preload gate, 2026-12-07)
         BuildingFootprints footprints;   // flat-map fill/outline taken from the geometry once built (Java arrays freed after upload)
         boolean footprintsUploaded;
         boolean drawFootprints;   // set by prepare(): this frame's draw includes the building fill/outline
@@ -440,7 +442,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             if (item.buildingsId != 0) { remove(owner, item.buildingsId); item.buildingsId = 0; }
             if (item.terrainBuildingsId != 0) { remove(owner, item.terrainBuildingsId); item.terrainBuildingsId = 0; }
             if (item.detailedIds != null) for (long id : item.detailedIds) if (id != 0) remove(owner, id);
-            item.detailedIds = null; item.detailedFor = null; item.terrainFor = null; item.ready3d = false;
+            item.detailedIds = null; item.token3dFor = null; item.ready3d = false; item.releaseSent = false;
             item.buildingMaterials = null; item.buildingColours = null;
             item.bytes -= item.bytes3d; gpuBytes -= item.bytes3d; freed += item.bytes3d; item.bytes3d = 0;
         }
@@ -838,34 +840,33 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         }
         // A flat-only copy (same gpuId as its 3D copy, e.g. drawn as a held stand-in) must never undo the 3D upload.
         if (!g.has3d) return true;
-        if (item.detailedFor != g.detailed || item.terrainFor != g.terrainBuildings) item.ready3d = false;
-        if (item.detailedFor != g.detailed) {   // first 3D upload, or this gpuId now carries a different (3D) copy
-            if (item.detailedIds != null) {
-                DetailedSurface[] old = (DetailedSurface[]) item.detailedFor;
-                for (int i = 0; i < item.detailedIds.length; i++) if (item.detailedIds[i] != 0) {
-                    remove(owner, item.detailedIds[i]);
-                    long bytes = old == null || i >= old.length ? 0 : old[i].vertices.length / 24L * 36L;
-                    item.bytes -= bytes; item.bytes3d -= bytes; gpuBytes -= bytes;
+        if (item.token3dFor != g.token3d) {   // first 3D upload, or this gpuId now carries different 3D content
+            if (item.detailedIds != null) for (long id : item.detailedIds) if (id != 0) remove(owner, id);
+            if (item.terrainBuildingsId != 0) { remove(owner, item.terrainBuildingsId); item.terrainBuildingsId = 0; }
+            if (item.buildingsId != 0) { remove(owner, item.buildingsId); item.buildingsId = 0; }
+            item.bytes -= item.bytes3d; gpuBytes -= item.bytes3d; item.bytes3d = 0;
+            item.detailedIds = null; item.buildingMaterials = null; item.buildingColours = null;
+            item.ready3d = false; item.releaseSent = false; item.token3dFor = null;
+            if (g.cpu3dReleased) {
+                // Step 2: the Java copy was dropped after an earlier upload and the GPU no longer holds it (evicted).
+                // Ask TileStore to re-read the 3D layers (disk cache, else network); draw the tile flat meanwhile.
+                if (item.reloadAskedFor != g.token3d) {
+                    item.reloadAskedFor = g.token3d; perfReload3d++;
+                    java.util.function.Consumer<NativeMapGeometry> cb = on3dMissing;
+                    if (cb != null) cb.accept(g);
                 }
+                return true;
             }
-            item.detailedIds = new long[g.detailed.length]; item.detailedFor = g.detailed;
+            item.detailedIds = new long[g.detailed.length]; item.token3dFor = g.token3d;
         }
         for (int i = 0; i < g.detailed.length; i++) {
-            if (item.detailedIds[i] != 0) continue;
+            if (item.detailedIds[i] != 0 || (g.cpu3dReleased && g.detailed[i].vertices.length == 0)) continue;
             if (uploadPiecesFrame > 0 && uploadNanosFrame >= UPLOAD_TIME_BUDGET_NS) return false;
             long t = System.nanoTime();
             item.detailedIds[i] = addDetailed(owner, g.detailed[i].vertices);
             long bytes = g.detailed[i].vertices.length / 24L * 36L; // includes native face normals
             item.bytes += bytes; item.bytes3d += bytes; gpuBytes += bytes; uploadedThisFrame += bytes;
             uploadNanosFrame += System.nanoTime() - t; uploadPiecesFrame++;
-        }
-        if (item.terrainFor != g.terrainBuildings) {
-            if (item.terrainBuildingsId != 0) {
-                remove(owner, item.terrainBuildingsId); item.terrainBuildingsId = 0;
-                long bytes = ((byte[]) item.terrainFor).length;
-                item.bytes -= bytes; item.bytes3d -= bytes; gpuBytes -= bytes;
-            }
-            item.buildingMaterials = null; item.buildingColours = null; item.terrainFor = g.terrainBuildings;
         }
         if (g.terrainBuildings.length > 0 && item.terrainBuildingsId == 0) {
             if (uploadPiecesFrame > 0 && uploadNanosFrame >= UPLOAD_TIME_BUDGET_NS) return false;
@@ -878,7 +879,19 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             uploadNanosFrame += System.nanoTime() - t; uploadPiecesFrame++;
         }
         item.ready3d = true;
+        if (!g.cpu3dReleased && !item.releaseSent) {   // step 2: all 3D layers are on the GPU -> TileStore drops the Java copy
+            item.releaseSent = true;
+            java.util.function.Consumer<NativeMapGeometry> cb = on3dUploaded;
+            if (cb != null) cb.accept(g);
+        }
         return true;
+    }
+    // Purpose (Claude 2026-12-07, OOM step 2): GL -> UI notices for TileStore (NativeMapView posts them to the UI thread).
+    private volatile java.util.function.Consumer<NativeMapGeometry> on3dUploaded, on3dMissing;
+    private long perfReload3d;
+    void setTile3dCallbacks(java.util.function.Consumer<NativeMapGeometry> uploaded,
+                            java.util.function.Consumer<NativeMapGeometry> missing) {
+        on3dUploaded = uploaded; on3dMissing = missing;
     }
     // Purpose (Claude 2026-12-07, user: "buildings appear before the camera tilts"): after each 3D frame, how many of the
     // exact on-screen tiles still lack their 3D layers on the GPU. NativeMapView holds the Map->3D tilt until this is 0.
@@ -892,7 +905,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             NativeMapGeometry g = t.geometry;
             Cached c = g == null ? null : cache.get(g.gpuId);
             boolean ready = c != null && (terrain
-                    ? g.has3d && c.ready3d && c.detailedFor == g.detailed && c.terrainFor == g.terrainBuildings
+                    ? g.has3d && c.ready3d && c.token3dFor == g.token3d
                     : g.buildings.length == 0 || c.buildingsId != 0);
             if (!ready) pending++;
         }
@@ -917,7 +930,8 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         for (Tile tile : drawn) {
             NativeMapGeometry g = tile.geometry;
             Cached item = cache.get(g.gpuId);
-            if (item == null || item.detailedIds == null || item.detailedFor != g.detailed) continue;
+            if (item == null || item.detailedIds == null || item.token3dFor != g.token3d
+                    || item.detailedIds.length != g.detailed.length) continue;
             item.prepareOrder(g, styles, z);
             float unit = (float) (s.unit * tile.span);
             float tx = (float) ((tile.x - s.x) * s.unit + width / 2.0);
@@ -964,7 +978,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             NativeMapGeometry g = tile.geometry;
             boolean hasTrees = trees && g.trees.groupAsset.length > 0;
             if (g.trees.count() > 0 || !g.trees.error.isEmpty()) noteTreeTile(g);
-            if (((terrain ? g.terrainBuildings.length : g.buildings.length) == 0 && !hasTrees) || done.put(g, Boolean.TRUE) != null) continue;
+            if (((terrain ? !g.hasTerrainMesh() : g.buildings.length == 0) && !hasTrees) || done.put(g, Boolean.TRUE) != null) continue;
             Cached item = cache.get(g.gpuId);
             if (item == null) continue;
             if (hasTrees) {   // instances are tiny (24 B each): upload once per resident tile, outside the vertex budget
@@ -976,7 +990,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
                 treeNanosFrame += System.nanoTime() - treeStart;
             }
             long buildingId = terrain ? item.terrainBuildingsId : item.buildingsId;
-            if (buildingId == 0 || (terrain && item.terrainFor != g.terrainBuildings)) continue;
+            if (buildingId == 0 || (terrain && item.token3dFor != g.token3d)) continue;
             float unit = (float) (s.unit * tile.span);
             float tx = (float) ((tile.x - s.x) * s.unit + width / 2.0);
             float ty = (float) ((tile.y + tile.span - s.y) * s.unit + height / 2.0);
