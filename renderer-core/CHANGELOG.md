@@ -1,5 +1,9 @@
 # Changelog
 
+## 2026-12-07 3D ground shows its real colours (green cemeteries and parks)
+- In 3D, some parks and cemeteries (for example Cemetery of the Evergreens, Queens) were plain white while Map mode showed them green. In these detailed-map areas, iOS hides the flat park fill and colours the 3D ground pixel by pixel from Apple's ground map that ships in each tile. The test app now does the same thing, so these areas show grass green, paving and so on. This also covers every other place that uses the same ground map.
+- The ground map is unpacked in native code when the tile is drawn, so it adds no memory pressure in Java. While the ground colours are still loading, the ground keeps its old flat colour. Checked on the computer with real tiles; not yet checked on the phone.
+
 ## 2026-12-05 Satellite mode (iOS mode 3): Apple style-7 imagery as a fourth mode button
 - User: "We need sat mode". iOS VectorKit 24B156 via REA (claude-review/sat-mode/SPEC_DRAFT.md): createMode case 3 = SatelliteMapEngineMode; its raster layer 9 = RasterRenderLayer type 2 ("Textured" pipeline, no CLUT, no reverse alpha, no time fade); RasterTileResourceDecoder stores 2 bytes/pixel as (rgb555<<1)|1; a 4-byte reply is an empty tile whose parent is kept in a 150-entry LRU; GridLogic satellite background (0.3176,0.3176,0.3176,1) read from the dyld cache.
 - New SatelliteTiles.java (fetch/cache/decode workers + GL quad pass), "Satellite" button after Flyover, MODE_SATELLITE=3 (pitch 0 on entry), style-7 tilesets (scale 1 and 2, zooms 1-22, manifest version) parsed by NativeTileClient, CDN accessKey signing shared from AppleFlyoverSource (unchanged body). Vector tiles, labels, trees and Flyover are not drawn in this mode.

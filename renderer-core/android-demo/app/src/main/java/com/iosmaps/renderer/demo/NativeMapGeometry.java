@@ -74,6 +74,9 @@ public final class NativeMapGeometry {
     // shared by metadata copies, counted by the LRU and persisted in cache format 16.
     // Verification: real-tile wire/cache host checks; device UI separate.
     DetailedSurface[] detailed = DetailedSurface.EMPTY;
+    /** iOS ground material raster (NXYP/12, Claude 2026-12-07) of the style-58 tile: colours PINETerrain per pixel in
+     *  3D. Set only by the worker before publication; carried with the detailed surfaces; EMPTY when absent. */
+    GroundRaster ground = GroundRaster.EMPTY;
     /** Worker-packed flat roofs/outlines; original 3D mesh and metadata-only sharing remain intact. */
     // Purpose: flat-map building fill/outline, built LAZILY off the tile-load path.
     // Why: phone log 2026-12-03 22:43 (build e724a84) — building them in the constructor made every saved-tile reload
@@ -265,7 +268,7 @@ public final class NativeMapGeometry {
         return copy;
     }
     private NativeMapGeometry keepTrees(NativeMapGeometry next, TreeInstances value, DetailedSurface[] detailed) {
-        next.trees = value; next.detailed = detailed; next.terrainBuildings = terrainBuildings; return next;
+        next.trees = value; next.detailed = detailed; next.terrainBuildings = terrainBuildings; next.ground = ground; return next;
     }
 
     /** Purpose: iOS 3D tree instances of one tile (Claude 2026-12-04).
@@ -429,6 +432,7 @@ public final class NativeMapGeometry {
         terrainBuildings = source.terrainBuildings;
         trees = source.trees;
         detailed = source.detailed;
+        ground = source.ground;
         sourceVersion = source.sourceVersion;
         placeSourcesComplete = source.placeSourcesComplete;
         pointPath = source.pointPath;
@@ -452,8 +456,10 @@ public final class NativeMapGeometry {
     /** This tile with the crosswalks of another tile (the style-58 street-surface tile of the same key). */
     NativeMapGeometry withSurface(NativeMapGeometry surfaceTile) {
         // iOS trees are placed by the same style-58 tag-100 chapter as the street surface (NXYP/9), so they come along.
-        return keepTrees(new NativeMapGeometry(lines, outlines, points, water, polygons, roads, labels, places, unmatchedRoads, surfaceTile.crosswalks,
+        NativeMapGeometry next = keepTrees(new NativeMapGeometry(lines, outlines, points, water, polygons, roads, labels, places, unmatchedRoads, surfaceTile.crosswalks,
                 surfaceTile.surfaces, surfaceTile.lanes, buildings), surfaceTile.trees, surfaceTile.detailed);
+        next.ground = surfaceTile.ground;   // the ground raster belongs to the same style-58 tile as the PINETerrain mesh
+        return next;
     }
 
     /** This tile with Apple 3D building triangles (decoded from the style-73 tiles covering it). */
@@ -504,7 +510,7 @@ public final class NativeMapGeometry {
     public static NativeMapGeometry read(InputStream stream, IosRoadStyles styles) throws IOException {
         DataInputStream input = new DataInputStream(stream);
         int version;
-        if (input.readInt() != 0x4e585950 || ((version = input.readInt()) < 1 || version > 11)
+        if (input.readInt() != 0x4e585950 || ((version = input.readInt()) < 1 || version > 12)
                 || input.readInt() != 3) {
             throw new IOException("Unsupported map geometry");
         }
@@ -772,6 +778,7 @@ public final class NativeMapGeometry {
         TreeInstances trees = version >= 9 ? TreeInstances.readWire(input) : TreeInstances.EMPTY;
         DetailedSurface[] detailed = version >= 10 ? DetailedSurface.readWire(input, styles) : DetailedSurface.EMPTY;
         if (version >= 11) trees = trees.readElevations(input);
+        GroundRaster ground = version >= 12 ? GroundRaster.readWire(input) : GroundRaster.EMPTY;
         if (input.read() != -1) throw new IOException("Trailing map geometry data");
         NativeMapGeometry result = new NativeMapGeometry(paths[1], paths[2], points, water,
                 polygonGroups.values().toArray(new PolygonGroup[0]),
@@ -781,6 +788,7 @@ public final class NativeMapGeometry {
                 sortedSurfaces(surfaceGroups), laneGroups.values().toArray(new LaneGroup[0]), NO_BUILDINGS);
         result.trees = trees;
         result.detailed = detailed;
+        result.ground = ground;
         return result;
     }
 
@@ -853,7 +861,8 @@ public final class NativeMapGeometry {
     // Appearance group style/attrs are serialized explicitly: composed base-label groups may not be drawn roads.
     // Readback interns groups within a tile; no per-label 24-row appearance array is allocated.
     // Verification: source/reader order and real NXYP/7 labels checked; Android presentation remains separate.
-    static final int CACHE_FORMAT = 19;   // 19 (2026-12-05): detailed ground re-based onto the flat map (no floating).
+    static final int CACHE_FORMAT = 20;   // 20 (2026-12-07): iOS ground material raster (GroundRaster) after terrain buildings.
+    // was 19   // 19 (2026-12-05): detailed ground re-based onto the flat map (no floating).
     // was 18   // 18 (2026-12-05): native building materials, AO base and normals in 3D vertices.
     // 11: drops tiles saved without buildings after a failed building child (2026-12-04)
     // was 10:  // 10: merge of road-label polyline/anchor (main 9) + source building-number points (numbers 9)
@@ -895,6 +904,7 @@ public final class NativeMapGeometry {
         trees.writeCache(out);
         DetailedSurface.writeCache(out, detailed);
         out.writeInt(terrainBuildings.length); out.write(terrainBuildings);
+        ground.writeCache(out);
     }
     static NativeMapGeometry readCache(java.io.DataInputStream in, IosRoadStyles styles) throws IOException {
         if (in.readInt() != 0x4e4d4731 || in.readInt() != CACHE_FORMAT) throw new IOException("Old decoded-tile cache");
@@ -972,6 +982,7 @@ public final class NativeMapGeometry {
         int terrainBytes = in.readInt();
         if (terrainBytes < 0 || terrainBytes > (64 << 20) || terrainBytes % 96 != 0) throw new IOException("Bad terrain building mesh");
         byte[] terrainBuildings = new byte[terrainBytes]; in.readFully(terrainBuildings);
+        GroundRaster ground = GroundRaster.readCache(in);
         if (in.read() != -1) throw new IOException("Trailing decoded-tile data");
         NativeMapGeometry g = new NativeMapGeometry(new TilePath(), new TilePath(), new float[0], water,
                 polygons, roads, labels, places, unmatched,
@@ -980,6 +991,7 @@ public final class NativeMapGeometry {
         g.trees = trees;
         g.detailed = detailed;
         g.terrainBuildings = terrainBuildings;
+        g.ground = ground;
         g.gpuPrepared = true;
         return g;
     }
