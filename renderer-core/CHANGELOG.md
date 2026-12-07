@@ -14,6 +14,8 @@
 - The ground map is unpacked in native code when the tile is drawn, so it adds no memory pressure in Java. While the ground colours are still loading, the ground keeps its old flat colour. Checked on the computer with real tiles; not yet checked on the phone.
 - Zooming in no longer turns those areas beige. Apple only sends the ground map with zoom 14 and 15 tiles; closer tiles get one plain beige ground colour, so on a real iPhone the cemetery also goes from green to beige as you zoom in. On request, the test app now keeps the colours from the nearest zoomed-out tile that has a ground map, lined up exactly with it (computer check: zoom-16 ground matched its zoom-15 parent on 97.8% of pixels). This one is on purpose different from iPhone. Not yet checked on the phone.
 ## 2026-12-07
+- The paler other-route line now reaches all the way to your route where it branches off, instead of starting a short gap away.
+- The paler other-route lines no longer show along the stretch they share with your route, so you only see one line there.
 - Opening the bottom trip panel no longer moves the map and pushes the car up under the turn sign; the car stays put.
 - When the car marker goes behind a building it now shows through faintly in a paler blue, like on iPhone.
 - In dark mode the route lines (main, other routes, and the faint parts behind buildings) now use the iPhone's dark-mode blues.

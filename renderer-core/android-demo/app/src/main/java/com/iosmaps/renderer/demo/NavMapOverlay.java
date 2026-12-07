@@ -439,8 +439,78 @@ final class NavMapOverlay extends View {
         for (Paint p : new Paint[]{altRoute, altCasing}) { p.setStyle(Paint.Style.STROKE); p.setStrokeCap(Paint.Cap.ROUND); p.setStrokeJoin(Paint.Join.ROUND); }
         altCasing.setStrokeWidth(casing.getStrokeWidth()); altCasing.setColor((int) (long) r.dbl(mode("NAV_ALT_ROUTE_CASING_COLOR"), (double) (night() ? 0xFF508BCEL : 0xFF3896F6L)));
         altRoute.setStrokeWidth(route.getStrokeWidth()); altRoute.setColor((int) (long) r.dbl(mode("NAV_ALT_ROUTE_COLOR"), (double) (night() ? 0xFF5584BDL : 0xFF6EC1FCL)));
-        for (NavRoute a : s.alternates) strokeRange(c, a.polyline, 0, a.polyline.size(), altCasing);
-        for (NavRoute a : s.alternates) strokeRange(c, a.polyline, 0, a.polyline.size(), altRoute);
+        // Only the parts that LEAVE the main route (user 2026-12-07 "one on top of the other, which one is the real line"):
+        // where an alternate runs along the same street its points differ slightly, so the pale line peeked out from under
+        // the main route. Shared stretches (both ends + midpoint within NAV_ALT_SHARED_M of the main line) are not drawn.
+        List<double[]> main = s.route.polyline;
+        if (altRunsFor != main) { altRuns.clear(); altRunsFor = main; }
+        double tol = r.dbl("NAV_ALT_SHARED_M", 12d);
+        if (tol != altRunsTol) { altRuns.clear(); altRunsTol = tol; }
+        for (Paint p : new Paint[]{altCasing, altRoute}) for (NavRoute a : s.alternates) {
+            int[] runs = altRuns.get(a.polyline);
+            if (runs == null) { runs = divergentRuns(a.polyline, main, tol); altRuns.put(a.polyline, runs); }
+            for (int i = 0; i + 1 < runs.length; i += 2) strokeRange(c, a.polyline, runs[i], runs[i + 1], p);
+        }
+    }
+    private final java.util.IdentityHashMap<List<double[]>, int[]> altRuns = new java.util.IdentityHashMap<>();
+    private List<double[]> altRunsFor;
+    private double altRunsTol = Double.NaN;
+
+    /** [from, to) point ranges of {@code alt} whose segments are NOT on {@code main} (within tolM metres). */
+    private static int[] divergentRuns(List<double[]> alt, List<double[]> main, double tolM) {
+        int n = alt.size();
+        if (n < 2 || main.size() < 2 || !(tolM > 0)) return new int[]{0, n};
+        boolean[] on = new boolean[n];
+        for (int i = 0; i < n; i++) on[i] = nearLine(alt.get(i)[0], alt.get(i)[1], main, tolM);
+        java.util.ArrayList<Integer> out = new java.util.ArrayList<>();
+        int start = -1;
+        for (int k = 0; k + 1 < n; k++) {
+            double[] a = alt.get(k), b = alt.get(k + 1);
+            boolean shared = on[k] && on[k + 1] && nearLine((a[0] + b[0]) / 2, (a[1] + b[1]) / 2, main, tolM);
+            if (!shared && start < 0) start = k;
+            if (shared && start >= 0) { out.add(start); out.add(k + 1); start = -1; }
+        }
+        if (start >= 0) { out.add(start); out.add(n); }
+        int[] runs = new int[out.size()];
+        for (int i = 0; i < runs.length; i++) runs[i] = out.get(i);
+        // User 2026-12-07 ("Now a gap"): a run used to begin at the alternate's LAST point within tolM of the main route,
+        // which can sit up to tolM off it, leaving a visible gap at the junction. Grow each run back (and forward) over the
+        // shared points, up to 3 x tolM of path, to the point that lies CLOSEST to the main route, so the pale line meets it.
+        // The extra piece runs under the main route (alternates are drawn first), so nothing new peeks out.
+        for (int r = 0; r + 1 < runs.length; r += 2) {
+            runs[r] = joinIndex(alt, main, runs[r], -1, 3 * tolM);
+            if (runs[r + 1] < n) runs[r + 1] = joinIndex(alt, main, runs[r + 1] - 1, +1, 3 * tolM) + 1;
+        }
+        return runs;
+    }
+    /** Walks from alt[i] in direction dir over at most maxPathM metres and returns the index closest to the main line. */
+    private static int joinIndex(List<double[]> alt, List<double[]> main, int i, int dir, double maxPathM) {
+        int best = i; double bestD = distToLine(alt.get(i)[0], alt.get(i)[1], main), path = 0;
+        for (int j = i + dir; j >= 0 && j < alt.size(); j += dir) {
+            double[] a = alt.get(j - dir), b = alt.get(j);
+            double mLng = 111320d * Math.cos(Math.toRadians(a[0]));
+            path += Math.hypot((b[0] - a[0]) * 111320d, (b[1] - a[1]) * mLng);
+            if (path > maxPathM) break;
+            double d = distToLine(b[0], b[1], main);
+            if (d < bestD) { bestD = d; best = j; }
+        }
+        return best;
+    }
+    private static boolean nearLine(double lat, double lng, List<double[]> line, double tolM) {
+        return distToLine(lat, lng, line) <= tolM;
+    }
+    private static double distToLine(double lat, double lng, List<double[]> line) {
+        double best = Double.MAX_VALUE;
+        double mLat = 111320d, mLng = 111320d * Math.cos(Math.toRadians(lat));
+        for (int j = 0; j + 1 < line.size(); j++) {
+            double[] p = line.get(j), q = line.get(j + 1);
+            double ax = (p[1] - lng) * mLng, ay = (p[0] - lat) * mLat, bx = (q[1] - lng) * mLng, by = (q[0] - lat) * mLat;
+            double dx = bx - ax, dy = by - ay, len2 = dx * dx + dy * dy;
+            double t = len2 > 0 ? Math.max(0, Math.min(1, -(ax * dx + ay * dy) / len2)) : 0;
+            double x = ax + t * dx, y = ay + t * dy;
+            best = Math.min(best, x * x + y * y);
+        }
+        return Math.sqrt(best);
     }
 
     /** Tap: the nearest alternate line within NAV_ALT_TAP_DP (24 dp) of the finger becomes the route. */
