@@ -1,6 +1,7 @@
 # Changelog
 
 ## 2026-12-07
+- Opening the bottom trip panel no longer moves the map and pushes the car up under the turn sign; the car stays put.
 - When the car marker goes behind a building it now shows through faintly in a paler blue, like on iPhone.
 - In dark mode the route lines (main, other routes, and the faint parts behind buildings) now use the iPhone's dark-mode blues.
 - The faint part of the other routes behind buildings now uses the iPhone's own colours for it.

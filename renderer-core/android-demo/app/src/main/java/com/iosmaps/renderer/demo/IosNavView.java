@@ -1158,6 +1158,15 @@ final class IosNavView extends FrameLayout {
         // iOS viewable rect for the follow camera: below the top sign, above the road-name pill (or the card when hidden)
         if (overlay != null && tray.getHeight() > 0) {
             float viewBottom = roadPill.getVisibility() == VISIBLE && roadPill.getHeight() > 0 ? roadPill.getTop() : tray.getTop();
+            // Opening the tray (Dropped Pin / Add Stop / End Route rows = endRow) must not move the camera: measure
+            // from the CLOSED tray, so add back the revealed rows (user recording 09:16 - the car slid up under the
+            // sign while the tray was open, and back down when it closed). Also holds while dragging (height animates).
+            if (endRow.getVisibility() == VISIBLE && endRow.getHeight() > 0) {
+                android.view.ViewGroup.LayoutParams rowLp = endRow.getLayoutParams();
+                int rowMargins = rowLp instanceof android.view.ViewGroup.MarginLayoutParams
+                        ? ((android.view.ViewGroup.MarginLayoutParams) rowLp).topMargin + ((android.view.ViewGroup.MarginLayoutParams) rowLp).bottomMargin : 0;
+                viewBottom += endRow.getHeight() + rowMargins;
+            }
             overlay.setChromeInsets(signTop.getBottom(), viewBottom);
         }
         if (!trayInsetLogged) {
