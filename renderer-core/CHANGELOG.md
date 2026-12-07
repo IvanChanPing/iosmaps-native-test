@@ -1,6 +1,7 @@
 # Changelog
 
 ## 2026-12-07
+- The paler other-route line now reaches all the way to your route where it branches off, instead of starting a short gap away.
 - The paler other-route lines no longer show along the stretch they share with your route, so you only see one line there.
 - Opening the bottom trip panel no longer moves the map and pushes the car up under the turn sign; the car stays put.
 - When the car marker goes behind a building it now shows through faintly in a paler blue, like on iPhone.

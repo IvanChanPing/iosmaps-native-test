@@ -473,9 +473,34 @@ final class NavMapOverlay extends View {
         if (start >= 0) { out.add(start); out.add(n); }
         int[] runs = new int[out.size()];
         for (int i = 0; i < runs.length; i++) runs[i] = out.get(i);
+        // User 2026-12-07 ("Now a gap"): a run used to begin at the alternate's LAST point within tolM of the main route,
+        // which can sit up to tolM off it, leaving a visible gap at the junction. Grow each run back (and forward) over the
+        // shared points, up to 3 x tolM of path, to the point that lies CLOSEST to the main route, so the pale line meets it.
+        // The extra piece runs under the main route (alternates are drawn first), so nothing new peeks out.
+        for (int r = 0; r + 1 < runs.length; r += 2) {
+            runs[r] = joinIndex(alt, main, runs[r], -1, 3 * tolM);
+            if (runs[r + 1] < n) runs[r + 1] = joinIndex(alt, main, runs[r + 1] - 1, +1, 3 * tolM) + 1;
+        }
         return runs;
     }
+    /** Walks from alt[i] in direction dir over at most maxPathM metres and returns the index closest to the main line. */
+    private static int joinIndex(List<double[]> alt, List<double[]> main, int i, int dir, double maxPathM) {
+        int best = i; double bestD = distToLine(alt.get(i)[0], alt.get(i)[1], main), path = 0;
+        for (int j = i + dir; j >= 0 && j < alt.size(); j += dir) {
+            double[] a = alt.get(j - dir), b = alt.get(j);
+            double mLng = 111320d * Math.cos(Math.toRadians(a[0]));
+            path += Math.hypot((b[0] - a[0]) * 111320d, (b[1] - a[1]) * mLng);
+            if (path > maxPathM) break;
+            double d = distToLine(b[0], b[1], main);
+            if (d < bestD) { bestD = d; best = j; }
+        }
+        return best;
+    }
     private static boolean nearLine(double lat, double lng, List<double[]> line, double tolM) {
+        return distToLine(lat, lng, line) <= tolM;
+    }
+    private static double distToLine(double lat, double lng, List<double[]> line) {
+        double best = Double.MAX_VALUE;
         double mLat = 111320d, mLng = 111320d * Math.cos(Math.toRadians(lat));
         for (int j = 0; j + 1 < line.size(); j++) {
             double[] p = line.get(j), q = line.get(j + 1);
@@ -483,9 +508,9 @@ final class NavMapOverlay extends View {
             double dx = bx - ax, dy = by - ay, len2 = dx * dx + dy * dy;
             double t = len2 > 0 ? Math.max(0, Math.min(1, -(ax * dx + ay * dy) / len2)) : 0;
             double x = ax + t * dx, y = ay + t * dy;
-            if (x * x + y * y <= tolM * tolM) return true;
+            best = Math.min(best, x * x + y * y);
         }
-        return false;
+        return Math.sqrt(best);
     }
 
     /** Tap: the nearest alternate line within NAV_ALT_TAP_DP (24 dp) of the finger becomes the route. */
