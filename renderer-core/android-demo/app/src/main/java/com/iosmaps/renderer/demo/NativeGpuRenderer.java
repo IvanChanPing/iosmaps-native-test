@@ -1207,7 +1207,11 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         // TESTAPP_BUILDING_TALL_PX (32); at any zoom a tile whose tallest building is under TESTAPP_BUILDING_MIN_PX
         // (2) on screen is skipped (its triangles cannot be seen). Per tile, not per building: the mesh has no
         // building ids. gl line: tallTiles, tinyTiles, sectionTiles.
-        double tallPxMin = com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_BUILDING_TALL_PX", 32d);
+        // OFF by default (2026-12-08, user screenshot 8:52 "neither look right"; log gl3d tallTiles=618-763 at zoom < 15):
+        // the rule is per TILE (the mesh has no building ids), so a tile with one tall tower drew ALL its buildings and
+        // the near half of the view showed every building below zoom 15 with a hard edge where coarser tiles begin.
+        // Needs per-building height filtering before it can be turned back on (live key, value in px).
+        double tallPxMin = com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_BUILDING_TALL_PX", Double.POSITIVE_INFINITY);
         double tinyPx = com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_BUILDING_MIN_PX", 2d);
         double riseMs = com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_BUILDING_RISE_MS", 1000d);
         long nowNs = System.nanoTime();
