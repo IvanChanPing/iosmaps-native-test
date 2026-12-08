@@ -61,11 +61,12 @@ final class MapRoadLabels {
     // DEBUG (Claude 2026-12-08, frame drops): per-FRAME split of this label pass for NativeGpuRenderer's slowFrame line.
     // roadLabelDiag v=2 only has per-second sums, which cannot say what makes a single 20-35 ms label frame.
     private long frStageNs, frUploadNs, frPageNs, frPlaceNs, frFadeNs, frEmitNs, frOccNs, frEntriesNs, frExitsNs, frFlushNs;
-    private int frUploads, frEntries, frExits; private long frExitMaxNs;
+    private int frUploads, frEntries, frExits, frHidden; private long frExitMaxNs, frPreNs, frHideNs;
     String frameSplit() {
         return " lStage=" + frStageNs / 1000 + " lEnt=" + frEntriesNs / 1000 + " lPlace=" + frPlaceNs / 1000
                 + " lFade=" + frFadeNs / 1000 + " lEmit=" + frEmitNs / 1000 + " lOcc=" + frOccNs / 1000
                 + " lUp=" + frUploadNs / 1000 + " lUps=" + frUploads + " lPage=" + frPageNs / 1000
+                + " lPre=" + frPreNs / 1000 + " lHide=" + frHideNs / 1000 + " lHid=" + frHidden
                 + " lExit=" + frExitsNs / 1000 + " lExits=" + frExits + " lExitMax=" + frExitMaxNs / 1000 + " lFlush=" + frFlushNs / 1000 + " lN=" + frEntries;
     }
     private FloatBuffer quad = ByteBuffer.allocateDirect(1024 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer();
@@ -134,7 +135,7 @@ final class MapRoadLabels {
     boolean draw(NativeGpuRenderer.Scene snapshot, List<NativeGpuRenderer.Tile> tiles, int width, int height, float zoom,
                  float[] camera, long depthVersion) {
         frStageNs = frUploadNs = frPageNs = frPlaceNs = frFadeNs = frEmitNs = frOccNs = frEntriesNs = frExitsNs = frFlushNs = 0;
-        frUploads = frEntries = frExits = 0; frExitMaxNs = 0;
+        frUploads = frEntries = frExits = frHidden = 0; frExitMaxNs = frPreNs = frHideNs = 0;
         if (width <= 0 || height <= 0) return false;
         this.width = width; this.height = height;
         IosRoadStyles sheet = IosRoadStyles.loaded();
@@ -167,6 +168,7 @@ final class MapRoadLabels {
         frStageNs = System.nanoTime() - stageStarted;
         if ((staged == null || staged.entries.isEmpty()) && fades.isEmpty() && placeFades.isEmpty()
                 && occlusion.isEmpty() && hiddenEntries.isEmpty()) { trim(); return stagingDue; }
+        long preStarted = System.nanoTime();
         initialize();
         gl.begin(snapshot, width, height);
         occlusion.beginFrame(snapshot, camera, depthVersion, width, height);
@@ -185,6 +187,7 @@ final class MapRoadLabels {
         // the Scene was rebuilt since staging; a tile no longer drawn drops its names until the next staging.
         tileOf.clear();
         for (NativeGpuRenderer.Tile tile : tiles) tileOf.putIfAbsent(tile.geometry, tile);
+        long hideStarted = System.nanoTime(); frPreNs = hideStarted - preStarted; frHidden = hiddenEntries.size();
         // Names hidden behind 3D geometry stay out of staging until the depth test sees them again.
         for (Iterator<Map.Entry<String, LabelStager.Entry>> it = hiddenEntries.entrySet().iterator(); it.hasNext(); ) {
             LabelStager.Entry e = it.next().getValue();
@@ -194,7 +197,7 @@ final class MapRoadLabels {
             if (occlusion.visible(e.key, tile.x + lx * tile.span, tile.y + tile.span - ly * tile.span, pixelsPerMetre(snapshot, tile)))
                 it.remove();
         }
-        long entriesStarted = System.nanoTime();
+        long entriesStarted = System.nanoTime(); frHideNs = entriesStarted - hideStarted;
         if (staged != null) for (LabelStager.Entry e : staged.entries) {
             NativeGpuRenderer.Tile tile = tileOf.get(e.geometry);
             if (tile == null) continue;
