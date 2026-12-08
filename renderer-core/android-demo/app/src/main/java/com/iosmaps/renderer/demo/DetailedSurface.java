@@ -47,6 +47,26 @@ final class DetailedSurface {
         attrs = s.attrs; style = s.style; variant = s.variant; lane = s.lane; stripe = s.stripe; vertices = new byte[0];
         laneWidthM = s.laneWidthM;
     }
+    // Ported from 21c2485 (Claude 2026-12-07): same record with vertices + stripe moved into a coarser tile.
+    private DetailedSurface(DetailedSurface from, float[] stripe, byte[] vertices) {
+        attrs = from.attrs; style = from.style; variant = from.variant; lane = from.lane; laneWidthM = from.laneWidthM;
+        this.stripe = stripe; this.vertices = vertices;
+    }
+    /** This record placed inside a coarser tile: every 24-byte vertex's x, y, z (tile units, y up) ->
+     *  x*scale+offX, y*scale+offY, z*scale; expansion/disk floats unchanged. A mapped stripe u = a*x+b*y+c keeps its
+     *  world spacing. */
+    DetailedSurface placed(float scale, float offX, float offY) {
+        ByteBuffer src = ByteBuffer.wrap(vertices).order(ByteOrder.nativeOrder());
+        ByteBuffer out = ByteBuffer.allocate(vertices.length).order(ByteOrder.nativeOrder());
+        for (int at = 0; at + 24 <= vertices.length; at += 24) {
+            out.putFloat(src.getFloat(at) * scale + offX).putFloat(src.getFloat(at + 4) * scale + offY)
+                    .putFloat(src.getFloat(at + 8) * scale).putFloat(src.getFloat(at + 12))
+                    .putFloat(src.getFloat(at + 16)).putFloat(src.getFloat(at + 20));
+        }
+        float[] s = stripe.clone();
+        if (s[3] != 0) { s[2] -= (s[0] * offX + s[1] * offY) / scale; s[0] /= scale; s[1] /= scale; }
+        return new DetailedSurface(this, s, out.array());
+    }
     static DetailedSurface[] withoutVertices(DetailedSurface[] src) {
         DetailedSurface[] out = new DetailedSurface[src.length];
         for (int i = 0; i < src.length; i++) out[i] = new DetailedSurface(src[i]);

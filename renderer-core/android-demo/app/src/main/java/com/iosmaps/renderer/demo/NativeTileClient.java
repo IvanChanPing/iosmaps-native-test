@@ -508,6 +508,56 @@ public final class NativeTileClient {
             t = System.nanoTime();
             tile = tile.withSurface(lanePart(read(surfaceResponse, styles, split, key.z, keep3d, keepDetail, laneCtx), lanesIncomplete));
             decodeNanos += System.nanoTime() - t;
+            // Lane markings + crosswalks from z15 (ported from 21c2485, Claude 2026-12-07/08). Apple's z14 style-58 tile has
+            // none (Cypress Hills probe: z14 0 lane records, its z15 child 563; phone log ee10015 2026-12-08: the map only
+            // loads up to z14, so no lanes showed). A z14 map tile therefore takes ONLY the lanes and crosswalks of its four
+            // z15 style-58 children, placed into its units; everything else stays its own. Children are fetched in parallel
+            // on the tree-child pool; each child's lanes get their dashes in the child's own metres (LaneDash). A failed
+            // child loses only its quarter and keeps the tile out of the decoded disk cache. Skipped for far 3D tiles.
+            if (key.z == LANE_PARENT_LEVEL && surfaceSet.zooms.contains(key.z + 1) && !(keep3d && !keepDetail)) {
+                final int laneZ = key.z + 1;
+                final IosRoadStyles laneStyles = styles;
+                java.util.List<java.util.concurrent.Future<NativeMapGeometry>> laneJobs = new java.util.ArrayList<>();
+                for (int i = 0; i < 4; i++) {
+                    final int col = i & 1, row = i >> 1;
+                    final TileKey child = new TileKey(laneZ, key.x * 2 + col, key.y * 2 + row);
+                    laneJobs.add(TREE_CHILDREN.submit(() -> {
+                        interest.set(stillWanted);
+                        try {
+                            StringBuilder childTrace = new StringBuilder();
+                            byte[] childResponse;
+                            int childSeen = generation;
+                            try { childResponse = request(58, child, childTrace); }
+                            catch (AuthenticationExpired expired) { if (!refreshIfStale(childSeen)) throw expired; childResponse = request(58, child, childTrace); }
+                            return read(childResponse, laneStyles, new long[2], laneZ, keep3d, keepDetail, LaneDash.Context.of(child),
+                                    0.5f, col * 0.5f, (1 - row) * 0.5f);
+                        } finally { interest.remove(); }
+                    }));
+                }
+                NativeMapGeometry[] laneParts = new NativeMapGeometry[4];
+                int laneFails = 0;
+                String laneErr = null;
+                for (int i = 0; i < 4; i++) {
+                    try { laneParts[i] = laneJobs.get(i).get(); }
+                    catch (InterruptedException interrupted) {
+                        for (java.util.concurrent.Future<?> other : laneJobs) other.cancel(true);
+                        Thread.currentThread().interrupt();
+                        throw new TileSkipped();
+                    } catch (java.util.concurrent.ExecutionException failed) {
+                        laneFails++;
+                        if (laneErr == null) laneErr = String.valueOf(failed.getCause());
+                    }
+                }
+                if (!stillWanted.getAsBoolean()) throw new TileSkipped();
+                tile = tile.withLanes(laneParts);
+                lanesIncomplete[0] |= laneFails > 0 || tile.lanesIncomplete;
+                int laneStrips = 0;
+                for (DetailedSurface d : tile.detailed) if (d.lane) laneStrips++;
+                trace.append(" lanes=z15 strips3d=").append(laneStrips).append(" flat=").append(tile.lanes.length)
+                        .append(" crosswalks=").append(tile.crosswalks.length).append(" laneChildFail=").append(laneFails)
+                        .append(" lanePatternMissing=").append(tile.lanesIncomplete);
+                if (laneErr != null) trace.append(" laneChildErr=").append(laneErr.length() > 120 ? laneErr.substring(0, 120) : laneErr);
+            }
             // Ground raster from an ancestor (Claude 2026-12-07, user: "I want ones like that to be green"). Apple ships the
             // chapter-155 ground raster only at z14/z15 (Queens probe: z16/z17 style-58 tiles colour PINETerrain with one flat
             // direct material 0x..df, so iOS itself turns parks/cemeteries beige when zooming in). Deliberate test-app choice,
@@ -819,11 +869,18 @@ public final class NativeTileClient {
     }
     private static NativeMapGeometry read(byte[] response, IosRoadStyles styles, long[] split, int zoom, boolean keep3d,
                                           boolean keepDetail, LaneDash.Context laneCtx) throws IOException {
+        return read(response, styles, split, zoom, keep3d, keepDetail, laneCtx, 1f, 0f, 0f);
+    }
+    // Map level whose lane markings + crosswalks come from its z15 style-58 children (ported from 21c2485).
+    private static final int LANE_PARENT_LEVEL = 14;
+    private static NativeMapGeometry read(byte[] response, IosRoadStyles styles, long[] split, int zoom, boolean keep3d,
+                                          boolean keepDetail, LaneDash.Context laneCtx, float scale, float offX, float offY)
+            throws IOException {
         long t = System.nanoTime();
         byte[] geometry = decode(response, zoom);   // zoom selects Apple's curve LOD tolerance
         long t2 = System.nanoTime();
         if (geometry == null) throw new IOException("Native decoder returned no geometry");
-        NativeMapGeometry g = NativeMapGeometry.read(new ByteArrayInputStream(geometry), styles, keep3d, keepDetail, laneCtx);
+        NativeMapGeometry g = NativeMapGeometry.read(new ByteArrayInputStream(geometry), styles, keep3d, keepDetail, laneCtx, scale, offX, offY);
         split[0] += t2 - t; split[1] += System.nanoTime() - t2;
         return g;
     }

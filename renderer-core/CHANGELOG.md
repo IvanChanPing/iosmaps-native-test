@@ -15,6 +15,7 @@
 - Zooming in no longer turns those areas beige. Apple only sends the ground map with zoom 14 and 15 tiles; closer tiles get one plain beige ground colour, so on a real iPhone the cemetery also goes from green to beige as you zoom in. On request, the test app now keeps the colours from the nearest zoomed-out tile that has a ground map, lined up exactly with it (computer check: zoom-16 ground matched its zoom-15 parent on 97.8% of pixels). This one is on purpose different from iPhone. Not yet checked on the phone.
 ## 2026-12-08
 - Lane lines now look like iPhone lanes: dashed lanes are dashed (1 m dash every 3 m), double lines show as two thin stripes, and each kind uses its real width. Works in the flat map and in 3D.
+- Lane lines and crosswalks now actually show up close: Apple keeps them only in the finer zoom-15 street tiles, so each map tile now also loads its four finer tiles and takes their lanes and crosswalks.
 
 ## 2026-12-07
 - The paler other-route line now reaches all the way to your route where it branches off, instead of starting a short gap away.

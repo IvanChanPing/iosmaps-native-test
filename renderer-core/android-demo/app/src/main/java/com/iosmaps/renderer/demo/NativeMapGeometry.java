@@ -562,6 +562,34 @@ public final class NativeMapGeometry {
     }
 
     /** This tile with the crosswalks of another tile (the style-58 street-surface tile of the same key). */
+    private static void place(float[] xy, float scale, float offX, float offY) {
+        if (scale == 1f && offX == 0f && offY == 0f) return;
+        for (int i = 0; i + 1 < xy.length; i += 2) { xy[i] = xy[i] * scale + offX; xy[i + 1] = xy[i + 1] * scale + offY; }
+    }
+
+    /** This tile plus ONLY the lane markings (flat lane lines + 3D lane strips) and crosswalks (flat + 3D 100=11 records)
+     *  of finer style-58 tiles already placed in this tile's units (read(..., scale, off)). Null parts add nothing; every
+     *  other layer stays this tile's own. Ported from 21c2485 (lanes) + crosswalks (Claude 2026-12-08: Apple's z14
+     *  style-58 tiles carry neither; user: "there should definitely be more"). */
+    NativeMapGeometry withLanes(NativeMapGeometry[] parts) {
+        java.util.ArrayList<LaneGroup> ln = new java.util.ArrayList<>(java.util.Arrays.asList(lanes));
+        java.util.ArrayList<Crosswalk> cw = new java.util.ArrayList<>(java.util.Arrays.asList(crosswalks));
+        java.util.ArrayList<DetailedSurface> det = new java.util.ArrayList<>(java.util.Arrays.asList(detailed));
+        boolean incomplete = lanesIncomplete;
+        for (NativeMapGeometry part : parts) {
+            if (part == null) continue;
+            ln.addAll(java.util.Arrays.asList(part.lanes));
+            cw.addAll(java.util.Arrays.asList(part.crosswalks));
+            for (DetailedSurface d : part.detailed) if (d.lane || Integer.valueOf(11).equals(d.attrs.get(100))) det.add(d);
+            incomplete |= part.lanesIncomplete;
+        }
+        NativeMapGeometry next = keepTrees(new NativeMapGeometry(lines, outlines, points, water, polygons, roads, labels, places,
+                unmatchedRoads, cw.toArray(new Crosswalk[0]), surfaces, ln.toArray(new LaneGroup[0]), buildings),
+                trees, det.toArray(DetailedSurface.EMPTY));
+        next.lanesIncomplete = incomplete;
+        return next;
+    }
+
     NativeMapGeometry withSurface(NativeMapGeometry surfaceTile) {
         // iOS trees are placed by the same style-58 tag-100 chapter as the street surface (NXYP/9), so they come along.
         NativeMapGeometry next = keepTrees(new NativeMapGeometry(lines, outlines, points, water, polygons, roads, labels, places, unmatchedRoads, surfaceTile.crosswalks,
@@ -639,6 +667,13 @@ public final class NativeMapGeometry {
     /** laneCtx (2026-12-08, lane dashes): the tile's zoom + metres per unit; null = lanes stay solid (old behaviour). */
     public static NativeMapGeometry read(InputStream stream, IosRoadStyles styles, boolean keep3d, boolean keepDetail,
                                          LaneDash.Context laneCtx) throws IOException {
+        return read(stream, styles, keep3d, keepDetail, laneCtx, 1f, 0f, 0f);
+    }
+    /** scale/offX/offY (ported from 21c2485, Claude 2026-12-07/08): read a finer style-58 tile already placed inside the
+     *  map tile that shows it: lane strips, crosswalks and every detailed record (tile units, y up) map
+     *  x' = x*scale+offX, y' = y*scale+offY, z' = z*scale. Callers take only lanes + crosswalks from such a tile. */
+    public static NativeMapGeometry read(InputStream stream, IosRoadStyles styles, boolean keep3d, boolean keepDetail,
+                                         LaneDash.Context laneCtx, float scale, float offX, float offY) throws IOException {
         DataInputStream input = new DataInputStream(stream);
         long[] dbg = DBG_DECODE.get(); long dbgT = System.nanoTime();   // DBG/decode
         int version;
@@ -784,9 +819,11 @@ public final class NativeMapGeometry {
                 Crosswalk c = new Crosswalk();
                 c.mapped = input.readInt() == 1;
                 c.originX = input.readFloat(); c.originY = input.readFloat(); c.dirX = input.readFloat(); c.dirY = input.readFloat();
+                c.originX = c.originX * scale + offX; c.originY = c.originY * scale + offY; c.dirX *= scale; c.dirY *= scale;
                 int floats = input.readInt();
                 if (floats < 0 || floats % 6 != 0 || floats > (1 << 22)) throw new IOException("Invalid surface triangle count");
                 float[] t = readFloats(input, floats);
+                place(t, scale, offX, offY);
                 int strips = version >= 5 ? input.readInt() : 0;
                 if (strips < 0 || strips > (1 << 20)) throw new IOException("Invalid lane strip count");
                 if (strips > 0) {
@@ -830,6 +867,7 @@ public final class NativeMapGeometry {
                         float[] xy = readFloats(input, n);
                         if (lane == null || n < 4) continue;   // no Apple style / colour: not drawn
                         if (pattern == null) {
+                            place(xy, scale, offX, offY);
                             lane.path.moveTo(xy[0], xy[1]);
                             for (int i = 2; i < n; i += 2) lane.path.lineTo(xy[i], xy[i + 1]);
                             continue;
@@ -839,6 +877,7 @@ public final class NativeMapGeometry {
                         for (int st = 0; st < stripeGroups.length; st++) {
                             for (float[] piece : pieces.get(st)) {
                                 if (piece.length < 4) continue;
+                                place(piece, scale, offX, offY);
                                 stripeGroups[st].path.moveTo(piece[0], piece[1]);
                                 for (int i = 2; i < piece.length; i += 2) stripeGroups[st].path.lineTo(piece[i], piece[i + 1]);
                             }
@@ -961,6 +1000,8 @@ public final class NativeMapGeometry {
             if (keep3d && keepDetail) detailed = DetailedSurface.readWire(input, styles, version, laneCtx, detailIncomplete);
             else DetailedSurface.skipWire(input, version);
             lanesIncomplete |= detailIncomplete[0];
+            if (scale != 1f || offX != 0f || offY != 0f)
+                for (int i = 0; i < detailed.length; i++) detailed[i] = detailed[i].placed(scale, offX, offY);
         }
         dbgT = dbgLap(dbg, 8, dbgT);   // DBG/decode
         if (version >= 11) trees = trees.readElevations(input);
