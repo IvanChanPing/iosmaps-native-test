@@ -163,7 +163,7 @@ public final class NativeTileClient {
     private static native byte[] decodeTrees(byte[] tile) throws IOException;
     /** Finer-tile tree fetches run in parallel so 4-16 child requests do not serialise a map tile's load. */
     private static final java.util.concurrent.ExecutorService TREE_CHILDREN = java.util.concurrent.Executors.newFixedThreadPool(4, r -> {
-        Thread thread = new Thread(r, "tree-children"); thread.setDaemon(true); return thread;
+        Thread thread = new Thread(() -> { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND); r.run(); }, "tree-children"); thread.setDaemon(true); return thread;   // background priority (perf playbook)
     });
     /** Map-tile level that carries 3D buildings: the deepest style-1 level (14). Its four z15 building children are
      *  merged (z14 building tiles are Apple's simplified LOD: 4020 vs 5532 buildings, 20925 vs 37814 vertices on

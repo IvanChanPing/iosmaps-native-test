@@ -58,7 +58,7 @@ final class TreeAssets {
     private final SecureRandom random = new SecureRandom();
     private final String sid;
     private final ExecutorService worker = Executors.newSingleThreadExecutor(r -> {
-        Thread t = new Thread(r, "tree-assets"); t.setDaemon(true); return t;
+        Thread t = new Thread(() -> { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND); r.run(); }, "tree-assets"); t.setDaemon(true); return t;   // background priority like TileStore workers (iosmaps-rea perf playbook 2026-12-05)
     });
     private final ConcurrentHashMap<String, Entry> entries = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, ColourEntry> materialColours = new ConcurrentHashMap<>();

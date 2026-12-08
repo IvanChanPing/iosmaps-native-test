@@ -1,0 +1,9 @@
+# Renderer test app Baseline Profile for the app's OWN code (Claude 2026-12-08, ported from iosmaps-rea 2026-12-05).
+# Why: iosmaps-rea trace user-20261205-0756 showed JIT compiling of app code during the slowest frames on a fresh
+# sideloaded APK; this app had no profile at all. Wildcard syntax: developer.android.com/topic/performance/baselineprofiles/manually-create-measure.
+# Sideloaded APK: ProfileInstaller only enqueues; ART compiles at the next idle+charging dexopt or
+# `cmd package compile -m speed-profile -f com.iosmaps.renderer.demo`.
+HSPLcom/iosmaps/renderer/**->**(**)**
+HSPLcom/iosmaps/rea/**->**(**)**
+Lcom/iosmaps/renderer/**;
+Lcom/iosmaps/rea/**;

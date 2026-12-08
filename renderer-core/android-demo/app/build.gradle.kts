@@ -32,6 +32,7 @@ android {
 
 dependencies {
     implementation("com.google.protobuf:protobuf-javalite:3.22.3")
+    implementation("androidx.profileinstaller:profileinstaller:1.4.1") // installs src/main/baseline-prof.txt on a sideloaded APK (developer.android.com/baselineprofiles)
     implementation("ch.acra:acra-http:5.14.2")
     // Live iOS Flyover (Claude 5zer 2026-12-02), same versions as the iOSMapsREA app: Apple tiles over HTTP/2 (OkHttp)
     // and the LZMA height index (xz-java) used by com.iosmaps.rea.flyover.AppleFlyoverSource / R3dCodec.

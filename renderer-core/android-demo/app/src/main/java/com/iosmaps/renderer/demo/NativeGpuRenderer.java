@@ -177,7 +177,9 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
     NativeGpuRenderer(android.content.Context context, Consumer<String> failure) {
         this.failure = failure;
         roadLabels = new MapRoadLabels(context);
+        glHint = new GlPerfHint(context);
     }
+    private final GlPerfHint glHint;   // ADPF frame hint for this GL thread (GlPerfHint, 2026-12-08)
     void submit(Scene value) { scene = value; }
     private volatile SatelliteTiles satellite;
     /** Purpose/Invocation: attach UI-created raster owner. Contract: GL resources stay on GL;
@@ -227,6 +229,10 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
     // Visual: map-pinned navigation is composited before the glass backdrop is sampled.
     // Verification: projection JVM test and javac; device presentation not exercised.
     @Override public void onDrawFrame(GL10 gl) {
+        long hintStart = System.nanoTime();
+        try { drawFrameBody(gl); } finally { glHint.report(System.nanoTime() - hintStart); }
+    }
+    private void drawFrameBody(GL10 gl) {
         Scene s = scene;
         NavGlLayer.DrawList navigation = nav.snapshot();
         drawMapFrame(gl, s);
