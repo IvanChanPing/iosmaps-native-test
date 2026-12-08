@@ -160,6 +160,7 @@ void main() {
     void begin(int width, int height) {
         if (width <= 0 || height <= 0) throw std::invalid_argument("Invalid tile viewport");
         width_ = width; height_ = height; uploadedBytes = 0; directDraws = 0; stencilDraws = 0; buildingDraws = 0;
+        onceDraws = 0; onceRef_ = 0;   // the full stencil clear below empties the single-pass refs too
         glViewport(0, 0, width, height); glDisable(GL_SCISSOR_TEST); glDisable(GL_DEPTH_TEST);
         glDisable(GL_CULL_FACE); glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
         glStencilMask(0xff); glClearStencil(0); glClearColor(249.f/255, 245.f/255, 237.f/255, 1);
@@ -206,6 +207,28 @@ void main() {
             setStencil(false); setMask(true);
             geometry(item);
             directDraws++;
+            return;
+        }
+        // Single-pass translucent draw (Claude 2026-12-08, frame-drop log 4594702: up to 3614 stencil draws/frame, one
+        // 367 ms frame spent 324 ms in them). For a union-safe item (stroke or ear-clipped triangles; the caller only
+        // passes direct=true for those) the old path = scissored stencil clear + stencil-mark pass + cover quad, i.e.
+        // "colour every covered sample once". Same result in ONE pass: draw the geometry with colour on and stencil test
+        // NOTEQUAL ref / REPLACE ref, so a sample already blended by this draw is skipped. ref cycles 1..63 in the low six
+        // bits only (mask 0x3f): bit 0x80 (buildings) and 0x40 (nav drawn bit) are never read or written here. When ref
+        // wraps, or after a framebuffer switch, the low bits are cleared once for the whole screen.
+        if (direct) {
+            if (++onceRef_ > 63) {
+                glStencilMask(0x3f); glClear(GL_STENCIL_BUFFER_BIT);   // low six bits only
+                onceRef_ = 1;
+            }
+            glUniform4fv(stripe_, 1, stripe); setCover(1);
+            setStencil(true); setMask(true);
+            glStencilMask(0x3f);
+            glStencilFunc(GL_NOTEQUAL, onceRef_, 0x3f);
+            glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
+            geometry(item);
+            glStencilMask(0xff);
+            onceDraws++;
             return;
         }
         stencilDraws++;
@@ -600,7 +623,9 @@ void main() {
         begin(width, height);
         glClearColor(0.f, 0.f, 0.f, 0.f); glClear(GL_COLOR_BUFFER_BIT);
     }
-    void endLayer() { glBindFramebuffer(GL_FRAMEBUFFER, 0); }
+    // Back on the screen framebuffer its stencil still holds refs from before the layer: force a low-bit clear on the
+    // next single-pass draw (onceRef_ past 63), since the layer's draws advanced onceRef_ independently.
+    void endLayer() { glBindFramebuffer(GL_FRAMEBUFFER, 0); onceRef_ = 64; }
     // Opaque ground for one tile, exactly its clip area through the map camera (the shared unit quad + uClip discard).
     void groundTile(float tx, float ty, float unit, const float* clip, std::uint32_t argb) {
         glUniform4f(transform_, 2 * unit / width_, 2 * unit / height_, 2 * tx / width_ - 1, 1 - 2 * ty / height_);
@@ -673,6 +698,8 @@ void main() {
     }
     std::size_t uploadedBytes = 0;
     std::size_t directDraws = 0, stencilDraws = 0;   // per frame, reset in begin (perf trace)
+    std::size_t onceDraws = 0;   // single-pass translucent draws this frame (not in stencilDraws)
+    int onceRef_ = 0;            // last stencil ref used by a single-pass draw (low six bits)
 
 private:
     DaVinciLighting lighting_;

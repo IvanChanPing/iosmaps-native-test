@@ -268,10 +268,11 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
                 + " freshUs=" + freshNanosFrame / 1000 + " freshTiles=" + freshTilesFrame + " residentUs=" + residentNanosFrame / 1000
                 + " directUs=" + directNanosFrame / 1000 + " stencilUs=" + stencilNanosFrame / 1000 + " treeUs=" + treeNanosFrame / 1000
                 + " labelUs=" + labelNanosFrame / 1000 + " retireUs=" + retireNanosFrame / 1000 + " evicted=" + evictedFrame
+                + " once=" + onceDrawsFrame
                 + " otherUs=" + Math.max(0, total - mapNanosFrame - retireNanosFrame) / 1000);
     }
     private void drawFrameBody(GL10 gl) {
-        mapNanosFrame = labelNanosFrame = retireNanosFrame = evictedFrame = 0;
+        mapNanosFrame = labelNanosFrame = retireNanosFrame = evictedFrame = onceDrawsFrame = 0;
         Scene s = scene;
         NavGlLayer.DrawList navigation = nav.snapshot();
         drawMapFrame(gl, s);
@@ -1534,6 +1535,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
     private long perfFreshMaxNanos, perfFreshTiles, perfResidentMaxNanos;
     private long uploadNanosFrame, stencilNanosFrame, directNanosFrame, treeNanosFrame, perfTreeMax;
     static final java.util.concurrent.atomic.AtomicLong SORT_BUILDS = new java.util.concurrent.atomic.AtomicLong();   // prepareOrder rebuilds (gl3d sortBuilds)
+    private long perfOnceDraws, onceDrawsFrame;   // single-pass translucent draws (gl3d onceDraws/f, slowFrame once)
     private static final long UPLOAD_TIME_BUDGET_NS = 4_000_000L;   // of an 11.1 ms (90 Hz) frame
     private int uploadPiecesFrame; private long perfPiecesMax, perfUploadBytesMax;
     private long perfUploadMax, perfStencilMax, perfDirectMax, perfLate, perfEvicted;
@@ -1561,10 +1563,16 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             item.bytes += path.byteSize(); gpuBytes += path.byteSize();
             item.paths.put(path.gpuId, id);
         }
-        boolean direct = (color >>> 24) == 255 && (path.isStroke() || path.isTriangles());
+        boolean unionSafe = path.isStroke() || path.isTriangles();
+        boolean direct = (color >>> 24) == 255 && unionSafe;
+        // See-through union-safe paths go to the native single-pass stencil draw (tile_gpu_renderer draw(): direct=true
+        // with alpha < 255) instead of clear + mark + cover. Hook TESTAPP_STENCIL_ONCE (1 on, 0 = old 3-step path).
+        boolean once = !direct && unionSafe && (color >>> 24) != 0
+                && com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_STENCIL_ONCE", 1d) >= 0.5;
+        if (once) { perfOnceDraws++; onceDrawsFrame++; }
         long t = System.nanoTime();   // DEBUG: masked (stencil) vs direct draw submission time
         draw(owner, id, tx, ty, unit, tile.left, 1 - tile.bottom, tile.right, 1 - tile.top,
-                radius, color, a, b, c, stripe, direct);
+                radius, color, a, b, c, stripe, direct || once);
         if (direct) directNanosFrame += System.nanoTime() - t; else stencilNanosFrame += System.nanoTime() - t;
     }
 
@@ -1613,10 +1621,11 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             // Separate line (the gl line above is cut at DiagLog MAX_LINE 600 characters).
             DiagLog.log(String.format(java.util.Locale.US,
                     "gl3d footprintsHiddenFrames=%d farFlat=%d farTreeSkip=%d tallTiles=%d tinyTiles=%d sectionTiles=%d keptBuildingDraws=%d keptBuildingTiles=%d"
-                    + " triFull/f=%d triDrawn/f=%d lodPaths/f=%d lodUploads=%d lodBuiltKB=%d roadBedHiddenFrames=%d sortBuilds=%d",
+                    + " triFull/f=%d triDrawn/f=%d lodPaths/f=%d lodUploads=%d lodBuiltKB=%d roadBedHiddenFrames=%d sortBuilds=%d onceDraws/f=%d",
                     perfFootprintsHidden, perfFarFlat, perfFarTreeSkip, perfTallTiles, perfTinyTiles, perfSectionTiles, perfKeptBuildingDraws, keptBuildings.size(),
                     perfTriFull / perfFrames, perfTriDrawn / perfFrames, perfLodPaths / perfFrames, perfLodUploads, TilePath.LOD_BYTES.get() >> 10,
-                    perfRoadBedHidden, SORT_BUILDS.getAndSet(0)));
+                    perfRoadBedHidden, SORT_BUILDS.getAndSet(0), perfOnceDraws / perfFrames));
+            perfOnceDraws = 0;
             perfKeptBuildingDraws = 0; perfFootprintsHidden = 0; perfRoadBedHidden = 0;
             perfFarFlat = perfFarTreeSkip = perfTallTiles = perfTinyTiles = perfSectionTiles = 0;
             perfTriFull = perfTriDrawn = perfLodPaths = perfLodUploads = 0;
