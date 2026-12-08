@@ -146,6 +146,22 @@ public final class MapActivity extends Activity {
         LinearLayout.LayoutParams loaderLayout = new LinearLayout.LayoutParams(-2, -2);
         loaderLayout.gravity = Gravity.CENTER_HORIZONTAL;
         controls.addView(loaderToggle, loaderLayout);
+        // Purpose: compare the optional renderer with an explicit compatibility choice.
+        // Invocation: forceGlesToggle, centered system switch below the Flyover loader.
+        // Contract: exact TESTAPP_RENDER_BACKEND 0/1; controller saves user choice and
+        // ignores later remote defaults. Updating its label/check does not emulate a tap.
+        // Visual: Force OpenGL ES switch; off reads Auto (OpenGL ES during development).
+        // Verification: host policy/parser checks; real Android taps deferred to CI.
+        Switch forceGlesToggle = new Switch(this);
+        map.setRenderBackendListener(value -> {
+            forceGlesToggle.setOnCheckedChangeListener(null);
+            forceGlesToggle.setChecked(value == 1);
+            forceGlesToggle.setText(value == 1 ? "Force OpenGL ES" : "Auto (OpenGL ES during development)");
+            forceGlesToggle.setOnCheckedChangeListener((button, checked) -> map.setRenderBackendMode(checked ? 1 : 0));
+        });
+        LinearLayout.LayoutParams backendLayout = new LinearLayout.LayoutParams(-2, -2);
+        backendLayout.gravity = Gravity.CENTER_HORIZONTAL;
+        controls.addView(forceGlesToggle, backendLayout);
         controls.addView(modeRow, new LinearLayout.LayoutParams(-1, -2));
         controls.addView(zoomRow, new LinearLayout.LayoutParams(-1, -2));
         // Bottom row (Claude 5zer 2026-12-02): "+", "−", "Reset", then the three map mode buttons "Map", "3D", "Flyover"

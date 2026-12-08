@@ -30,7 +30,8 @@ final class GlesMapSurface extends GLSurfaceView implements MapGpuBackend {
         setClickable(false);
         setFocusable(false);
         setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
-        DiagLog.log("backend requested=auto active=gles reason=development_gate");
+        // Selection diagnostics belong to MapBackendController; this owner only knows the active API.
+        DiagLog.log("backend.surface active=gles reason=development_gate");
     }
 
     @Override public View view() { return this; }

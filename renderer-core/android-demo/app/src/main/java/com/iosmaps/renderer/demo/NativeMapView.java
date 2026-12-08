@@ -28,6 +28,7 @@ import java.util.List;
  */
 public final class NativeMapView extends FrameLayout {
     private final MapGpuBackend gpu;
+    private final MapBackendController backendController;
     private Consumer<String> renderErrorListener;
     private String renderFailure;
     private final GestureDetector gestures;
@@ -88,6 +89,7 @@ public final class NativeMapView extends FrameLayout {
                 g -> post(() -> { if (tiles != null) tiles.reload3d(g); }));
         // OOM step 2 (2026-12-07): GL thread -> UI thread notices; TileStore drops / re-reads a tile's Java 3D copy.
         addView(gpu.view(), new FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
+        backendController = new MapBackendController(context);
         setContentDescription("Native map. Drag to pan. Pinch to zoom.");
         setFocusable(true);
 
@@ -593,6 +595,14 @@ public final class NativeMapView extends FrameLayout {
     public void onPause() { gpu.onPause(); }
     public void onResume() { gpu.onResume(); }
 
+    /** Purpose: expose the live numeric selector without changing camera or tile state.
+     * Invocation: MapActivity's Force OpenGL ES switch. Contract: UI-only forwarding;
+     * Vulkan remains development-gated while capabilities are probed on a worker.
+     * Visual: existing GLES map. Verification: selector tests and all-caller parsing. */
+    int renderBackendMode() { return backendController.requested(); }
+    void setRenderBackendMode(int mode) { backendController.request(mode); }
+    void setRenderBackendListener(java.util.function.IntConsumer listener) { backendController.setListener(listener); }
+
     /** Purpose: keep every map gesture on the stable host rather than the surface child.
      * Invocation: Android touch dispatch. Contract: overlays remain sibling views; the child
      * has no independent gesture or accessibility state. Visual: existing drag/pinch/rotate map.
@@ -607,6 +617,7 @@ public final class NativeMapView extends FrameLayout {
     // Verification: source lifecycle review; Android execution remains unverified.
     @Override protected void onAttachedToWindow() {
         super.onAttachedToWindow();
+        backendController.attach();
         refreshVisible();
     }
     // Purpose (Claude 2026-12-07, OOM fix): forward Android's memory signal to the GPU tile cache (decoded tiles are
@@ -616,6 +627,7 @@ public final class NativeMapView extends FrameLayout {
         gpu.trimMemory();
     }
     @Override protected void onDetachedFromWindow() {
+        backendController.detach();
         stopMotion();
         removeCallbacks(frameRefresh);
         refreshQueued = false;

@@ -55,6 +55,11 @@ class RendererApp : Application() {
     override fun onCreate() {
         super.onCreate()
         DiagLog.init(this)
+        // Purpose: normal Map launches also obtain cached/default renderer rules.
+        // Invocation: common app startup. Contract: existing idempotent background
+        // reader; first map never waits and later user selections outrank publications.
+        // Verification: source/API checks; existing Flyover starter remains compatible.
+        com.iosmaps.rea.flyover.FlyoverRules.refreshOnce(filesDir) { DiagLog.log(it) }
         Thread({
             try {
                 val memory = getSystemService(ActivityManager::class.java)

@@ -35,6 +35,7 @@ object FlyoverRules {
         // negative AO U/Q/C selects reported port equivalents until native calibration.
         // Verification: source/default parity with flyover-rules.json and host shaders.
         tune = mapOf(
+            "TESTAPP_RENDER_BACKEND" to 0.0,
             "TESTAPP_SURFACE_STEEPNESS_FACTOR" to 0.0,
             "TESTAPP_LIGHTING" to 1.0,
             "TESTAPP_LIGHT_AZIMUTH" to 270.0, "TESTAPP_LIGHT_ALTITUDE" to 70.0,
@@ -55,6 +56,13 @@ object FlyoverRules {
         private set
 
     private val started = AtomicBoolean(false)
+    // Purpose: publish first-use selector defaults without polling or replacing user taps.
+    // Invocation: attached MapBackendController subscribes; cache/remote apply notifies it.
+    // Contract: snapshot iteration on the rules worker; subscribers marshal to their UI
+    // owner and unregister at detach. Verification: all-source checks and controller tests.
+    private val listeners = java.util.concurrent.CopyOnWriteArrayList<Runnable>()
+    fun addListener(listener: Runnable) { listeners.addIfAbsent(listener) }
+    fun removeListener(listener: Runnable) { listeners.remove(listener) }
 
     /** Live setting lookups (rules "tune" object, else the caller's built-in default). */
     fun int(key: String, def: Int): Int = current.tune[key]?.toInt() ?: def
@@ -88,7 +96,10 @@ object FlyoverRules {
     }
 
     /** Cache is applied first, then the validated repository copy, including intentional rule rollbacks. */
-    private fun apply(r: Rules) { current = r }
+    private fun apply(r: Rules) {
+        current = r
+        listeners.forEach { it.run() }
+    }
 
     /** Strict parse; throws on anything malformed so a bad file never replaces good rules. */
     fun parse(text: String, source: String): Rules {
