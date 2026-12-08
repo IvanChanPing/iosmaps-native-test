@@ -872,6 +872,12 @@ public final class NativeTileClient {
             String query = new URL(address).getQuery();
             request.header("Maps-Tile-Style", (query == null ? "" : query + "&")
                     + style + "&size=2&scale=0&v=" + tileVersion);
+            // Header mode sends a plain address, like iOS (which moves the address's query items into
+            // Maps-Tile-Style and clears them from the URL). Claude 2026-12-07, verified from the box: Apple's
+            // Fastly route (what Chicago-area DNS returns, 151.101.x) answers 403 to EVERY tileset whose address
+            // keeps "?flags=..." (styles 1,11,13,20,30,37,47,53,66,67,68,87) and 200 to the same request with a
+            // plain address; Apple's own servers (17.253.x) accept both. Probe: /tmp/tileprobe/variants.py.
+            if (query != null) request.url(address.substring(0, address.indexOf('?')));
             request.header("Maps-Auth-Token", auth);
         }
         boolean probe = key != null && admitThroughPause(style);
