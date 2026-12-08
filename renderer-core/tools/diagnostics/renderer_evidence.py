@@ -177,7 +177,7 @@ class Metrics:
         self.upload_events = collections.Counter()
 
     def add_upload(self, body):
-        """Purpose: parse compact v1 current-method callbacks and explicit loss.
+        """Purpose: parse v1 current-only and v2 per-method callbacks and explicit loss.
         Invocation: add before the legacy aggregate branches. Contract: integer-only,
         bounded tuples keyed by renderer session/frame; exact retries deduplicate,
         conflicting duplicates/gaps/loss invalidate observed-frame percentiles. Numeric
@@ -185,23 +185,27 @@ class Metrics:
         remain unchanged. Verification: JVM-produced records plus numeric edge cases.
         """
         if body.startswith("guFrame "):
-            match = re.fullmatch(r"guFrame v=1 s=([0-9]{1,20}) rows=([0-9,;\-]+)", body)
+            match = re.fullmatch(r"guFrame v=([12]) s=([0-9]{1,20}) rows=([0-9,;\-]+)", body)
             if not match:
                 return False
-            session = int(match[1])
-            tuples = match[2].split(";")
+            version, session = int(match[1]), int(match[2])
+            tuples = match[3].split(";")
             if len(tuples) > 16:
                 return False
             decoded = []
             for entry in tuples:
                 fields = entry.split(",")
-                if len(fields) != 12 or any(not re.fullmatch(r"-?[0-9]{1,19}", f) for f in fields):
+                if len(fields) != (12 if version == 1 else 22) or any(not re.fullmatch(r"-?[0-9]{1,19}", f) for f in fields):
                     return False
                 row = tuple(int(f) for f in fields)
-                seq, context, revision, requested, mode, start, interval, wall, size, foreground, tree_setup, outcome = row
+                seq, context, revision, requested, mode, start, interval, wall, size, foreground, tree_setup, outcome = row[:12]
                 if (seq < 1 or context < 0 or revision < 0 or requested not in range(5)
                         or mode not in range(-1, 4) or min(start, interval, wall, size, foreground, tree_setup) < 0
                         or outcome not in range(3)):
+                    return False
+                if version == 1:
+                    row += (size, 0, 0, 0, 0, foreground + tree_setup, 0, 0, 0, 0)
+                if min(row[12:]) < 0 or sum(row[12:17]) != size:
                     return False
                 decoded.append((session, row))
             if len(self.upload_frames) + len(decoded) > MAX_ROWS:
@@ -242,16 +246,20 @@ class Metrics:
         valid = bool(self.upload_frames) and not (gaps or self.upload_conflicts or self.malformed
                     or self.upload_loss["frameDropped"] or self.upload_loss["queueDropped"])
         rows = list(self.upload_frames.values())
-        return {"schema": 1, "frames": len(rows), "sessions": len(by_session), "sequence_gaps": gaps,
+        method_bytes = [sum(r[12 + method] for r in rows) for method in range(5)]
+        active = [method for method, size in enumerate(method_bytes) if size]
+        return {"schema": 2, "frames": len(rows), "sessions": len(by_session), "sequence_gaps": gaps,
                 "duplicate_frames": self.upload_duplicates, "conflicting_frames": self.upload_conflicts,
                 "loss": dict(self.upload_loss), "events": dict(self.upload_events),
                 "observed_contiguous_from_first": valid, "capture_tail_proven": False,
-                "current_geometry_bytes": sum(r[8] for r in rows),
+                "geometry_bytes": sum(r[8] for r in rows), "current_geometry_bytes": method_bytes[0],
+                "method_geometry_bytes": method_bytes,
+                "method_job_foreground_us": [sum(r[17 + method] for r in rows) for method in range(5)],
                 "callback_p95_ms": percentile([r[7] / 1000 for r in rows], .95) if valid else None,
                 "callback_p99_ms": percentile([r[7] / 1000 for r in rows], .99) if valid else None,
                 "foreground_p95_ms": percentile([r[9] / 1000 for r in rows], .95) if valid else None,
                 "mixed_tree_setup_p95_ms": percentile([r[10] / 1000 for r in rows], .95) if valid else None,
-                "independent_pack_copy_api_us": None, "effective_method": 0 if rows else None}
+                "independent_pack_copy_api_us": None, "effective_method": active[0] if len(active) == 1 else None}
 
     def add(self, elapsed, body):
         self.rows += 1

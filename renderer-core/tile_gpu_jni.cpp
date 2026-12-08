@@ -1,4 +1,5 @@
 #include "tile_gpu_renderer.hpp"
+#include "geometry_probe.hpp"
 #include <jni.h>
 #include <chrono>
 
@@ -26,6 +27,35 @@ extern "C" JNIEXPORT void JNICALL
 Java_com_iosmaps_renderer_demo_NativeGpuRenderer_destroy(JNIEnv* env, jclass, jlong handle, jboolean current) {
     try { auto& value = owner(handle); value.release(current); delete &value; }
     catch (const std::exception& error) { fail(env, error); }
+}
+// Purpose: qualify ordinary storage in the actual context and expose one physical ledger.
+// Invocation: onSurfaceCreated probe; per-job captured method; outer callback finally.
+// Contract: probes restore state, names stay with their original backend, fences seal
+// after every consumer. Capacity is a defer signal, never an empty adopted resource.
+// Verification: native probe/pool tests, JNI syntax and Java declarations.
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_iosmaps_renderer_demo_NativeGpuRenderer_probeGeometry(JNIEnv* env, jclass, jlong handle) {
+    try { owner(handle); return env->NewStringUTF(iosmaps::probeOrdinaryGeometry() ? "ok" : "byte-or-pixel-probe-failed"); }
+    catch (const std::exception& error) { return env->NewStringUTF(error.what()); }
+}
+extern "C" JNIEXPORT void JNICALL
+Java_com_iosmaps_renderer_demo_NativeGpuRenderer_setGeometryMethod(JNIEnv* env, jclass, jlong handle, jint method) {
+    try { owner(handle).setGeometryMethod(static_cast<unsigned>(method)); }
+    catch (const std::exception& error) { fail(env, error); }
+}
+extern "C" JNIEXPORT jlongArray JNICALL
+Java_com_iosmaps_renderer_demo_NativeGpuRenderer_finishGeometryFrame(JNIEnv* env, jclass, jlong handle) {
+    try {
+        auto& renderer = owner(handle);
+        const bool pending = renderer.finishGeometryFrame();
+        const auto& s = renderer.geometryStats();
+        const jlong values[] = {static_cast<jlong>(s.committed), static_cast<jlong>(s.live), static_cast<jlong>(s.retired),
+            static_cast<jlong>(s.allocations), static_cast<jlong>(s.updates), static_cast<jlong>(s.maps),
+            static_cast<jlong>(s.unmaps), static_cast<jlong>(s.reuses), pending, s.waitError};
+        auto result = env->NewLongArray(10);
+        if (result) env->SetLongArrayRegion(result, 0, 10, values);
+        return result;
+    } catch (const std::exception& error) { fail(env, error); return nullptr; }
 }
 extern "C" JNIEXPORT jlong JNICALL
 Java_com_iosmaps_renderer_demo_NativeGpuRenderer_add(JNIEnv* env, jclass, jlong handle, jbyteArray vertices,

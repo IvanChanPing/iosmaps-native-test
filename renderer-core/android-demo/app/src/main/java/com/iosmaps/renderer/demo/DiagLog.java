@@ -77,12 +77,14 @@ final class DiagLog {
     /** Purpose: bounded per-callback collection without GL-thread text formatting or I/O.
      * Invocation: NativeGpuRenderer's outer finally, including zero/failed callbacks.
      * Contract: debug-gated numeric ring; existing uploader serializes it before each batch.
+     * Five backend counters are copied into v2 rows before the render owner resets them.
      * Verification: host ring/schema tests; actual collector arrival awaits diagnostic CI build.
      */
     static void frame(long session, long frame, long context, long revision, int requested, int mode,
-                      long startUs, long intervalUs, long wallUs, long bytes, long foregroundUs, long treeSetupUs, int outcome) {
+                      long startUs, long intervalUs, long wallUs, long bytes, long foregroundUs, long treeSetupUs,
+                      int outcome, long[] methodBytes, long[] methodNanos) {
         if (enabled && !ENDPOINT.isEmpty()) uploadTrace.record(session, frame, context, revision, requested, mode,
-                startUs, intervalUs, wallUs, bytes, foregroundUs, treeSetupUs, outcome);
+                startUs, intervalUs, wallUs, bytes, foregroundUs, treeSetupUs, outcome, methodBytes, methodNanos);
     }
 
     /** Purpose: deliver bounded diagnostic batches through the existing uploader without HTTP413 loops.

@@ -70,6 +70,26 @@ class UploadSchemaTest(unittest.TestCase):
         self.assertEqual(180 * 1048576, summary["current_geometry_bytes"])
         self.assertEqual(1.342, summary["callback_p95_ms"])
 
+    def test_mixed_backend_accounting(self):
+        """Purpose/Invocation: validate v2 actual ownership, independent of preference.
+        Contract: mixed bytes reconcile; v1 compatibility never relabels pooled bytes.
+        Verification: exact totals/times, cross-version retry and malformed sums.
+        """
+        metrics = Metrics()
+        metrics.add(0, "guFrame v=2 s=7 rows=1,1,0,1,0,10,0,1000,60,200,0,0,20,40,0,0,0,100,100,0,0,0")
+        summary = metrics.finish()["geometry_upload"]
+        self.assertEqual(60, summary["geometry_bytes"])
+        self.assertEqual(20, summary["current_geometry_bytes"])
+        self.assertEqual([20, 40, 0, 0, 0], summary["method_geometry_bytes"])
+        self.assertEqual([100, 100, 0, 0, 0], summary["method_job_foreground_us"])
+        self.assertIsNone(summary["effective_method"])
+        metrics.add(1, "guFrame v=2 s=7 rows=2,1,0,1,0,20,10,1000,60,200,0,0,20,41,0,0,0,100,100,0,0,0")
+        self.assertEqual(1, metrics.malformed)
+        compatibility = Metrics()
+        compatibility.add(0, "guFrame v=1 s=8 rows=1,1,0,0,0,10,0,1000,60,200,0,0")
+        compatibility.add(0, "guFrame v=2 s=8 rows=1,1,0,0,0,10,0,1000,60,200,0,0,60,0,0,0,0,200,0,0,0,0")
+        self.assertEqual(1, compatibility.finish()["geometry_upload"]["duplicate_frames"])
+
 
 class RendererToolsTest(unittest.TestCase):
     """Purpose: actual-file integration and numerical edge tests; Invocation: unittest.

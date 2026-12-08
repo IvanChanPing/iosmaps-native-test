@@ -1,5 +1,6 @@
 # Changelog
 
+- 2026-12-08: Map drawing can now reuse shared graphics memory instead of making a new buffer for every piece of map, with checks that roads, buildings and trees still show up and look the same.
 - 2026-12-08: Behind the scenes, every new piece of map shape now goes through one upload manager that only uses it once the graphics chip has it, and keeps the backup copy until then. The map should look the same.
 - 2026-12-08: New "GPU upload" button on the map screen lets you pick how map shapes are sent to the graphics chip (five choices). Only the current way works so far; the others say "not built" and fall back to it. Test builds now record how long each frame spends sending map shapes.
 - 2026-12-07: The street map no longer goes blank on some phone networks: map tile requests are now sent the same way iPhones send them, so Apple's servers stop refusing them.

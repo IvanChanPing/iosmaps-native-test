@@ -191,7 +191,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
     private final GlPerfHint glHint;   // ADPF frame hint for this GL thread (GlPerfHint, 2026-12-08)
     /** Purpose: frame-boundary selection and isolated geometry telemetry for step 1.
      * Invocation: outer GL callback, context creation and Activity status observer.
-     * Contract: only Current is eligible. Requested revision is immutable for a callback;
+     * Contract: Current and a successfully probed ordinary pool are eligible. Requested revision is immutable for a callback;
      * switching never reuploads residents. Callbacks post UI status via NativeMapView.
      * Geometry timing includes JNI preparation/copy/API; excludes nav/glass/swap/textures.
      * Verification: host selection/schema and Java parsing; phone interaction deferred.
@@ -199,7 +199,12 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
     private final long uploadSession = System.nanoTime();
     private long uploadFrame, uploadContext, uploadRevision = -1, uploadPreviousStart;
     private int uploadRequested;
+    private int uploadActive;
+    private boolean ordinaryPoolAvailable, geometryPressure;
+    private long geometryStatsAt;
     private long geometryBytesFrame, geometryNanosFrame, treeSetupNanosFrame;
+    // Actual adopted backend, independent of the requested method and mixed residency.
+    private final long[] geometryMethodBytes = new long[5], geometryMethodNanos = new long[5];
     private volatile Consumer<String> uploadStatusListener;
     private volatile String uploadStatus;
     void setUploadStatusListener(Consumer<String> listener) {
@@ -213,21 +218,26 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         int previous = uploadRequested;
         uploadRequested = selection.getMethod(); uploadRevision = selection.getRevision();
         int[] candidates = GpuUploadMethod.candidates(uploadRequested);
-        for (int i = 0; i < candidates.length && candidates[i] != 0; i++) {
+        uploadActive = 0;
+        for (int i = 0; i < candidates.length; i++) {
+            if (candidates[i] == 0 || (candidates[i] == 1 && ordinaryPoolAvailable)) {
+                uploadActive = candidates[i]; break;
+            }
             DiagLog.log("guFallback v=1 s=" + uploadSession + " c=" + uploadContext + " rev=" + uploadRevision
-                    + " method=" + candidates[i] + " next=" + candidates[i + 1] + " reason=not-built");
+                    + " method=" + candidates[i] + " next=" + candidates[i + 1]
+                    + " reason=" + (candidates[i] == 1 ? "probe-failed" : "not-built"));
         }
         DiagLog.log("guSwitch v=1 s=" + uploadSession + " c=" + uploadContext + " rev=" + uploadRevision
-                + " old=" + previous + " requested=" + uploadRequested + " active=0 origin=" + selection.getOrigin()
-                + " reason=" + (uploadRequested == 0 ? "selected" : "not-built"));
-        uploadStatus = "GPU upload: " + GpuUploadMethod.NAMES[uploadRequested] + " → Current"
-                + (uploadRequested == 0 ? "" : " (not built)");
+                + " old=" + previous + " requested=" + uploadRequested + " active=" + uploadActive + " origin=" + selection.getOrigin()
+                + " reason=" + (uploadRequested == uploadActive ? "selected" : "fallback"));
+        uploadStatus = "GPU upload: " + GpuUploadMethod.NAMES[uploadRequested] + " → " + GpuUploadMethod.NAMES[uploadActive]
+                + (uploadRequested == uploadActive ? "" : " (fallback)");
         Consumer<String> listener = uploadStatusListener;
         if (listener != null) listener.accept(uploadStatus);
     }
 
     private void reportUploadCapabilities(EGLConfig config) {
-        // Extension exposure is evidence only; function resolution/draw probes are not built for methods 1..4.
+        // Extension exposure is evidence only; method 1 has a separate isolated core-GLES probe.
         String extensions = " " + android.opengl.GLES30.glGetString(android.opengl.GLES30.GL_EXTENSIONS) + " ";
         DiagLog.log("guCap v=1 s=" + uploadSession + " c=" + uploadContext + " build=" + BuildConfig.DIAGNOSTIC_BUILD_ID
                 + " model=" + android.os.Build.MODEL + " sdk=" + android.os.Build.VERSION.SDK_INT + " eligible=0");
@@ -261,7 +271,13 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         catch (RuntimeException | UnsatisfiedLinkError error) { fail(error); }
         uploadContext++; uploadRevision = -1;
         geometryJobs.contextLost(uploadContext);
-        if (owner != 0 && !failed) reportUploadCapabilities(config);
+        ordinaryPoolAvailable = false; geometryPressure = false;
+        if (owner != 0 && !failed) {
+            reportUploadCapabilities(config);
+            String result = probeGeometry(owner);
+            ordinaryPoolAvailable = "ok".equals(result);
+            uploadJobLog("guCap v=1 c=" + uploadContext + " method=1 functions=core probe=" + result.replace(' ', '_'));
+        }
     }
     @Override public void onSurfaceChanged(GL10 gl, int w, int h) {
         width = w; height = h;
@@ -298,6 +314,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         long interval = uploadPreviousStart == 0 ? 0 : hintStart - uploadPreviousStart;
         uploadPreviousStart = hintStart; uploadFrame++;
         geometryBytesFrame = geometryNanosFrame = treeSetupNanosFrame = 0;
+        java.util.Arrays.fill(geometryMethodBytes, 0); java.util.Arrays.fill(geometryMethodNanos, 0);
         uploadedThisFrame = 0; deferredThisFrame = 0; freshNanosFrame = residentNanosFrame = freshTilesFrame = 0;
         uploadNanosFrame = stencilNanosFrame = directNanosFrame = 0; uploadPiecesFrame = 0; treeNanosFrame = 0;
         com.iosmaps.rea.flyover.FlyoverRules.UploadSelection selection = com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.getUploadSelection();
@@ -305,11 +322,25 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         boolean completed = false;
         try { selectUploadMethod(selection); drawFrameBody(gl, callbackScene); completed = true; }
         finally {
+            if (owner != 0 && !failed) {
+                long[] memory = finishGeometryFrame(owner);
+                if (memory != null) {
+                    if (memory[8] != 0 && renderAgain != null) renderAgain.run();
+                    if (hintStart - geometryStatsAt >= 1_000_000_000L) {
+                        geometryStatsAt = hintStart;
+                        uploadJobLog("guPool v=1 c=" + uploadContext + " committed=" + memory[0] + " live=" + memory[1]
+                                + " retired=" + memory[2] + " alloc=" + memory[3] + " updates=" + memory[4]
+                                + " maps=" + memory[5] + " unmaps=" + memory[6] + " reuse=" + memory[7]
+                                + " pending=" + memory[8] + " error=" + memory[9]);
+                    }
+                }
+            }
             long wall = System.nanoTime() - hintStart;
             DiagLog.frame(uploadSession, uploadFrame, uploadContext, selection.getRevision(), selection.getMethod(),
                     callbackScene == null ? -1 : callbackScene.mode, (hintStart - uploadSession) / 1000, interval / 1000,
                     wall / 1000, geometryBytesFrame, geometryNanosFrame / 1000, treeSetupNanosFrame / 1000,
-                    !completed || failed ? 2 : owner == 0 || width <= 0 || height <= 0 ? 1 : 0);
+                    !completed || failed ? 2 : owner == 0 || width <= 0 || height <= 0 ? 1 : 0,
+                    geometryMethodBytes, geometryMethodNanos);
             glHint.report(wall);
         }
     }
@@ -512,11 +543,12 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             Runnable again = renderAgain;
             if ((deferredThisFrame > 0 || animating || liveAgain || labelsAgain || buildingRising) && again != null) again.run();
             Iterator<Map.Entry<Long, Cached>> entries = cache.entrySet().iterator();
-            while ((cache.size() > GPU_TILES || gpuBytes > GPU_BUDGET_BYTES || trimRequested) && entries.hasNext()) {
+            while ((cache.size() > GPU_TILES || gpuBytes > GPU_BUDGET_BYTES || trimRequested || geometryPressure) && entries.hasNext()) {
                 Cached item = entries.next().getValue();
                 if (item.frame == frame) continue;
                 evict(item);
                 entries.remove(); perfEvicted++;
+                geometryPressure = false; // reuse existing nonvisible LRU eviction under physical storage pressure
             }
             if (trimRequested) { trimRequested = false; DiagLog.log("memTrim v=1 gpu gpuMB=" + (gpuBytes >> 20) + " gpuTiles=" + cache.size()); }
         } catch (RuntimeException error) { fail(error); }
@@ -1571,8 +1603,13 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
      * drawTrees. Ground raster, labels, Flyover and satellite are independent owners.
      * IDs publish only after native vertex/index success and structural descriptor validation;
      * estimate mismatches log and adopt native lengths for residency/frame accounting.
+     * Pool capacity defers and trims one nonvisible LRU entry, preserving all current
+     * frame coverage. A recoverable ordinary API error retries immutable bytes under
+     * Current; retirement completion wakes WHEN_DIRTY through the existing callback.
      * deferral preserves sources and asks WHEN_DIRTY for another callback. Selection
      * revisions are job metadata, never grounds to reupload a resident allocation.
+     * Per-method counters use the adopted allocation, including Current fallbacks;
+     * job foreground time includes any preceding failed attempt, not isolated API time.
      * Verification: production job owner JVM tests, native descriptor/readback tests.
      */
     private long geometry(GpuUploadJobs.Key key, long bytes, boolean treeMesh, java.util.function.LongSupplier fill) {
@@ -1580,21 +1617,36 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             deferredThisFrame++; return 0;
         }
         long start = System.nanoTime();
+        int adoptedBackend = -1;
         try {
             long id = geometryJobs.upload(key, uploadRevision, uploadRequested, bytes, () -> {
-                long nativeId = fill.getAsLong();
+                setGeometryMethod(owner, uploadActive);
+                long nativeId;
+                try { nativeId = fill.getAsLong(); }
+                catch (RuntimeException error) {
+                    if (uploadActive == 0 || "geometry-capacity-defer".equals(error.getMessage())) throw error;
+                    uploadJobLog("guFallback v=1 c=" + uploadContext + " method=1 next=0 operation=upload reason=" + error.getMessage());
+                    setGeometryMethod(owner, 0); nativeId = fill.getAsLong();
+                }
                 long[] descriptor = describeAllocation(owner, nativeId);
                 try { return new GpuUploadJobs.Allocation(descriptor, bytes); }
                 catch (RuntimeException error) { remove(owner, nativeId); throw error; }
             });
             if (id != 0) {
                 long actual = geometryJobs.bytes(id);
+                adoptedBackend = geometryJobs.backend(id); geometryMethodBytes[adoptedBackend] += actual;
                 geometryBytesFrame += actual; uploadedThisFrame += actual; uploadPiecesFrame++;
             }
             else deferredThisFrame++;
             return id;
+        } catch (RuntimeException error) {
+            if (!"geometry-capacity-defer".equals(error.getMessage())) throw error;
+            geometryPressure = true; deferredThisFrame++;
+            uploadJobLog("guJob v=1 c=" + uploadContext + " kind=" + key.kind + " bytes=" + bytes + " states=defer reason=capacity");
+            return 0;
         } finally {
             long spent = System.nanoTime() - start;
+            if (adoptedBackend >= 0) geometryMethodNanos[adoptedBackend] += spent;
             uploadNanosFrame += spent;
             if (treeMesh) treeSetupNanosFrame += spent; else geometryNanosFrame += spent;
         }
@@ -1780,6 +1832,9 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
     private static native long add(long owner, byte[] vertices, byte[] indices, boolean wideIndices, boolean stroke);
     private static native void remove(long owner, long item);
     private static native long[] describeAllocation(long owner, long item);
+    private static native String probeGeometry(long owner);
+    private static native void setGeometryMethod(long owner, int method);
+    private static native long[] finishGeometryFrame(long owner);
     private static native void begin(long owner, int width, int height);
     private static native void copyCamera(long owner, float[] matrix);
     private static native void beginLayer(long owner, int width, int height);

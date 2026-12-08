@@ -74,9 +74,14 @@ benchmark workflow only after that workflow produces repeatable real captures.
 ## Verification
 
 Build 1 adds `guCap`, `guSwitch`, `guFallback`, `guReject`, `guLoss` and
-compact `guFrame v=1 s=<renderer-session> rows=<tuples>` records through the same
+compact `guFrame v=2 s=<renderer-session> rows=<tuples>` records through the same
 uploader. Each integer tuple is
 `frame,context,revision,requested,mode,startUs,intervalUs,wallUs,bytes,foregroundUs,treeSetupUs,outcome`.
+Version 2 appends five byte counts then five adopted-job foreground microsecond
+counts in method order 0–4. These use actual allocation owners, including fallback
+and mixed callbacks; their bytes must sum to the tuple's total. Job time includes
+failed attempts before adoption, so it is not isolated backend API time. The reducer
+still accepts version 1 as Current-only and preserves legacy aggregate meanings.
 `mode=-1` means no scene; outcomes 0/1/2 mean completed/no usable surface/error.
 All callbacks are recorded, including zero-upload callbacks. Times are monotonic:
 start is relative to the renderer session, interval is callback-start spacing,

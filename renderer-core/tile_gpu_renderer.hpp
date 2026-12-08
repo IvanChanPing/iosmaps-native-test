@@ -90,6 +90,18 @@ void main() {
     TileGpuRenderer(const TileGpuRenderer&) = delete;
     TileGpuRenderer& operator=(const TileGpuRenderer&) = delete;
 
+    // Purpose: choose storage for new items while preserving mixed resident owners.
+    // Invocation: frame/job selection after a successful isolated capability probe.
+    // Contract: 0 is dedicated current, 1 ordinary pool; mapped is a host comparison
+    // variant under method 1. Existing item owners never change when this is called.
+    // Verification: byte/pixel parity, both fill variants and mixed-residency tests.
+    void setGeometryMethod(unsigned method, bool mapped = false) {
+        if (method > 1) throw std::invalid_argument("Geometry backend not built");
+        geometryMethod_ = method; geometryMapped_ = mapped;
+    }
+    const GeometryPool::Stats& geometryStats() const { return pool_.stats; }
+    bool finishGeometryFrame() { pool_.seal(); return pool_.poll(); }
+
     // Purpose: retain one prepared path, uploading only on its first draw.
     // Invocation: renderer sees a new TilePath identity; native copies immutable bytes.
     // Contract: unique monotonically increasing IDs; stride/count checked before insert.
@@ -119,7 +131,7 @@ void main() {
         if (indices.size() % indexSize != 0) throw std::invalid_argument("Invalid tile index stride");
         const std::size_t count = indices.empty() ? vertices.size() / kStride : indices.size() / indexSize;
         if (count > static_cast<std::size_t>(std::numeric_limits<GLsizei>::max())) throw std::invalid_argument("Tile too large");
-        auto item = std::make_unique<Item>(stroke);
+        auto item = std::make_unique<Item>(stroke, pool_, geometryMethod_, geometryMapped_);
         item->count = static_cast<GLsizei>(count);
         item->buffer.replace(std::move(vertices));
         if (!indices.empty()) {
@@ -131,7 +143,7 @@ void main() {
         items_.emplace(id, std::move(item)); return id;
     }
 
-    // Purpose: publish a complete dedicated-current allocation, or roll back all
+    // Purpose: publish a complete captured-backend allocation, or roll back all
     // of its buffers. Invocation: every geometry JNI family and legacy host draws.
     // Contract: only this owner mutates items/VAOs. Same-context command ordering
     // makes a successful current upload usable without a CPU GPU-completion wait.
@@ -161,8 +173,8 @@ void main() {
     }
     // Purpose: central retirement for eviction, content replacement and rollback.
     // Invocation: render owner after the last intended use; never based on age.
-    // Contract: current dedicated objects are deleted, not recycled by the app;
-    // GLES retains in-flight storage. Pooled ranges require explicit fences later.
+    // Contract: both dedicated names and pool ranges remain physically charged
+    // until the coalesced post-consumer frame fence signals. No range-age expiry.
     // Verification: eviction/recreate and indexed allocation rollback host checks.
     void remove(std::uint64_t id) {
         auto it = items_.find(id);
@@ -179,6 +191,7 @@ void main() {
     // Verification: shifted real-data framebuffer comparison in host acceptance.
     void begin(int width, int height) {
         if (width <= 0 || height <= 0) throw std::invalid_argument("Invalid tile viewport");
+        pool_.poll();
         width_ = width; height_ = height; uploadedBytes = 0; directDraws = 0; stencilDraws = 0; buildingDraws = 0;
         glViewport(0, 0, width, height); glDisable(GL_SCISSOR_TEST); glDisable(GL_DEPTH_TEST);
         glDisable(GL_CULL_FACE); glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
@@ -279,7 +292,7 @@ void main() {
         const auto stride = terrain ? 32U : kBuildingStride;
         if (vertices.size() % stride != 0) throw std::invalid_argument("Invalid building vertex stride");
         ensureBuildingProgram();
-        auto item = std::make_unique<Item>(false);
+        auto item = std::make_unique<Item>(false, pool_, geometryMethod_, geometryMapped_);
         item->building = true;
         item->absolute = terrain;
         item->count = static_cast<GLsizei>(vertices.size() / stride);
@@ -369,7 +382,7 @@ void main() {
                 std::memcpy(dst, v[k], 24); std::memcpy(dst + 24, n, 12);
             }
         }
-        auto item = std::make_unique<Item>(false);
+        auto item = std::make_unique<Item>(false, pool_, geometryMethod_, geometryMapped_);
         item->surface = true; item->count = static_cast<GLsizei>(packed.size() / 36);
         item->buffer.replace(std::move(packed));
         const auto id = ++next_; items_.emplace(id, std::move(item)); return id;
@@ -391,7 +404,7 @@ void main() {
     std::uint64_t addGround(const std::vector<std::uint8_t>& chapter) {
         const auto raster = decode_material_raster(chapter.data(), chapter.size());
         ensureSurfaceProgram();
-        auto item = std::make_unique<Item>(false);
+        auto item = std::make_unique<Item>(false, pool_, geometryMethod_, geometryMapped_);
         item->ground = true; item->groundWidth = raster.width; item->groundHeight = raster.height;
         glGenTextures(1, &item->groundTex);
         glActiveTexture(GL_TEXTURE2); glBindTexture(GL_TEXTURE_2D, item->groundTex);
@@ -467,7 +480,7 @@ void main() {
     std::uint64_t addTreeMesh(std::vector<std::uint8_t> vertices, std::vector<std::uint8_t> astc) {
         if (vertices.empty() || vertices.size() % kTreeStride != 0) throw std::invalid_argument("Invalid tree vertex stride");
         ensureTreeProgram();
-        auto item = std::make_unique<Item>(false);
+        auto item = std::make_unique<Item>(false, pool_, geometryMethod_, geometryMapped_);
         item->tree = true; item->count = static_cast<GLsizei>(vertices.size() / kTreeStride);
         item->astc = std::move(astc);
         item->buffer.replace(std::move(vertices));
@@ -480,7 +493,7 @@ void main() {
     std::uint64_t addTreeInstances(std::vector<std::uint8_t> instances, bool elevated = false) {
         const auto stride = elevated ? 28U : kTreeInstanceStride;
         if (instances.empty() || instances.size() % stride != 0) throw std::invalid_argument("Invalid tree instance stride");
-        auto item = std::make_unique<Item>(false);
+        auto item = std::make_unique<Item>(false, pool_, geometryMethod_, geometryMapped_);
         item->absolute = elevated;
         item->treeInstances = true; item->count = static_cast<GLsizei>(instances.size() / stride);
         item->buffer.replace(std::move(instances));
@@ -512,22 +525,23 @@ void main() {
         if (sample) { glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, mi.tex); }
         if (treeVao_ == 0) glGenVertexArrays(1, &treeVao_);
         glBindVertexArray(treeVao_);
+        const auto meshBase = mi.buffer.slice().offset, instanceBase = ii.buffer.slice().offset;
         glBindBuffer(GL_ARRAY_BUFFER, mi.buffer.name());
         glEnableVertexAttribArray(0); glEnableVertexAttribArray(1); glEnableVertexAttribArray(2);
-        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, kTreeStride, nullptr);
-        glVertexAttribPointer(1, 4, GL_BYTE, GL_TRUE, kTreeStride, reinterpret_cast<void*>(12));
-        glVertexAttribPointer(2, 4, GL_UNSIGNED_BYTE, GL_TRUE, kTreeStride, reinterpret_cast<void*>(16));
+        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, kTreeStride, reinterpret_cast<void*>(meshBase));
+        glVertexAttribPointer(1, 4, GL_BYTE, GL_TRUE, kTreeStride, reinterpret_cast<void*>(meshBase + 12));
+        glVertexAttribPointer(2, 4, GL_UNSIGNED_BYTE, GL_TRUE, kTreeStride, reinterpret_cast<void*>(meshBase + 16));
         glEnableVertexAttribArray(5);
-        glVertexAttribPointer(5, 2, GL_FLOAT, GL_FALSE, kTreeStride, reinterpret_cast<void*>(20));
+        glVertexAttribPointer(5, 2, GL_FLOAT, GL_FALSE, kTreeStride, reinterpret_cast<void*>(meshBase + 20));
         glVertexAttribDivisor(0, 0); glVertexAttribDivisor(1, 0); glVertexAttribDivisor(2, 0); glVertexAttribDivisor(5, 0);
         glBindBuffer(GL_ARRAY_BUFFER, ii.buffer.name());
         glEnableVertexAttribArray(3); glEnableVertexAttribArray(4);
         const auto stride = ii.absolute ? 28U : kTreeInstanceStride;
-        glVertexAttribPointer(3, 2, GL_FLOAT, GL_FALSE, stride, nullptr);
-        glVertexAttribPointer(4, 4, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<void*>(8));
+        glVertexAttribPointer(3, 2, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<void*>(instanceBase));
+        glVertexAttribPointer(4, 4, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<void*>(instanceBase + 8));
         if (ii.absolute) {
             glEnableVertexAttribArray(6);
-            glVertexAttribPointer(6, 1, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<void*>(24));
+            glVertexAttribPointer(6, 1, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<void*>(instanceBase + 24));
             glVertexAttribDivisor(6, 1);
         } else { glDisableVertexAttribArray(6); glVertexAttrib1f(6, 0); }
         glVertexAttribDivisor(3, 1); glVertexAttribDivisor(4, 1);
@@ -671,6 +685,7 @@ void main() {
             else { pair.second->buffer.contextLost(); pair.second->indices.contextLost(); }
         }
         items_.clear();
+        pool_.release(current);
         if (current) { releaseLayer(); if (compositeProgram_) glDeleteProgram(compositeProgram_); }
         layerFbo_ = layerTex_ = layerDepth_ = compositeProgram_ = 0; layerWidth_ = layerHeight_ = 0;
         if (flyover_) { flyover_->release(current); flyover_.reset(); }
@@ -772,7 +787,9 @@ private:
     }
     static constexpr std::size_t kStride = 12;
     struct Item {
-        explicit Item(bool value) : buffer(GL_ARRAY_BUFFER), indices(GL_ELEMENT_ARRAY_BUFFER), stroke(value) {}
+        explicit Item(bool value, GeometryPool& pool, unsigned method, bool mapped)
+            : buffer(GL_ARRAY_BUFFER, &pool, method == 1, mapped),
+              indices(GL_ELEMENT_ARRAY_BUFFER, &pool, method == 1, mapped), stroke(value) {}
         RetainedGpuBuffer buffer; RetainedGpuBuffer indices; bool stroke; bool indexed = false;
         bool ready = false;   // both vertex/index stores committed by uploadNow
         bool building = false;   // 12-byte building vertices (bldg142.hpp), drawn only by drawBuildings
@@ -787,22 +804,31 @@ private:
         std::uint64_t texKey = 0;                          // FNV-1a of the atlas bytes: key into sharedTreeTextures_
         GLenum indexType = 0; GLsizei count = 0;
         GLuint vao = 0, vaoBuffer = 0, vaoIndices = 0;   // per-mesh vertex array (perf, 2026-12-01)
+        std::size_t vaoVertexBase = 0, vaoIndexBase = 0;
+        std::uint64_t vaoVertexRevision = 0, vaoIndexRevision = 0;
     };
     // Per-mesh VAO (Claude 2026-12-01, perf): the vertex layout (3 attribute enables + 3 attribute pointers + 2 buffer
     // binds) used to be re-specified on EVERY draw (~170 draws/frame). Now it is recorded once per mesh and each draw
-    // binds one VAO. Rebuilt if the retained buffer name changes (context recreation). Every raw bind() must run with
+    // binds one VAO. Rebuilt when name/base/allocation revision changes. Every raw bind() must run with
     // the VAO it is meant to modify bound, hence drawCover() for the shared quad.
     void geometry(Item& item, bool draw = true) {
         const GLuint buffer = item.buffer.name(), indices = item.indexed ? item.indices.name() : 0;
-        if (item.vao == 0 || item.vaoBuffer != buffer || item.vaoIndices != indices) {
+        const auto vertices = item.buffer.slice(), elements = item.indices.slice();
+        if (item.vao == 0 || item.vaoBuffer != buffer || item.vaoIndices != indices
+                || item.vaoVertexBase != vertices.offset || item.vaoIndexBase != elements.offset
+                || item.vaoVertexRevision != vertices.revision || item.vaoIndexRevision != elements.revision) {
             if (item.vao == 0) glGenVertexArrays(1, &item.vao);
             glBindVertexArray(item.vao);
-            if (item.surface) bindSurface(buffer); else if (item.building) bindBuilding(buffer, item.absolute); else bind(buffer);
+            if (item.surface) bindSurface(buffer, vertices.offset);
+            else if (item.building) bindBuilding(buffer, item.absolute, vertices.offset);
+            else bind(buffer, vertices.offset);
             if (item.indexed) glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, indices);
             item.vaoBuffer = buffer; item.vaoIndices = indices;
+            item.vaoVertexBase = vertices.offset; item.vaoIndexBase = elements.offset;
+            item.vaoVertexRevision = vertices.revision; item.vaoIndexRevision = elements.revision;
         } else glBindVertexArray(item.vao);
         if (!draw) return;
-        if (item.indexed) glDrawElements(GL_TRIANGLES, item.count, item.indexType, nullptr);
+        if (item.indexed) glDrawElements(GL_TRIANGLES, item.count, item.indexType, reinterpret_cast<void*>(elements.offset));
         else glDrawArrays(GL_TRIANGLES, 0, item.count);
     }
     void drawCover() {
@@ -1066,12 +1092,12 @@ void main() {
         glUseProgram(program_);
         if (surfaceGround_ < 0) throw std::runtime_error("Missing ground uniform");
     }
-    static void bindSurface(GLuint name) {
+    static void bindSurface(GLuint name, std::size_t base) {
         glBindBuffer(GL_ARRAY_BUFFER, name);
         glEnableVertexAttribArray(0); glEnableVertexAttribArray(1); glEnableVertexAttribArray(2);
-        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 36, nullptr);
-        glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, 36, reinterpret_cast<void*>(24));
-        glVertexAttribPointer(2, 3, GL_FLOAT, GL_FALSE, 36, reinterpret_cast<void*>(12));
+        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 36, reinterpret_cast<void*>(base));
+        glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, 36, reinterpret_cast<void*>(base + 24));
+        glVertexAttribPointer(2, 3, GL_FLOAT, GL_FALSE, 36, reinterpret_cast<void*>(base + 12));
     }
     void ensureBuildingProgram() {
         if (buildingProgram_) return;
@@ -1139,19 +1165,19 @@ void main() {
         if (buildingTransform_ < 0 || buildingLift_ < 0 || buildingMVP_ < 0 || buildingDist_ < 0)
             throw std::runtime_error("Missing building uniform");
     }
-    static void bindBuilding(GLuint name, bool terrain) {
+    static void bindBuilding(GLuint name, bool terrain, std::size_t base) {
         const auto stride = terrain ? 32U : kBuildingStride;
         glBindBuffer(GL_ARRAY_BUFFER, name);
         glEnableVertexAttribArray(0); glEnableVertexAttribArray(1); glEnableVertexAttribArray(2);
-        glVertexAttribPointer(0, 2, GL_SHORT, GL_FALSE, stride, nullptr);
-        glVertexAttribPointer(1, 1, terrain ? GL_FLOAT : GL_UNSIGNED_SHORT, GL_FALSE, stride, reinterpret_cast<void*>(terrain ? 12 : 4));
-        glVertexAttribPointer(2, 4, GL_UNSIGNED_BYTE, GL_TRUE, stride, reinterpret_cast<void*>(8));
+        glVertexAttribPointer(0, 2, GL_SHORT, GL_FALSE, stride, reinterpret_cast<void*>(base));
+        glVertexAttribPointer(1, 1, terrain ? GL_FLOAT : GL_UNSIGNED_SHORT, GL_FALSE, stride, reinterpret_cast<void*>(base + (terrain ? 12 : 4)));
+        glVertexAttribPointer(2, 4, GL_UNSIGNED_BYTE, GL_TRUE, stride, reinterpret_cast<void*>(base + 8));
         if (terrain) {
             glEnableVertexAttribArray(3); glEnableVertexAttribArray(4);
-            glVertexAttribPointer(3,3,GL_BYTE,GL_TRUE,stride,reinterpret_cast<void*>(28));
-            glVertexAttribPointer(4,1,GL_FLOAT,GL_FALSE,stride,reinterpret_cast<void*>(16));
+            glVertexAttribPointer(3,3,GL_BYTE,GL_TRUE,stride,reinterpret_cast<void*>(base + 28));
+            glVertexAttribPointer(4,1,GL_FLOAT,GL_FALSE,stride,reinterpret_cast<void*>(base + 16));
             glEnableVertexAttribArray(5);
-            glVertexAttribPointer(5,1,GL_UNSIGNED_SHORT,GL_FALSE,stride,reinterpret_cast<void*>(4));
+            glVertexAttribPointer(5,1,GL_UNSIGNED_SHORT,GL_FALSE,stride,reinterpret_cast<void*>(base + 4));
         } else {
             glDisableVertexAttribArray(3); glDisableVertexAttribArray(4); glDisableVertexAttribArray(5);
             glVertexAttrib3f(3,0,0,1); glVertexAttrib1f(4,0); glVertexAttrib1f(5,0);
@@ -1246,17 +1272,20 @@ void main() { vec4 t = texture(uLayer, vUv); colour = vec4(t.rgb, t.a > 0.0 ? uA
     void setStencil(bool on) { if (on != stencilOn_) { if (on) glEnable(GL_STENCIL_TEST); else glDisable(GL_STENCIL_TEST); stencilOn_ = on; } }
     void setMask(bool on) { if (on != maskOn_) { const GLboolean v = on ? GL_TRUE : GL_FALSE; glColorMask(v, v, v, v); maskOn_ = on; } }
     void setCover(int mode) { if (mode != coverShadow_) { glUniform1i(coverMode_, mode); coverShadow_ = mode; } }
-    static void bind(GLuint name) {
+    static void bind(GLuint name, std::size_t base = 0) {
         glBindBuffer(GL_ARRAY_BUFFER, name);
         glEnableVertexAttribArray(0); glEnableVertexAttribArray(1); glEnableVertexAttribArray(2);
-        glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, kStride, nullptr);
-        glVertexAttribPointer(1, 2, GL_BYTE, GL_TRUE, kStride, reinterpret_cast<void*>(8));
-        glVertexAttribPointer(2, 1, GL_UNSIGNED_BYTE, GL_FALSE, kStride, reinterpret_cast<void*>(10));
+        glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, kStride, reinterpret_cast<void*>(base));
+        glVertexAttribPointer(1, 2, GL_BYTE, GL_TRUE, kStride, reinterpret_cast<void*>(base + 8));
+        glVertexAttribPointer(2, 1, GL_UNSIGNED_BYTE, GL_FALSE, kStride, reinterpret_cast<void*>(base + 10));
     }
     GLuint program_ = 0, vao_ = 0;
     GLint transform_ = -1, radius_ = -1, clip_ = -1, colour_ = -1, stripe_ = -1, coverMode_ = -1;
     int width_ = 1, height_ = 1;
     RetainedGpuBuffer cover_;
+    GeometryPool pool_;
+    unsigned geometryMethod_ = 0;
+    bool geometryMapped_ = false;
     std::unordered_map<std::uint64_t, std::unique_ptr<Item>> items_;
     std::uint64_t next_ = 0;
 };

@@ -11,7 +11,8 @@ import java.util.function.Supplier;
  * Contract: render-owner confined. Keys retain identity tokens, never geometry arrays.
  * A job captures context/content/preference; selection changes do not cancel it.
  * Pending is distinct from resident. Only complete ready descriptors publish IDs.
- * Current is synchronous and owns dedicated buffers; no worker/pool is eligible yet.
+ * Current owns dedicated buffers; the ordinary pool publishes synchronous slices.
+ * Lifecycle records retain the actual buffer names/bases/lengths for offset auditing.
  * Verification: verify_gpu_upload exercises deduplication, stale completion, source
  * lifetime ordering, retirement and preference changes with the production owner.
  */
@@ -46,8 +47,9 @@ final class GpuUploadJobs {
         final long id, vertexName, vertexBase, vertexBytes, indexName, indexBase, indexBytes, vertexRevision, indexRevision;
         final int backend;
         Allocation(long[] a, long bytes) {
-            if (a == null || a.length != 10 || a[0] <= 0 || a[1] != 0 || a[2] < 0 || a[3] != 0
-                    || a[4] < 0 || a[5] < 0 || a[6] != 0 || a[7] < 0 || a[8] < 0 || a[9] < 0
+            if (a == null || a.length != 10 || a[0] <= 0 || a[1] < 0 || a[1] > 1 || a[2] < 0 || a[3] < 0
+                    || a[4] < 0 || a[5] < 0 || a[6] < 0 || a[7] < 0 || a[8] < 0 || a[9] < 0
+                    || (a[1] == 0 && (a[3] != 0 || a[6] != 0))
                     || a[4] > Long.MAX_VALUE - a[7]
                     || (a[4] > 0 && a[2] == 0) || (a[7] > 0 && a[5] == 0))
                 throw new IllegalArgumentException("Invalid ready geometry allocation");
@@ -140,7 +142,7 @@ final class GpuUploadJobs {
 
     /** Purpose: central explicit terminal gate; absence/timeouts never call it.
      * Invocation: actual eviction/content replacement or confirmed context destruction.
-     * Contract: method 0 delegates in-flight deletion to GLES, never recycles ranges.
+     * Contract: native retirement fences gate both dedicated deletion and pool reuse.
      * Lost-context records make no GL calls. Future writers must be joined before reset.
      * Verification: host retire/lost-context tests; driver lifetime checked separately.
      */
@@ -158,13 +160,17 @@ final class GpuUploadJobs {
     }
     long liveBytes() { return liveBytes; }
     long bytes(long id) { Job job = residents.get(id); return job == null ? 0 : job.bytes; }
+    int backend(long id) { return residents.get(id).allocation.backend; }
     boolean adopted(long id) { return residents.containsKey(id); }
     int pending() { return jobs.size() - residents.size(); }
     private void event(Job job, String state) {
         log.accept("guJob v=1 c=" + job.context + " rev=" + job.revision + " j=" + job.number
                 + " tile=" + job.key.tile + " kind=" + job.key.kind + " bytes=" + job.bytes
                 + " content=" + System.identityHashCode(job.key.content)
-                + " requested=" + job.requested + " method=0 states=" + state
+                + " requested=" + job.requested + " method=" + (job.allocation == null ? -1 : job.allocation.backend) + " states=" + state
+                + (job.allocation == null ? "" : " vertex=" + job.allocation.vertexName + "/" + job.allocation.vertexBase
+                        + "/" + job.allocation.vertexBytes + " index=" + job.allocation.indexName + "/"
+                        + job.allocation.indexBase + "/" + job.allocation.indexBytes)
                 + " startNs=" + job.started + " endNs=" + System.nanoTime());
     }
 }

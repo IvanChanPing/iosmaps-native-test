@@ -1,0 +1,303 @@
+#include <GLES3/gl3.h>
+#include <GLES2/gl2ext.h>
+#include <stdexcept>
+#include <cstdint>
+#include <string>
+
+namespace {
+bool forceTimeout = false, forceWaitFailure = false, checkDraw = false;
+GLsync observedFence = nullptr;
+std::uintptr_t vertexBase = 0, indexBase = 0, instanceBase = 0;
+// Purpose: identify the first failing family and originating driver operation.
+// Invocation: host correctness harness only, never the app's measured draw loop.
+// Contract: synchronous KHR messages supplement phase-local glGetError checks;
+// no error is cleared without reporting it, and pixel mismatches name the byte.
+// Verification: saved Step 3 failure must include method/family/variant/GL code.
+std::string drawContext, driverError;
+void GL_APIENTRY debugMessage(GLenum, GLenum type, GLuint, GLenum, GLsizei length,
+                             const GLchar* message, const void*) {
+    if (type == GL_DEBUG_TYPE_ERROR_KHR && driverError.empty()) driverError.assign(message, length);
+}
+void checkPhase(const char* phase) {
+    const auto error = glGetError();
+    if (error != GL_NO_ERROR) throw std::runtime_error(drawContext + " phase=" + phase
+        + " glGetError=" + std::to_string(error) + " operation=" + driverError);
+    driverError.clear();
+}
+GLenum checkedWait(GLsync sync, GLbitfield flags, GLuint64 timeout) {
+    observedFence = sync;
+    if (forceWaitFailure) return GL_WAIT_FAILED;
+    if (forceTimeout) return GL_TIMEOUT_EXPIRED;
+    return glClientWaitSync(sync, flags, timeout);
+}
+void vertexBinding() {
+    void* pointer = nullptr; glGetVertexAttribPointerv(0, GL_VERTEX_ATTRIB_ARRAY_POINTER, &pointer);
+    if (reinterpret_cast<std::uintptr_t>(pointer) != vertexBase) throw std::runtime_error("Vertex allocation base differs at draw");
+}
+void checkedArrays(GLenum mode, GLint first, GLsizei count) {
+    if (checkDraw && mode == GL_TRIANGLES) vertexBinding();
+    glDrawArrays(mode, first, count);
+}
+void checkedElements(GLenum mode, GLsizei count, GLenum type, const void* indices) {
+    if (checkDraw) {
+        vertexBinding();
+        if (reinterpret_cast<std::uintptr_t>(indices) != indexBase) throw std::runtime_error("Index allocation base differs at draw");
+    }
+    glDrawElements(mode, count, type, indices);
+}
+void checkedInstances(GLenum mode, GLint first, GLsizei count, GLsizei instances) {
+    if (checkDraw) {
+        vertexBinding();
+        void* pointer = nullptr; glGetVertexAttribPointerv(3, GL_VERTEX_ATTRIB_ARRAY_POINTER, &pointer);
+        if (reinterpret_cast<std::uintptr_t>(pointer) != instanceBase) throw std::runtime_error("Instance allocation base differs at draw");
+    }
+    glDrawArraysInstanced(mode, first, count, instances);
+}
+}
+#define glClientWaitSync checkedWait
+#define glDrawArrays checkedArrays
+#define glDrawElements checkedElements
+#define glDrawArraysInstanced checkedInstances
+#include "geometry_probe.hpp"
+#undef glClientWaitSync
+#undef glDrawArrays
+#undef glDrawElements
+#undef glDrawArraysInstanced
+#include "host_egl_context.hpp"
+#include <fstream>
+#include <iostream>
+#include <iterator>
+
+// Purpose: correctness proof for pooled ordinary geometry using unchanged real XY.
+// Invocation: verify_geometry_pool NORMALIZED_REAL_XY [more pools].
+// Contract: XY positions exercise each native final layout; no claim that the
+// original capture includes 3D models. Check actual draw-time attribute/index bases,
+// byte and pixel equality, both ordinary fill variants and mixed physical storage.
+// Fence injection controls only the readiness result, never replaces source data.
+// Every building/tree pass ends before the next begin, matching the app caller.
+// Offset coverage failures report allocation names/bases/lengths and the physical
+// ledger so a new slab can be distinguished from an incorrectly reused range.
+// Each family owns a fresh renderer and leading padding: retired earlier families
+// must not push the target into an unpadded new slab and invalidate coverage setup.
+// Repeated dirty updates retain old slices until a real completion fence signals;
+// dedicated/pool bytes share one cap and context recreation restores retained data.
+// Every parity draw must change at least one pixel from the clear color; matching
+// empty frames are not evidence that the indexed/material/instanced geometry drew.
+// Verification: checks fail on offset loss, early recycling, budget drift or state leaks.
+int main(int argc, char** argv) {
+    using iosmaps::test::require;
+    if (argc < 2) return 2;
+    try {
+        iosmaps::test::Context context(4, 4);
+        auto debug = reinterpret_cast<PFNGLDEBUGMESSAGECALLBACKKHRPROC>(eglGetProcAddress("glDebugMessageCallbackKHR"));
+        if (debug) {
+            glEnable(GL_DEBUG_OUTPUT_KHR); glEnable(GL_DEBUG_OUTPUT_SYNCHRONOUS_KHR);
+            debug(debugMessage, nullptr);
+        }
+        glEnable(GL_SAMPLE_COVERAGE); glEnable(GL_SAMPLE_ALPHA_TO_COVERAGE);
+        glDepthMask(GL_FALSE); glViewport(1, 2, 3, 4);
+        require(iosmaps::probeOrdinaryGeometry(), "Ordinary pool smoke probe failed");
+        GLint viewport[4]; glGetIntegerv(GL_VIEWPORT, viewport);
+        GLboolean depthMask; glGetBooleanv(GL_DEPTH_WRITEMASK, &depthMask);
+        require(viewport[0] == 1 && viewport[1] == 2 && viewport[2] == 3 && viewport[3] == 4
+                && !depthMask && glIsEnabled(GL_SAMPLE_COVERAGE) && glIsEnabled(GL_SAMPLE_ALPHA_TO_COVERAGE), "Probe changed caller state");
+        glDisable(GL_SAMPLE_COVERAGE); glDisable(GL_SAMPLE_ALPHA_TO_COVERAGE);
+        std::size_t drawCases = 0, rangeCases = 0, reuseCases = 0;
+        for (int input = 1; input < argc; ++input) {
+            std::ifstream file(argv[input], std::ios::binary);
+            std::vector<std::uint8_t> xy((std::istreambuf_iterator<char>(file)), {});
+            require(!xy.empty() && xy.size() % 8 == 0, "Missing real normalized XY pool");
+            const auto aligned = (xy.size() + 15) & ~std::size_t(15);
+            iosmaps::GeometryPool pool(aligned * 3, aligned * 3);
+            auto a = pool.allocate(xy.size()), b = pool.allocate(xy.size()), c = pool.allocate(xy.size());
+            pool.fill(a, xy.data(), false); pool.fill(b, xy.data(), true); pool.fill(c, xy.data(), false);
+            require(a.offset == 0 && b.offset == aligned && c.offset == aligned * 2, "Allocator offsets differ");
+            const auto before = pool.stats.committed;
+            pool.retire(a); pool.seal(); forceTimeout = true;
+            require(pool.poll() && pool.stats.retired == xy.size(), "Timeout recycled bytes");
+            bool full = false;
+            try { pool.allocate(xy.size()); } catch (const iosmaps::GeometryDeferred&) { full = true; }
+            require(full && pool.stats.committed == before, "Full slab exceeded budget");
+            pool.retire(b); pool.seal(); forceTimeout = false; forceWaitFailure = true;
+            pool.poll(); require(pool.stats.waitError != GL_NO_ERROR && pool.stats.retired == xy.size() * 2, "Wait error did not quarantine");
+            forceWaitFailure = false;
+            // Deliberate blocking wait exists only in this correctness harness.
+            // Production polls always pass flags=0, timeout=0 and never expire by age.
+            require(glClientWaitSync(observedFence, GL_SYNC_FLUSH_COMMANDS_BIT, 1000000000ULL) != GL_WAIT_FAILED,
+                    "Host fence completion failed");
+            glBindBuffer(GL_COPY_READ_BUFFER, c.name);
+            const void* data = glMapBufferRange(GL_COPY_READ_BUFFER, c.offset, c.length, GL_MAP_READ_BIT);
+            require(data && std::memcmp(data, xy.data(), xy.size()) == 0, "Live range overwritten");
+            require(glUnmapBuffer(GL_COPY_READ_BUFFER), "Live range unmap failed");
+            pool.release(true); ++rangeCases;
+
+            iosmaps::GeometryPool stress(aligned * 4, aligned * 3);
+            iosmaps::RetainedGpuBuffer current(GL_ARRAY_BUFFER, &stress);
+            iosmaps::RetainedGpuBuffer pooled(GL_ARRAY_BUFFER, &stress, true, true);
+            current.replace(xy); pooled.replace(xy);
+            current.upload(); pooled.upload();
+            const auto committed = stress.stats.committed;
+            auto read = [&](const iosmaps::GeometrySlice& slice) {
+                std::vector<std::uint8_t> bytes(slice.length);
+                if (!slice.length) return bytes;
+                glBindBuffer(GL_COPY_READ_BUFFER, slice.name);
+                const void* mapped = glMapBufferRange(GL_COPY_READ_BUFFER, slice.offset, slice.length, GL_MAP_READ_BIT);
+                require(mapped != nullptr, "Slice readback mapping failed");
+                std::memcpy(bytes.data(), mapped, slice.length);
+                require(glUnmapBuffer(GL_COPY_READ_BUFFER), "Slice readback unmap failed");
+                return bytes;
+            };
+            for (int cycle = 0; cycle < 60; ++cycle) {
+                const auto old = pooled.slice();
+                pooled.update(0, xy.data(), 8);
+                require(pooled.upload() == xy.size(), "Pooled dirty update byte count differs");
+                const auto fresh = pooled.slice();
+                require(fresh.name != old.name || fresh.offset != old.offset, "Pooled update overwrote live storage");
+                require(read(old) == xy && read(fresh) == xy && read(current.slice()) == xy,
+                        "Mixed residency lost retained bytes");
+                stress.seal(); forceTimeout = true;
+                require(stress.poll() && stress.stats.retired == xy.size(), "Dirty range recycled before fence");
+                forceTimeout = false;
+                const auto status = glClientWaitSync(observedFence, GL_SYNC_FLUSH_COMMANDS_BIT, 1000000000ULL);
+                require(status == GL_ALREADY_SIGNALED || status == GL_CONDITION_SATISFIED, "Reuse fence did not complete");
+                require(!stress.poll() && stress.stats.retired == 0 && stress.stats.live == xy.size() * 2
+                        && stress.stats.committed == committed, "Reuse physical ledger drifted");
+                require(pooled.upload() == 0 && current.upload() == 0, "Resident buffer reuploaded");
+                ++reuseCases;
+            }
+            // Destroy the actual unshared context before invalidating old names.
+            context.recreate(); current.contextLost(); pooled.contextLost(); stress.release(false);
+            require(current.upload() == xy.size() && pooled.upload() == xy.size()
+                    && read(current.slice()) == xy && read(pooled.slice()) == xy, "Mixed context restore differs");
+            current.release(); pooled.release(); stress.release(true);
+
+            const auto count = xy.size() / 8 / 3 * 3;
+            auto layout = [&](std::size_t stride) {
+                std::vector<std::uint8_t> bytes(count * stride, 0);
+                for (std::size_t v = 0; v < count; ++v) std::memcpy(bytes.data() + v * stride, xy.data() + v * 8, 8);
+                return bytes;
+            };
+            const auto flat = layout(12), detailed = layout(24);
+            // Purpose: exercise the emitter's packed layouts with real XY rather
+            // than reinterpret float bits as shorts or collapse every instance.
+            // Invocation: all legacy/terrain building and tree parity variants.
+            // Contract: bldg142::put quantizes XY by 16384; terrain adds Z/base,
+            // material ID and snorm8 normal. Native buildMesh emits 28-byte model
+            // vertices; instances are separate yaw/XYZ-scale records (24/28 B).
+            // Verification: byte parity, visible fragments and nonzero bases below.
+            auto legacy = std::vector<std::uint8_t>(count * 12, 0);
+            auto terrain = std::vector<std::uint8_t>(count * 32, 0);
+            auto trees = layout(28);
+            for (std::size_t v = 0; v < count; ++v) {
+                float position[2]; std::memcpy(position, xy.data() + v * 8, 8);
+                const std::int16_t packed[] = {
+                    static_cast<std::int16_t>(std::lround(position[0] * 16384)),
+                    static_cast<std::int16_t>(std::lround(position[1] * 16384))};
+                std::memcpy(legacy.data() + v * 12, packed, 4);
+                legacy[v * 12 + 8] = 216; legacy[v * 12 + 9] = 213; legacy[v * 12 + 10] = 207;
+                std::memcpy(terrain.data() + v * 32, legacy.data() + v * 12, 12);
+                const std::uint64_t material = (v / 3) % 2 + 1;
+                std::memcpy(terrain.data() + v * 32 + 20, &material, 8);
+                terrain[v * 32 + 30] = 127;
+                trees[v * 28 + 14] = 127;
+                trees[v * 28 + 16] = 64; trees[v * 28 + 17] = 160;
+                trees[v * 28 + 18] = 64; trees[v * 28 + 19] = 255;
+            }
+            const float transform[] = {0, 0, 0, 1, 1, 1, 0};
+            std::vector<std::uint8_t> instances24(24), instances28(28);
+            std::memcpy(instances24.data(), transform, 24);
+            std::memcpy(instances28.data(), transform, 28);
+            // 4x4 has zero covered sample centers for real pool 06. Use the same
+            // larger-target route as verify_tile_gpu_render, preserving all XY.
+            constexpr int extent = 256;
+            // Stencil winding and direct union intentionally differ on overlapping
+            // opposite-winding triangles. Compare each method to its own draw mode.
+            std::vector<std::vector<std::uint8_t>> reference(16);
+            std::vector<std::vector<std::uint8_t>> referenceVertices(8), referenceIndices(8);
+            for (int variant = 0; variant < 3; ++variant) {
+                for (int family = 0; family < 8; ++family) {
+                    iosmaps::GeometryProbeTarget target(extent);
+                    require(target.complete(), "Parity FBO incomplete");
+                    iosmaps::TileGpuRenderer renderer;
+                    renderer.setGeometryMethod(variant ? 1 : 0, variant == 2);
+                    auto padding = renderer.add(flat, {}, false, false); renderer.uploadNow(padding);
+                    drawContext = "input=" + std::string(argv[input]) + " method=" + std::to_string(variant ? 1 : 0)
+                        + " variant=" + std::to_string(variant) + " family=" + std::to_string(family);
+                    checkPhase("before-family");
+                    std::uint64_t id = 0, instances = 0;
+                    if (family < 3) {
+                        std::vector<std::uint8_t> indices;
+                        if (family) {
+                            indices.resize(count * (family == 2 ? 4 : 2));
+                            for (std::uint32_t v = 0; v < count; ++v)
+                                std::memcpy(indices.data() + v * (family == 2 ? 4 : 2), &v, family == 2 ? 4 : 2);
+                        }
+                        id = renderer.add(flat, indices, family == 2, false);
+                    } else if (family == 3) id = renderer.addBuildings(legacy, false);
+                    else if (family == 4) id = renderer.addBuildings(terrain, true);
+                    else if (family == 5) id = renderer.addDetailed(detailed);
+                    else {
+                        id = renderer.addTreeMesh(trees, {});
+                        instances = renderer.addTreeInstances(family == 6 ? instances24 : instances28, family == 7);
+                        renderer.uploadNow(instances); instanceBase = renderer.allocation(instances).vertices.offset;
+                    }
+                    renderer.uploadNow(id);
+                    const auto allocation = renderer.allocation(id);
+                    vertexBase = allocation.vertices.offset; indexBase = allocation.indices.offset;
+                    const auto& stats = renderer.geometryStats();
+                    const auto allocationContext = drawContext + " vertex=" + std::to_string(allocation.vertices.name)
+                        + "/" + std::to_string(vertexBase) + "/" + std::to_string(allocation.vertices.length)
+                        + " index=" + std::to_string(allocation.indices.name) + "/" + std::to_string(indexBase)
+                        + "/" + std::to_string(allocation.indices.length) + " committed=" + std::to_string(stats.committed)
+                        + " live=" + std::to_string(stats.live) + " retired=" + std::to_string(stats.retired)
+                        + " allocations=" + std::to_string(stats.allocations) + " reuses=" + std::to_string(stats.reuses);
+                    require(!variant || vertexBase > 0, (allocationContext + " Pooled vertex test missed nonzero offset").c_str());
+                    require(!variant || family < 1 || family > 2 || indexBase > 0,
+                            (allocationContext + " Pooled index test missed nonzero offset").c_str());
+                    require(!variant || !instances || instanceBase > 0,
+                            (allocationContext + " Pooled instance test missed nonzero offset").c_str());
+                    const auto vertices = read(allocation.vertices), indices = read(allocation.indices);
+                    if (!variant) { referenceVertices[family] = vertices; referenceIndices[family] = indices; }
+                    else require(vertices == referenceVertices[family] && indices == referenceIndices[family],
+                                 (allocationContext + " Packed byte parity differs").c_str());
+                    const float clip[] = {0, 0, 1, 1}, stripe[] = {0, 0, 0, 0}, steep[] = {0, 0, 0};
+                    for (int direct = 0; direct < (family < 3 ? 2 : 1); ++direct) {
+                        renderer.begin(extent, extent); checkDraw = true;
+                        checkPhase("begin");
+                        if (family < 3) renderer.draw(id, 0, extent, extent, clip, 0, 0xff276fc0, stripe, direct != 0);
+                        else if (family < 5) renderer.drawBuildings(id, 0, extent, extent, 0.1f, {0xff808080, 0xffb0b0b0});
+                        else if (family == 5) renderer.drawDetailed(id, 0, extent, extent, clip, 0, 0xffe7e1dc, stripe, steep);
+                        else renderer.drawTrees(id, instances, 0, extent, extent, 0.1f, false, family == 7);
+                        checkDraw = false;
+                        renderer.endBuildings();
+                        checkPhase("draw");
+                        std::vector<std::uint8_t> pixels(extent * extent * 4);
+                        glReadPixels(0, 0, extent, extent, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+                        checkPhase("readback");
+                        std::size_t visible = 0;
+                        for (std::size_t pixel = 0; pixel < pixels.size(); pixel += 4)
+                            if (pixels[pixel] != 249 || pixels[pixel + 1] != 245 || pixels[pixel + 2] != 237) ++visible;
+                        require(visible > 0, (allocationContext + " direct=" + std::to_string(direct)
+                                + " visiblePixels=0: parity draw produced only background").c_str());
+                        auto& expected = reference[family * 2 + direct];
+                        if (variant == 0) expected = pixels;
+                        else if (expected != pixels) {
+                            const auto byte = std::mismatch(expected.begin(), expected.end(), pixels.begin()).first
+                                - expected.begin();
+                            throw std::runtime_error(drawContext + " direct=" + std::to_string(direct) + " pixel=" + std::to_string(byte / 4)
+                                + " channel=" + std::to_string(byte % 4) + " expected=" + std::to_string(expected[byte])
+                                + " actual=" + std::to_string(pixels[byte]));
+                        }
+                        ++drawCases;
+                    }
+                    if (instances) renderer.remove(instances);
+                    renderer.remove(id);
+                    renderer.remove(padding); renderer.finishGeometryFrame(); renderer.release(true);
+                }
+            }
+        }
+        std::cout << "PASS pool probe=1 stateRestore=1 variants=3 drawCases=" << drawCases
+                  << " rangeCases=" << rangeCases << " reuseCases=" << reuseCases
+                  << " offsets=vertex,index,instance bytes=equal timeout=retained waitError=quarantined budget=bounded contextRestore=equal\n";
+    } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
+}

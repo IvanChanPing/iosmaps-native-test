@@ -9,20 +9,15 @@
 #include <string>
 #include <utility>
 #include <vector>
+#include "geometry_pool.hpp"
 
 namespace iosmaps {
 
 // Purpose: describe a completed geometry allocation without transferring ownership.
 // Invocation: TileGpuRenderer ready publication and JNI adoption, never a CPU lease.
-// Contract: backend 0 owns a dedicated name, base zero, and retained rebuild bytes.
-// Later pool owners must supply their own base/revision and retirement implementation.
+// Contract: geometry_pool.hpp defines backend/name/base/length/revision; backend 0
+// owns a dedicated name, backend 1 a bounded slab slice. Both retain rebuild bytes.
 // Verification: retained-buffer and integrated geometry host checks.
-struct GeometrySlice {
-    unsigned backend = 0;
-    GLuint name = 0;
-    std::size_t offset = 0, length = 0;
-    std::uint64_t revision = 0;
-};
 
 // Purpose: retain static tile vertex/index bytes in one GLES buffer across frames.
 // Invocation: render-thread owner calls upload before binding a tile for drawing.
@@ -39,7 +34,8 @@ struct GeometrySlice {
 // GLES readback. Android draw integration and frame-time acceptance are pending.
 class RetainedGpuBuffer {
 public:
-    explicit RetainedGpuBuffer(GLenum target) : target_(target) {
+    explicit RetainedGpuBuffer(GLenum target, GeometryPool* pool = nullptr, bool pooled = false, bool mapped = false)
+        : target_(target), pool_(pool), pooled_(pooled), mapped_(mapped) {
         if (target != GL_ARRAY_BUFFER && target != GL_ELEMENT_ARRAY_BUFFER) {
             throw std::invalid_argument("Static tile buffer requires vertex or index target");
         }
@@ -79,12 +75,37 @@ public:
     // Purpose: prepare a missing GPU resource or transfer only the dirty range.
     // Invocation: before drawing on the resource's current owning GLES context.
     // Contract: returns bytes transferred; clean reuse performs no GLES calls.
+    // Managed dedicated and pooled stores share a physical ledger. A pooled dirty
+    // update writes a new slice and retires the old slice, never live overwrite.
     // Errors throw without clearing dirtiness. The caller handles/report errors;
     // this class never substitutes an empty success or silently retries.
     // Verification: readback after initial/range/resize/context-recreation uploads.
     std::size_t upload() {
         if (bytes_.empty()) return 0;
         if (allocated_ && dirtyBegin_ == dirtyEnd_) return 0;
+        if (pool_ && pooled_) {
+            auto candidate = pool_->allocate(bytes_.size());
+            try { pool_->fill(candidate, bytes_.data(), mapped_); }
+            catch (...) { pool_->discard(candidate); throw; }
+            if (slice_.length) pool_->retire(slice_);
+            slice_ = candidate; name_ = candidate.name; revision_ = candidate.revision;
+            allocated_ = true; dirtyBegin_ = dirtyEnd_ = 0;
+            return bytes_.size();
+        }
+        if (pool_ && !allocated_) {
+            // Dedicated method 0 remains a distinct store; its physical bytes stay
+            // charged until a frame fence permits deletion of any superseded name.
+            pool_->reserveDedicated(bytes_.size());
+            GLuint candidate = 0;
+            try {
+                glGenBuffers(1, &candidate); check("glGenBuffers");
+                glBindBuffer(GL_COPY_WRITE_BUFFER, candidate); check("glBindBuffer");
+                glBufferData(GL_COPY_WRITE_BUFFER, bytes_.size(), bytes_.data(), GL_STATIC_DRAW); check("glBufferData");
+            } catch (...) { pool_->cancelDedicated(candidate, bytes_.size()); throw; }
+            if (name_) pool_->retireDedicated(name_, dedicatedBytes_);
+            name_ = candidate; dedicatedBytes_ = bytes_.size(); allocated_ = true; ++revision_;
+            dirtyBegin_ = dirtyEnd_ = 0; return bytes_.size();
+        }
         if (name_ == 0) {
             glGenBuffers(1, &name_);
             check("glGenBuffers");
@@ -115,15 +136,22 @@ public:
     GeometrySlice slice() const {
         if (!bytes_.empty() && (!allocated_ || dirtyBegin_ != dirtyEnd_))
             throw std::logic_error("Geometry allocation is not ready");
-        return {0, name_, 0, bytes_.size(), revision_};
+        return pooled_ && pool_ ? slice_ : GeometrySlice{0, name_, 0, bytes_.size(), revision_};
     }
 
     // Purpose: release a GPU allocation without discarding recoverable CPU bytes.
     // Invocation: render owner evicts tile or tears down its still-current context.
     // Contract: never call with a different context current; contextLost is the
-    // separate path after actual context loss. Next upload recreates the resource.
+    // separate path after actual context loss. Managed names/ranges retire behind
+    // the frame fence; standalone current buffers retain their immediate-delete API.
+    // Next upload recreates the resource.
     // Verification: host deletion followed by recreation and exact readback.
     void release() {
+        if (pool_) {
+            if (pooled_) { if (slice_.length) pool_->retire(slice_); }
+            else if (name_) pool_->retireDedicated(name_, dedicatedBytes_);
+            contextLost(); return;
+        }
         if (name_ != 0) {
             glDeleteBuffers(1, &name_);
             check("glDeleteBuffers");
@@ -137,6 +165,7 @@ public:
     // Verification: host destroys/recreates EGL context before reupload/readback.
     void contextLost() {
         name_ = 0;
+        slice_ = {}; dedicatedBytes_ = 0;
         allocated_ = false;
         dirtyBegin_ = 0;
         dirtyEnd_ = bytes_.size();
@@ -150,6 +179,10 @@ private:
         }
     }
     GLenum target_;
+    GeometryPool* pool_ = nullptr;
+    bool pooled_ = false, mapped_ = false;
+    GeometrySlice slice_;
+    std::size_t dedicatedBytes_ = 0;
     GLuint name_ = 0;
     bool allocated_ = false;
     std::uint64_t revision_ = 0;

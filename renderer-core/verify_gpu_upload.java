@@ -47,6 +47,11 @@ public final class verify_gpu_upload {
             if (line.startsWith("guFrame")) tuples += line.substring(line.indexOf("rows=") + 5).split(";").length;
         }
         require(tuples == 360, "Callbacks sampled/lost");
+        GpuUploadTrace mixed = new GpuUploadTrace();
+        long[] methodBytes = {20, 40, 0, 0, 0}, methodNanos = {1000, 2000, 0, 0, 0};
+        mixed.record(7, 1, 1, 1, 1, 0, 1, 1, 4, 60, 3, 0, 0, methodBytes, methodNanos);
+        methodBytes[1] = 999; methodNanos[1] = 999000;
+        require(mixed.drain(0).get(1).endsWith(",20,40,0,0,0,1,2,0,0,0"), "Backend scratch arrays were not copied");
         require(bytes < 48 * 1024, "120 Hz frames leave insufficient uploader headroom");
         require(trace.drain(0).isEmpty(), "Drain repeated callbacks");
         Files.write(Path.of(args[0]), lines, StandardCharsets.UTF_8);
@@ -68,7 +73,7 @@ public final class verify_gpu_upload {
         long total = concurrentLines.stream().filter(s -> s.startsWith("guFrame"))
                 .mapToInt(s -> s.substring(s.indexOf("rows=") + 5).split(";").length).sum();
         require(total == 500, "Concurrent drain lost callbacks");
-        System.out.println("PASS methods=5 frames=" + tuples + " bytesPer3s=" + bytes
+        System.out.println("PASS methods=5 mixedSnapshot=1 frames=" + tuples + " bytesPer3s=" + bytes
                 + " recordNanos=" + recordNanos + " overflowDropped=76 concurrentFrames=" + total);
     }
 
