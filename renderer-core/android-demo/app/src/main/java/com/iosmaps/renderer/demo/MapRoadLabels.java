@@ -62,12 +62,14 @@ final class MapRoadLabels {
     // roadLabelDiag v=2 only has per-second sums, which cannot say what makes a single 20-35 ms label frame.
     private long frStageNs, frUploadNs, frPageNs, frPlaceNs, frFadeNs, frEmitNs, frOccNs, frEntriesNs, frExitsNs, frFlushNs;
     private int frUploads, frEntries, frExits, frHidden; private long frExitMaxNs, frPreNs, frHideNs;
+    private long frPlcNs; private int frPlc;   // place-name (non-road) branch of the entries loop
     String frameSplit() {
         return " lStage=" + frStageNs / 1000 + " lEnt=" + frEntriesNs / 1000 + " lPlace=" + frPlaceNs / 1000
                 + " lFade=" + frFadeNs / 1000 + " lEmit=" + frEmitNs / 1000 + " lOcc=" + frOccNs / 1000
                 + " lUp=" + frUploadNs / 1000 + " lUps=" + frUploads + " lPage=" + frPageNs / 1000
                 + " lPre=" + frPreNs / 1000 + " lHide=" + frHideNs / 1000 + " lHid=" + frHidden
-                + " lExit=" + frExitsNs / 1000 + " lExits=" + frExits + " lExitMax=" + frExitMaxNs / 1000 + " lFlush=" + frFlushNs / 1000 + " lN=" + frEntries;
+                + " lExit=" + frExitsNs / 1000 + " lExits=" + frExits + " lExitMax=" + frExitMaxNs / 1000 + " lFlush=" + frFlushNs / 1000 + " lN=" + frEntries
+                + " lPlc=" + frPlcNs / 1000 + " lPlcN=" + frPlc;
     }
     private FloatBuffer quad = ByteBuffer.allocateDirect(1024 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer();
     private final float[] vertices = new float[16];
@@ -135,7 +137,7 @@ final class MapRoadLabels {
     boolean draw(NativeGpuRenderer.Scene snapshot, List<NativeGpuRenderer.Tile> tiles, int width, int height, float zoom,
                  float[] camera, long depthVersion) {
         frStageNs = frUploadNs = frPageNs = frPlaceNs = frFadeNs = frEmitNs = frOccNs = frEntriesNs = frExitsNs = frFlushNs = 0;
-        frUploads = frEntries = frExits = frHidden = 0; frExitMaxNs = frPreNs = frHideNs = 0;
+        frUploads = frEntries = frExits = frHidden = 0; frExitMaxNs = frPreNs = frHideNs = 0; frPlcNs = 0; frPlc = 0;
         if (width <= 0 || height <= 0) return false;
         this.width = width; this.height = height;
         IosRoadStyles sheet = IosRoadStyles.loaded();
@@ -203,6 +205,8 @@ final class MapRoadLabels {
             if (tile == null) continue;
             frEntries++;
             if (!e.road) {
+                long plcStarted = System.nanoTime();   // lPlc: place-name branch (was untimed; FrameDiag 6d9ad2d)
+                try {
                 NativeMapGeometry.PlaceLabel place = e.placeLabel;
                 float down = 1f - place.y;
                 if (place.x < tile.left || place.x > tile.right || down < tile.top || down > tile.bottom
@@ -215,6 +219,7 @@ final class MapRoadLabels {
                 if (opacity < 1f) deferred = true;
                 drawGlyph(glyph, 0f, opacity, e.scale);
                 continue;
+                } finally { frPlcNs += System.nanoTime() - plcStarted; frPlc++; }
             }
             NativeMapGeometry.RoadLabel label = e.roadLabel;
             float down = 1f - label.y; // coverage clips are Y-down; decoded road coordinates are Y-up

@@ -1,6 +1,7 @@
 # Changelog
 
 ## 2026-12-07 3D ground shows its real colours (green cemeteries and parks)
+- 2026-12-08: Smoother map: a new Screen 60/90/120 Hz button (the map was stuck at 60 Hz), less work on every camera move, the zoom fade no longer re-draws the old view when nothing moved, and street-name depth checks no longer make the phone wait for the graphics chip. The map looks the same.
 - 2026-12-08: Test build with a full stutter check: every step of drawing a frame is now timed, plus how long the graphics chip takes, how long the phone waits between frames, main-thread camera work, memory clean-ups, phone heat, processor speed and the busiest background jobs. The map looks the same.
 - Fewer hitches when new street names appear: starting a new page for name images no longer clears 4 MB in one frame, only the thin border around each name.
 - Test builds now record, for each slow frame, which part of drawing street and place names took the time, so the next label speed-up can target the right step.
