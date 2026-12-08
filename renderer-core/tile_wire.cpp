@@ -392,7 +392,7 @@ std::vector<std::uint8_t> tile_geometry(const std::vector<std::uint8_t>& tile, u
         }
     }
     std::vector<std::uint8_t> out;
-    be(out, 0x4e585950); be(out, 12); be(out, 3);
+    be(out, 0x4e585950); be(out, 13); be(out, 3);   // 13 (2026-12-08): + DvMt material id per NXYP/4 mesh and NXYP/10 record
     for (const auto& pool : pools) {
         be(out, static_cast<std::uint32_t>(pool.shapes.size()));
         be(out, static_cast<std::uint32_t>(pool.vertices.size()));
@@ -454,6 +454,7 @@ std::vector<std::uint8_t> tile_geometry(const std::vector<std::uint8_t>& tile, u
     for (const auto& mesh : surface) {
         be(out, static_cast<std::uint32_t>(mesh.attributes.size()));
         for (const auto& [key, value] : mesh.attributes) { be(out, key); be(out, value); }
+        be(out, static_cast<std::uint32_t>(mesh.material_id >> 32)); be(out, static_cast<std::uint32_t>(mesh.material_id));
         be(out, mesh.has_mapping ? 1U : 0U);
         for (float f : mesh.mapping) { std::uint32_t raw; std::memcpy(&raw, &f, 4); be(out, raw); }
         be(out, static_cast<std::uint32_t>(mesh.triangles.size()));
@@ -511,6 +512,7 @@ std::vector<std::uint8_t> tile_geometry(const std::vector<std::uint8_t>& tile, u
     for (const auto& mesh : surface) {
         be(out, static_cast<std::uint32_t>(mesh.attributes.size()));
         for (const auto& [key, value] : mesh.attributes) { be(out, key); be(out, value); }
+        be(out, static_cast<std::uint32_t>(mesh.material_id >> 32)); be(out, static_cast<std::uint32_t>(mesh.material_id));
         be(out, mesh.has_mapping ? 1U : 0U);
         for (float f : mesh.mapping) fp(f);
         be(out, static_cast<std::uint32_t>(mesh.triangle_z.size() * 3));

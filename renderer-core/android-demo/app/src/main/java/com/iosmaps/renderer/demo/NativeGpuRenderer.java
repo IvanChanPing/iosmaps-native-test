@@ -899,7 +899,9 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             double metres = tile.span * 40075016.686 / 4096.0 * Math.cos(lat);
             for (NativeMapGeometry.LaneGroup lane : g.lanes) {
                 if (detailed3d) continue;
-                if (styles.widths(lane.style, z, widths)) path(item, lane.path, tile, tx, ty, unit,
+                // Lane dashes (2026-12-08): dashed/striped lanes carry their material stripe width in metres.
+                if (lane.widthM > 0) path(item, lane.path, tile, tx, ty, unit, (float) (lane.widthM / (2 * metres)), lane.color, 0, 0, 0, 0);
+                else if (styles.widths(lane.style, z, widths)) path(item, lane.path, tile, tx, ty, unit,
                         (float) (widths[0] / (2 * metres)), lane.color, 0, 0, 0, 0);
             }
         }
@@ -1095,7 +1097,8 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
                         : s.appleColors ? styles.appleFill(d.style, d.variant, z) : styles.fill(d.style, z);
                 if ((color >>> 24) == 0) continue;
                 float radius = 0;
-                if (d.lane) {
+                if (d.lane && d.laneWidthM > 0) radius = (float) (d.laneWidthM / (2 * metres));   // lane dashes: material stripe width
+                else if (d.lane) {
                     if (!styles.widths(d.style, d.variant, z, widths)) continue;
                     radius = (float) (widths[0] / (2 * metres));
                 }

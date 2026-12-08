@@ -14,6 +14,7 @@ struct SurfaceMesh {
     std::array<float, 4> mapping{};                                   // directional texture mapping (originX, originY, dirX, dirY)
     bool has_mapping = false;
     std::vector<std::vector<float>> lines;                            // mgcl polyline strips: x,y pairs in tile units, y up
+    std::uint64_t material_id = 0;                                    // bound DvMt material (lane_marking textures for lanes)
     // Purpose: preserve source elevation without changing MAP's XY representation.
     // Invocation: read_surface_meshes; Contract: one local-tile Z per XY vertex,
     // including each polyline strip; metres = local Z * z_div (this tile's header).

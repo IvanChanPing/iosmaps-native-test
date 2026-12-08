@@ -481,7 +481,9 @@ public final class NativeTileClient {
         IosRoadStyles styles = IosRoadStyles.load(assets);   // decode needs the styles (usually loaded by now)
         IosBuildingAppearance.load(assets);
         long t = System.nanoTime();
-        NativeMapGeometry tile = read(response, styles, split, key.z, keep3d, keepDetail);
+        LaneDash.Context laneCtx = LaneDash.Context.of(key);   // lane dashes: tile zoom + metres per tile unit
+        boolean[] lanesIncomplete = {false};
+        NativeMapGeometry tile = lanePart(read(response, styles, split, key.z, keep3d, keepDetail, laneCtx), lanesIncomplete);
         decodeNanos += System.nanoTime() - t;
         Tileset roadSet = manifest.roads;
         if (roadSet != null && roadSet.zooms.contains(key.z)) {
@@ -491,7 +493,7 @@ public final class NativeTileClient {
             catch (AuthenticationExpired expired) { if (!refreshIfStale(seen)) throw expired; roadResponse = request(20, key, trace); }
             if (!stillWanted.getAsBoolean()) throw new TileSkipped();
             t = System.nanoTime();
-            tile = tile.withRoads(read(roadResponse, styles, split, key.z, keep3d, keepDetail));
+            tile = tile.withRoads(lanePart(read(roadResponse, styles, split, key.z, keep3d, keepDetail, laneCtx), lanesIncomplete));
             decodeNanos += System.nanoTime() - t;
         }
         // Crosswalks: style-58 street-surface tile of the same key (box-side: z17/38592/49264 HTTP200, 14 crosswalk meshes).
@@ -504,7 +506,7 @@ public final class NativeTileClient {
             catch (AuthenticationExpired expired) { if (!refreshIfStale(seen)) throw expired; surfaceResponse = request(58, key, trace); }
             if (!stillWanted.getAsBoolean()) throw new TileSkipped();
             t = System.nanoTime();
-            tile = tile.withSurface(read(surfaceResponse, styles, split, key.z, keep3d, keepDetail));
+            tile = tile.withSurface(lanePart(read(surfaceResponse, styles, split, key.z, keep3d, keepDetail, laneCtx), lanesIncomplete));
             decodeNanos += System.nanoTime() - t;
             // Ground raster from an ancestor (Claude 2026-12-07, user: "I want ones like that to be green"). Apple ships the
             // chapter-155 ground raster only at z14/z15 (Queens probe: z16/z17 style-58 tiles colour PINETerrain with one flat
@@ -695,7 +697,7 @@ public final class NativeTileClient {
         tile.has3d = keep3d;   // flat-only result (Map-mode load fix): TileStore re-fetches it in full for 3D
         tile.detailSkipped = keep3d && (!keepDetail || !keepTreeTiles);
         if (tile.detailSkipped) trace.append(" lowDetail");
-        tile.diskCacheable = !buildingsIncomplete && !treesIncomplete;   // retry missing buildings next time instead of saving the gap
+        tile.diskCacheable = !buildingsIncomplete && !treesIncomplete && !lanesIncomplete[0];   // lane patterns too (2026-12-08)   // retry missing buildings next time instead of saving the gap
         long[] dbgSec = NativeMapGeometry.DBG_DECODE.get();   // DBG/decode
         trace.append(" DBG/decode javaSecMs=");   // DBG/decode
         for (int i = 0; i < dbgSec.length; i++) trace.append(i == 0 ? "" : ",").append(dbgSec[i] / 1_000_000);   // DBG/decode
@@ -808,11 +810,20 @@ public final class NativeTileClient {
         return read(response, styles, split, zoom, keep3d, keep3d);
     }
     private static NativeMapGeometry read(byte[] response, IosRoadStyles styles, long[] split, int zoom, boolean keep3d, boolean keepDetail) throws IOException {
+        return read(response, styles, split, zoom, keep3d, keepDetail, null);
+    }
+    /** Lane dashes (2026-12-08): ORs a decoded part's missing-lane-pattern flag into the tile's flag. */
+    private static NativeMapGeometry lanePart(NativeMapGeometry g, boolean[] lanesIncomplete) {
+        lanesIncomplete[0] |= g.lanesIncomplete;
+        return g;
+    }
+    private static NativeMapGeometry read(byte[] response, IosRoadStyles styles, long[] split, int zoom, boolean keep3d,
+                                          boolean keepDetail, LaneDash.Context laneCtx) throws IOException {
         long t = System.nanoTime();
         byte[] geometry = decode(response, zoom);   // zoom selects Apple's curve LOD tolerance
         long t2 = System.nanoTime();
         if (geometry == null) throw new IOException("Native decoder returned no geometry");
-        NativeMapGeometry g = NativeMapGeometry.read(new ByteArrayInputStream(geometry), styles, keep3d, keepDetail);
+        NativeMapGeometry g = NativeMapGeometry.read(new ByteArrayInputStream(geometry), styles, keep3d, keepDetail, laneCtx);
         split[0] += t2 - t; split[1] += System.nanoTime() - t2;
         return g;
     }

@@ -48,6 +48,9 @@ public final class NativeMapGeometry {
     String sourceVersion;
     /** False when a building child failed to download/decode: keep in memory, never in the decoded disk cache. */
     volatile boolean diskCacheable = true;
+    /** Lane dashes (2026-12-08): a lane material pattern was not available while decoding (lanes drawn solid) -> do not
+     *  save this tile to disk, so the next load builds the dashes. */
+    boolean lanesIncomplete;
     /** Line shapes whose attributes matched no Apple style (logged by NativeMapView, not drawn). */
     final int unmatchedRoads;
     /** PINECrosswalk meshes (NXYP/4 material {5:19,100:11}) of the style-58 street-surface tile; empty before NXYP/4. */
@@ -187,8 +190,10 @@ public final class NativeMapGeometry {
     /** One Apple lane-marking style + marking colour and every strip of this tile that uses it (open polylines). */
     static final class LaneGroup {
         final int style, color;
+        final float widthM;   // lane dashes (2026-12-08): stripe width in metres from the lane material; 0 = STYL width (old)
         final TilePath path = new TilePath();
-        LaneGroup(int style, int color) { this.style = style; this.color = color; }
+        LaneGroup(int style, int color) { this(style, color, 0); }
+        LaneGroup(int style, int color, float widthM) { this.style = style; this.color = color; this.widthM = widthM; }
     }
 
     /** One Apple surface attribute variant and every surface triangle of this tile that uses it. */
@@ -629,10 +634,15 @@ public final class NativeMapGeometry {
      *  level is only shown zoomed out skips the detailed street-surface section (kerbs, sidewalks, rounded corners);
      *  the rest of its 3D data (ground raster, trees in the tile itself) stays. */
     public static NativeMapGeometry read(InputStream stream, IosRoadStyles styles, boolean keep3d, boolean keepDetail) throws IOException {
+        return read(stream, styles, keep3d, keepDetail, null);
+    }
+    /** laneCtx (2026-12-08, lane dashes): the tile's zoom + metres per unit; null = lanes stay solid (old behaviour). */
+    public static NativeMapGeometry read(InputStream stream, IosRoadStyles styles, boolean keep3d, boolean keepDetail,
+                                         LaneDash.Context laneCtx) throws IOException {
         DataInputStream input = new DataInputStream(stream);
         long[] dbg = DBG_DECODE.get(); long dbgT = System.nanoTime();   // DBG/decode
         int version;
-        if (input.readInt() != 0x4e585950 || ((version = input.readInt()) < 1 || version > 12)
+        if (input.readInt() != 0x4e585950 || ((version = input.readInt()) < 1 || version > 13)
                 || input.readInt() != 3) {
             throw new IOException("Unsupported map geometry");
         }
@@ -753,7 +763,9 @@ public final class NativeMapGeometry {
         java.util.List<Crosswalk> crosswalks = new java.util.ArrayList<>();
         Map<String, SurfaceGroup> surfaceGroups = new LinkedHashMap<>();
         Map<String, Integer> surfaceCache = new HashMap<>();
-        Map<Integer, LaneGroup> laneGroups = new LinkedHashMap<>();
+        Map<Object, LaneGroup> laneGroups = new LinkedHashMap<>();
+        Map<Long, double[]> laneDistance = new HashMap<>();   // lane dashes: one running distance per material (native V)
+        boolean lanesIncomplete = false;
         if (version >= 4) {
             int meshes = input.readInt();
             if (meshes < 0 || meshes > (1 << 16)) throw new IOException("Invalid surface mesh count");
@@ -767,6 +779,8 @@ public final class NativeMapGeometry {
                     attrs.put(key, value);
                     if (key == 100 && value == 11) crosswalk = true;
                 }
+                // NXYP/13: the mesh's bound DvMt material (lane_marking texture for lane meshes).
+                long materialId = version >= 13 ? ((input.readInt() & 0xffffffffL) << 32) | (input.readInt() & 0xffffffffL) : 0;
                 Crosswalk c = new Crosswalk();
                 c.mapped = input.readInt() == 1;
                 c.originX = input.readFloat(); c.originY = input.readFloat(); c.dirX = input.readFloat(); c.dirY = input.readFloat();
@@ -787,13 +801,48 @@ public final class NativeMapGeometry {
                         lane = laneGroups.get(laneKey);
                         if (lane == null) { lane = new LaneGroup(style, markColor); laneGroups.put(laneKey, lane); }
                     }
+                    // Lane dashes (2026-12-08): with the material's pattern, each strip is cut into its lit pieces per stripe
+                    // (LaneDash), one LaneGroup per stripe at the material's width; without it the strip stays solid.
+                    LaneDash.Pattern pattern = lane != null && laneCtx != null && materialId != 0
+                            ? TreeAssets.INSTANCE.lanePattern(materialId, laneCtx.zoom) : null;
+                    if (lane != null && laneCtx != null && materialId != 0 && pattern == null) lanesIncomplete = true;
+                    LaneGroup[] stripeGroups = null;
+                    java.util.List<java.util.List<float[]>> pieces = null;
+                    double[] acc = null;
+                    if (pattern != null) {
+                        stripeGroups = new LaneGroup[pattern.stripes()];
+                        pieces = new java.util.ArrayList<>();
+                        for (int st = 0; st < stripeGroups.length; st++) {
+                            String dashKey = style + ":" + markColor + ":" + Long.toHexString(materialId) + ":" + st;
+                            LaneGroup sg = laneGroups.get(dashKey);
+                            if (sg == null) {
+                                sg = new LaneGroup(style, markColor, pattern.width[st] * pattern.widthM);
+                                laneGroups.put(dashKey, sg);
+                            }
+                            stripeGroups[st] = sg;
+                            pieces.add(new java.util.ArrayList<>());
+                        }
+                        acc = laneDistance.computeIfAbsent(materialId, k -> new double[1]);
+                    }
                     for (int s = 0; s < strips; s++) {
                         int n = input.readInt();
                         if (n < 0 || n % 2 != 0 || n > (1 << 22)) throw new IOException("Invalid lane strip size");
                         float[] xy = readFloats(input, n);
                         if (lane == null || n < 4) continue;   // no Apple style / colour: not drawn
-                        lane.path.moveTo(xy[0], xy[1]);
-                        for (int i = 2; i < n; i += 2) lane.path.lineTo(xy[i], xy[i + 1]);
+                        if (pattern == null) {
+                            lane.path.moveTo(xy[0], xy[1]);
+                            for (int i = 2; i < n; i += 2) lane.path.lineTo(xy[i], xy[i + 1]);
+                            continue;
+                        }
+                        for (java.util.List<float[]> list : pieces) list.clear();
+                        LaneDash.split(xy, 2, laneCtx.metresPerUnit, pattern, acc, pieces);
+                        for (int st = 0; st < stripeGroups.length; st++) {
+                            for (float[] piece : pieces.get(st)) {
+                                if (piece.length < 4) continue;
+                                stripeGroups[st].path.moveTo(piece[0], piece[1]);
+                                for (int i = 2; i < piece.length; i += 2) stripeGroups[st].path.lineTo(piece[i], piece[i + 1]);
+                            }
+                        }
                     }
                     continue;
                 }
@@ -907,7 +956,12 @@ public final class NativeMapGeometry {
         TreeInstances trees = version >= 9 ? TreeInstances.readWire(input) : TreeInstances.EMPTY;
         dbgT = dbgLap(dbg, 7, dbgT);   // DBG/decode
         DetailedSurface[] detailed = DetailedSurface.EMPTY;
-        if (version >= 10) { if (keep3d && keepDetail) detailed = DetailedSurface.readWire(input, styles); else DetailedSurface.skipWire(input); }
+        if (version >= 10) {
+            boolean[] detailIncomplete = {false};
+            if (keep3d && keepDetail) detailed = DetailedSurface.readWire(input, styles, version, laneCtx, detailIncomplete);
+            else DetailedSurface.skipWire(input, version);
+            lanesIncomplete |= detailIncomplete[0];
+        }
         dbgT = dbgLap(dbg, 8, dbgT);   // DBG/decode
         if (version >= 11) trees = trees.readElevations(input);
         dbgT = dbgLap(dbg, 9, dbgT);   // DBG/decode
@@ -922,6 +976,7 @@ public final class NativeMapGeometry {
         result.trees = trees;
         result.detailed = detailed;
         result.has3d = keep3d;
+        result.lanesIncomplete = lanesIncomplete;
         dbgLap(dbg, 10, dbgT);   // DBG/decode
         result.ground = ground;
         return result;
@@ -997,7 +1052,7 @@ public final class NativeMapGeometry {
     // Appearance group style/attrs are serialized explicitly: composed base-label groups may not be drawn roads.
     // Readback interns groups within a tile; no per-label 24-row appearance array is allocated.
     // Verification: source/reader order and real NXYP/7 labels checked; Android presentation remains separate.
-    static final int CACHE_FORMAT = 22;   // 22 (2026-12-08): TilePath distance copies after water/polygon/road/surface paths.
+    static final int CACHE_FORMAT = 23;   // 23 (2026-12-08): lane stripe widths (lane dashes). 22 (2026-12-08): TilePath distance copies after water/polygon/road/surface paths.
     // was 21   // 21 (2026-12-07): ground raster cell (span/col/row) for rasters borrowed from an ancestor.
     // was 20   // 20 (2026-12-07): iOS ground material raster (GroundRaster) after terrain buildings.
     // was 19   // 19 (2026-12-05): detailed ground re-based onto the flat map (no floating).
@@ -1018,7 +1073,7 @@ public final class NativeMapGeometry {
             out.writeInt(g.style); out.writeInt(g.order); writeAttrs(out, g.attrs); g.path.writePacked(out); g.path.writeLods(out);
         }
         out.writeInt(lanes.length);
-        for (LaneGroup g : lanes) { out.writeInt(g.style); out.writeInt(g.color); g.path.writePacked(out); }
+        for (LaneGroup g : lanes) { out.writeInt(g.style); out.writeInt(g.color); out.writeFloat(g.widthM); g.path.writePacked(out); }
         out.writeInt(crosswalks.length);
         for (Crosswalk c : crosswalks) {
             out.writeBoolean(c.mapped); out.writeFloat(c.originX); out.writeFloat(c.originY);
@@ -1069,7 +1124,7 @@ public final class NativeMapGeometry {
             surfaces[i].path.readPacked(in); surfaces[i].path.readLods(in);
         }
         LaneGroup[] lanes = new LaneGroup[count(in)];
-        for (int i = 0; i < lanes.length; i++) { lanes[i] = new LaneGroup(in.readInt(), in.readInt()); lanes[i].path.readPacked(in); }
+        for (int i = 0; i < lanes.length; i++) { lanes[i] = new LaneGroup(in.readInt(), in.readInt(), in.readFloat()); lanes[i].path.readPacked(in); }
         Crosswalk[] crosswalks = new Crosswalk[count(in)];
         for (int i = 0; i < crosswalks.length; i++) {
             Crosswalk c = new Crosswalk();

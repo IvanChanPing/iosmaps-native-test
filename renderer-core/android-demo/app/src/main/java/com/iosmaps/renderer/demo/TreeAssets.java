@@ -126,6 +126,57 @@ final class TreeAssets {
         return null;
     }
 
+    // Lane dashes (Claude 2026-12-08): one LaneDash.Pattern per integer zoom 0..26 for each lane DvMt material.
+    private final ConcurrentHashMap<String, LaneDash.Pattern[]> lanePatterns = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, Long> laneFailedAt = new ConcurrentHashMap<>();
+    /** Purpose: the dash/stripe layout of one lane material (style-60 DvMt, ribbon selector client0=3).
+     * Invocation: tile workers while building lane geometry (NativeMapGeometry / DetailedSurface), never the GL thread.
+     * Contract: blocking fetch through the signed disk cache on first use, cached per material; null while assets are
+     * unavailable or after a failure (30 s retry) -> the caller draws the lane solid as before. Width absent -> 0.2 m
+     * (native live default, 8781e79 TESTAPP_RIBBON_DEFAULT_WIDTH_M). Logs one lanePattern line per material.
+     * Verification: host decode of the 9 real Manhattan lane materials (/tmp/lanedash); device UNVERIFIED. */
+    LaneDash.Pattern lanePattern(long id, int zoom) {
+        String version = version60;
+        if (version == null || token == null || id == 0) return null;
+        String key = version + ":" + Long.toUnsignedString(id);
+        LaneDash.Pattern[] ready = lanePatterns.get(key);
+        int z = Math.max(0, Math.min(26, zoom));
+        if (ready != null) return ready[z];
+        Long failed = laneFailedAt.get(key);
+        if (failed != null && System.nanoTime() - failed < RETRY_NS) return null;
+        try {
+            byte[] data = fetch("material", id, version, 60);
+            LaneDash.Pattern[] all = new LaneDash.Pattern[27];
+            byte[] lastTexture = null; boolean[] mask = null; int w = 0, h = 0;
+            for (int zoomLevel = 0; zoomLevel < 27; zoomLevel++) {
+                DaVinciMaterial m = DaVinciMaterial.decode(data, zoomLevel, java.util.Collections.emptyMap(), 3);
+                float width = m.lineWidth == null ? 0.2f : m.lineWidth;
+                if (m.texture == null) { all[zoomLevel] = LaneDash.solid(width); continue; }
+                if (lastTexture == null || !java.util.Arrays.equals(lastTexture, m.texture)) {
+                    android.graphics.Bitmap bitmap = android.graphics.BitmapFactory.decodeByteArray(m.texture, 0, m.texture.length);
+                    if (bitmap == null) throw new IOException("Undecodable lane texture format " + m.textureFormat);
+                    try {
+                        w = bitmap.getWidth(); h = bitmap.getHeight();
+                        int[] argb = new int[Math.multiplyExact(w, h)];
+                        bitmap.getPixels(argb, 0, w, 0, 0, w, h);
+                        mask = new boolean[argb.length];
+                        for (int i = 0; i < argb.length; i++) mask[i] = ((argb[i] >> 16) & 0xff) > 127;
+                    } finally { bitmap.recycle(); }
+                    lastTexture = m.texture;
+                }
+                all[zoomLevel] = LaneDash.fromMask(width, w, h, mask);
+            }
+            lanePatterns.put(key, all);
+            laneFailedAt.remove(key);
+            DiagLog.log("lanePattern id=" + Long.toHexString(id) + " z17 " + all[17] + " z" + z + " " + all[z]);
+            return all[z];
+        } catch (IOException | RuntimeException error) {
+            laneFailedAt.put(key, System.nanoTime());
+            DiagLog.log("lanePattern id=" + Long.toHexString(id) + " fail " + error.getClass().getSimpleName() + ":" + error.getMessage());
+            return null;
+        }
+    }
+
     /** DvMt ground values for zooms 0..26 with nativeColour's variant choice (day 0, emphasis 1: keys 0/1 -> 0, 69/81 -> 1,
      *  most specific match) and one-based parent inheritance falling back to the sheet; half-open zoom ranges. */
     static GroundMaterial nativeGround(byte[] data) throws IOException {

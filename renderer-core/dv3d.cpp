@@ -105,9 +105,12 @@ std::vector<SurfaceMesh> read_surface_meshes(const std::uint8_t* data, std::size
     for (auto& v : idx) v = r.get<std::uint16_t>();
     // _readMaterials: u16 count; record u8 flags (bit0 = 8-byte id), u8 nAttr, nAttr x (u16 id, u32 value)
     std::vector<std::vector<std::pair<std::uint32_t, std::uint32_t>>> materials(r.get<std::uint16_t>());
+    // Lane dashes (Claude 2026-12-08): keep each record's bound DvMt material id (was skipped). Lane meshes name
+    // their lane_marking material here (host probe s58 15/9652/12313: 9 lane materials, e.g. 0x1102000000000298).
+    std::vector<std::uint64_t> materialIds;
     for (auto& m : materials) {
         if (!(r.get<std::uint8_t>() & 1)) throw DecodeError("dv3d material without id not ported");
-        r.skip(8);
+        materialIds.push_back(r.get<std::uint64_t>());
         const auto na = r.get<std::uint8_t>();
         for (unsigned k = 0; k < na; ++k) { auto id = r.get<std::uint16_t>(); m.emplace_back(id, r.get<std::uint32_t>()); }
     }
@@ -194,7 +197,7 @@ std::vector<SurfaceMesh> read_surface_meshes(const std::uint8_t* data, std::size
                     if (km >= poly_first.size()) continue;
                     std::size_t pstart = 0;
                     for (std::size_t sidx = 0; sidx < poly_first[km]; ++sidx) pstart += std::size_t(poly.strip_len[sidx]);
-                    SurfaceMesh s; s.attributes = materials[mat]; s.z_div = zDiv;
+                    SurfaceMesh s; s.attributes = materials[mat]; s.z_div = zDiv; s.material_id = materialIds[mat];
                     for (int j = 0; j < poly.strips_per_mesh[km]; ++j) {
                         const std::size_t sidx = poly_first[km] + std::size_t(j);
                         if (sidx >= poly.strip_len.size()) break;
@@ -209,7 +212,7 @@ std::vector<SurfaceMesh> read_surface_meshes(const std::uint8_t* data, std::size
                     out.push_back(std::move(s));
                     continue;
                 }
-                SurfaceMesh s; s.attributes = materials[mat]; s.z_div = zDiv;
+                SurfaceMesh s; s.attributes = materials[mat]; s.z_div = zDiv; s.material_id = materialIds[mat];
                 const auto& range = logicalB[kb];
                 const auto& tm = decodedB.at(range.blob);
                 for (std::size_t ti = range.first; ti < range.first + range.count; ++ti)
@@ -224,7 +227,7 @@ std::vector<SurfaceMesh> read_surface_meshes(const std::uint8_t* data, std::size
             const auto& m = meshes[mesh];
             if (m.type != 0) continue;  // only triangle lists observed in list A of real tiles
             if (std::size_t{m.istart} + m.icount > idx.size()) throw DecodeError("dv3d index range");
-            SurfaceMesh s; s.attributes = materials[mat]; s.z_div = zDiv;
+            SurfaceMesh s; s.attributes = materials[mat]; s.z_div = zDiv; s.material_id = materialIds[mat];
             for (std::uint32_t i = 0; i + 2 < m.icount; i += 3) {
                 for (int c = 0; c < 3; ++c) {
                     const auto v = std::size_t{m.vstart} + idx[m.istart + i + c];
