@@ -82,6 +82,18 @@ public final class NativeMapGeometry {
     boolean cpu3dReleased;
     private boolean terrainReleased;   // the dropped terrainBuildings array was non-empty
     boolean hasTerrainMesh() { return terrainBuildings.length > 0 || terrainReleased; }
+    // Tallest building in this tile, metres (Claude 2026-12-08, user: "the level 3D starts at should depend on the zoom
+    // the tallest building in the area would be visible at"). Read once from the flat-map mesh (bldg142.hpp: 12-byte
+    // vertices, uint16 height in decimetres at byte 4); 0 when the tile has none. Used by the renderer's per-tile
+    // on-screen-size rule (Cesium screen-space error idea), not by the decoder.
+    private float tallestMetres = -1f;
+    float tallestBuildingMetres() {
+        if (tallestMetres >= 0f) return tallestMetres;
+        if (buildings.length == 0) return Float.NaN;   // unknown (no flat mesh in this copy): caller keeps old rule
+        int max = 0;
+        for (int p = 4; p + 1 < buildings.length; p += 12) max = Math.max(max, (buildings[p] & 0xff) | (buildings[p + 1] & 0xff) << 8);
+        return tallestMetres = max / 10f;
+    }
     /** iOS 3D trees (Claude 2026-12-04, NXYP/9): instances placed by the style-58 tag-100 point cloud. Set only by the
      *  worker before publication (like sourceVersion); EMPTY when the tile has none or came from an older stream. */
     TreeInstances trees = TreeInstances.EMPTY;
