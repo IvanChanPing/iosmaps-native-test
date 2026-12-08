@@ -34,6 +34,7 @@
 - Map tiles load faster in the flat map: it no longer builds the 3D street surfaces or downloads the extra 3D tree tiles it never shows; 3D still gets them when you switch to it.
 - While the flat map sits still, the app quietly prepares the 3D version of the tiles on screen and saves it, so switching to 3D is quick again.
 - In 3D, once you are zoomed in to street level (zoom 15 and closer), buildings now reach all the way to the horizon instead of stopping halfway up the screen.
+- The map no longer fills in tile by tile: while new detail is loading, the whole screen shows one coarser level, then switches to the detailed view all at once.
 
 ## 2026-12-06
 - The car marker now lies flat on the map and tilts with the 3D view, like the iPhone badge, instead of always facing the screen.

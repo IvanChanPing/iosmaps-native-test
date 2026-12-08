@@ -586,7 +586,12 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             if (drawsReady && incoming.tiles.length > 0) complete = incoming.tiles;
             return incoming;
         }
-        if (!covers(complete, waiting)) perfHoldNoCover++;
+        if (!covers(complete, waiting)) {
+            perfHoldNoCover++;
+            // All one level or all another (user 2026-12-08): when the old view cannot cover the new one, show the incoming
+            // view whole (TileStore made it one uniform stand-in level) instead of old tiles plus new stand-ins at the edges.
+            if (TileStore.uniformCover() && drawsReady && incoming.tiles.length > 0) { complete = incoming.tiles; return incoming; }
+        }
         for (Tile t : complete) if (!prepare(t, incoming)) return incoming;   // complete view must still be drawable
         perfHoldFrames++;
         return new Scene(incoming, heldTiles(incoming));

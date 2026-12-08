@@ -174,6 +174,11 @@ public final class TileStore {
         Map<TileKey, NativeMapGeometry> nextPins = new HashMap<>();
         if (!closed && !resident.isEmpty() && !requested.isEmpty()) {
             List<TileKey> keys = new ArrayList<>(resident.keySet());
+            List<TileKey> uniform = uniformStandIn(requested, resident);
+            if (uniform != null) {
+                keys = uniform;   // native fallback then picks exactly this one level (same clip masks as before)
+                for (TileKey k : requested) { NativeMapGeometry g = resident.get(k); if (g != null) nextPins.put(k, g); }
+            }
             int[] plan = NativeCoverage.plan(requested, keys);
             for (int i = 0; i < plan.length; i += 7) {
                 TileKey key = keys.get(plan[i + 1]);
@@ -190,6 +195,37 @@ public final class TileStore {
         sceneDemand = new SceneDemand(desiredTarget, desiredGeneration, requested, resident, source.versionKey());
         sceneHandoff.set(sceneDemand);
         return scene;
+    }
+
+    // "All one level or all another" (Claude 2026-12-08, user: "no tiles loading asynchronously"). While any wanted tile
+    // is missing, the WHOLE view is drawn from the nearest single coarser level that is fully resident (each wanted key's
+    // ancestor `up` levels out), never a per-tile mix of exact tiles, parents and children appearing one by one; the
+    // renderer then swaps to the exact cohort in one go (holdOrSwitch). References: GeoJS #1046 A/B layer swap when fully
+    // loaded; Cesium Native forbidHoles ("never reveal a part ... missing entirely"); iOS PendingSceneLogic whole-scene swap.
+    // No uniform level resident (cold start) -> the previous per-tile fallback. Live hook TESTAPP_UNIFORM_COVER (1/0).
+    // Returns the ancestor keys to hand the native selector, or null to use every resident tile. UI thread.
+    private int uniformUp = -1;   // last choice for cacheDiag: 0 all exact, 1-5 levels out, -1 none (per-tile fallback)
+    private List<TileKey> uniformStandIn(List<TileKey> requested, Map<TileKey, NativeMapGeometry> resident) {
+        if (com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_UNIFORM_COVER", 1d) < 0.5) { uniformUp = -2; return null; }
+        boolean allExact = true;
+        for (TileKey k : requested) if (!resident.containsKey(k)) { allExact = false; break; }
+        if (allExact) { uniformUp = 0; return null; }
+        for (int up = 1; up <= 5; up++) {
+            java.util.LinkedHashSet<TileKey> level = new java.util.LinkedHashSet<>();
+            boolean complete = true;
+            for (TileKey k : requested) {
+                if (k.z - up < 0) { complete = false; break; }
+                TileKey ancestor = new TileKey(k.z - up, k.x >> up, k.y >> up);
+                if (!resident.containsKey(ancestor)) { complete = false; break; }
+                level.add(ancestor);
+            }
+            if (complete) { uniformUp = up; return new ArrayList<>(level); }
+        }
+        uniformUp = -1;
+        return null;
+    }
+    static boolean uniformCover() {
+        return com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_UNIFORM_COVER", 1d) >= 0.5;
     }
 
     /** Purpose: immutable source geometry and source-space clip for one draw.
@@ -411,7 +447,7 @@ public final class TileStore {
                     + " hits=" + cache.hitCount() + " misses=" + cache.missCount() + " evictions=" + cache.evictionCount()
                     + " reloadAfterEvict=" + diagnosticReloads + " wanted=" + wanted.size()
                     + " visible=" + visibleWanted.size() + " pinned=" + pinned.size() + " inFlight=" + inFlight.size()
-                    + " prefetchHeld=" + prefetchHeld);
+                    + " prefetchHeld=" + prefetchHeld + " uniformUp=" + uniformUp);
             Runtime rt = Runtime.getRuntime();
             DiagLog.log("memDiag v=1 heapUsedMB=" + ((rt.totalMemory() - rt.freeMemory()) >> 20)
                     + " heapMaxMB=" + (rt.maxMemory() >> 20) + " pressure=" + memoryPressure
