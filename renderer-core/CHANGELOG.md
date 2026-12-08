@@ -36,6 +36,7 @@
 - In 3D, once you are zoomed in to street level (zoom 15 and closer), buildings now reach all the way to the horizon instead of stopping halfway up the screen.
 - The map no longer fills in tile by tile: while new detail is loading, the whole screen shows one coarser level, then switches to the detailed view all at once.
 - The tiles just past the edge of the screen now load right away instead of waiting for the map to stop, so panning rarely shows the blurrier stand-in.
+- Zooming out now also switches all at once: the old view stays on screen whole until the new, zoomed-out view is ready as one level, instead of new tiles appearing one by one around the edges. Not yet checked on the phone.
 - In 3D, buildings now appear only once you are zoomed in to zoom 15 or closer (and then reach the horizon, as before). Further out, 3D shows the ground and trees without buildings. Not yet checked on the phone.
 - While the flat map sits still, the app now also prepares the extra tiles the tilted 3D view will show (not only the ones on screen), so tapping 3D has them ready. Not yet checked on the phone.
 - Zooming in no longer goes almost blank for a second. The slightly zoomed-out map pieces (2 levels out) are now loaded right away and kept even when the phone asks the app to free memory, the way iPhone and MapLibre keep what the current view relies on. Not yet checked on the phone.

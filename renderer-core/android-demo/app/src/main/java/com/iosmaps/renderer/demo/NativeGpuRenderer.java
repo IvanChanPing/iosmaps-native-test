@@ -530,6 +530,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         prevX0 = s.x - hw; prevX1 = s.x + hw; prevY0 = s.y - hh; prevY1 = s.y + hh;
     }
     private long perfHeld, perfFadeUnderMiss, perfHoldFrames, perfHoldSwitches, perfHoldTimeouts, perfHoldNoCover;
+    private long perfHoldMixed;   // frames the old view was kept whole because the new plan was a per-tile mix
     private long perfHoldWaitTiles, perfHoldDataWaitTiles, perfHoldGpuWaitTiles, perfHoldTargets, perfSceneFades;
 
     /** Purpose: wait for the desired visible cohort, not a resolved list containing ready fallbacks.
@@ -590,7 +591,18 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             perfHoldNoCover++;
             // All one level or all another (user 2026-12-08): when the old view cannot cover the new one, show the incoming
             // view whole (TileStore made it one uniform stand-in level) instead of old tiles plus new stand-ins at the edges.
-            if (TileStore.uniformCover() && drawsReady && incoming.tiles.length > 0) { complete = incoming.tiles; return incoming; }
+            if (TileStore.uniformCover() && drawsReady && incoming.tiles.length > 0) {
+                if (incoming.demand.uniformUp != -1) { complete = incoming.tiles; return incoming; }
+                // Zoom-out (Claude 2026-12-08, user: "zoom out also needs to switch all at once, not one tile at a time";
+                // phone log 006e428 48.1-49.0 s: holdNoCover 20 of 31 frames). Zooming out, the old view never covers the
+                // new one and no single coarser level is complete yet, so the incoming plan is a per-tile mix (uniformUp
+                // -1) and swapping to it showed tiles arriving one by one. Like iOS PendingSceneLogic, keep showing the old
+                // view whole (no new pieces at its edges) until a one-level plan exists, then swap at once (above). The
+                // TESTAPP_SCENE_HOLD_MS timeout above still releases it. Diag: gl holdMixed.
+                boolean oldReady = true;
+                for (Tile t : complete) if (!prepare(t, incoming)) { oldReady = false; break; }
+                if (oldReady) { perfHoldMixed++; perfHoldFrames++; return new Scene(incoming, complete); }
+            }
         }
         for (Tile t : complete) if (!prepare(t, incoming)) return incoming;   // complete view must still be drawable
         perfHoldFrames++;
@@ -1349,14 +1361,14 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
                     + " holdWaitTiles=%d holdDataWaitTiles=%d holdGpuWaitTiles=%d holdTargets=%d sceneFades=%d"
                     + " avgMs=%.2f maxMs=%.2f tiles/f=%.1f direct/f=%.0f stencil/f=%.0f gpuCache=%d gpuMB=%d javaHeapMB=%d deferred=%d"
                     + " freshTiles=%d freshMaxMs=%.2f residentMaxMs=%.2f uploadMaxMs=%.2f stencilMaxMs=%.2f directMaxMs=%.2f"
-                    + " late=%d evicted=%d piecesMax=%d uploadKBMax=%d held=%d fadeUnderMiss=%d treeMaxMs=%.2f matWaitTiles=%d",
+                    + " late=%d evicted=%d piecesMax=%d uploadKBMax=%d held=%d fadeUnderMiss=%d treeMaxMs=%.2f matWaitTiles=%d holdMixed=%d",
                     perfFrames, perfHoldFrames, perfHoldSwitches, perfHoldTimeouts, perfHoldNoCover,
                     perfHoldWaitTiles, perfHoldDataWaitTiles, perfHoldGpuWaitTiles, perfHoldTargets, perfSceneFades,
                     perfNanos / 1e6 / perfFrames, perfMax / 1e6, (double) perfTiles / perfFrames,
                     (double) perfDirect / perfFrames, (double) perfStencil / perfFrames, cache.size(), gpuBytes >> 20, javaHeapMB, perfDeferred,
                     perfFreshTiles, perfFreshMaxNanos / 1e6, perfResidentMaxNanos / 1e6, perfUploadMax / 1e6,
-                    perfStencilMax / 1e6, perfDirectMax / 1e6, perfLate, perfEvicted, perfPiecesMax, perfUploadBytesMax >> 10, perfHeld, perfFadeUnderMiss, perfTreeMax / 1e6, perfMaterialWait));
-            perfMaterialWait = 0;
+                    perfStencilMax / 1e6, perfDirectMax / 1e6, perfLate, perfEvicted, perfPiecesMax, perfUploadBytesMax >> 10, perfHeld, perfFadeUnderMiss, perfTreeMax / 1e6, perfMaterialWait, perfHoldMixed));
+            perfMaterialWait = 0; perfHoldMixed = 0;
             perfHeld = 0; perfFadeUnderMiss = 0; perfHoldFrames = perfHoldSwitches = perfHoldTimeouts = perfHoldNoCover = 0;
             perfHoldWaitTiles = perfHoldDataWaitTiles = perfHoldGpuWaitTiles = perfHoldTargets = perfSceneFades = 0;
             perfPiecesMax = perfUploadBytesMax = 0;

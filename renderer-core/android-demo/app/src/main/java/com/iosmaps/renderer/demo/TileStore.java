@@ -109,9 +109,11 @@ public final class TileStore {
         final long generation;
         final TileKey[] requested;
         final NativeMapGeometry[] exact;
+        /** uniformStandIn's choice for this plan: 0 all exact, 1-5 one coarser level, -1 per-tile mix, -2 hook off. */
+        final int uniformUp;
         SceneDemand(Object target, long generation, List<TileKey> requested,
-                Map<TileKey, NativeMapGeometry> resident, String revision) {
-            this.target = target; this.generation = generation;
+                Map<TileKey, NativeMapGeometry> resident, String revision, int uniformUp) {
+            this.target = target; this.generation = generation; this.uniformUp = uniformUp;
             this.requested = requested.toArray(new TileKey[0]);
             exact = new NativeMapGeometry[this.requested.length];
             for (int i = 0; i < exact.length; i++) {
@@ -193,7 +195,8 @@ public final class TileStore {
         sceneKeys = new ArrayList<>(requested);
         sceneGeneration = dataGeneration;
         scene = java.util.Collections.unmodifiableList(draws);
-        sceneDemand = new SceneDemand(desiredTarget, desiredGeneration, requested, resident, source.versionKey());
+        sceneDemand = new SceneDemand(desiredTarget, desiredGeneration, requested, resident, source.versionKey(),
+                closed || resident.isEmpty() || requested.isEmpty() ? -1 : uniformUp);
         sceneHandoff.set(sceneDemand);
         return scene;
     }
