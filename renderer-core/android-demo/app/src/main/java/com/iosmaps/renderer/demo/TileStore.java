@@ -275,7 +275,17 @@ public final class TileStore {
     // tiles they load at normal priority - exempt from the motion idle hold and the low-memory "visible only" hold -
     // so the protected stand-in level (keepStandInLevel) exists before a zoom needs it. Off with TESTAPP_STANDIN_PIN_UP 0.
     private volatile java.util.Set<TileKey> standInSnapshot = java.util.Collections.emptySet();
+    // Camera-refresh cost (Claude 2026-12-08, FrameDiag log 6d9ad2d: slowUi update avg 10.1 ms, max 29.7 ms on the UI
+    // thread, inside every camera refresh before the frame is published). (a) TESTAPP_PUMP_SKIP_SAME (1): a refresh whose
+    // key lists equal the last ones changes nothing here, so it returns before re-planning; completions and the retry
+    // timer still pump. (b) TESTAPP_PUMP_DEFER (1): the pump runs as its own main-thread message right after the
+    // refresh (coalesced), so publishFrame hands the new camera to the GL thread first. 0 = old behaviour.
+    private boolean pumpQueued;
+    private final Runnable deferredPump = () -> { pumpQueued = false; pump(); };
     public void update(List<TileKey> keys, List<TileKey> visible, List<TileKey> ring, List<TileKey> standIn) {
+        if (com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_PUMP_SKIP_SAME", 1d) >= 0.5
+                && keys.equals(wanted) && visible.equals(visibleWanted)
+                && ringSnapshot.equals(new java.util.HashSet<>(ring)) && standInSnapshot.equals(new java.util.HashSet<>(standIn))) return;
         standInSnapshot = java.util.Collections.unmodifiableSet(new java.util.HashSet<>(standIn));
         ringSnapshot = java.util.Collections.unmodifiableSet(new java.util.HashSet<>(ring));
         if (!keys.equals(wanted)) lastWantedChange = SystemClock.uptimeMillis();
@@ -288,7 +298,9 @@ public final class TileStore {
         reload3dKeys.retainAll(wantedSnapshot);
         placeFailures.keySet().retainAll(visibleSnapshot);
         source.cancelObsolete();
-        pump();
+        if (com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_PUMP_DEFER", 1d) >= 0.5) {
+            if (!pumpQueued) { pumpQueued = true; main.post(deferredPump); }
+        } else pump();
     }
     // Purpose (Claude 2026-12-05, user: "lagged hard and crashed"): one memory budget like MapLibre/Mapbox.
     // Phone log 10:26/14:xx: OutOfMemoryError at the 512 MB heap with the LRU full at 128 MB while visible

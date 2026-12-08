@@ -37,6 +37,14 @@ final class RoadLabelOcclusion {
     private int width, height, program, vao, vbo, cameraUniform;
     private double threshold, antenna, extension;
     private boolean enabled, pending;
+    // Probe buffer ring (Claude 2026-12-08, FrameDiag log 6d9ad2d: label-entry frames up to 59 ms with depth checks issued
+    // per name). Each probe used to glBufferSubData the same 36-byte buffer right before its draw; rewriting a buffer an
+    // earlier queued draw still reads can make the driver wait for the GPU (Arm Mali guide "efficiently updating dynamic
+    // resources"; Mozilla bug 1598380 on Adreno). Now each probe writes its own 36-byte slot of a TESTAPP_LABEL_PROBE_SLOTS
+    // (1024) slot buffer and draws from that slot; the buffer is orphaned only when all slots are used. Same vertices.
+    // Hook TESTAPP_LABEL_PROBE_RING (1 on, 0 = old single slot).
+    private int slots = 1, cursor;
+    private boolean ring;
 
     // Purpose: invalidate completed depth evidence only when its camera/geometry/rules change.
     // Invocation: once per GL label frame. Contract: float radians on both sides preserve the exact
@@ -52,6 +60,7 @@ final class RoadLabelOcclusion {
         depth = depthVersion; width = w; height = h; threshold = t; antenna = a; extension = e;
         enabled = scene.pitch > (float) Math.toRadians(t);
         frameScene = scene; matrix = camera; frame++; pending = false;
+        ring = FlyoverRules.INSTANCE.dbl("TESTAPP_LABEL_PROBE_RING", 1d) >= 0.5;
     }
 
     // Purpose: sample prior visibility while a depth query completes without blocking.
@@ -90,12 +99,17 @@ final class RoadLabelOcclusion {
             GLES30.glUseProgram(program); GLES30.glBindVertexArray(vao);
             GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, vbo);
             GLES30.glUniformMatrix4fv(cameraUniform, 1, false, matrix, 0);
-            GLES30.glBufferSubData(GLES30.GL_ARRAY_BUFFER, 0, vertices.remaining() * 4, vertices);
+            int slot = 0;
+            if (ring && slots > 1) {
+                if (cursor >= slots) { GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, 36 * slots, null, GLES30.GL_DYNAMIC_DRAW); cursor = 0; }
+                slot = cursor++;
+            }
+            GLES30.glBufferSubData(GLES30.GL_ARRAY_BUFFER, slot * 36, vertices.remaining() * 4, vertices);
             GLES30.glColorMask(false, false, false, false); GLES30.glDepthMask(false);
             GLES30.glEnable(GLES30.GL_DEPTH_TEST); GLES30.glDepthFunc(GLES30.GL_LESS);
             try {
                 GLES30.glBeginQuery(GLES30.GL_ANY_SAMPLES_PASSED, probe.id);
-                GLES30.glDrawArrays(GLES30.GL_LINE_STRIP, 0, probe.visible ? 3 : 2);
+                GLES30.glDrawArrays(GLES30.GL_LINE_STRIP, slot * 3, probe.visible ? 3 : 2);
                 GLES30.glEndQuery(GLES30.GL_ANY_SAMPLES_PASSED);
             } finally {
                 GLES30.glColorMask(true, true, true, true); GLES30.glDepthMask(true);
@@ -141,7 +155,8 @@ final class RoadLabelOcclusion {
             if (cameraUniform < 0) throw new IllegalStateException("Missing label depth camera");
             GLES30.glGenVertexArrays(1, result, 0); vao = result[0]; GLES30.glBindVertexArray(vao);
             GLES30.glGenBuffers(1, result, 0); vbo = result[0]; GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, vbo);
-            GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, 36, null, GLES30.GL_DYNAMIC_DRAW);
+            slots = (int) Math.max(1, Math.min(65536, FlyoverRules.INSTANCE.dbl("TESTAPP_LABEL_PROBE_SLOTS", 1024d))); cursor = 0;
+            GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, 36 * slots, null, GLES30.GL_DYNAMIC_DRAW);
             GLES30.glEnableVertexAttribArray(0); GLES30.glVertexAttribPointer(0, 3, GLES30.GL_FLOAT, false, 12, 0);
             program = candidate; candidate = 0;
         } finally {
@@ -155,6 +170,6 @@ final class RoadLabelOcclusion {
     // Invocation: only after context loss/join; old GL names belong to the destroyed context.
     void abandon() {
         probes.clear(); previous.clear(); frameScene = null; matrix = null;
-        program = vao = vbo = 0; generation++; pending = false;
+        program = vao = vbo = 0; generation++; pending = false; slots = 1; cursor = 0;
     }
 }
