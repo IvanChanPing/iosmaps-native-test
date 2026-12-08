@@ -35,6 +35,7 @@
 - While the flat map sits still, the app quietly prepares the 3D version of the tiles on screen and saves it, so switching to 3D is quick again.
 - In 3D, once you are zoomed in to street level (zoom 15 and closer), buildings now reach all the way to the horizon instead of stopping halfway up the screen.
 - The map no longer fills in tile by tile: while new detail is loading, the whole screen shows one coarser level, then switches to the detailed view all at once.
+- The tiles just past the edge of the screen now load right away instead of waiting for the map to stop, so panning rarely shows the blurrier stand-in.
 
 ## 2026-12-06
 - The car marker now lies flat on the map and tilts with the 3D view, like the iPhone badge, instead of always facing the screen.

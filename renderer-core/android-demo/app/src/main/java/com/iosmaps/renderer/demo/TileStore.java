@@ -256,7 +256,16 @@ public final class TileStore {
     // Contract: latest request lists replace queued work; no speculative tile is drawn.
     // Offscreen arrivals/failures do not trigger visible frames or replace UI status.
     // Verification: caller/parse checks and host plan regression; APK run pending.
-    public void update(List<TileKey> keys, List<TileKey> visible) {
+    public void update(List<TileKey> keys, List<TileKey> visible) { update(keys, visible, java.util.Collections.emptyList()); }
+    // Edge ring at normal priority (Claude 2026-12-08, user: copy Cesium "Forbid Holes"). Cesium Native
+    // (TilesetSelection.cpp _visitTileIfNeeded): with forbidHoles a culled sibling is queued at Normal priority, not
+    // Preload, so a pan never reveals unloaded ground. Here the one-tile finest-level ring around the view (TileRequestPlan
+    // border) is exempt from the idle hold that still delays the coarse prefetch levels; visible tiles stay first in order.
+    // With the uniform one-level view this makes pans rarely drop to the coarser stand-in. Hook TESTAPP_RING_NORMAL (1/0).
+    private volatile java.util.Set<TileKey> ringSnapshot = java.util.Collections.emptySet();
+    private long ringStarted;
+    public void update(List<TileKey> keys, List<TileKey> visible, List<TileKey> ring) {
+        ringSnapshot = java.util.Collections.unmodifiableSet(new java.util.HashSet<>(ring));
         if (!keys.equals(wanted)) lastWantedChange = SystemClock.uptimeMillis();
         wanted = new ArrayList<>(keys);
         wantedSnapshot = java.util.Collections.unmodifiableSet(new java.util.HashSet<>(keys));
@@ -447,7 +456,7 @@ public final class TileStore {
                     + " hits=" + cache.hitCount() + " misses=" + cache.missCount() + " evictions=" + cache.evictionCount()
                     + " reloadAfterEvict=" + diagnosticReloads + " wanted=" + wanted.size()
                     + " visible=" + visibleWanted.size() + " pinned=" + pinned.size() + " inFlight=" + inFlight.size()
-                    + " prefetchHeld=" + prefetchHeld + " uniformUp=" + uniformUp);
+                    + " prefetchHeld=" + prefetchHeld + " uniformUp=" + uniformUp + " ringStarted=" + ringStarted);
             Runtime rt = Runtime.getRuntime();
             DiagLog.log("memDiag v=1 heapUsedMB=" + ((rt.totalMemory() - rt.freeMemory()) >> 20)
                     + " heapMaxMB=" + (rt.maxMemory() >> 20) + " pressure=" + memoryPressure
@@ -470,10 +479,13 @@ public final class TileStore {
             if (inFlight.size() >= (memoryPressure == 2 ? 2 : WORKERS)) break;
             boolean isVisible = visibleSnapshot.contains(key);
             if (!isVisible && memoryPressure > 0) { prefetchHeld++; continue; }   // low memory: visible tiles only
-            if (!isVisible && idleMs > 0 && (visiblePending || sinceChange < idleMs)) {
+            boolean ringNormal = com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_RING_NORMAL", 1d) >= 0.5;
+            boolean isRing = ringNormal && ringSnapshot.contains(key);
+            if (!isVisible && !isRing && idleMs > 0 && (visiblePending || sinceChange < idleMs)) {
                 // Hold all non-visible keys; a visible completion re-pumps, motion ending is a timed re-pump.
                 prefetchHeld++;
                 if (!visiblePending) wait = Math.min(wait, idleMs - sinceChange);
+                if (ringNormal) continue;   // keep scanning: the edge ring sits after the held coarse prefetch levels
                 break;
             }
             if (!admitted.contains(key)) { prefetchHeld++; continue; }
@@ -490,6 +502,7 @@ public final class TileStore {
             long until = priorFailure == null ? 0 : priorFailure.until;
             if (until > now) { wait = Math.min(wait, until - now); continue; }
             if (isVisible) visiblePending = true;
+            if (ringSnapshot.contains(key)) ringStarted++;
             inFlight.add(key);
             Long evictedAt = diagnosticEvicted.remove(key);
             if (evictedAt != null) {

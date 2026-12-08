@@ -369,8 +369,12 @@ public final class NativeMapView extends GLSurfaceView {
                     if (!primary.contains(key)) primary.add(key);
                 }
             }
-            tiles.update(TileRequestPlan.withBorder(primary, z, left, right, top, bottom,
-                    centerX, centerY, span, tiles.requestCapacity()), visibleKeys);
+            List<TileKey> planned = TileRequestPlan.withBorder(primary, z, left, right, top, bottom,
+                    centerX, centerY, span, tiles.requestCapacity());
+            java.util.HashSet<TileKey> primarySet = new java.util.HashSet<>(primary);
+            List<TileKey> ring = new ArrayList<>();   // the one-tile border withBorder added (normal priority, Forbid-Holes style)
+            for (TileKey k : planned) if (!primarySet.contains(k)) ring.add(k);
+            tiles.update(planned, visibleKeys, ring);
             List<TileKey> requests = new ArrayList<>();
             for (Placement placement : visible) requests.add(placement.key);
             List<TileStore.DrawTile> coverage = tiles.coverage(requests);
