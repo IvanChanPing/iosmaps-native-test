@@ -890,6 +890,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             for (int i = 0; i < g.surfaces.length; i++) {
                 NativeMapGeometry.SurfaceGroup surface = g.surfaces[s.appleColors ? item.surfaces[i] : i];
                 if (detailed3d || Integer.valueOf(3).equals(surface.attrs.get(100))) continue;   // ground: drawn first above
+                if (Integer.valueOf(0).equals(surface.attrs.get(100)) && !roadBedsEverywhere(s)) continue;   // road bed: all or none
                 int color = s.appleColors ? styles.appleFill(surface.style, surface.variant, z)
                         : styles.fill(surface.style, z);
                 if ((color >>> 24) != 0) path(item, surface.path, tile, tx, ty, unit, 0, color, 0, 0, 0, 0);
@@ -1154,6 +1155,27 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
     // (view lod=12:3,14:12), so shapes ended in a hard line. Rule: draw the flat building shapes only when EVERY tile the
     // view asks for (Scene.required, the exact plan, not transient stand-ins) is at the building level; else none at all.
     // Live hook TESTAPP_FOOTPRINTS_ALL_OR_NONE (1 on, 0 = old per-tile behaviour). gl3d footprintsHiddenFrames.
+    // Grey road surfaces all on screen or none (Claude 2026-12-08, user screenshot 9:00 tilted Map: "Even if the actual
+    // data was coarse it should LOOK seamless in terms of color and shape"; "Mostly the white roads"). Host probe
+    // /tmp/seamprobe: Manhattan s20 roads carry identical attrs at z12 1206/1539 and z14 4826/6156, but only the z14
+    // style-58 tile has PINERoadBed (100=0, style 7205: alpha 0 to z13, fades in to #b3b3b3 at z14) covering 15% of the
+    // tile; the z12 tile has none. So near z14 rows showed grey road beds over the white streets and far z12 rows white
+    // streets, with a hard line between. Same rule as the building shapes (Google US8937627: one style for the whole view):
+    // draw the flat road beds only when every planned tile is at the z14 level. Hook TESTAPP_ROADBED_ALL_OR_NONE (1 on,
+    // 0 old per-tile). gl3d roadBedHiddenFrames. 3D near tiles keep their 3D road beds (drawDetailedTile, unchanged).
+    private Scene roadBedScene; private boolean roadBedScenePass; private long perfRoadBedHidden;
+    private boolean roadBedsEverywhere(Scene s) {
+        if (s == roadBedScene) return roadBedScenePass;
+        boolean pass = true;
+        if (com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_ROADBED_ALL_OR_NONE", 1d) >= 0.5) {
+            double fineSpan = Math.scalb(1.0, 12 - NativeTileClient.BUILDING_MAP_LEVEL);
+            Tile[] plan = s.required != null && s.required.length > 0 ? s.required : s.tiles;
+            for (Tile t : plan) if (t.span > fineSpan * 1.0001) { pass = false; break; }
+        }
+        if (!pass) perfRoadBedHidden++;
+        roadBedScene = s; roadBedScenePass = pass;
+        return pass;
+    }
     private Scene footprintScene; private boolean footprintScenePass; private long perfFootprintsHidden;
     private boolean footprintsEverywhere(Scene s) {
         if (s == footprintScene) return footprintScenePass;
@@ -1547,10 +1569,11 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             // Separate line (the gl line above is cut at DiagLog MAX_LINE 600 characters).
             DiagLog.log(String.format(java.util.Locale.US,
                     "gl3d footprintsHiddenFrames=%d farFlat=%d farTreeSkip=%d tallTiles=%d tinyTiles=%d sectionTiles=%d keptBuildingDraws=%d keptBuildingTiles=%d"
-                    + " triFull/f=%d triDrawn/f=%d lodPaths/f=%d lodUploads=%d lodBuiltKB=%d",
+                    + " triFull/f=%d triDrawn/f=%d lodPaths/f=%d lodUploads=%d lodBuiltKB=%d roadBedHiddenFrames=%d",
                     perfFootprintsHidden, perfFarFlat, perfFarTreeSkip, perfTallTiles, perfTinyTiles, perfSectionTiles, perfKeptBuildingDraws, keptBuildings.size(),
-                    perfTriFull / perfFrames, perfTriDrawn / perfFrames, perfLodPaths / perfFrames, perfLodUploads, TilePath.LOD_BYTES.get() >> 10));
-            perfKeptBuildingDraws = 0; perfFootprintsHidden = 0;
+                    perfTriFull / perfFrames, perfTriDrawn / perfFrames, perfLodPaths / perfFrames, perfLodUploads, TilePath.LOD_BYTES.get() >> 10,
+                    perfRoadBedHidden));
+            perfKeptBuildingDraws = 0; perfFootprintsHidden = 0; perfRoadBedHidden = 0;
             perfFarFlat = perfFarTreeSkip = perfTallTiles = perfTinyTiles = perfSectionTiles = 0;
             perfTriFull = perfTriDrawn = perfLodPaths = perfLodUploads = 0;
             perfMaterialWait = 0; perfHoldMixed = 0; perfCoverFades = perfEmptyFrames = perfEmptyScene = perfEmptyNoFade = 0;
