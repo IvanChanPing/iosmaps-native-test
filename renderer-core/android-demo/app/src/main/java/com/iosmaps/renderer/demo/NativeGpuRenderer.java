@@ -268,7 +268,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
                 + " freshUs=" + freshNanosFrame / 1000 + " freshTiles=" + freshTilesFrame + " residentUs=" + residentNanosFrame / 1000
                 + " directUs=" + directNanosFrame / 1000 + " stencilUs=" + stencilNanosFrame / 1000 + " treeUs=" + treeNanosFrame / 1000
                 + " labelUs=" + labelNanosFrame / 1000 + " retireUs=" + retireNanosFrame / 1000 + " evicted=" + evictedFrame
-                + " once=" + onceDrawsFrame
+                + " once=" + onceDrawsFrame + (labelNanosFrame > 0 ? roadLabels.frameSplit() : "")
                 + " otherUs=" + Math.max(0, total - mapNanosFrame - retireNanosFrame) / 1000);
     }
     private void drawFrameBody(GL10 gl) {

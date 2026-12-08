@@ -58,6 +58,16 @@ final class MapRoadLabels {
     // GL-thread time split of the label pass (roadLabelDiag v=2): word-image upload, staged display layout, exits.
     private long diagUploadNs, diagEntriesNs, diagExitsNs, diagOcclusionNs; private int diagUploads;
     private long diagWindow;
+    // DEBUG (Claude 2026-12-08, frame drops): per-FRAME split of this label pass for NativeGpuRenderer's slowFrame line.
+    // roadLabelDiag v=2 only has per-second sums, which cannot say what makes a single 20-35 ms label frame.
+    private long frStageNs, frUploadNs, frPageNs, frPlaceNs, frFadeNs, frEmitNs, frOccNs, frEntriesNs, frExitsNs, frFlushNs;
+    private int frUploads, frEntries;
+    String frameSplit() {
+        return " lStage=" + frStageNs / 1000 + " lEnt=" + frEntriesNs / 1000 + " lPlace=" + frPlaceNs / 1000
+                + " lFade=" + frFadeNs / 1000 + " lEmit=" + frEmitNs / 1000 + " lOcc=" + frOccNs / 1000
+                + " lUp=" + frUploadNs / 1000 + " lUps=" + frUploads + " lPage=" + frPageNs / 1000
+                + " lExit=" + frExitsNs / 1000 + " lFlush=" + frFlushNs / 1000 + " lN=" + frEntries;
+    }
     private FloatBuffer quad = ByteBuffer.allocateDirect(1024 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer();
     private final float[] vertices = new float[16];
     private final ArrayList<Page> pages = new ArrayList<>();
@@ -123,6 +133,8 @@ final class MapRoadLabels {
     // Verification: parser/order/projection checks; GL output and phone gestures await authorized build.
     boolean draw(NativeGpuRenderer.Scene snapshot, List<NativeGpuRenderer.Tile> tiles, int width, int height, float zoom,
                  float[] camera, long depthVersion) {
+        frStageNs = frUploadNs = frPageNs = frPlaceNs = frFadeNs = frEmitNs = frOccNs = frEntriesNs = frExitsNs = frFlushNs = 0;
+        frUploads = frEntries = 0;
         if (width <= 0 || height <= 0) return false;
         this.width = width; this.height = height;
         IosRoadStyles sheet = IosRoadStyles.loaded();
@@ -145,12 +157,14 @@ final class MapRoadLabels {
         // iOS staging/display split (LabelStager header): choosing + colliding names runs in the background on a
         // snapshot (layoutForStaging); this GL pass only re-lays the staged names with this frame's camera
         // (layoutForDisplay), uploads their words, runs the depth test, fades and draws.
+        long stageStarted = System.nanoTime();
         boolean stagingDue = stager.request(new LabelStager.Input(snapshot, tiles, width, height, zoom, textScale,
                 placeScale, bendShort, bendLong, numberMinZoom, appearance, hidden));
         LabelStager.Staged staged = stager.latest();
         wanted.clear();
         if (staged != null) wanted.addAll(staged.wanted);
         rasters.retain(wanted);
+        frStageNs = System.nanoTime() - stageStarted;
         if ((staged == null || staged.entries.isEmpty()) && fades.isEmpty() && placeFades.isEmpty()
                 && occlusion.isEmpty() && hiddenEntries.isEmpty()) { trim(); return stagingDue; }
         initialize();
@@ -184,6 +198,7 @@ final class MapRoadLabels {
         if (staged != null) for (LabelStager.Entry e : staged.entries) {
             NativeGpuRenderer.Tile tile = tileOf.get(e.geometry);
             if (tile == null) continue;
+            frEntries++;
             if (!e.road) {
                 NativeMapGeometry.PlaceLabel place = e.placeLabel;
                 float down = 1f - place.y;
@@ -203,15 +218,19 @@ final class MapRoadLabels {
             if (label.x < tile.left || label.x > tile.right || down < tile.top || down > tile.bottom) continue;
             // layoutForDisplay: the staged name's letters walk its road again with this frame's camera; a name
             // that no longer fits its road or now crosses a sharp bend is not drawn this frame.
-            if (gl.place(tile.x, tile.y, tile.span, label, e.cut, e.scale, false, bendShort, bendLong) != RoadLabelPath.OK) continue;
+            long placeStarted = System.nanoTime();
+            int placed = gl.place(tile.x, tile.y, tile.span, label, e.cut, e.scale, false, bendShort, bendLong);
+            frPlaceNs += System.nanoTime() - placeStarted;
+            if (placed != RoadLabelPath.OK) continue;
             Glyph glyph = glyph(e.key, label.text, false, e.look);
             if (glyph == null) continue;
             double wx = tile.x + label.x * tile.span, wy = tile.y + tile.span - label.y * tile.span;
             // Native antenna admission tests shared mesh depth; unknown first results wait.
             long occlusionStarted = System.nanoTime();
             boolean seen = occlusion.visible(e.key, wx, wy, pixelsPerMetre(snapshot, tile));
-            diagOcclusionNs += System.nanoTime() - occlusionStarted;
+            diagOcclusionNs += System.nanoTime() - occlusionStarted; frOccNs += System.nanoTime() - occlusionStarted;
             if (!seen) { hiddenEntries.put(e.key, e); continue; }
+            long fadeStarted = System.nanoTime();
             float opacity = fades.opacity(e.key, wx, wy, label.dx * tile.span, -label.dy * tile.span);
             if (opacity < 1f) deferred = true;
             fades.shape(e.key, wx, wy, label, tile.x, tile.y, tile.span);
@@ -220,11 +239,14 @@ final class MapRoadLabels {
             if (fades.angle(e.key, wx, wy, forward, layout.dirX, deadband) != forward)
                 gl.place(tile.x, tile.y, tile.span, label, e.cut, e.scale, true, 0f, 0f);
             letterCuts.put(e.key, e.cut);   // exiting name keeps its curved letters
+            long emitStarted = System.nanoTime();
+            frFadeNs += emitStarted - fadeStarted;   // includes the reversed re-place, if any
             drawLetters(glyph, e.cut, opacity, e.scale);
+            frEmitNs += System.nanoTime() - emitStarted;
             diagPlaced++;
         }
         long exitsStarted = System.nanoTime();
-        diagEntriesNs += exitsStarted - entriesStarted;
+        diagEntriesNs += exitsStarted - entriesStarted; frEntriesNs = exitsStarted - entriesStarted;
         hidden = hiddenEntries.isEmpty() ? java.util.Collections.emptySet() : new HashSet<>(hiddenEntries.keySet());
         for (RoadLabelFade.Placement place : placeFades.endFrame()) {
             wanted.add(place.text);
@@ -257,7 +279,7 @@ final class MapRoadLabels {
                     (float) Math.toDegrees(Math.atan2(vy, vx)),
                     (gl.cosBearing() * label.dx + gl.sinBearing() * label.dy) / Math.hypot(label.dx, label.dy), deadband), label.opacity);
         }
-        diagExitsNs += System.nanoTime() - exitsStarted;
+        diagExitsNs += System.nanoTime() - exitsStarted; frExitsNs = System.nanoTime() - exitsStarted;
         deferred |= occlusion.endFrame();
         if (staged != null) {
             diagBent = Math.max(diagBent, staged.bent); diagOffPath = Math.max(diagOffPath, staged.offPath);
@@ -293,8 +315,10 @@ final class MapRoadLabels {
             BuildingFootprints.diagTiles = 0; BuildingFootprints.diagNanosMax = 0; BuildingFootprints.diagBytes = 0;
             FootprintDiskCache.diagHits = 0; FootprintDiskCache.diagMisses = 0; FootprintDiskCache.diagReadNanosMax = 0;
         }
+        long flushStarted = System.nanoTime();
         flush();
         trim();
+        frFlushNs = System.nanoTime() - flushStarted;
         int error = GLES30.glGetError();
         if (error != GLES30.GL_NO_ERROR) throw new IllegalStateException("Road label GL error " + error);
         return deferred;
@@ -322,7 +346,7 @@ final class MapRoadLabels {
         }
         long uploadStarted = System.nanoTime();
         LabelRasterQueue.Raster raster = rasters.poll(key, text, place, maxTexture, look);
-        if (raster == null) { diagUploadNs += System.nanoTime() - uploadStarted; return null; }
+        if (raster == null) { diagUploadNs += System.nanoTime() - uploadStarted; frUploadNs += System.nanoTime() - uploadStarted; return null; }
         Bitmap bitmap = raster.bitmap;
         int w = bitmap.getWidth(), h = bitmap.getHeight();
         try {
@@ -332,16 +356,18 @@ final class MapRoadLabels {
                 if (slot != null) { page = candidate; break; }
             }
             if (page == null) {
+                long pageStarted = System.nanoTime();
                 page = newPage(Math.min(maxTexture, Math.max(1024, Math.max(w, h) + 2)));
+                frPageNs += System.nanoTime() - pageStarted;
                 slot = page.layout.allocate(w, h);
                 if (slot == null) throw new IllegalStateException("Atlas region does not fit");
             }
             GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, page.texture);
             GLUtils.texSubImage2D(GLES30.GL_TEXTURE_2D, 0, slot[0], slot[1], bitmap);
             Glyph value = new Glyph(page, slot[0], slot[1], w, h, raster.left, raster.top, look.height);
-            glyphs.put(key, value); rasterCount++; diagUploads++;
+            glyphs.put(key, value); rasterCount++; diagUploads++; frUploads++;
             return value;
-        } finally { bitmap.recycle(); diagUploadNs += System.nanoTime() - uploadStarted; }
+        } finally { bitmap.recycle(); diagUploadNs += System.nanoTime() - uploadStarted; frUploadNs += System.nanoTime() - uploadStarted; }
     }
 
     private volatile Runnable renderAgain;

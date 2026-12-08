@@ -1,6 +1,7 @@
 # Changelog
 
 ## 2026-12-07 3D ground shows its real colours (green cemeteries and parks)
+- Test builds now record, for each slow frame, which part of drawing street and place names took the time, so the next label speed-up can target the right step.
 - See-through filled shapes made of triangles are drawn the careful way again, so overlapping pieces can never show an extra tinted patch; see-through lines keep the faster one-pass drawing.
 - 3D, zoomed in: park and cemetery edges along sidewalks were jagged or wavy instead of straight. Up close the app was stretching the zoomed-out ground colour map (about 1-2 m squares), so a straight edge became a big staircase. iOS does not use that map up close and draws the real shapes instead. Now, from zoom 16 in (where iOS stops using that map), parks, cemeteries and other land areas are drawn from their real outlines on top of the 3D ground (the same colours as Map mode), so edges stay straight; roads and paths still draw on top. (The first try only switched over for tiles borrowing a zoomed-out map; the phone showed the tiles up close use their own zoom-14 map, so it never switched.) Not yet checked on the phone.
 - 3D: the ground colour edges were jagged (square steps) when zoomed in, because the ground colour map is magnified past the zoom iOS uses it at. Each point now looks at the 4 nearest map pixels and draws the border between two colours as a smooth line with a soft edge, instead of squares. Checked on the computer (8x magnified render: steps became straight edges); not yet checked on the phone.
