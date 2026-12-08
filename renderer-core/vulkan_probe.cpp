@@ -165,9 +165,13 @@ VulkanProbeResult inspect_vulkan_loader() {
     return out;
 }
 
-VulkanProbeResult probe_vulkan() {
+std::mutex& vulkan_dispatch_mutex() {
     static std::mutex mutex;
-    std::lock_guard<std::mutex> lock(mutex);
+    return mutex;
+}
+
+VulkanProbeResult probe_vulkan() {
+    std::lock_guard<std::mutex> lock(vulkan_dispatch_mutex());
     static const VkResult initialized = volkInitialize();
     if (initialized != VK_SUCCESS) { VulkanProbeResult out; out.result = initialized; return out; }
     return inspect_vulkan_loader();

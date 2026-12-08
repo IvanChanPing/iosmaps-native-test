@@ -16,8 +16,8 @@ import java.util.List;
  * Purpose: embeddable native geometry viewport with finger drag and focal pinch zoom.
  * Invocation: host supplies TileStore; camera/size changes publish visible XYZ keys.
  * Contract: this stable FrameLayout owns input/camera/coverage; one noninteractive
- * rendering child owns its surface/thread through MapGpuBackend. GLES is the only
- * enabled backend during development. GL owns retained drawing resources, and the
+ * rendering child owns its surface/thread through MapGpuBackend. Normal Auto uses GLES;
+ * explicit Debug tests can replace it with a clear-only Vulkan surface. GL owns retained drawing resources, and the
  * existing tile worker prepares immutable paths. Camera uses z12 world tile units.
  * Latest-only snapshots drive on-demand frames, with no animation timer. Resize preserves
  * center and zoom; host saves/restores through Bundle. Limits are demo policy,
@@ -27,8 +27,13 @@ import java.util.List;
  * Verification: Java parse-only check; actual gestures/rendering await Android build.
  */
 public final class NativeMapView extends FrameLayout {
-    private final MapGpuBackend gpu;
+    private volatile MapGpuBackend gpu;
     private final MapBackendController backendController;
+    private final android.os.Handler backendUi = new android.os.Handler(android.os.Looper.getMainLooper());
+    private long backendGeneration, activeDiagnostic;
+    private boolean backendAttached, backendPaused, backendSwitching, replaceRetiredBackend;
+    private NavGlLayer.DrawList latestNavigation;
+    private float[] latestGlass = new float[0];
     private Consumer<String> renderErrorListener;
     private String renderFailure;
     private final GestureDetector gestures;
@@ -82,14 +87,11 @@ public final class NativeMapView extends FrameLayout {
         maxZoom = 256f * context.getResources().getDisplayMetrics().density;
         touchSlop = ViewConfiguration.get(context).getScaledTouchSlop();
         DiagLog.log("camera maxZoom=" + maxZoom + " (Apple VKCameraController maximumZoomLevel 21 @256pt tiles)");
-        gpu = new GlesMapSurface(context, message -> post(() -> {
-            renderFailure = message;
-            if (renderErrorListener != null) renderErrorListener.accept(message);
-        }), g -> post(() -> { if (tiles != null) tiles.release3dCpu(g); }),
-                g -> post(() -> { if (tiles != null) tiles.reload3d(g); }));
+        gpu = createGles(backendGeneration);
         // OOM step 2 (2026-12-07): GL thread -> UI thread notices; TileStore drops / re-reads a tile's Java 3D copy.
         addView(gpu.view(), new FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
         backendController = new MapBackendController(context);
+        backendController.setBackendChanged(this::reconcileBackend);
         setContentDescription("Native map. Drag to pan. Pinch to zoom.");
         setFocusable(true);
 
@@ -592,8 +594,66 @@ public final class NativeMapView extends FrameLayout {
      * Verification: caller inventory and javac comparison; phone pause/resume deferred to CI.
      */
     public void requestRender() { gpu.requestRender(); }
-    public void onPause() { gpu.onPause(); }
-    public void onResume() { gpu.onResume(); }
+    public void onPause() { backendPaused = true; if (!backendSwitching) gpu.onPause(); }
+    public void onResume() { backendPaused = false; if (!backendSwitching) gpu.onResume(); }
+
+    /** Purpose: preserve the stable map host while exchanging one quiescent rendering child.
+     * Invocation: explicit Debug test, Force GLES or Vulkan failure through the controller.
+     * Contract: UI serializes replacement; retire asynchronously before removal. Re-read the
+     * latest requested test after retirement, coalescing taps. Generation checks discard old
+     * failure/3D callbacks. Camera, TileStore, loaders and immutable publications stay here;
+     * replacement replays scene/navigation/glass/raster/live references before attachment.
+     * Detach suppresses installation until attachment; loaders close only on host detach.
+     * Visual: diagnostic blue clear, then the original map at the retained camera.
+     * Verification: owner/selector tests, Java type-delta; real UI handoff requires CI.
+     */
+    private void reconcileBackend() {
+        if (!backendAttached || backendSwitching) return;
+        if (!replaceRetiredBackend && activeDiagnostic == backendController.diagnosticId()) return;
+        backendSwitching = true; replaceRetiredBackend = true;
+        MapGpuBackend previous = gpu;
+        long retiringGeneration = backendGeneration;
+        DiagLog.log("backend.switch phase=retire generation=" + backendGeneration);
+        Runnable install = () -> {
+            if (retiringGeneration != backendGeneration || gpu != previous) return;
+            if (!backendAttached) { backendSwitching = false; return; }
+            removeView(previous.view());
+            long generation = ++backendGeneration;
+            long diagnostic = backendController.diagnosticId();
+            MapGpuBackend next;
+            if (diagnostic != 0) {
+                next = new VulkanMapSurface(getContext(), generation, true, backendController.forceFailure(),
+                        reason -> {
+                            if (generation == backendGeneration && backendAttached && !backendSwitching)
+                                backendController.vulkanFailure(reason, generation);
+                        });
+            } else next = createGles(generation);
+            gpu = next; activeDiagnostic = diagnostic;
+            next.setSatellite(satellite); next.setLive(live);
+            next.submitNavigation(latestNavigation); next.setGlassRegions(latestGlass);
+            publishFrame(false);
+            if (backendPaused) next.onPause();
+            addView(next.view(), 0, new FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
+            backendSwitching = false; replaceRetiredBackend = false;
+            backendController.active(diagnostic == 0 ? "gles" : "vulkan", diagnostic == 0 ? "handoff" : "diagnostic_clear", generation);
+            reconcileBackend();
+        };
+        if (previous instanceof VulkanMapSurface) ((VulkanMapSurface) previous).retire(install);
+        else ((GlesMapSurface) previous).retire(install);
+    }
+    private GlesMapSurface createGles(long generation) {
+        return new GlesMapSurface(getContext(), generation, message -> backendUi.post(() -> {
+            if (generation != backendGeneration || !backendAttached || backendSwitching) return;
+            renderFailure = message;
+            if (renderErrorListener != null) renderErrorListener.accept(message);
+        }), g -> backendUi.post(() -> {
+            if (generation == backendGeneration && !backendSwitching && tiles != null) tiles.release3dCpu(g);
+        }), g -> backendUi.post(() -> {
+            if (generation == backendGeneration && !backendSwitching && tiles != null) tiles.reload3d(g);
+        }));
+    }
+    boolean testVulkanClear(boolean forceFailure) { return backendController.diagnostic(forceFailure); }
+    void endVulkanTest() { backendController.gles(); }
 
     /** Purpose: expose the live numeric selector without changing camera or tile state.
      * Invocation: MapActivity's Force OpenGL ES switch. Contract: UI-only forwarding;
@@ -617,7 +677,23 @@ public final class NativeMapView extends FrameLayout {
     // Verification: source lifecycle review; Android execution remains unverified.
     @Override protected void onAttachedToWindow() {
         super.onAttachedToWindow();
+        // Android 15 dispatch attaches the parent before iterating its children. Replace
+        // an already-detached owner here, before GLSurfaceView could restart its old thread.
+        // Detach advanced generation, so a delayed retirement callback cannot remove this child.
+        if (replaceRetiredBackend) {
+            removeView(gpu.view());
+            gpu = createGles(++backendGeneration); activeDiagnostic = 0;
+            gpu.setSatellite(satellite); gpu.setLive(live);
+            gpu.submitNavigation(latestNavigation); gpu.setGlassRegions(latestGlass);
+            publishFrame(false);
+            if (backendPaused) gpu.onPause();
+            addView(gpu.view(), 0, new FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
+            replaceRetiredBackend = false; backendSwitching = false;
+            backendController.active("gles", "reattach", backendGeneration);
+        }
+        backendAttached = true;
         backendController.attach();
+        reconcileBackend();
         refreshVisible();
     }
     // Purpose (Claude 2026-12-07, OOM fix): forward Android's memory signal to the GPU tile cache (decoded tiles are
@@ -627,6 +703,7 @@ public final class NativeMapView extends FrameLayout {
         gpu.trimMemory();
     }
     @Override protected void onDetachedFromWindow() {
+        backendAttached = false; replaceRetiredBackend = true; backendGeneration++; backendSwitching = false;
         backendController.detach();
         stopMotion();
         removeCallbacks(frameRefresh);
@@ -856,7 +933,7 @@ public final class NativeMapView extends FrameLayout {
      * Invocation: NavMapOverlay session/status/live-rule updates. Contract: list owns
      * immutable numeric data and retained artwork; GL captures it once per frame.
      * Visual: navigation is inside the map surface, below glass. Verification: javac only. */
-    void setNavDrawList(NavGlLayer.DrawList list) { gpu.submitNavigation(list); requestRender(); }
+    void setNavDrawList(NavGlLayer.DrawList list) { latestNavigation = list; gpu.submitNavigation(list); requestRender(); }
 
     static double worldX(double lng) { return (lng + 180.0) / 360.0 * 4096.0; }
     static double worldY(double lat) {
@@ -919,7 +996,7 @@ public final class NativeMapView extends FrameLayout {
     static final String[] MODE_NAMES = {"Map", "3D", "Flyover", "Satellite"};
     public int mode() { return mode; }
     /** Round nav buttons' screen circles for the frosted glass under them (IosNavView -> GlassBlurPass). */
-    void setGlassRegions(float[] regions) { gpu.setGlassRegions(regions); requestRender(); }
+    void setGlassRegions(float[] regions) { latestGlass = regions == null ? new float[0] : regions.clone(); gpu.setGlassRegions(latestGlass); requestRender(); }
     double centerLat() { return latOf(centerY); }   // where the camera looks now (NavMapOverlay nav entry glide start)
     double centerLng() { return lngOf(centerX); }
     // Purpose: switch palette uniforms without refetching or repacking resident tile geometry.

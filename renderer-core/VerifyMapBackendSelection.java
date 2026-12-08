@@ -43,8 +43,10 @@ public final class VerifyMapBackendSelection {
         long fourth = selection.beginProbe(35);
         require(fourth > third, "Completion cleanup stranded busy state");
         require(selection.complete(fourth, true) && selection.reason().equals("development_gate"), "Preliminary probe bypassed gate");
+        require(selection.probeReady(), "Current accepted probe unavailable to explicit Debug test");
         require(!selection.complete(fourth, false), "Duplicate completion accepted");
         selection.request(1);
+        require(!selection.probeReady(), "Force GLES retained diagnostic permission");
         require(selection.reason().equals("force_gles"), "Wrong Force reason");
         System.out.println("BACKEND_SELECTION_PASS invalid=6 apiFloor forceGles singleFlight coalescing stale detach quarantine retry gate");
     }

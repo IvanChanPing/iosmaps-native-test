@@ -8,8 +8,15 @@ package com.iosmaps.renderer.demo;
 final class VulkanProbe {
     private static boolean loaded;
     private VulkanProbe() {}
-    static synchronized String inspect() {
+    /** Purpose: share lazy library resolution with the diagnostic WSI render owner.
+     * Invocation: probe worker or VulkanClearSession constructor. Contract: never called
+     * by Force GLES/below-floor paths; synchronized linkage only, no driver/surface work.
+     * Verification: lazy linkage host test and Java differential checks. */
+    static synchronized void load() {
         if (!loaded) { System.loadLibrary("iosmaps_vulkan"); loaded = true; }
+    }
+    static synchronized String inspect() {
+        load();
         return probe();
     }
     private static native String probe();

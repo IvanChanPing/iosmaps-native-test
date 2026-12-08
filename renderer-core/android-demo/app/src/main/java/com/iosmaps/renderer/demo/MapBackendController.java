@@ -17,7 +17,7 @@ import java.util.function.IntConsumer;
  * Invocation: stable host attachment and the centered Force OpenGL ES switch.
  * Contract: UI-only policy, one serial process probe worker, at most one queued/running
  * probe per controller and one pending process-wide. Coalesce taps into the latest generation; do not retry failed
- * probes on frames or repeated rules. No surface replacement before later parity steps.
+ * probes on frames or repeated rules. Only explicit Debug clear tests replace the GLES child.
  * Persisted taps outrank rules, including late cache/network publications. Detach drops
  * stale results and unregisters the rules listener; it never joins a driver on the UI.
  * Visual: existing map stays visible in Auto and Force GLES during development.
@@ -36,6 +36,10 @@ final class MapBackendController {
     private boolean attached;
     private final Runnable rulesChanged = () -> ui.post(() -> { if (attached) applyRules(); });
     private IntConsumer listener;
+    private Runnable backendChanged;
+    private long diagnosticId, diagnosticSerial;
+    private boolean forceFailure;
+    private String active = "gles", activeReason = "development_gate";
 
     MapBackendController(Context context) {
         preferences = context.getSharedPreferences("map-backend", Context.MODE_PRIVATE);
@@ -50,6 +54,33 @@ final class MapBackendController {
         log("initial");
     }
     int requested() { return selection.requested(); }
+    long diagnosticId() { return diagnosticId; }
+    boolean forceFailure() { return forceFailure; }
+    void setBackendChanged(Runnable value) { backendChanged = value; }
+    /** Purpose: separate explicit clear-only development tests from normal Auto selection.
+     * Invocation: MapActivity's two Debug buttons. Contract: successful current probe/API29
+     * and Auto required; each tap is a new intent, coalesced by the host while retiring.
+     * Validation is always enabled for this test; release builds cannot enter it.
+     * Visual: dark blue clear or forced failure returning to GLES. Verification: selector tests.
+     */
+    boolean diagnostic(boolean failInitialization) {
+        if (!BuildConfig.DEBUG || Build.VERSION.SDK_INT < 29 || !selection.probeReady()) {
+            DiagLog.log("backend diagnostic rejected reason=probe_or_gate"); return false;
+        }
+        forceFailure = failInitialization; diagnosticId = ++diagnosticSerial;
+        if (backendChanged != null) backendChanged.run();
+        return true;
+    }
+    void gles() { diagnosticId = 0; if (backendChanged != null) backendChanged.run(); }
+    void active(String backend, String reason, long generation) {
+        active = backend; activeReason = reason;
+        DiagLog.log("backend select requested=" + (requested() == 0 ? "auto" : "force_gles") +
+                " active=" + backend + " reason=" + reason + " generation=" + generation);
+    }
+    void vulkanFailure(String reason, long generation) {
+        DiagLog.log("backend.switch from=vulkan to=gles reason=" + reason + " generation=" + generation);
+        gles();
+    }
     void setListener(IntConsumer value) { listener = value; if (value != null) value.accept(requested()); }
 
     /** Purpose: exact first-use default with user-choice precedence. Invocation: rule
@@ -69,10 +100,12 @@ final class MapBackendController {
             DiagLog.log("backend selector rejected source=user reason=invalid_value"); return;
         }
         preferences.edit().putInt("requested", value).apply();
+        if (value == MapBackendSelection.FORCE_GLES) diagnosticId = 0;
         log("user"); changed();
     }
     private void changed() {
         if (listener != null) listener.accept(requested());
+        if (backendChanged != null) backendChanged.run();
         startProbe();
     }
     void attach() {
@@ -83,6 +116,7 @@ final class MapBackendController {
     }
     void detach() {
         attached = false; selection.detach();
+        diagnosticId = 0;
         FlyoverRules.INSTANCE.removeListener(rulesChanged);
         // Keep completion cleanup queued; generation checks suppress stale publication.
         // Removing it could strand the single in-flight slot across reattachment.
@@ -119,6 +153,7 @@ final class MapBackendController {
     }
     private void log(String source) {
         DiagLog.log("backend select requested=" + (requested() == 0 ? "auto" : "force_gles") +
-                " active=gles reason=" + selection.reason() + " generation=" + selection.generation() + " source=" + source);
+                " active=" + active + " reason=" + (active.equals("gles") ? selection.reason() : activeReason) +
+                " generation=" + selection.generation() + " source=" + source);
     }
 }

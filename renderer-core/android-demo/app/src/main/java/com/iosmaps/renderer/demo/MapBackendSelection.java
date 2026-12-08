@@ -12,13 +12,14 @@ final class MapBackendSelection {
     static final int AUTO = 0, FORCE_GLES = 1;
     private int requested = AUTO;
     private long generation, attempted = -1, inFlight = -1;
-    private boolean attached, rejected;
+    private boolean attached, rejected, probeOk;
     private String reason = "development_gate";
 
     static boolean valid(double value) { return value == AUTO || value == FORCE_GLES; }
     int requested() { return requested; }
     long generation() { return generation; }
     String reason() { return reason; }
+    boolean probeReady() { return attached && requested == AUTO && probeOk && !rejected; }
     boolean request(double value) {
         return request(value, true);
     }
@@ -28,14 +29,14 @@ final class MapBackendSelection {
         if (!valid(value)) return false;
         int next = (int) value;
         if (next != requested) {
-            requested = next; generation++;
+            requested = next; generation++; probeOk = false;
             if (next == AUTO && explicit) rejected = false;
             reason = requested == FORCE_GLES ? "force_gles" : rejected ? "probe_rejected" : "development_gate";
         }
         return true;
     }
-    void attach() { if (!attached) { attached = true; generation++; } }
-    void detach() { attached = false; generation++; }
+    void attach() { if (!attached) { attached = true; generation++; probeOk = false; } }
+    void detach() { attached = false; generation++; probeOk = false; }
     long beginProbe(int sdk) {
         if (!attached || requested != AUTO || rejected || attempted == generation || inFlight >= 0) return -1;
         if (sdk < 29) { reason = "api_below_29"; return -1; }
@@ -50,6 +51,7 @@ final class MapBackendSelection {
         inFlight = -1;
         if (!attached || requested != AUTO || token != generation) return false;
         rejected = !preliminaryOk;
+        probeOk = preliminaryOk;
         reason = preliminaryOk ? "development_gate" : "probe_rejected";
         return true;
     }

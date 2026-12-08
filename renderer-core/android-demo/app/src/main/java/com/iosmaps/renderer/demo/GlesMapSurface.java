@@ -6,20 +6,24 @@ import android.view.View;
 import java.util.function.Consumer;
 
 /** Purpose: retain the existing GLES renderer behind the replaceable-surface contract.
- * Invocation: NativeMapView creates its single full-size rendering child; Vulkan stays gated off.
+ * Invocation: NativeMapView creates its full-size default or fallback child; Auto stays GLES.
  * Contract: identical EGL3 chooser, context-loss policy, dirty rendering and JNI owner. Android
  * joins this child's GL thread before abandon; parent detach can then close tile loaders safely.
- * Input/accessibility belong to the stable parent. No surface sharing or API switching occurs here.
+ * Input/accessibility and exchange policy belong to the stable parent; surfaces are never shared.
+ * Intentional retirement acknowledges platform pause on a worker before UI removal.
  * Visual: fills the map bounds with the existing map, labels, navigation and glass, without controls.
  * Verification: javac baseline comparison and native host checks; real Android lifecycle deferred.
  */
 final class GlesMapSurface extends GLSurfaceView implements MapGpuBackend {
     private final NativeGpuRenderer renderer;
+    private volatile boolean retiring;
+    private final android.os.Handler ui = new android.os.Handler(android.os.Looper.getMainLooper());
 
-    GlesMapSurface(Context context, Consumer<String> failure,
+    GlesMapSurface(Context context, long generation, Consumer<String> failure,
                    Consumer<NativeMapGeometry> uploaded, Consumer<NativeMapGeometry> missing) {
         super(context);
         renderer = new NativeGpuRenderer(context, failure);
+        renderer.setBackendGeneration(generation);
         setEGLContextClientVersion(3);
         setEGLConfigChooser(NativeGpuRenderer::choose);
         setPreserveEGLContextOnPause(false);
@@ -35,6 +39,19 @@ final class GlesMapSurface extends GLSurfaceView implements MapGpuBackend {
     }
 
     @Override public View view() { return this; }
+    /** Purpose: quiesce intentional replacement without a UI-thread driver wait.
+     * Invocation: NativeMapView handoff, once per retiring child. Contract: platform onPause
+     * only delegates to GLThread's synchronized pause acknowledgement (Android 15 source).
+     * A worker waits for that acknowledgement; UI then removes/detaches the child, whose
+     * context is already stopped. Never resume this retired child. Verification: source
+     * ordering and host handoff policy; Android switching is a later CI/phone check.
+     */
+    void retire(Runnable completion) {
+        retiring = true;
+        Thread waiter = new Thread(() -> { super.onPause(); ui.post(completion); }, "map-gles-retire");
+        waiter.setDaemon(true); waiter.start();
+    }
+    @Override public void requestRender() { if (!retiring) super.requestRender(); }
     @Override public void submit(MapScene.Scene scene) { renderer.submit(scene); }
     @Override public void submitNavigation(NavGlLayer.DrawList list) { renderer.nav.submit(list); }
     @Override public void setGlassRegions(float[] regions) { renderer.glass.setRegions(regions); }
@@ -62,6 +79,7 @@ final class GlesMapSurface extends GLSurfaceView implements MapGpuBackend {
         DiagLog.log("backend.lifecycle active=gles event=pause");
     }
     @Override public void onResume() {
+        if (retiring) return;
         super.onResume();
         DiagLog.log("backend.lifecycle active=gles event=resume");
     }

@@ -1,5 +1,6 @@
 # Changelog
 
+- 2026-12-08: Developer test builds can now draw a plain test screen with Vulkan and switch back to OpenGL ES. The normal map still uses OpenGL ES.
 - 2026-12-08: Added a saved "Force OpenGL ES" switch and a background check of whether the phone can run the future Vulkan drawing engine. The map still uses OpenGL ES for now.
 - 2026-12-08: Behind the scenes, both drawing engines now share the same map view and the same rules for keeping existing tiles and buildings visible while new ones load. The map looks and works the same.
 - 2026-12-08: Behind the scenes, the map screen is now a holder with the drawing surface inside it, so a second (Vulkan) drawing engine can be added later. The map looks and works the same; it still uses the current engine.

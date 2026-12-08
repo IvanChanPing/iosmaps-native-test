@@ -162,6 +162,27 @@ public final class MapActivity extends Activity {
         LinearLayout.LayoutParams backendLayout = new LinearLayout.LayoutParams(-2, -2);
         backendLayout.gravity = Gravity.CENTER_HORIZONTAL;
         controls.addView(forceGlesToggle, backendLayout);
+        // Purpose: explicit clear/failure development gate, separate from normal Auto.
+        // Invocation: debug-only rectangular buttons below Force OpenGL ES. Contract:
+        // controller requires current hardware probe and Auto; validation is enabled.
+        // Return button preserves camera, route and loaders. Visual: labeled test row.
+        // Verification: Java parser/type delta; actual button/clear/fallback via later CI.
+        if (BuildConfig.DEBUG) {
+            LinearLayout diagnosticRow = new LinearLayout(this);
+            String[] tests = {"Vulkan clear test", "Test Vulkan fallback", "Return to map"};
+            for (int i = 0; i < tests.length; i++) {
+                final int action = i;
+                Button diagnosticButton = new Button(this); diagnosticButton.setText(tests[i]);
+                diagnosticButton.setOnClickListener(view -> {
+                    if (action == 2) map.endVulkanTest();
+                    else if (!map.testVulkanClear(action == 1))
+                        android.widget.Toast.makeText(this, "Select Auto and wait for a successful Vulkan compatibility check.",
+                                android.widget.Toast.LENGTH_LONG).show();
+                });
+                diagnosticRow.addView(diagnosticButton, new LinearLayout.LayoutParams(0, -2, 1f));
+            }
+            controls.addView(diagnosticRow, new LinearLayout.LayoutParams(-1, -2));
+        }
         controls.addView(modeRow, new LinearLayout.LayoutParams(-1, -2));
         controls.addView(zoomRow, new LinearLayout.LayoutParams(-1, -2));
         // Bottom row (Claude 5zer 2026-12-02): "+", "−", "Reset", then the three map mode buttons "Map", "3D", "Flyover"

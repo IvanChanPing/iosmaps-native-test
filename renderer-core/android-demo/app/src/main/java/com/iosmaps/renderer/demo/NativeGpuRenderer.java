@@ -131,6 +131,11 @@ final class NativeGpuRenderer extends MapRenderCoordinator implements GLSurfaceV
     void setSatellite(SatelliteTiles value) { satellite = value; }
 
     private long surfaceGeneration;
+    private long backendGeneration;
+    // Purpose: correlate first fallback draw with its host handoff. Invocation: adapter
+    // construction before surface attachment. Contract: immutable for this renderer owner;
+    // context recreation has its separate surface counter. Verification: Java caller checks.
+    void setBackendGeneration(long value) { backendGeneration = value; }
     // Purpose: create a fresh context owner and forget only genuinely lost GL names.
     // Invocation: platform onSurfaceCreated (new EGL context), including resume.
     // Contract: previous context is already lost; false destruction makes no GL calls.
@@ -176,8 +181,19 @@ final class NativeGpuRenderer extends MapRenderCoordinator implements GLSurfaceV
     // Verification: projection JVM test and javac; device presentation not exercised.
     @Override public void onDrawFrame(GL10 gl) {
         long hintStart = System.nanoTime();
-        try { drawFrameBody(gl); } finally { glHint.report(System.nanoTime() - hintStart); }
+        try {
+            drawFrameBody(gl);
+            if (!firstFrameReported && !failed && owner != 0 && width > 0 && height > 0 && scene != null) {
+                firstFrameReported = true;
+                DiagLog.log("backend.first active=gles generation=" + backendGeneration +
+                        " surface=" + surfaceGeneration + " phase=draw_complete");
+            }
+        } finally { glHint.report(System.nanoTime() - hintStart); }
     }
+    // Purpose: distinguish a completed GLES callback from real display presentation.
+    // Invocation: first successful draw per context, reset by abandon. Verification: source
+    // error/zero-size gates; display pixels and uploader delivery require the CI phone run.
+    private boolean firstFrameReported;
     private void drawFrameBody(GL10 gl) {
         Scene s = scene;
         NavGlLayer.DrawList navigation = nav.snapshot();
@@ -1202,6 +1218,7 @@ final class NativeGpuRenderer extends MapRenderCoordinator implements GLSurfaceV
     // surface generation go through the existing bounded auto-uploader, without map coordinates.
     // Verification: AOSP join/finally ordering reviewed; host context-loss tests pass.
     void abandon() {
+        glHint.close(); firstFrameReported = false;
         DiagLog.log("backend.resources active=gles generation=" + surfaceGeneration
                 + " event=abandon tiles=" + cache.size() + " geometryBytes=" + gpuBytes);
         resetSceneHold();

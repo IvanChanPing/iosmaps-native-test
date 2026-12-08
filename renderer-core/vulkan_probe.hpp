@@ -2,6 +2,7 @@
 
 #include "third_party/volk/volk.h"
 #include <string>
+#include <mutex>
 
 namespace iosmaps {
 // Purpose: report preliminary capabilities without creating a window or selecting Vulkan.
@@ -20,6 +21,11 @@ struct VulkanProbeResult {
     std::string record() const;
 };
 VulkanProbeResult probe_vulkan();
+// Purpose: serialize volk's process-global instance dispatch across probe and WSI owners.
+// Invocation: every native Vulkan entry, before loading an instance or using its functions.
+// Contract: device tables remain per owner; no UI thread takes this driver-facing mutex.
+// Verification: concurrent host probe/WSI dispatch tests and source ownership audit.
+std::mutex& vulkan_dispatch_mutex();
 // Caller serializes access to volk's global instance dispatch. Test entry after
 // volkInitializeCustom; production calls this only under probe_vulkan's mutex.
 VulkanProbeResult inspect_vulkan_loader();
