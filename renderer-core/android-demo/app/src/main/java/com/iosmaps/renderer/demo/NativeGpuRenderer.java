@@ -90,6 +90,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         long[] buildingMaterials;
         int[] buildingColours;
         long[] detailedIds;  // float source surfaces; same upload budget and LRU as other geometry
+        long[] paintIds;     // road glyphs belong to flat+3D, never released by release3dAll
         // iOS ground material raster (Claude 2026-12-07): GL_R8 index texture of this tile's style-58 chapter 155
         // (0 = none / not uploaded) and its stack colours for groundZoom (null = materials still loading).
         long groundId;
@@ -448,6 +449,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         if (item.buildingsId != 0) remove(owner, item.buildingsId);
         if (item.terrainBuildingsId != 0) remove(owner, item.terrainBuildingsId);
         if (item.detailedIds != null) for (long id : item.detailedIds) if (id != 0) remove(owner, id);
+        if (item.paintIds != null) for (long id : item.paintIds) if (id != 0) remove(owner, id);
         if (item.treeInstanceIds != null) for (long id : item.treeInstanceIds) remove(owner, id);
         if (item.groundId != 0) remove(owner, item.groundId);
         gpuBytes -= item.bytes;
@@ -898,6 +900,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             double lat = Math.atan(Math.sinh(Math.PI * (1 - 2 * yc / 4096.0)));
             double metres = tile.span * 40075016.686 / 4096.0 * Math.cos(lat);
             for (NativeMapGeometry.LaneGroup lane : g.lanes) {
+                if (!TreeAssets.INSTANCE.paintVisible(lane.materialId, z)) continue;
                 if (detailed3d) continue;
                 // Lane dashes (2026-12-08): dashed/striped lanes carry their material stripe width in metres.
                 if (lane.widthM > 0) path(item, lane.path, tile, tx, ty, unit, (float) (lane.widthM / (2 * metres)), lane.color, 0, 0, 0, 0);
@@ -913,7 +916,27 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             path(item, crosswalk.path, tile, tx, ty, unit, 0, 0xffffffff, a, b,
                     -(a * crosswalk.originX + b * crosswalk.originY), stripe ? 1 : 0);
         }
+        if (!detailed3d) drawPaint(s, tile, item, z, tx, ty, unit);
         path(item, g.pointPath, tile, tx, ty, unit, 3f / unit, 0xff276fc0, 0, 0, 0, 0);
+    }
+    /** Purpose: draw real Apple glyph alpha above road surfaces, before buildings/labels/route.
+     * Invocation: flat drawPrepared or 3D drawDetailedPass after its road meshes.
+     * Contract: GL only peeks worker-resolved materials; missing/hidden paint is skipped.
+     * Visual: directional arrows and elongated street text follow source mesh UVs.
+     * Verification: real-tile host GLES/PNG; UI comparison is separate. */
+    private void drawPaint(Scene s, Tile tile, Cached item, float zoom, float tx, float ty, float unit) {
+        if (item.paintIds == null) return;
+        for (int i=0;i<tile.geometry.paint.length;i++) {
+            GroundPaint p=tile.geometry.paint[i];
+            TreeAssets.PaintMaterial material=TreeAssets.INSTANCE.peekPaint(p.material);
+            if (item.paintIds[i]==0 || material==null || !material.at(zoom).visible) continue;
+            float[] c=material.at(zoom).factor;
+            int argb=(Math.round(Math.max(0,Math.min(1,c[3]))*255)<<24)
+                    | (Math.round(Math.max(0,Math.min(1,c[0]))*255)<<16)
+                    | (Math.round(Math.max(0,Math.min(1,c[1]))*255)<<8) | Math.round(Math.max(0,Math.min(1,c[2]))*255);
+            drawDetailed(owner,item.paintIds[i],tx,ty,unit,tile.left,1-tile.bottom,tile.right,1-tile.top,
+                    s.mode == NativeMapView.MODE_3D ? 0 : -1,argb,0,0,0,0,0,0,0,0,null,1,0,0);
+        }
     }
     private boolean uploadSome(Cached item, NativeMapGeometry g) {
         boolean done = upload(item, g.water) && upload(item, g.pointPath);
@@ -922,6 +945,18 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         for (NativeMapGeometry.SurfaceGroup x : g.surfaces) done = done && upload(item, x.path);
         for (NativeMapGeometry.LaneGroup x : g.lanes) done = done && upload(item, x.path);
         for (NativeMapGeometry.Crosswalk x : g.crosswalks) done = done && upload(item, x.path);
+        if (item.paintIds == null) item.paintIds = new long[g.paint.length];
+        for (int i=0;i<g.paint.length;i++) {
+            GroundPaint p=g.paint[i]; if (p.vertices.length==0 || item.paintIds[i]!=0) continue;
+            TreeAssets.PaintMaterial material=TreeAssets.INSTANCE.peekPaint(p.material);
+            if (material==null || material.rgba==null) continue;
+            if (uploadPiecesFrame>0 && uploadNanosFrame>=UPLOAD_TIME_BUDGET_NS) { done=false; break; }
+            long t=System.nanoTime();
+            item.paintIds[i]=addPaint(owner,p.vertices,material.rgba,material.width,material.height);
+            long bytes=p.vertices.length/24L*36L+material.rgba.length;
+            item.bytes+=bytes; gpuBytes+=bytes; uploadedThisFrame+=bytes;
+            uploadNanosFrame+=System.nanoTime()-t; uploadPiecesFrame++;
+        }
         return done;
     }
     /** 3D-mode layers for one tile, same per-frame time budget (Claude 2026-12-07: split from uploadSome so Map mode never
@@ -1060,6 +1095,9 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             if (s.mode == NativeMapView.MODE_3D && !nearDetail(s, tile)) continue;
             // 3D draws the ground (PINETerrain) first, inside drawPrepared; this pass adds everything else on top.
             drawDetailedTile(s, tile, styles, z, item, s.mode == NativeMapView.MODE_3D ? 2 : 0);
+            float unit=(float)(s.unit*tile.span);
+            drawPaint(s,tile,item,z,(float)((tile.x-s.x)*s.unit+width/2.0),
+                    (float)((tile.y+tile.span-s.y)*s.unit+height/2.0),unit);
         }
     }
 
@@ -1084,6 +1122,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             configureDaVinci(s, tile, unit, z);
             for (int i : item.detailed) {
                 DetailedSurface d = g.detailed[i];
+                if (d.lane && !TreeAssets.INSTANCE.paintVisible(d.materialId,z)) continue;
                 if (d.style < 0 || item.detailedIds[i] == 0) continue;
                 boolean ground = Integer.valueOf(3).equals(d.attrs.get(100));
                 if ((which == 1 && !ground) || (which == 2 && ground)) continue;
@@ -1617,6 +1656,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
     private static native long stats(long owner);
     private static native long addBuildings(long owner, byte[] vertices, boolean terrain);
     private static native long addDetailed(long owner, byte[] vertices);
+    private static native long addPaint(long owner, byte[] vertices, byte[] rgba, int width, int height);
     private static native void drawDetailed(long owner, long item, float tx, float ty, float unit,
             float left, float bottom, float right, float top, float radius, int color,
             float a, float b, float c, float stripe, float factor, float minimum, float maximum,

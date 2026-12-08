@@ -261,6 +261,12 @@ public final class TileStore {
     // Offscreen arrivals/failures do not trigger visible frames or replace UI status.
     // Verification: caller/parse checks and host plan regression; APK run pending.
     public void update(List<TileKey> keys, List<TileKey> visible) { update(keys, visible, java.util.Collections.emptyList()); }
+    // Purpose: forward camera demand without changing base tile keys or coverage barriers.
+    // Invocation: refreshVisible immediately before update. Contract: UI changes only an
+    // immutable request snapshot; tile workers decode/fetch. Verification: host demand tests.
+    void paintWindow(double zoom, double cx, double cy, double left, double top, double right, double bottom) {
+        source.setPaintWindow(zoom, cx, cy, left, top, right, bottom);
+    }
     // Edge ring at normal priority (Claude 2026-12-08, user: copy Cesium "Forbid Holes"). Cesium Native
     // (TilesetSelection.cpp _visitTileIfNeeded): with forbidHoles a culled sibling is queued at Normal priority, not
     // Preload, so a pan never reveals unloaded ground. Here the one-tile finest-level ring around the view (TileRequestPlan
@@ -548,7 +554,9 @@ public final class TileStore {
             boolean currentRevision = resident != null && (expected == null || expected.equals(resident.sourceVersion));
             boolean keep3d = mode3d;
             boolean needs3dReload = keep3d && currentRevision && resident.cpu3dReleased && reload3dKeys.contains(key);
-            if (currentRevision && (!keep3d || resident.has3d) && !needs3dReload) continue;
+            String paintSignature = source.paintSignature(key);
+            boolean matchingPaint = currentRevision && paintSignature.equals(resident.paintDemand);
+            if (matchingPaint && (!keep3d || resident.has3d) && !needs3dReload) continue;
             // 3D mode, flat-only resident tile: add just its 3D layers to it (same gpuId; flat stays drawn meanwhile).
             NativeMapGeometry upgradeBase = currentRevision ? resident : null;
             if (inFlight.contains(key)) { if (isVisible) visiblePending = true; continue; }
@@ -580,7 +588,7 @@ public final class TileStore {
                     if (geometry != null && upgradeBase != null && geometry.has3d) geometry = upgradeBase.with3dFrom(geometry);
                     fromDecodedCache = geometry != null;
                     if (geometry == null) {
-                        geometry = source.fetch(key, () -> wantedSnapshot.contains(key), keep3d);
+                        geometry = source.fetch(key, () -> wantedSnapshot.contains(key) && paintSignature.equals(source.paintSignature(key)), keep3d);
                         long t = System.nanoTime(); geometry.prepareGpu(); prepared = System.nanoTime() - t;
                     }
                 } catch (NativeTileClient.TileSkipped skip) { skippedTile = true; error = "skipped";
@@ -603,7 +611,8 @@ public final class TileStore {
                     inFlight.remove(key);
                     if (closed) return;
                     String current = source.versionKey();
-                    boolean matching = result != null && (current == null || current.equals(result.sourceVersion));
+                    boolean matching = result != null && (current == null || current.equals(result.sourceVersion))
+                            && source.paintSignature(key).equals(result.paintDemand);
                     if (matching) {
                         if (!java.util.Objects.equals(revision, result.sourceVersion)) {
                             // Keep old-revision stand-ins until their own replacements arrive.

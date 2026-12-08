@@ -125,6 +125,43 @@ public final class NativeTileClient {
         RequestInterest(java.util.function.BooleanSupplier wanted) { this.wanted = wanted; }
     }
     private volatile boolean closed;
+    // Purpose: separate fine paint demand from unchanged base/ground source selection.
+    // Invocation: NativeMapView viewport -> TileStore -> this immutable snapshot.
+    // Contract: at most 64 visible-nearest z15/16/17 tiles globally, overzoom17;
+    // raw response disk cache and existing request-interest cancellation are reused.
+    // A changed per-parent signature cancels obsolete workers and refreshes that tile.
+    // Verification: host window tests, z17 decode and cache separation checks.
+    private volatile java.util.Map<TileKey, java.util.List<TileKey>> paintWindow = java.util.Collections.emptyMap();
+    void setPaintWindow(double zoom, double cx, double cy, double left, double top, double right, double bottom) {
+        int z = Math.max(14, Math.min(17, (int) Math.floor(zoom)));
+        java.util.Map<TileKey, java.util.List<TileKey>> next = new java.util.HashMap<>();
+        if (z >= 15) {
+            double span = Math.scalb(1.0, 12-z);
+            int n = 1 << z, mx = (int) Math.floor(cx/span), my = (int) Math.floor(cy/span);
+            java.util.List<TileKey> picked = new java.util.ArrayList<>();
+            for (int y = Math.max(0, Math.max(my-8, (int) Math.floor(top/span)));
+                 y <= Math.min(n-1, Math.min(my+8, (int) Math.floor(bottom/span))); y++)
+                for (int x = Math.max(mx-8, (int) Math.floor(left/span)); x <= Math.min(mx+8, (int) Math.floor(right/span)); x++)
+                    picked.add(new TileKey(z, x, y));
+            picked.sort(java.util.Comparator.comparingDouble(k -> Math.pow((k.x+.5)*span-cx,2) + Math.pow((k.y+.5)*span-cy,2)));
+            for (int i=0; i<Math.min(64,picked.size());i++) {
+                TileKey raw=picked.get(i), child=new TileKey(z,Math.floorMod(raw.x,n),raw.y);
+                TileKey parent=new TileKey(14,child.x>>(z-14),child.y>>(z-14));
+                next.computeIfAbsent(parent,k -> new java.util.ArrayList<>()).add(child);
+            }
+            for (java.util.List<TileKey> list:next.values()) {
+                list.sort(java.util.Comparator.comparingInt((TileKey k)->k.y).thenComparingInt(k->k.x));
+            }
+        }
+        paintWindow = java.util.Collections.unmodifiableMap(next);
+    }
+    String paintSignature(TileKey key) {
+        java.util.List<TileKey> keys=paintWindow.get(key);
+        if (keys==null) return "";
+        StringBuilder s=new StringBuilder();
+        for (TileKey k:keys) s.append(k.z).append('/').append(k.x).append('/').append(k.y).append(';');
+        return s.toString();
+    }
     private volatile int[] levels = {12};
     private volatile Manifest manifest;
     private volatile int generation;
@@ -243,6 +280,7 @@ public final class NativeTileClient {
      *  once known, only a copy made from the same tileset versions. */
     /** keep3d=false (Claude 2026-12-07 OOM fix): flat-map modes skip the 3D-only sections instead of loading them. */
     NativeMapGeometry readDecoded(TileKey key, boolean keep3d) {
+        if (!paintSignature(key).isEmpty()) return null; // fine demand is viewport-specific; raw cache still reused
         long diagnosticStarted = System.nanoTime();
         java.io.File file = decodedFile(key);
         if (file == null || !file.isFile()) { decodedDiagnostic(0, diagnosticStarted); return null; }
@@ -274,6 +312,14 @@ public final class NativeTileClient {
             String current = versionKey();
             if (current != null && !current.equals(stored)) { decodedDiagnostic(2, diagnosticStarted); return null; }
             NativeMapGeometry g = NativeMapGeometry.readCache(in, styles, keep3d);
+            // Purpose: cache reopen restores geometry, not process-local material state.
+            // Invocation: decoded-cache worker. Contract: unique material fetches use
+            // the existing disk cache; GL never repairs a missing texture synchronously.
+            // Verification: cold material-cache host reopen and paint visibility tests.
+            java.util.Set<Long> paintMaterials = new java.util.HashSet<>();
+            for (NativeMapGeometry.LaneGroup lane : g.lanes) if (lane.materialId != 0) paintMaterials.add(lane.materialId);
+            for (GroundPaint glyph : g.paint) paintMaterials.add(glyph.material);
+            for (long id : paintMaterials) TreeAssets.INSTANCE.paintMaterial(id);
             g.sourceVersion = stored;
             g.detailSkipped = lowDetail;
             file.setLastModified(System.currentTimeMillis());
@@ -312,7 +358,7 @@ public final class NativeTileClient {
         java.io.File file = decodedFile(key);
         // Base geometry is complete independently of names. Never stamp old bytes with a new manifest.
         String current = g.sourceVersion;
-        if (file == null || current == null || !current.equals(versionKey()) || !g.diskCacheable) return;
+        if (file == null || current == null || !current.equals(versionKey()) || !g.diskCacheable || !g.paintDemand.isEmpty()) return;
         java.io.File temp = new java.io.File(file.getPath() + "." + Thread.currentThread().getId() + ".tmp");
         try (java.io.DataOutputStream out = new java.io.DataOutputStream(new java.io.BufferedOutputStream(
                 new java.io.FileOutputStream(temp), 1 << 16))) {
@@ -458,6 +504,8 @@ public final class NativeTileClient {
     }
 
     private NativeMapGeometry fetchGeometry(TileKey key, java.util.function.BooleanSupplier stillWanted, boolean keep3d) throws IOException {
+        final String paintSignature = paintSignature(key);
+        final java.util.List<TileKey> paintKeys = paintWindow.get(key);
         final boolean keepDetail = keep3d && key.z >= detailMinTileZ();   // zoomed-out tiles: no street-level surfaces (see LOW_DETAIL)
         final boolean keepTreeTiles = keep3d && key.z >= treeMinTileZ();
         if (closed) throw new IOException("Tile source closed");
@@ -514,30 +562,39 @@ public final class NativeTileClient {
             // z15 style-58 children, placed into its units; everything else stays its own. Children are fetched in parallel
             // on the tree-child pool; each child's lanes get their dashes in the child's own metres (LaneDash). A failed
             // child loses only its quarter and keeps the tile out of the decoded disk cache. Skipped for far 3D tiles.
-            if (key.z == LANE_PARENT_LEVEL && surfaceSet.zooms.contains(key.z + 1) && !(keep3d && !keepDetail)) {
-                final int laneZ = key.z + 1;
+            if (key.z == LANE_PARENT_LEVEL && !(keep3d && !keepDetail)) {
+                // Below15 retain the existing four-child behaviour. At15+ fetch only
+                // the bounded visible source-level demand, never all64 descendants per base tile.
+                java.util.List<TileKey> children = paintKeys;
+                if (children == null && paintWindow.isEmpty()) {
+                    children = new java.util.ArrayList<>();
+                    for (int i=0;i<4;i++) children.add(new TileKey(15,key.x*2+(i&1),key.y*2+(i>>1)));
+                }
+                if (children == null) children = java.util.Collections.emptyList();
                 final IosRoadStyles laneStyles = styles;
                 java.util.List<java.util.concurrent.Future<NativeMapGeometry>> laneJobs = new java.util.ArrayList<>();
-                for (int i = 0; i < 4; i++) {
-                    final int col = i & 1, row = i >> 1;
-                    final TileKey child = new TileKey(laneZ, key.x * 2 + col, key.y * 2 + row);
+                for (final TileKey child : children) {
+                    if (!surfaceSet.zooms.contains(child.z)) continue;
+                    final int laneZ=child.z, factor=1<<(laneZ-key.z);
+                    final int col=child.x-key.x*factor, row=child.y-key.y*factor;
                     laneJobs.add(TREE_CHILDREN.submit(() -> {
                         interest.set(stillWanted);
                         try {
+                            if (!stillWanted.getAsBoolean()) throw new TileSkipped();
                             StringBuilder childTrace = new StringBuilder();
                             byte[] childResponse;
                             int childSeen = generation;
                             try { childResponse = request(58, child, childTrace); }
                             catch (AuthenticationExpired expired) { if (!refreshIfStale(childSeen)) throw expired; childResponse = request(58, child, childTrace); }
                             return read(childResponse, laneStyles, new long[2], laneZ, keep3d, keepDetail, LaneDash.Context.of(child),
-                                    0.5f, col * 0.5f, (1 - row) * 0.5f);
+                                    1f/factor, col/(float)factor, (factor-1-row)/(float)factor).onlyPaint();
                         } finally { interest.remove(); }
                     }));
                 }
-                NativeMapGeometry[] laneParts = new NativeMapGeometry[4];
+                NativeMapGeometry[] laneParts = new NativeMapGeometry[laneJobs.size()];
                 int laneFails = 0;
                 String laneErr = null;
-                for (int i = 0; i < 4; i++) {
+                for (int i = 0; i < laneParts.length; i++) {
                     try { laneParts[i] = laneJobs.get(i).get(); }
                     catch (InterruptedException interrupted) {
                         for (java.util.concurrent.Future<?> other : laneJobs) other.cancel(true);
@@ -553,7 +610,8 @@ public final class NativeTileClient {
                 lanesIncomplete[0] |= laneFails > 0 || tile.lanesIncomplete;
                 int laneStrips = 0;
                 for (DetailedSurface d : tile.detailed) if (d.lane) laneStrips++;
-                trace.append(" lanes=z15 strips3d=").append(laneStrips).append(" flat=").append(tile.lanes.length)
+                trace.append(" paint source=").append(children.isEmpty()?0:children.get(0).z).append(" requested=").append(children.size())
+                        .append(" decals=").append(tile.paint.length).append(" strips3d=").append(laneStrips).append(" flat=").append(tile.lanes.length)
                         .append(" crosswalks=").append(tile.crosswalks.length).append(" laneChildFail=").append(laneFails)
                         .append(" lanePatternMissing=").append(tile.lanesIncomplete);
                 if (laneErr != null) trace.append(" laneChildErr=").append(laneErr.length() > 120 ? laneErr.substring(0, 120) : laneErr);
@@ -747,6 +805,7 @@ public final class NativeTileClient {
         tile.has3d = keep3d;   // flat-only result (Map-mode load fix): TileStore re-fetches it in full for 3D
         tile.detailSkipped = keep3d && (!keepDetail || !keepTreeTiles);
         if (tile.detailSkipped) trace.append(" lowDetail");
+        tile.paintDemand = paintSignature;
         tile.diskCacheable = !buildingsIncomplete && !treesIncomplete && !lanesIncomplete[0];   // lane patterns too (2026-12-08)   // retry missing buildings next time instead of saving the gap
         long[] dbgSec = NativeMapGeometry.DBG_DECODE.get();   // DBG/decode
         trace.append(" DBG/decode javaSecMs=");   // DBG/decode

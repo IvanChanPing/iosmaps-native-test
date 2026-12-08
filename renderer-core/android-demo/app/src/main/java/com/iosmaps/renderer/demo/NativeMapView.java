@@ -391,6 +391,13 @@ public final class NativeMapView extends GLSurfaceView {
             List<TileKey> ring = new ArrayList<>();   // the one-tile border withBorder added (normal priority, Forbid-Holes style)
             for (TileKey k : planned) if (!primarySet.contains(k)) ring.add(k);
             if (windowChanged) tiles.setWarm3dAhead(mode == MODE_MAP ? keysFor3dTilt() : java.util.Collections.emptyList());
+            // Purpose: source15/16/17 road paint follows display zoom independently of
+            // unchanged base/ground coverage. Invocation: every camera refresh. Contract:
+            // 64 fine tiles globally, worker cancellation/cache owned by TileStore/client.
+            // Visual: delivered lane lines/crosswalks/glyphs at their material zoom gates.
+            // Verification: host demand/window tests; phone comparison separate.
+            tiles.paintWindow(styleZoom, centerX, centerY, centerX+exL/unit(), centerY+exT/unit(),
+                    centerX+exR/unit(), centerY+exB/unit());
             tiles.update(planned, visibleKeys, ring, standIn);
             List<TileKey> requests = new ArrayList<>();
             for (Placement placement : visible) requests.add(placement.key);

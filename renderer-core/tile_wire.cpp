@@ -392,7 +392,7 @@ std::vector<std::uint8_t> tile_geometry(const std::vector<std::uint8_t>& tile, u
         }
     }
     std::vector<std::uint8_t> out;
-    be(out, 0x4e585950); be(out, 13); be(out, 3);   // 13 (2026-12-08): + DvMt material id per NXYP/4 mesh and NXYP/10 record
+    be(out, 0x4e585950); be(out, 14); be(out, 3);   // 14: append material-bound paint XYZUV
     for (const auto& pool : pools) {
         be(out, static_cast<std::uint32_t>(pool.shapes.size()));
         be(out, static_cast<std::uint32_t>(pool.vertices.size()));
@@ -444,10 +444,11 @@ std::vector<std::uint8_t> tile_geometry(const std::vector<std::uint8_t>& tile, u
     // uncompressed mesh list A only, see dv3d.cpp). Mesh count, then per mesh: attribute pair count + (key, value) pairs,
     // has-mapping flag + 4 raw floats (originX, originY, dirX, dirY), triangle float count + x,y floats (tile units, y up).
     std::vector<SurfaceMesh> surface;
+    std::vector<SurfaceDecal> decals;
     TreeResult trees;   // NXYP/9 (Claude 2026-12-04): iOS 3D trees placed by the same tag-100 chapter
     for (const auto& chapter : chapters) {
         if (chapter.tag != 100) continue;
-        surface = read_surface_meshes(chapter.bytes.data(), chapter.bytes.size(), &trees);
+        surface = read_surface_meshes(chapter.bytes.data(), chapter.bytes.size(), &trees, &decals);
         break;
     }
     be(out, static_cast<std::uint32_t>(surface.size()));
@@ -562,6 +563,19 @@ std::vector<std::uint8_t> tile_geometry(const std::vector<std::uint8_t>& tile, u
             be(out, 2U); be(out, static_cast<std::uint32_t>(message.size()));
             out.insert(out.end(), message.begin(), message.end());
         }
+    }
+    // Purpose: NXYP/14 transports complete decal identity and projected road vertices.
+    // Invocation: paint worker after GroundRaster. Contract: big-endian XYZUV and
+    // source pose/references, including empty projections. Verification: z17 EOF probe.
+    be(out, static_cast<std::uint32_t>(decals.size()));
+    for (const auto& d : decals) {
+        be(out, static_cast<std::uint32_t>(d.material_id >> 32)); be(out, static_cast<std::uint32_t>(d.material_id));
+        be(out, static_cast<std::uint32_t>(d.attributes.size()));
+        for (const auto& a : d.attributes) { be(out, a.first); be(out, a.second); }
+        for (float f : d.pose) fp(f);
+        be(out, std::uint32_t(d.mesh)); be(out, std::uint32_t(d.triangle));
+        be(out, static_cast<std::uint32_t>(d.vertices.size()));
+        for (float f : d.vertices) fp(f);
     }
     return out;
 }

@@ -20,11 +20,16 @@ final class DaVinciMaterial {
     final int textureFormat;
     final float ssaoIntensity;
     final Float lineWidth; // key10 FULL metres; null remains absent until live default selection
+    // Purpose: native maxVisibility key11, selected through the same zoom/parent
+    // stores as width. Invocation: paint workers. Contract: absent=true, explicit
+    // zero=false; no STYL override. Verification: lane/decal boundary fixtures.
+    final boolean visible;
 
-    private DaVinciMaterial(float[] factor, byte[] texture, int format, float ssao, Float lineWidth) {
+    private DaVinciMaterial(float[] factor, byte[] texture, int format, float ssao, Float lineWidth, boolean visible) {
         this.factor = factor; this.texture = texture; this.textureFormat = format;
         this.ssaoIntensity = ssao;
         this.lineWidth = lineWidth;
+        this.visible = visible;
     }
 
     static DaVinciMaterial decode(byte[] bytes, float zoom, Map<Integer, Integer> attributes) throws IOException {
@@ -66,6 +71,8 @@ final class DaVinciMaterial {
             // absent -> 1, explicit zero -> no receiver. Verification: real road fixture.
             Object ssao = resolve(35, selected, records, parent, base);
             Object width = resolve(10, selected, records, parent, base);
+            Object visibility = resolve(11, selected, records, parent, base);
+            if (visibility != null && !(visibility instanceof Integer)) throw new IOException("Invalid DvMt visibility");
             if (width != null && (!(width instanceof Float) || !Float.isFinite((Float) width) || (Float) width < 0))
                 throw new IOException("Invalid DvMt line width");
             if (ssao != null && (!(ssao instanceof Float) || !Float.isFinite((Float) ssao)))
@@ -88,7 +95,8 @@ final class DaVinciMaterial {
             if (selectedTexture >= textures) throw new IOException("DvMt texture outside table");
             if (in.hasRemaining()) throw new IOException("Trailing DvMt data");
             for (float f : factor) if (!Float.isFinite(f)) throw new IOException("Nonfinite DvMt factor");
-            return new DaVinciMaterial(factor, texture, format, ssao == null ? 1f : (Float) ssao, (Float) width);
+            return new DaVinciMaterial(factor, texture, format, ssao == null ? 1f : (Float) ssao, (Float) width,
+                    visibility == null || (Integer) visibility != 0);
         } catch (java.nio.BufferUnderflowException | IllegalArgumentException bad) {
             throw new IOException("Malformed DvMt material", bad);
         }

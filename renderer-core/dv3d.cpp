@@ -47,7 +47,8 @@ struct Bits {
 };
 }  // namespace
 
-std::vector<SurfaceMesh> read_surface_meshes(const std::uint8_t* data, std::size_t size, TreeResult* trees) {
+std::vector<SurfaceMesh> read_surface_meshes(const std::uint8_t* data, std::size_t size, TreeResult* trees,
+                                         std::vector<SurfaceDecal>* decals) {
     Bytes r{data, size};
     r.need(4);
     if (std::memcmp(data, "DVdv", 4) != 0) throw DecodeError("dv3d magic");
@@ -137,7 +138,17 @@ std::vector<SurfaceMesh> read_surface_meshes(const std::uint8_t* data, std::size
         if (s) { r.need(s); mgcl = {r.p, s}; r.skip(s); r.get<std::uint32_t>(); }
     }
     const auto nDecals = r.get<std::uint16_t>();
-    r.skip(std::size_t{nDecals} * (36 + (version < 16 ? 8 : 0) + 6));
+    std::vector<SurfaceDecal> placements(nDecals);
+    for (auto& d : placements) {
+        for (auto& f : d.pose) {
+            f = r.get<float>();
+            if (!std::isfinite(f)) throw DecodeError("dv3d nonfinite decal pose");
+        }
+        if (version < 16) r.skip(8);
+        d.material_index = r.get<std::uint16_t>(); d.mesh = r.get<std::uint16_t>(); d.triangle = r.get<std::uint16_t>();
+        if (d.material_index >= materials.size()) throw DecodeError("dv3d decal material index");
+        d.material_id = materialIds[d.material_index]; d.attributes = materials[d.material_index];
+    }
     r.get<std::uint32_t>(); r.get<std::uint32_t>();
     r.skip(std::size_t{r.get<std::uint16_t>()} * 2);           // line loops
     r.skip(std::size_t{r.get<std::uint16_t>()} * 8);           // building sections
@@ -175,6 +186,85 @@ std::vector<SurfaceMesh> read_surface_meshes(const std::uint8_t* data, std::size
         }
     }
     if (meshes.size() + logicalB.size() > meshCapacity) throw DecodeError("dv3d submesh capacity exceeded");
+    // Purpose: inverse-pose UV projection onto the referenced mesh (native buildBatch).
+    // Invocation: after logical mesh expansion. Contract: U=localX/width+.5,
+    // V=-localY/height+.5; preserve seed-connected triangles and interpolate XYZ at
+    // UV boundaries. This replaces no ground/style logic. Verification: z17 host probe.
+    // Apple's packed depth extent and shader edge filtering are not recovered here:
+    // the closest faithful port clips source road triangles in UV and uses the same
+    // worker ground datum as lanes, rather than inventing a depth-volume constant.
+    if (decals) for (auto& d : placements) {
+        const auto& p = d.pose;
+        if (!(p[7] > 0 && p[8] > 0)) throw DecodeError("dv3d decal dimensions");
+        std::vector<std::array<float, 3>> positions;
+        std::vector<std::array<unsigned, 3>> triangles;
+        if (d.mesh < meshes.size()) {
+            const auto& m = meshes[d.mesh];
+            if (m.type != 0 || std::size_t(m.istart) + m.icount > idx.size()) throw DecodeError("dv3d decal mesh range");
+            for (std::size_t i = 0; i < nA; ++i) positions.push_back({xy[2*i], xy[2*i+1], z[i]});
+            for (unsigned i = 0; i + 2 < m.icount; i += 3)
+                triangles.push_back({m.vstart + idx[m.istart+i], m.vstart + idx[m.istart+i+1], m.vstart + idx[m.istart+i+2]});
+        } else {
+            const auto k = std::size_t(d.mesh) - meshes.size();
+            if (k >= logicalB.size()) throw DecodeError("dv3d decal mesh reference");
+            const auto& range = logicalB[k]; const auto& tm = decodedB.at(range.blob);
+            for (const auto& v : tm.positions) positions.push_back({(xyOffset+v[0])*xyScale, (xyOffset+v[1])*xyScale, height(v[2])});
+            for (std::size_t t = range.first; t < range.first + range.count; ++t)
+                triangles.push_back({unsigned(tm.triangles[t][0]), unsigned(tm.triangles[t][1]), unsigned(tm.triangles[t][2])});
+        }
+        if (d.triangle >= triangles.size()) throw DecodeError("dv3d decal seed triangle");
+        const float qx=p[3], qy=p[4], qz=p[5], qw=p[6];
+        const auto project = [&](const std::array<float,3>& v) {
+            const float x=v[0]-p[0], y=v[1]-p[1], zz=v[2]-p[2];
+            const float lx=(1-2*(qy*qy+qz*qz))*x + 2*(qx*qy+qz*qw)*y + 2*(qx*qz-qy*qw)*zz;
+            const float ly=2*(qx*qy-qz*qw)*x + (1-2*(qx*qx+qz*qz))*y + 2*(qy*qz+qx*qw)*zz;
+            return std::array<float,5>{v[0],v[1],v[2],lx/p[7]+.5f,-ly/p[8]+.5f};
+        };
+        std::map<std::pair<unsigned,unsigned>, std::vector<unsigned>> edges;
+        for (unsigned t=0; t<triangles.size(); ++t) for (int e=0;e<3;++e) {
+            unsigned a=triangles[t][e], b=triangles[t][(e+1)%3];
+            if (a>=positions.size() || b>=positions.size()) throw DecodeError("dv3d decal vertex");
+            edges[{std::min(a,b),std::max(a,b)}].push_back(t);
+        }
+        std::vector<bool> seen(triangles.size()); std::vector<unsigned> pending{d.triangle};
+        while (!pending.empty()) {
+            const auto t=pending.back(); pending.pop_back(); if (seen[t]) continue; seen[t]=true;
+            std::vector<std::array<float,5>> poly;
+            for (auto i:triangles[t]) poly.push_back(project(positions[i]));
+            // Native callback tests the projected triangle AABB, not the clipped
+            // polygon. A seed may miss the glyph while its adjacent face contains it.
+            // Keep traversing those border faces (rp-decal-triangle-callback).
+            float minU=poly[0][3], maxU=minU, minV=poly[0][4], maxV=minV;
+            for (const auto& v:poly) {
+                minU=std::min(minU,v[3]); maxU=std::max(maxU,v[3]);
+                minV=std::min(minV,v[4]); maxV=std::max(maxV,v[4]);
+            }
+            if (maxU<=0 || minU>=1 || maxV<=0 || minV>=1) continue;
+            for (int side=0; side<4 && !poly.empty(); ++side) {
+                std::vector<std::array<float,5>> clipped;
+                const int axis=3+side/2; const float bound=side%2?1.f:0.f;
+                auto a=poly.back(); float da=(side%2?bound-a[axis]:a[axis]-bound);
+                for (const auto& b:poly) {
+                    float db=(side%2?bound-b[axis]:b[axis]-bound);
+                    if ((da>=0)!=(db>=0)) {
+                        std::array<float,5> v{}; const float f=da/(da-db);
+                        for (int k=0;k<5;++k) v[k]=a[k]+f*(b[k]-a[k]);
+                        clipped.push_back(v);
+                    }
+                    if (db>=0) clipped.push_back(b);
+                    a=b; da=db;
+                }
+                poly=std::move(clipped);
+            }
+            for (int e=0;e<3;++e) {
+                const auto a=triangles[t][e], b=triangles[t][(e+1)%3];
+                for (auto next:edges.at({std::min(a,b),std::max(a,b)})) if (!seen[next]) pending.push_back(next);
+            }
+            for (std::size_t i=1;i+1<poly.size();++i)
+                for (auto k:{std::size_t(0),i,i+1}) d.vertices.insert(d.vertices.end(),poly[k].begin(),poly[k].end());
+        }
+    }
+    if (decals) *decals = std::move(placements);
     unsigned failed_tmesh = 0;
     Polyline poly; bool poly_tried = false; std::vector<std::size_t> poly_first;  // first strip of each polyline mesh
     for (unsigned na = r.get<std::uint16_t>(), a = 0; a < na; ++a) {

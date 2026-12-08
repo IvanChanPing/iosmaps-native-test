@@ -46,6 +46,11 @@ public final class NativeMapGeometry {
     boolean placeSourcesComplete;
     /** Exact source versions captured by the worker, including when restoring an offline decoded tile. */
     String sourceVersion;
+    // Purpose: paint has its own display-zoom/viewport demand while base coverage stays z14.
+    // Invocation: tile worker and TileStore revision check. Contract: immutable after
+    // publication; copies retain paint across mode/name changes. Verification: demand tests.
+    String paintDemand = "";
+    GroundPaint[] paint = GroundPaint.EMPTY;
     /** False when a building child failed to download/decode: keep in memory, never in the decoded disk cache. */
     volatile boolean diskCacheable = true;
     /** Lane dashes (2026-12-08): a lane material pattern was not available while decoding (lanes drawn solid) -> do not
@@ -194,6 +199,7 @@ public final class NativeMapGeometry {
         final TilePath path = new TilePath();
         LaneGroup(int style, int color) { this(style, color, 0); }
         LaneGroup(int style, int color, float widthM) { this.style = style; this.color = color; this.widthM = widthM; }
+        long materialId;
     }
 
     /** One Apple surface attribute variant and every surface triangle of this tile that uses it. */
@@ -332,7 +338,8 @@ public final class NativeMapGeometry {
         return copy;
     }
     private NativeMapGeometry keepTrees(NativeMapGeometry next, TreeInstances value, DetailedSurface[] detailed) {
-        next.trees = value; next.detailed = detailed; next.terrainBuildings = terrainBuildings; next.ground = ground; return next;
+        next.trees = value; next.detailed = detailed; next.terrainBuildings = terrainBuildings; next.ground = ground;
+        next.paint = paint; next.paintDemand = paintDemand; return next;
     }
 
     /** Purpose: iOS 3D tree instances of one tile (Claude 2026-12-04).
@@ -500,6 +507,7 @@ public final class NativeMapGeometry {
         detailed = source.detailed;
         ground = source.ground;
         sourceVersion = source.sourceVersion;
+        paint = source.paint; paintDemand = source.paintDemand;
         placeSourcesComplete = source.placeSourcesComplete;
         pointPath = source.pointPath;
         gpuPrepared = source.gpuPrepared;
@@ -576,10 +584,12 @@ public final class NativeMapGeometry {
         java.util.ArrayList<Crosswalk> cw = new java.util.ArrayList<>(java.util.Arrays.asList(crosswalks));
         java.util.ArrayList<DetailedSurface> det = new java.util.ArrayList<>(java.util.Arrays.asList(detailed));
         boolean incomplete = lanesIncomplete;
+        java.util.ArrayList<GroundPaint> glyphs = new java.util.ArrayList<>(java.util.Arrays.asList(paint));
         for (NativeMapGeometry part : parts) {
             if (part == null) continue;
             ln.addAll(java.util.Arrays.asList(part.lanes));
             cw.addAll(java.util.Arrays.asList(part.crosswalks));
+            glyphs.addAll(java.util.Arrays.asList(part.paint));
             for (DetailedSurface d : part.detailed) if (d.lane || Integer.valueOf(11).equals(d.attrs.get(100))) det.add(d);
             incomplete |= part.lanesIncomplete;
         }
@@ -587,7 +597,22 @@ public final class NativeMapGeometry {
                 unmatchedRoads, cw.toArray(new Crosswalk[0]), surfaces, ln.toArray(new LaneGroup[0]), buildings),
                 trees, det.toArray(DetailedSurface.EMPTY));
         next.lanesIncomplete = incomplete;
+        next.paint = glyphs.toArray(GroundPaint.EMPTY);
         return next;
+    }
+
+    // Purpose: release a fine child's non-paint geometry before joining sibling jobs.
+    // Invocation: NativeTileClient child worker, before Future publication. Contract:
+    // retains only lane/crosswalk/glyph data; trees, buildings and other surfaces remain
+    // owned by the unchanged base path. Verification: child memory accounting test.
+    NativeMapGeometry onlyPaint() {
+        java.util.ArrayList<DetailedSurface> records = new java.util.ArrayList<>();
+        for (DetailedSurface d : detailed) if (d.lane || Integer.valueOf(11).equals(d.attrs.get(100))) records.add(d);
+        NativeMapGeometry g = new NativeMapGeometry(new TilePath(), new TilePath(), new float[0], new TilePath(),
+                new PolygonGroup[0], new RoadGroup[0], new RoadLabel[0], new PlaceLabel[0], 0,
+                crosswalks, new SurfaceGroup[0], lanes, NO_BUILDINGS);
+        g.detailed = records.toArray(DetailedSurface.EMPTY); g.paint = paint;
+        g.has3d = has3d; g.lanesIncomplete = lanesIncomplete; return g;
     }
 
     NativeMapGeometry withSurface(NativeMapGeometry surfaceTile) {
@@ -595,6 +620,7 @@ public final class NativeMapGeometry {
         NativeMapGeometry next = keepTrees(new NativeMapGeometry(lines, outlines, points, water, polygons, roads, labels, places, unmatchedRoads, surfaceTile.crosswalks,
                 surfaceTile.surfaces, surfaceTile.lanes, buildings), surfaceTile.trees, surfaceTile.detailed);
         next.ground = surfaceTile.ground;   // the ground raster belongs to the same style-58 tile as the PINETerrain mesh
+        next.paint = surfaceTile.paint;
         return next;
     }
 
@@ -677,7 +703,7 @@ public final class NativeMapGeometry {
         DataInputStream input = new DataInputStream(stream);
         long[] dbg = DBG_DECODE.get(); long dbgT = System.nanoTime();   // DBG/decode
         int version;
-        if (input.readInt() != 0x4e585950 || ((version = input.readInt()) < 1 || version > 13)
+        if (input.readInt() != 0x4e585950 || ((version = input.readInt()) < 1 || version > 14)
                 || input.readInt() != 3) {
             throw new IOException("Unsupported map geometry");
         }
@@ -854,6 +880,7 @@ public final class NativeMapGeometry {
                             LaneGroup sg = laneGroups.get(dashKey);
                             if (sg == null) {
                                 sg = new LaneGroup(style, markColor, pattern.width[st] * pattern.widthM);
+                                sg.materialId = materialId;
                                 laneGroups.put(dashKey, sg);
                             }
                             stripeGroups[st] = sg;
@@ -995,9 +1022,11 @@ public final class NativeMapGeometry {
         TreeInstances trees = version >= 9 ? TreeInstances.readWire(input) : TreeInstances.EMPTY;
         dbgT = dbgLap(dbg, 7, dbgT);   // DBG/decode
         DetailedSurface[] detailed = DetailedSurface.EMPTY;
+        float[][] paintGround = new float[1][];
         if (version >= 10) {
             boolean[] detailIncomplete = {false};
-            if (keep3d && keepDetail) detailed = DetailedSurface.readWire(input, styles, version, laneCtx, detailIncomplete);
+            if (keep3d && keepDetail || version >= 14 && laneCtx != null && laneCtx.zoom >= 17)
+                detailed = DetailedSurface.readWire(input, styles, version, laneCtx, detailIncomplete, paintGround, keep3d && keepDetail);
             else DetailedSurface.skipWire(input, version);
             lanesIncomplete |= detailIncomplete[0];
             if (scale != 1f || offX != 0f || offY != 0f)
@@ -1007,6 +1036,9 @@ public final class NativeMapGeometry {
         if (version >= 11) trees = trees.readElevations(input);
         dbgT = dbgLap(dbg, 9, dbgT);   // DBG/decode
         GroundRaster ground = version >= 12 ? GroundRaster.readWire(input) : GroundRaster.EMPTY;
+        GroundPaint[] paint = version >= 14 ? GroundPaint.readWire(input, scale, offX, offY, paintGround[0], !keep3d) : GroundPaint.EMPTY;
+        if (laneCtx != null) for (GroundPaint glyph : paint)
+            if (TreeAssets.INSTANCE.paintMaterial(glyph.material) == null) lanesIncomplete = true;
         if (input.read() != -1) throw new IOException("Trailing map geometry data");
         NativeMapGeometry result = new NativeMapGeometry(paths[1], paths[2], points, water,
                 polygonGroups.values().toArray(new PolygonGroup[0]),
@@ -1020,6 +1052,7 @@ public final class NativeMapGeometry {
         result.lanesIncomplete = lanesIncomplete;
         dbgLap(dbg, 10, dbgT);   // DBG/decode
         result.ground = ground;
+        result.paint = paint;
         return result;
     }
 
@@ -1093,7 +1126,7 @@ public final class NativeMapGeometry {
     // Appearance group style/attrs are serialized explicitly: composed base-label groups may not be drawn roads.
     // Readback interns groups within a tile; no per-label 24-row appearance array is allocated.
     // Verification: source/reader order and real NXYP/7 labels checked; Android presentation remains separate.
-    static final int CACHE_FORMAT = 23;   // 23 (2026-12-08): lane stripe widths (lane dashes). 22 (2026-12-08): TilePath distance copies after water/polygon/road/surface paths.
+    static final int CACHE_FORMAT = 24;   // 24: paint XYZUV/reference records and lane material identity
     // was 21   // 21 (2026-12-07): ground raster cell (span/col/row) for rasters borrowed from an ancestor.
     // was 20   // 20 (2026-12-07): iOS ground material raster (GroundRaster) after terrain buildings.
     // was 19   // 19 (2026-12-05): detailed ground re-based onto the flat map (no floating).
@@ -1114,7 +1147,7 @@ public final class NativeMapGeometry {
             out.writeInt(g.style); out.writeInt(g.order); writeAttrs(out, g.attrs); g.path.writePacked(out); g.path.writeLods(out);
         }
         out.writeInt(lanes.length);
-        for (LaneGroup g : lanes) { out.writeInt(g.style); out.writeInt(g.color); out.writeFloat(g.widthM); g.path.writePacked(out); }
+        for (LaneGroup g : lanes) { out.writeInt(g.style); out.writeInt(g.color); out.writeFloat(g.widthM); out.writeLong(g.materialId); g.path.writePacked(out); }
         out.writeInt(crosswalks.length);
         for (Crosswalk c : crosswalks) {
             out.writeBoolean(c.mapped); out.writeFloat(c.originX); out.writeFloat(c.originY);
@@ -1139,6 +1172,7 @@ public final class NativeMapGeometry {
         DetailedSurface.writeCache(out, detailed);
         out.writeInt(terrainBuildings.length); out.write(terrainBuildings);
         ground.writeCache(out);
+        GroundPaint.writeCache(out, paint);
     }
     /** keep3d=false (flat Map/Flyover modes): the 3D-only sections are skipped on disk instead of allocated. */
     static NativeMapGeometry readCache(java.io.DataInputStream in, IosRoadStyles styles, boolean keep3d) throws IOException {
@@ -1165,7 +1199,9 @@ public final class NativeMapGeometry {
             surfaces[i].path.readPacked(in); surfaces[i].path.readLods(in);
         }
         LaneGroup[] lanes = new LaneGroup[count(in)];
-        for (int i = 0; i < lanes.length; i++) { lanes[i] = new LaneGroup(in.readInt(), in.readInt(), in.readFloat()); lanes[i].path.readPacked(in); }
+        for (int i = 0; i < lanes.length; i++) {
+            lanes[i] = new LaneGroup(in.readInt(), in.readInt(), in.readFloat()); lanes[i].materialId = in.readLong(); lanes[i].path.readPacked(in);
+        }
         Crosswalk[] crosswalks = new Crosswalk[count(in)];
         for (int i = 0; i < crosswalks.length; i++) {
             Crosswalk c = new Crosswalk();
@@ -1221,6 +1257,7 @@ public final class NativeMapGeometry {
         if (keep3d) { terrainBuildings = new byte[terrainBytes]; in.readFully(terrainBuildings); }
         else skipFully(in, terrainBytes);
         GroundRaster ground = GroundRaster.readCache(in);
+        GroundPaint[] paint = GroundPaint.readCache(in);
         if (in.read() != -1) throw new IOException("Trailing decoded-tile data");
         NativeMapGeometry g = new NativeMapGeometry(new TilePath(), new TilePath(), new float[0], water,
                 polygons, roads, labels, places, unmatched,
@@ -1231,6 +1268,7 @@ public final class NativeMapGeometry {
         g.terrainBuildings = terrainBuildings;
         g.has3d = keep3d;
         g.ground = ground;
+        g.paint = paint;
         g.gpuPrepared = true;
         return g;
     }
@@ -1268,6 +1306,7 @@ public final class NativeMapGeometry {
     // Bytes held by the prepared vertex arrays (TileStore sizes its LRU by this; Claude 2026-12-01).
     long byteSize() {
         long total = water.heapSize() + pointPath.byteSize() + buildings.length + terrainBuildings.length + trees.byteSize();   // footprints are transient (see requestFootprints)
+        for (GroundPaint p : paint) total += p.vertices.length + 256L + p.attrs.size() * 64L;
         for (PolygonGroup group : polygons) total += group.path.heapSize();
         java.util.IdentityHashMap<RoadLabelGroup, Boolean> appearanceGroups = new java.util.IdentityHashMap<>();
         for (RoadGroup group : roads) {

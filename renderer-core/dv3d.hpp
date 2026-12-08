@@ -38,8 +38,20 @@ struct SurfaceMesh {
 // Verification: real capture decoder and wire host checks.
 struct TreeInstance { std::uint64_t assetKey = 0, materialMapKey = 0; float x = 0, y = 0, yaw = 0, sx = 0, sy = 0, sz = 0, z = 0; };
 struct TreeResult { std::vector<TreeInstance> instances; std::string error; std::uint32_t points = 0, renderables = 0; };
+// Purpose: preserve native paint pose, material and referenced road triangles.
+// Invocation: chapter100 decoder -> NXYP/14 -> tile worker. Contract: pose is XYZ,
+// quaternion XYZW, width/height in tile units; vertices are XYZUV. Keep all seed
+// references even for coincident poses. Verification: real z17 host paint probe.
+struct SurfaceDecal {
+    std::uint64_t material_id = 0;
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> attributes;
+    std::array<float, 9> pose{};
+    std::uint16_t material_index = 0, mesh = 0, triangle = 0;
+    std::vector<float> vertices;
+};
 // Decoded tag-100 chapter bytes (compression byte already removed). Throws DecodeError on malformed input.
 // trees (optional): filled with the ch100 instanced library models; a decode failure sets trees->error and keeps the
 // surface meshes.
-std::vector<SurfaceMesh> read_surface_meshes(const std::uint8_t* data, std::size_t size, TreeResult* trees = nullptr);
+std::vector<SurfaceMesh> read_surface_meshes(const std::uint8_t* data, std::size_t size, TreeResult* trees = nullptr,
+                                         std::vector<SurfaceDecal>* decals = nullptr);
 }  // namespace iosmaps

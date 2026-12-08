@@ -134,6 +134,21 @@ Java_com_iosmaps_renderer_demo_NativeGpuRenderer_addGround(JNIEnv* env, jclass, 
         return static_cast<jlong>(owner(handle).addGround(bytes));
     } catch (const std::exception& error) { fail(env, error); return 0; }
 }
+// Purpose: upload worker-prepared road glyphs using the retained surface owner.
+// Invocation: NativeGpuRenderer uploadSome. Contract: no PNG decode/I/O on GL;
+// existing Java eviction/context loss owns resource lifetime. Verification: host GLES.
+extern "C" JNIEXPORT jlong JNICALL
+Java_com_iosmaps_renderer_demo_NativeGpuRenderer_addPaint(JNIEnv* env, jclass, jlong handle,
+        jbyteArray vertices, jbyteArray rgba, jint width, jint height) {
+    try {
+        if (!vertices || !rgba) throw std::invalid_argument("Missing paint bytes");
+        std::vector<std::uint8_t> v(env->GetArrayLength(vertices)), p(env->GetArrayLength(rgba));
+        env->GetByteArrayRegion(vertices,0,static_cast<jsize>(v.size()),reinterpret_cast<jbyte*>(v.data()));
+        env->GetByteArrayRegion(rgba,0,static_cast<jsize>(p.size()),reinterpret_cast<jbyte*>(p.data()));
+        if (env->ExceptionCheck()) return 0;
+        auto& value=owner(handle); auto id=value.addPaint(std::move(v),p,width,height); value.uploadNow(id); return id;
+    } catch (const std::exception& error) { fail(env,error); return 0; }
+}
 // ground = 0 keeps the flat stylesheet colour; otherwise colours holds 4 floats (r, g, b, a) per material stack.
 extern "C" JNIEXPORT void JNICALL
 Java_com_iosmaps_renderer_demo_NativeGpuRenderer_drawDetailed(JNIEnv* env, jclass, jlong handle, jlong item,

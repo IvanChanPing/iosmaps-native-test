@@ -26,6 +26,7 @@ final class DetailedSurface {
     final float[] stripe;
     final byte[] vertices;
     final float laneWidthM;   // lane dashes (2026-12-08): stripe width in metres from the lane material; 0 = STYL width (old)
+    long materialId; // paint visibility uses the original binding, including after GPU release/cache restore
 
     private DetailedSurface(Map<Integer, Integer> attrs, boolean lane, float[] stripe,
                             byte[] vertices, IosRoadStyles styles) {
@@ -46,11 +47,13 @@ final class DetailedSurface {
     private DetailedSurface(DetailedSurface s) {
         attrs = s.attrs; style = s.style; variant = s.variant; lane = s.lane; stripe = s.stripe; vertices = new byte[0];
         laneWidthM = s.laneWidthM;
+        materialId = s.materialId;
     }
     // Ported from 21c2485 (Claude 2026-12-07): same record with vertices + stripe moved into a coarser tile.
     private DetailedSurface(DetailedSurface from, float[] stripe, byte[] vertices) {
         attrs = from.attrs; style = from.style; variant = from.variant; lane = from.lane; laneWidthM = from.laneWidthM;
         this.stripe = stripe; this.vertices = vertices;
+        materialId = from.materialId;
     }
     /** This record placed inside a coarser tile: every 24-byte vertex's x, y, z (tile units, y up) ->
      *  x*scale+offX, y*scale+offY, z*scale; expansion/disk floats unchanged. A mapped stripe u = a*x+b*y+c keeps its
@@ -85,6 +88,13 @@ final class DetailedSurface {
     // tessellation. incomplete[0] is set when a lane material's pattern was not available (lanes then stay solid).
     static DetailedSurface[] readWire(DataInputStream in, IosRoadStyles styles, int version, LaneDash.Context laneCtx,
                                       boolean[] incomplete) throws IOException {
+        return readWire(in, styles, version, laneCtx, incomplete, null, true);
+    }
+    // Purpose: share the identical ground-height grid with projected decals, even in Map mode.
+    // Invocation: NXYP/14 reader. Contract: build=false reads/validates records but retains
+    // only the small grid, no tessellation. Verification: flat/3D z17 height comparison.
+    static DetailedSurface[] readWire(DataInputStream in, IosRoadStyles styles, int version, LaneDash.Context laneCtx,
+                                      boolean[] incomplete, float[][] groundOut, boolean build) throws IOException {
         ArrayList<DetailedSurface> out = new ArrayList<>();
         int records = count(in, 1 << 16);
         ArrayList<Map<Integer, Integer>> recAttrs = new ArrayList<>();
@@ -116,6 +126,8 @@ final class DetailedSurface {
             recAttrs.add(attrs); recStripe.add(stripe); recXyz.add(xyz); recLanes.add(lanes);
         }
         float[] ground = groundGrid(recAttrs, recXyz);
+        if (groundOut != null) groundOut[0] = ground;
+        if (!build) return EMPTY;
         java.util.Map<Long, double[]> laneDistance = new java.util.HashMap<>();
         for (int r = 0; r < recAttrs.size(); r++) {
             float[] xyz = recXyz.get(r);
@@ -123,7 +135,8 @@ final class DetailedSurface {
             if (xyz.length > 0) {
                 ByteBuffer b = ByteBuffer.allocate(Math.multiplyExact(xyz.length, 8)).order(ByteOrder.nativeOrder());
                 for (int i = 0; i < xyz.length; i += 3) put(b, xyz, i, 0, 0, 0);
-                out.add(new DetailedSurface(recAttrs.get(r), false, recStripe.get(r), b.array(), styles));
+                DetailedSurface surface = new DetailedSurface(recAttrs.get(r), false, recStripe.get(r), b.array(), styles);
+                surface.materialId = recMaterial.get(r); out.add(surface);
             }
             long material = recMaterial.get(r);
             LaneDash.Pattern pattern = null;
@@ -144,8 +157,9 @@ final class DetailedSurface {
                 LaneDash.split(line, 3, laneCtx.metresPerUnit, pattern, acc, pieces);
                 for (int st = 0; st < pieces.size(); st++) for (float[] piece : pieces.get(st)) {
                     if (piece.length < 6) continue;
-                    out.add(new DetailedSurface(recAttrs.get(r), true, new float[4], laneVertices(piece), styles,
-                            pattern.width[st] * pattern.widthM));
+                    DetailedSurface surface = new DetailedSurface(recAttrs.get(r), true, new float[4], laneVertices(piece), styles,
+                            pattern.width[st] * pattern.widthM);
+                    surface.materialId = material; out.add(surface);
                 }
             }
         }
@@ -264,6 +278,7 @@ final class DetailedSurface {
             out.writeBoolean(d.lane);
             for (float f : d.stripe) out.writeFloat(f);
             out.writeFloat(d.laneWidthM);
+            out.writeLong(d.materialId);
             out.writeInt(d.vertices.length); out.write(d.vertices);
         }
     }
@@ -272,10 +287,12 @@ final class DetailedSurface {
         for (int i = 0; i < out.length; i++) {
             Map<Integer, Integer> attrs = attrs(in);
             boolean lane = in.readBoolean(); float[] stripe = floats(in, 4); float laneWidthM = in.readFloat();
+            long materialId = in.readLong();
             int n = count(in, 64 << 20);
             if (n % 72 != 0) throw new IOException("Cached detailed triangle stride");
             byte[] b = new byte[n]; in.readFully(b);
             out[i] = new DetailedSurface(attrs, lane, stripe, b, styles, laneWidthM);
+            out[i].materialId = materialId;
         }
         return out;
     }
@@ -308,7 +325,7 @@ final class DetailedSurface {
     static void skipCache(DataInputStream in) throws IOException {
         int records = count(in, 1 << 20);
         for (int i = 0; i < records; i++) {
-            attrs(in); in.readBoolean(); floats(in, 4); in.readFloat();
+            attrs(in); in.readBoolean(); floats(in, 4); in.readFloat(); in.readLong();
             int n = count(in, 64 << 20);
             if (n % 72 != 0) throw new IOException("Cached detailed triangle stride");
             NativeMapGeometry.skipFully(in, n);

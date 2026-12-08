@@ -128,6 +128,64 @@ final class TreeAssets {
 
     // Lane dashes (Claude 2026-12-08): one LaneDash.Pattern per integer zoom 0..26 for each lane DvMt material.
     private final ConcurrentHashMap<String, LaneDash.Pattern[]> lanePatterns = new ConcurrentHashMap<>();
+    /** Purpose: bounded, shared paint texture/visibility metadata, decoded on tile workers.
+     * Invocation: lanePattern and GroundPaint preparation; peekPaint is GL-safe, no I/O.
+     * Contract: existing signed style60 disk cache, ordinary ribbon client0=3; 96 entries,
+     * one RGBA glyph shared across all records/zooms. Missing asset stays absent and logs.
+     * Verification: real DvMt fixture boundary and PNG tests. */
+    static final class PaintMaterial {
+        final DaVinciMaterial[] zooms = new DaVinciMaterial[27];
+        byte[] rgba;
+        int width, height;
+        DaVinciMaterial at(float z) { return zooms[Math.max(0, Math.min(26, (int) Math.floor(z)))]; }
+    }
+    private final java.util.Map<String, PaintMaterial> paintMaterials = java.util.Collections.synchronizedMap(
+            new java.util.LinkedHashMap<String, PaintMaterial>(16, 0.75f, true) {
+                @Override protected boolean removeEldestEntry(java.util.Map.Entry<String, PaintMaterial> e) { return size() > 96; }
+            });
+    private final java.util.Map<String, Long> paintFailures = java.util.Collections.synchronizedMap(
+            new java.util.LinkedHashMap<String, Long>(16, 0.75f, true) {
+                @Override protected boolean removeEldestEntry(java.util.Map.Entry<String, Long> e) { return size() > 96; }
+            });
+    PaintMaterial peekPaint(long id) { return paintMaterials.get(version60 + ":" + Long.toUnsignedString(id)); }
+    PaintMaterial paintMaterial(long id) {
+        String version = version60, key = version + ":" + Long.toUnsignedString(id);
+        PaintMaterial ready = paintMaterials.get(key);
+        if (ready != null || version == null || token == null || id == 0) return ready;
+        Long failure = paintFailures.get(key);
+        if (failure != null && System.nanoTime() - failure < RETRY_NS) return null;
+        try {
+            byte[] data = fetch("material", id, version, 60);
+            PaintMaterial p = new PaintMaterial();
+            for (int z = 0; z < 27; z++) p.zooms[z] = DaVinciMaterial.decode(data, z, java.util.Collections.emptyMap(), 3);
+            byte[] texture = p.zooms[17].texture;
+            if (texture != null) {
+                android.graphics.Bitmap b = android.graphics.BitmapFactory.decodeByteArray(texture, 0, texture.length);
+                if (b == null) throw new IOException("Undecodable paint texture");
+                try {
+                    p.width = b.getWidth(); p.height = b.getHeight();
+                    if ((long) p.width * p.height > (1 << 20)) throw new IOException("Paint texture too large");
+                    int[] argb = new int[p.width * p.height]; b.getPixels(argb, 0, p.width, 0, 0, p.width, p.height);
+                    p.rgba = new byte[argb.length * 4];
+                    for (int i = 0; i < argb.length; i++) {
+                        p.rgba[4*i] = p.rgba[4*i+1] = p.rgba[4*i+2] = (byte) 255;
+                        p.rgba[4*i+3] = (byte) (argb[i] >>> 24);
+                    }
+                } finally { b.recycle(); }
+            }
+            paintMaterials.put(key, p);
+            paintFailures.remove(key);
+            return p;
+        } catch (IOException | RuntimeException error) {
+            paintFailures.put(key, System.nanoTime());
+            DiagLog.log("paint material=" + Long.toHexString(id) + " missing=" + error.getClass().getSimpleName());
+            return null;
+        }
+    }
+    boolean paintVisible(long id, float zoom) {
+        if (id == 0) return true;
+        PaintMaterial p = peekPaint(id); return p != null && p.at(zoom).visible;
+    }
     private final ConcurrentHashMap<String, Long> laneFailedAt = new ConcurrentHashMap<>();
     /** Purpose: the dash/stripe layout of one lane material (style-60 DvMt, ribbon selector client0=3).
      * Invocation: tile workers while building lane geometry (NativeMapGeometry / DetailedSurface), never the GL thread.
@@ -136,6 +194,7 @@ final class TreeAssets {
      * (native live default, 8781e79 TESTAPP_RIBBON_DEFAULT_WIDTH_M). Logs one lanePattern line per material.
      * Verification: host decode of the 9 real Manhattan lane materials (/tmp/lanedash); device UNVERIFIED. */
     LaneDash.Pattern lanePattern(long id, int zoom) {
+        paintMaterial(id);
         String version = version60;
         if (version == null || token == null || id == 0) return null;
         String key = version + ":" + Long.toUnsignedString(id);

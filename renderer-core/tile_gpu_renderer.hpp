@@ -150,6 +150,7 @@ void main() {
         if (it->second->vao) glDeleteVertexArrays(1, &it->second->vao);
         dropTreeTexture(*it->second);
         if (it->second->groundTex) glDeleteTextures(1, &it->second->groundTex);
+        if (it->second->paintTex) glDeleteTextures(1, &it->second->paintTex);
         it->second->buffer.release(); it->second->indices.release(); items_.erase(it);
     }
 
@@ -389,6 +390,23 @@ void main() {
         const auto id = ++next_; items_.emplace(id, std::move(item)); return id;
     }
 
+    // Purpose: reuse the detailed camera/buffer owner for prepared RGBA road glyphs.
+    // Invocation: JNI addPaint in the existing GL upload budget. Contract: worker
+    // provides XYZ/UV/-1 vertices and straight-alpha RGBA; item owns/deletes texture.
+    // Verification: host GLES shader, alpha and resource-reuse tests.
+    std::uint64_t addPaint(std::vector<std::uint8_t> vertices, const std::vector<std::uint8_t>& rgba, int w, int h) {
+        if (w < 1 || h < 1 || w > 1024 || h > 1024 || rgba.size() != std::size_t(w)*h*4)
+            throw std::invalid_argument("Paint texture dimensions");
+        const auto id = addDetailed(std::move(vertices));
+        Item& item = *items_.at(id);
+        glGenTextures(1, &item.paintTex); glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, item.paintTex);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        uploadedBytes += rgba.size(); check("Upload road paint"); return id;
+    }
     void drawDetailed(std::uint64_t id, float tx, float ty, float unit, const float* clip,
                       float radius, std::uint32_t argb, const float* stripe, const float* steep,
                       std::uint64_t groundId = 0, const float* groundColours = nullptr, int groundCount = 0,
@@ -407,6 +425,15 @@ void main() {
         setStencil(false); setMask(true); glDisable(GL_SCISSOR_TEST); glDisable(GL_CULL_FACE);
         glEnable(GL_DEPTH_TEST); glDepthFunc(GL_LEQUAL); glDepthMask(GL_TRUE);
         glUseProgram(surfaceProgram_);
+        // Paint uses source UVs and the same depth as its road. Bias toward the
+        // viewer while retaining depth testing against buildings; no depth writes
+        // from transparent glyph margins. Restore all modified depth state below.
+        glUniform1i(glGetUniformLocation(surfaceProgram_, "uPaint"), item.paintTex ? 1 : 0);
+        if (item.paintTex) {
+            glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, item.paintTex);
+            glUniform1i(glGetUniformLocation(surfaceProgram_, "uPaintTexture"), 0);
+            glEnable(GL_POLYGON_OFFSET_FILL); glPolygonOffset(-1.f, -1.f); glDepthMask(GL_FALSE);
+        }
         applyDaVinciLighting(surfaceProgram_);
         // Same iPhone-measured flat look as buildings (davinci_lighting.hpp): the DaVinci sum lights flat ground x1.46,
         // which clipped the ground raster colours (cemetery green) to white on the phone (Claude 2026-12-07).
@@ -427,6 +454,7 @@ void main() {
             if (groundCell) glUniform3fv(surfaceGroundCell_, 1, groundCell); else glUniform3f(surfaceGroundCell_, 1.f, 0.f, 0.f);
         }
         geometry(item);
+        if (item.paintTex) { glDisable(GL_POLYGON_OFFSET_FILL); glDepthMask(GL_TRUE); }
         glDisable(GL_DEPTH_TEST); glUseProgram(program_);
         check("Draw detailed surfaces");
     }
@@ -648,6 +676,8 @@ void main() {
             pair.second->tex = 0;   // tree atlases are owned by sharedTreeTextures_ (deleted below)
             if (current && pair.second->groundTex) glDeleteTextures(1, &pair.second->groundTex);
             pair.second->groundTex = 0;
+            if (current && pair.second->paintTex) glDeleteTextures(1, &pair.second->paintTex);
+            pair.second->paintTex = 0;
             if (current) { pair.second->buffer.release(); pair.second->indices.release(); }
             else { pair.second->buffer.contextLost(); pair.second->indices.contextLost(); }
         }
@@ -758,6 +788,7 @@ private:
         bool building = false;   // 12-byte building vertices (bldg142.hpp), drawn only by drawBuildings
         bool absolute = false;   // optional source-Z building/instance layout
         bool surface = false;    // float XYZ/expansion/face normal, drawDetailed only
+        GLuint paintTex = 0;     // source glyph texture, owned by this surface item
         // iOS ground material raster (Claude 2026-12-07): GL_R8 stack-index image of one style-58 tile, row 0 = north.
         bool ground = false; GLuint groundTex = 0; int groundWidth = 0, groundHeight = 0;
         std::vector<std::uint64_t> materials;
@@ -943,9 +974,12 @@ out highp vec2 vTile;
 out highp vec3 vExpansion;
 flat out highp vec3 vNormal;
 void main() {
-    vTile = aPosition.xy + aExpansion.xy * uRadius;
+    vTile = aPosition.xy + (aExpansion.z < -0.5 ? vec2(0.0) : aExpansion.xy * uRadius);
     vExpansion = aExpansion; vNormal = aNormal;
-    gl_Position = uMVP * vec4(vTile * uTransform.xy + uTransform.zw, aPosition.z * uUnit, 1.0);
+    // Paint radius is otherwise unused; negative selects the flat ground plane
+    // when the same retained glyph mesh survives a 3D -> Map mode change.
+    float z = aExpansion.z < -0.5 && uRadius < 0.0 ? 0.0 : aPosition.z;
+    gl_Position = uMVP * vec4(vTile * uTransform.xy + uTransform.zw, z * uUnit, 1.0);
 })";
         const std::string fragment = std::string(R"(#version 300 es
 precision highp float;
@@ -953,6 +987,8 @@ in vec2 vTile;
 in vec3 vExpansion;
 flat in vec3 vNormal;
 uniform vec4 uClip, uColour, uStripe;
+uniform int uPaint;
+uniform sampler2D uPaintTexture;
 uniform vec3 uSteep;
 // iOS ground material raster (DaVinci::ground_fragment land-cover branch, FC10): stack index = rint(r * 255) of
 // styleIndexTexture at textureCoord = (x, 1 - y); albedo = that stack's blended colour (styleTexture row), alpha 1;
@@ -966,6 +1002,13 @@ out vec4 colour;
 )" ) + daVinciShader + R"(
 void main() {
     if (vTile.x < uClip.x || vTile.y < uClip.y || vTile.x >= uClip.z || vTile.y >= uClip.w) discard;
+    if (uPaint == 1) {
+        vec2 uv = vExpansion.xy;
+        if (any(lessThan(uv,vec2(0.0))) || any(greaterThan(uv,vec2(1.0)))) discard;
+        float alpha = texture(uPaintTexture,uv).a * uColour.a;
+        if (alpha <= 0.0) discard;
+        colour = vec4(uColour.rgb,alpha); return;
+    }
     if (vExpansion.z > 0.5 && dot(vExpansion.xy,vExpansion.xy) > 1.0) discard;
     if (uStripe.w > 0.5 && fract(dot(vTile,uStripe.xy)+uStripe.z) >= 0.5) discard;
     float light = 1.0;
