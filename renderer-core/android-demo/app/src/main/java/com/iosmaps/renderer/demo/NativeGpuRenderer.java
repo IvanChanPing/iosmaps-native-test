@@ -332,6 +332,13 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
                     if (render(held, value, styles, z)) drawn.add(held);
                 }
             }
+            // Empty-frame trace (Claude 2026-12-08, video 07:38 ~0:03: one frame of street labels on bare cream during a
+            // zoom-out). Counts frames whose map pass drew no tile at all, split by whether the scene even had tiles,
+            // and whether an outgoing fade picture was under it. gl line: emptyFrames / emptyScene / emptyNoFade.
+            if (drawn.isEmpty()) {
+                if (value.tiles.length == 0) perfEmptyScene++; else perfEmptyFrames++;
+                if (transitionFrom == null) perfEmptyNoFade++;
+            }
             // Purpose: keep Map flat, draw iOS style-73 raised buildings only in 3D, and keep Flyover separate.
             // Invocation: every GL frame after the flat map tiles, using the button-selected scene mode.
             // Contract: leaving Flyover releases its GPU tiles; the 3D pass ends by restoring depth state.
@@ -531,6 +538,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
     }
     private long perfHeld, perfFadeUnderMiss, perfHoldFrames, perfHoldSwitches, perfHoldTimeouts, perfHoldNoCover;
     private long perfHoldMixed;   // frames the old view was kept whole because the new plan was a per-tile mix
+    private long perfCoverFades, perfEmptyFrames, perfEmptyScene, perfEmptyNoFade;
     private long perfHoldWaitTiles, perfHoldDataWaitTiles, perfHoldGpuWaitTiles, perfHoldTargets, perfSceneFades;
 
     /** Purpose: wait for the desired visible cohort, not a resolved list containing ready fallbacks.
@@ -592,7 +600,19 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             // All one level or all another (user 2026-12-08): when the old view cannot cover the new one, show the incoming
             // view whole (TileStore made it one uniform stand-in level) instead of old tiles plus new stand-ins at the edges.
             if (TileStore.uniformCover() && drawsReady && incoming.tiles.length > 0) {
-                if (incoming.demand.uniformUp != -1) { complete = incoming.tiles; return incoming; }
+                if (incoming.demand.uniformUp != -1) {
+                    // Cross-fade the whole picture (Claude 2026-12-08, user: "how do they DO that... take the best ideas
+                    // from every product"). Sources read: Leaflet GridLayer fades each new tile in over 200 ms while the
+                    // old level stays underneath; OpenLayers Tile.js transition=250 ms easeIn, keeping the fallback
+                    // beneath the fading tile (renderer/canvas/TileLayer.js); MapLibre raster fade 300 ms; Google patent
+                    // US8937627 switches all tiles together once the new level is complete. This uncovered (zoom-out)
+                    // swap used to pop with no fade; it now runs the existing whole-scene TESTAPP_TILE_FADE_MS fade from
+                    // the old view. A fade already running is kept (no restart mid-fade). Diag: gl coverFades.
+                    if (sceneFadeEnabled && transitionFrom == null && complete != null && !sameTiles(complete, incoming.tiles)) {
+                        transitionFrom = complete; transitionStart = now; perfSceneFades++; perfCoverFades++;
+                    }
+                    complete = incoming.tiles; return incoming;
+                }
                 // Zoom-out (Claude 2026-12-08, user: "zoom out also needs to switch all at once, not one tile at a time";
                 // phone log 006e428 48.1-49.0 s: holdNoCover 20 of 31 frames). Zooming out, the old view never covers the
                 // new one and no single coarser level is complete yet, so the incoming plan is a per-tile mix (uniformUp
@@ -1361,14 +1381,16 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
                     + " holdWaitTiles=%d holdDataWaitTiles=%d holdGpuWaitTiles=%d holdTargets=%d sceneFades=%d"
                     + " avgMs=%.2f maxMs=%.2f tiles/f=%.1f direct/f=%.0f stencil/f=%.0f gpuCache=%d gpuMB=%d javaHeapMB=%d deferred=%d"
                     + " freshTiles=%d freshMaxMs=%.2f residentMaxMs=%.2f uploadMaxMs=%.2f stencilMaxMs=%.2f directMaxMs=%.2f"
-                    + " late=%d evicted=%d piecesMax=%d uploadKBMax=%d held=%d fadeUnderMiss=%d treeMaxMs=%.2f matWaitTiles=%d holdMixed=%d",
+                    + " late=%d evicted=%d piecesMax=%d uploadKBMax=%d held=%d fadeUnderMiss=%d treeMaxMs=%.2f matWaitTiles=%d holdMixed=%d"
+                    + " coverFades=%d emptyFrames=%d emptyScene=%d emptyNoFade=%d",
                     perfFrames, perfHoldFrames, perfHoldSwitches, perfHoldTimeouts, perfHoldNoCover,
                     perfHoldWaitTiles, perfHoldDataWaitTiles, perfHoldGpuWaitTiles, perfHoldTargets, perfSceneFades,
                     perfNanos / 1e6 / perfFrames, perfMax / 1e6, (double) perfTiles / perfFrames,
                     (double) perfDirect / perfFrames, (double) perfStencil / perfFrames, cache.size(), gpuBytes >> 20, javaHeapMB, perfDeferred,
                     perfFreshTiles, perfFreshMaxNanos / 1e6, perfResidentMaxNanos / 1e6, perfUploadMax / 1e6,
-                    perfStencilMax / 1e6, perfDirectMax / 1e6, perfLate, perfEvicted, perfPiecesMax, perfUploadBytesMax >> 10, perfHeld, perfFadeUnderMiss, perfTreeMax / 1e6, perfMaterialWait, perfHoldMixed));
-            perfMaterialWait = 0; perfHoldMixed = 0;
+                    perfStencilMax / 1e6, perfDirectMax / 1e6, perfLate, perfEvicted, perfPiecesMax, perfUploadBytesMax >> 10, perfHeld, perfFadeUnderMiss, perfTreeMax / 1e6, perfMaterialWait, perfHoldMixed,
+                    perfCoverFades, perfEmptyFrames, perfEmptyScene, perfEmptyNoFade));
+            perfMaterialWait = 0; perfHoldMixed = 0; perfCoverFades = perfEmptyFrames = perfEmptyScene = perfEmptyNoFade = 0;
             perfHeld = 0; perfFadeUnderMiss = 0; perfHoldFrames = perfHoldSwitches = perfHoldTimeouts = perfHoldNoCover = 0;
             perfHoldWaitTiles = perfHoldDataWaitTiles = perfHoldGpuWaitTiles = perfHoldTargets = perfSceneFades = 0;
             perfPiecesMax = perfUploadBytesMax = 0;
