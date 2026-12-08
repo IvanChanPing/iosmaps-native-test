@@ -118,7 +118,7 @@ class LiveFlyover(context: Context, private val requestRender: () -> Unit) {
             4L * (counts.size.toLong() + wh.size.toLong() + groups.size.toLong() + color.size.toLong())
     }
 
-    /** The renderer camera (same values as NativeGpuRenderer.Scene): world units (4096 = whole world, y down), px/unit. */
+    /** The renderer camera (same values as MapScene.Scene): world units (4096 = whole world, y down), px/unit. */
     class Cam(val x: Double, val y: Double, val unit: Double, val pitch: Float, val bearing: Float, val w: Int, val h: Int)
 
     private val source = AppleFlyoverSource(context.cacheDir, 0.0) { DiagLog.log("flyover $it") }

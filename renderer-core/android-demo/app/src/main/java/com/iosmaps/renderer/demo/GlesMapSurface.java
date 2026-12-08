@@ -34,7 +34,7 @@ final class GlesMapSurface extends GLSurfaceView implements MapGpuBackend {
     }
 
     @Override public View view() { return this; }
-    @Override public void submit(NativeGpuRenderer.Scene scene) { renderer.submit(scene); }
+    @Override public void submit(MapScene.Scene scene) { renderer.submit(scene); }
     @Override public void submitNavigation(NavGlLayer.DrawList list) { renderer.nav.submit(list); }
     @Override public void setGlassRegions(float[] regions) { renderer.glass.setRegions(regions); }
     @Override public void setSatellite(SatelliteTiles satellite) { renderer.setSatellite(satellite); }

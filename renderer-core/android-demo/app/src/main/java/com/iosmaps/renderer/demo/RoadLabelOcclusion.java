@@ -30,8 +30,8 @@ final class RoadLabelOcclusion {
     private final Map<RoadLabelFade.Key, Probe> probes = new HashMap<>();
     private final int[] result = new int[1];
     private final FloatBuffer vertices = ByteBuffer.allocateDirect(36).order(ByteOrder.nativeOrder()).asFloatBuffer();
-    private WeakReference<NativeGpuRenderer.Scene> previous = new WeakReference<>(null);
-    private NativeGpuRenderer.Scene frameScene;
+    private WeakReference<MapScene.Scene> previous = new WeakReference<>(null);
+    private MapScene.Scene frameScene;
     private float[] matrix;
     private long frame, generation, depth = -1;
     private int width, height, program, vao, vbo, cameraUniform;
@@ -41,7 +41,7 @@ final class RoadLabelOcclusion {
     // Purpose: invalidate completed depth evidence only when its camera/geometry/rules change.
     // Invocation: once per GL label frame. Contract: float radians on both sides preserve the exact
     // native strict boundary; no Scene is strongly retained after endFrame. Verification: boundary check.
-    void beginFrame(NativeGpuRenderer.Scene scene, float[] camera, long depthVersion, int w, int h) {
+    void beginFrame(MapScene.Scene scene, float[] camera, long depthVersion, int w, int h) {
         double t = FlyoverRules.INSTANCE.dbl("TESTAPP_LABEL_OCCLUSION_DEG", 15d);
         double a = Math.max(0d, FlyoverRules.INSTANCE.dbl("TESTAPP_LABEL_ANTENNA_M", 5d));
         double e = Math.max(0d, FlyoverRules.INSTANCE.dbl("TESTAPP_LABEL_ANTENNA_EXTENSION_M", 1d));

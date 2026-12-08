@@ -35,7 +35,7 @@ public final class NativeMapView extends FrameLayout {
     private TileStore tiles;
     private final List<Placement> visible = new ArrayList<>();
     private final List<Placement> drawable = new ArrayList<>();
-    private NativeGpuRenderer.Tile[] sceneTiles;
+    private MapScene.Tile[] sceneTiles;
     private List<TileStore.DrawTile> lastCoverage;
     private int coverageLevel = -1, coverageLeft, coverageRight, coverageTop, coverageBottom;
     private int[] coverageLod;   // TileLod {z,rawX,y} triples of the current visible set; null = single-level path
@@ -700,15 +700,15 @@ public final class NativeMapView extends FrameLayout {
     private void publishFrame(boolean planFlyover) {
         if (cameraListener != null) cameraListener.run();   // nav overlay (route line / car) redraws with the map
         if (sceneTiles == null) {
-            NativeGpuRenderer.Tile[] scene = new NativeGpuRenderer.Tile[drawable.size()];
+            MapScene.Tile[] scene = new MapScene.Tile[drawable.size()];
             for (int i = 0; i < drawable.size(); i++) {
                 Placement p = drawable.get(i);
-                scene[i] = new NativeGpuRenderer.Tile(p.draw.geometry, p.x, p.y, p.span,
+                scene[i] = new MapScene.Tile(p.draw.geometry, p.x, p.y, p.span,
                         p.left, p.top, p.right, p.bottom);
             }
             sceneTiles = scene;
         }
-        NativeGpuRenderer.Scene snapshot = new NativeGpuRenderer.Scene(sceneTiles, centerX, centerY, unit(),
+        MapScene.Scene snapshot = new MapScene.Scene(sceneTiles, centerX, centerY, unit(),
                 getResources().getDisplayMetrics().density, pitch, mode, bearing, appleColors, satelliteScene);
         gpu.submit(snapshot);
         if (planFlyover && mode == MODE_FLYOVER && live != null)   // palette taps do not replan Flyover tiles

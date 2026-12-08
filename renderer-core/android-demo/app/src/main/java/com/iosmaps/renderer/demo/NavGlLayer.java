@@ -124,12 +124,12 @@ final class NavGlLayer {
      * Timing is CPU projection/upload/submission wall time, not GPU completion time.
      * Errors propagate to the renderer's existing visible failure path; no silent missing layer.
      * Verification: javac and source checks, not a GL runtime test. */
-    void draw(NativeGpuRenderer.Scene s, DrawList list, int width, int height) { draw(s, list, width, height, null); }
+    void draw(MapScene.Scene s, DrawList list, int width, int height) { draw(s, list, width, height, null); }
 
     /** camera = the native owner's cameraPx matrix for this frame (NativeGpuRenderer.labelCamera, the same one that
      * produced the 3D building depth). Route lines carrying an occludedColor are then drawn in two depth-tested passes,
      * like iOS RouteLine passes LessEqual (visible part) and Greater (hidden part, VectorKit 0x1b6b8cb20 pass 17/18). */
-    void draw(NativeGpuRenderer.Scene s, DrawList list, int width, int height, float[] camera) {
+    void draw(MapScene.Scene s, DrawList list, int width, int height, float[] camera) {
         if (s == null) return;
         checkError("before navigation"); // retain attribution: an earlier pass error must not be silently consumed
         long start = System.nanoTime();
@@ -221,7 +221,7 @@ final class NavGlLayer {
      * so a long intercity route does not allocate offscreen quads every camera frame. */
     // TILE-HEIGHT REWORK (2026-12-07): the route is projected onto a FLAT map plane (z = 0). Once tiles carry ground height the
     // polyline must be draped on the terrain (per-vertex ground height) before projecting.
-    private StrokeMesh projectLine(Line line, NativeGpuRenderer.Scene s, int w, int h) {
+    private StrokeMesh projectLine(Line line, MapScene.Scene s, int w, int h) {
         TilePath path = new TilePath();
         boolean have = false, open = false;
         float px = 0, py = 0;
@@ -266,7 +266,7 @@ final class NavGlLayer {
         private void index(ByteBuffer out, int i) { if (wide) out.putInt(i); else out.putShort((short) i); }
     }
 
-    private boolean project(double lat, double lng, NativeGpuRenderer.Scene s, int w, int h) {
+    private boolean project(double lat, double lng, MapScene.Scene s, int w, int h) {
         return NavProjection.project(lat, lng, s.x, s.y, s.unit, s.pitch, s.bearing, w, h, xy)
                 && Float.isFinite(xy[0]) && Float.isFinite(xy[1]);
     }
@@ -355,7 +355,7 @@ final class NavGlLayer {
      * Verification: Android GLUtils contract and javac; no rendered texture test. */
     // TILE-HEIGHT REWORK (2026-12-07): markers (car puck, traffic lights, pin) are anchored at z = 0, and the ground puck is squashed
     // by cos(pitch) assuming LEVEL ground. With terrain: anchor at ground height and tilt by the local slope.
-    private void drawMarker(Marker m, NativeGpuRenderer.Scene s, int w, int h) {
+    private void drawMarker(Marker m, MapScene.Scene s, int w, int h) {
         if (!project(m.lat, m.lng, s, w, h)) return;
         float x = xy[0] + m.offsetX, y = xy[1] + m.offsetY;
         double radians = Double.isNaN(m.course) ? 0 : Math.toRadians(m.course) - s.bearing;

@@ -40,7 +40,7 @@ final class MapRoadLabels {
     private final LabelProjector gl = new LabelProjector();
     private final float[] anchor = gl.anchor;
     private final LabelStager stager;
-    private final java.util.IdentityHashMap<NativeMapGeometry, NativeGpuRenderer.Tile> tileOf = new java.util.IdentityHashMap<>();
+    private final java.util.IdentityHashMap<NativeMapGeometry, MapScene.Tile> tileOf = new java.util.IdentityHashMap<>();
     // Staged names the depth test last found hidden: re-tested every frame, kept out of staging until visible.
     private final java.util.HashMap<String, LabelStager.Entry> hiddenEntries = new java.util.HashMap<>();
     private java.util.Set<String> hidden = java.util.Collections.emptySet();
@@ -121,7 +121,7 @@ final class MapRoadLabels {
     // come from the same rendered frame. Word quads preserve native whole-label visibility semantics.
     // Visual: names and halos ease in/out together; ordinary redraws preserve opacity.
     // Verification: parser/order/projection checks; GL output and phone gestures await authorized build.
-    boolean draw(NativeGpuRenderer.Scene snapshot, List<NativeGpuRenderer.Tile> tiles, int width, int height, float zoom,
+    boolean draw(MapScene.Scene snapshot, List<MapScene.Tile> tiles, int width, int height, float zoom,
                  float[] camera, long depthVersion) {
         if (width <= 0 || height <= 0) return false;
         this.width = width; this.height = height;
@@ -170,11 +170,11 @@ final class MapRoadLabels {
         // A staged name belongs to its decoded tile (geometry), found again in this frame's drawn tiles even when
         // the Scene was rebuilt since staging; a tile no longer drawn drops its names until the next staging.
         tileOf.clear();
-        for (NativeGpuRenderer.Tile tile : tiles) tileOf.putIfAbsent(tile.geometry, tile);
+        for (MapScene.Tile tile : tiles) tileOf.putIfAbsent(tile.geometry, tile);
         // Names hidden behind 3D geometry stay out of staging until the depth test sees them again.
         for (Iterator<Map.Entry<String, LabelStager.Entry>> it = hiddenEntries.entrySet().iterator(); it.hasNext(); ) {
             LabelStager.Entry e = it.next().getValue();
-            NativeGpuRenderer.Tile tile = tileOf.get(e.geometry);
+            MapScene.Tile tile = tileOf.get(e.geometry);
             if (tile == null) { it.remove(); continue; }
             float lx = e.road ? e.roadLabel.x : e.placeLabel.x, ly = e.road ? e.roadLabel.y : e.placeLabel.y;
             if (occlusion.visible(e.key, tile.x + lx * tile.span, tile.y + tile.span - ly * tile.span, pixelsPerMetre(snapshot, tile)))
@@ -182,7 +182,7 @@ final class MapRoadLabels {
         }
         long entriesStarted = System.nanoTime();
         if (staged != null) for (LabelStager.Entry e : staged.entries) {
-            NativeGpuRenderer.Tile tile = tileOf.get(e.geometry);
+            MapScene.Tile tile = tileOf.get(e.geometry);
             if (tile == null) continue;
             if (!e.road) {
                 NativeMapGeometry.PlaceLabel place = e.placeLabel;
@@ -301,7 +301,7 @@ final class MapRoadLabels {
     }
 
     // Screen pixels per metre at this tile's latitude (antenna probe length), as computed before the split.
-    private static double pixelsPerMetre(NativeGpuRenderer.Scene snapshot, NativeGpuRenderer.Tile tile) {
+    private static double pixelsPerMetre(MapScene.Scene snapshot, MapScene.Tile tile) {
         double lat = Math.atan(Math.sinh(Math.PI * (1 - 2 * (tile.y + tile.span / 2) / 4096.0)));
         return snapshot.unit * 4096.0 / (40075016.686 * Math.cos(lat));
     }

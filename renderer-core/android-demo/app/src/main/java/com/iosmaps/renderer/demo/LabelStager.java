@@ -52,16 +52,16 @@ final class LabelStager {
 
     /** Immutable staging input captured on the GL thread. */
     static final class Input {
-        final NativeGpuRenderer.Scene scene;
-        final NativeGpuRenderer.Tile[] tiles;
+        final MapScene.Scene scene;
+        final MapScene.Tile[] tiles;
         final int width, height;
         final float zoom, textScale, placeScale, bendShort, bendLong, numberMinZoom;
         final IosLabelAppearance appearance;
         final Set<String> hidden;
-        Input(NativeGpuRenderer.Scene scene, List<NativeGpuRenderer.Tile> tiles, int width, int height, float zoom,
+        Input(MapScene.Scene scene, List<MapScene.Tile> tiles, int width, int height, float zoom,
               float textScale, float placeScale, float bendShort, float bendLong, float numberMinZoom,
               IosLabelAppearance appearance, Set<String> hidden) {
-            this.scene = scene; this.tiles = tiles.toArray(new NativeGpuRenderer.Tile[0]);
+            this.scene = scene; this.tiles = tiles.toArray(new MapScene.Tile[0]);
             this.width = width; this.height = height; this.zoom = zoom; this.textScale = textScale;
             this.placeScale = placeScale; this.bendShort = bendShort; this.bendLong = bendLong;
             this.numberMinZoom = numberMinZoom; this.appearance = appearance; this.hidden = hidden;
@@ -167,14 +167,14 @@ final class LabelStager {
     }
 
     private Staged stage(Input in, long started) {
-        NativeGpuRenderer.Scene snapshot = in.scene;
+        MapScene.Scene snapshot = in.scene;
         IosLabelAppearance appearance = in.appearance;
         boolean iosAppearance = snapshot.appleColors;
         float zoom = in.zoom;
         projector.begin(snapshot, in.width, in.height);
         HashSet<String> wanted = new HashSet<>();
         ArrayList<Entry> entries = new ArrayList<>();
-        for (NativeGpuRenderer.Tile tile : in.tiles)
+        for (MapScene.Tile tile : in.tiles)
             for (NativeMapGeometry.RoadLabel label : tile.geometry.labels) wanted.add(roadKey(roadLook(appearance, label, zoom, iosAppearance), label));
         // Building numbers (type 190) only count from their minimum zoom in Map mode with the iOS appearance ON,
         // and only those on screen (plus a margin) become candidates. Live key TESTAPP_NUMBER_MIN_ZOOM (default 18).
@@ -182,7 +182,7 @@ final class LabelStager {
         boolean numbersOn = iosAppearance && snapshot.mode == NativeMapView.MODE_MAP;
         int numbersSeen = 0;
         float[] numberAnchor = new float[2];
-        for (NativeGpuRenderer.Tile tile : in.tiles)
+        for (MapScene.Tile tile : in.tiles)
             for (NativeMapGeometry.PlaceLabel place : tile.geometry.places) {
                 if (place.type == 190) {
                     if (!numbersOn || Math.max(place.minZoom, in.numberMinZoom) > zoom) continue;
@@ -205,7 +205,7 @@ final class LabelStager {
         float numberFitPad = (float) rules.dbl("TESTAPP_NUMBER_FIT_PAD_PX", 2d);
         float[] roomAnchor = new float[2];
         int numbersTooBig = 0;
-        for (NativeGpuRenderer.Tile tile : in.tiles)
+        for (MapScene.Tile tile : in.tiles)
             for (NativeMapGeometry.PlaceLabel place : tile.geometry.places)
                 if (place.type != 190 && place.minZoom <= labelZoom && labelZoom < place.maxZoom())
                     placeCandidates.add(new PlaceCandidate(tile, place));
@@ -218,7 +218,7 @@ final class LabelStager {
             return order != 0 ? order : Integer.compare(a.label.rank, b.label.rank);
         });
         for (PlaceCandidate candidate : placeCandidates) {
-            NativeGpuRenderer.Tile tile = candidate.tile;
+            MapScene.Tile tile = candidate.tile;
             NativeMapGeometry.PlaceLabel place = candidate.label;
             float down = 1f - place.y;
             if (place.x < tile.left || place.x > tile.right || down < tile.top || down > tile.bottom
@@ -251,7 +251,7 @@ final class LabelStager {
             entries.add(new Entry(false, tile.geometry, null, place, key, text, look, labelScale, null));
         }
         int culled = 0, bent = 0, offPath = 0;
-        for (NativeGpuRenderer.Tile tile : in.tiles) {
+        for (MapScene.Tile tile : in.tiles) {
             for (NativeMapGeometry.RoadLabel label : tile.geometry.labels) {
                 if (!(label.minZoom <= labelZoom && labelZoom < label.maxZoom)) continue;
                 float down = 1f - label.y; // coverage clips are Y-down; decoded road coordinates are Y-up
@@ -350,8 +350,8 @@ final class LabelStager {
     }
 
     private static final class PlaceCandidate {
-        final NativeGpuRenderer.Tile tile;
+        final MapScene.Tile tile;
         final NativeMapGeometry.PlaceLabel label;
-        PlaceCandidate(NativeGpuRenderer.Tile tile, NativeMapGeometry.PlaceLabel label) { this.tile = tile; this.label = label; }
+        PlaceCandidate(MapScene.Tile tile, NativeMapGeometry.PlaceLabel label) { this.tile = tile; this.label = label; }
     }
 }

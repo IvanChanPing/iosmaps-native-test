@@ -15,11 +15,11 @@ final class LabelProjector {
     private float[] pathX = new float[64], pathY = new float[64];
     // Diagnostics (roadLabelDiag projVerts/places): road vertices projected per placed name.
     long diagProjected, diagPlaces;
-    private NativeGpuRenderer.Scene scene;
+    private MapScene.Scene scene;
     private int width, height;
     private double distance, cb, sb, cp, sp;
 
-    void begin(NativeGpuRenderer.Scene scene, int width, int height) {
+    void begin(MapScene.Scene scene, int width, int height) {
         this.scene = scene; this.width = width; this.height = height;
         distance = height * 0.5 / Math.tan(Math.toRadians(NativeGpuRenderer.BUILDING_FOV_DEG) / 2);
         cb = Math.cos(scene.bearing); sb = Math.sin(scene.bearing);
@@ -29,7 +29,7 @@ final class LabelProjector {
     double cosBearing() { return cb; }
     double sinBearing() { return sb; }
 
-    boolean project(NativeGpuRenderer.Tile tile, float x, float y, float[] out) {
+    boolean project(MapScene.Tile tile, float x, float y, float[] out) {
         return projectWorld(tile.x + x * tile.span, tile.y + tile.span - y * tile.span, out);
     }
 

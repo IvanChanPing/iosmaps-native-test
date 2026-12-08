@@ -354,7 +354,7 @@ final class SatelliteTiles {
     /** Purpose: opaque raster pass with the existing camera. Invocation: GL thread before vector paths.
      * Contract: release on generation changes; upload budget; full mip-chain GPU accounting includes RGBA fallback.
      * Each visible cell walks nearest loaded ancestor and crops its UVs; no fade, reverse alpha or CLUT. */
-    void draw(NativeGpuRenderer.Scene scene, float[] camera) {
+    void draw(MapScene.Scene scene, float[] camera) {
         GLES30.glDisable(GLES30.GL_BLEND); GLES30.glDisable(GLES30.GL_DEPTH_TEST);
         GLES30.glDisable(GLES30.GL_STENCIL_TEST); GLES30.glDisable(GLES30.GL_SCISSOR_TEST);
         GLES30.glClearColor(0.3176f, 0.3176f, 0.3176f, 1f); GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT);
