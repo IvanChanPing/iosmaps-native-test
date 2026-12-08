@@ -203,6 +203,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
     private boolean ordinaryPoolAvailable, persistentPoolAvailable, geometryPressure;
     private long geometryStatsAt;
     private long geometryCapacityDefers;
+    private long geometryPressureBytes;
     private long geometryBytesFrame, geometryNanosFrame, treeSetupNanosFrame;
     // Actual adopted backend, independent of the requested method and mixed residency.
     private final long[] geometryMethodBytes = new long[5], geometryMethodNanos = new long[5];
@@ -277,6 +278,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         uploadContext++; uploadRevision = -1;
         geometryJobs.contextLost(uploadContext);
         ordinaryPoolAvailable = persistentPoolAvailable = false; geometryPressure = false; geometryCapacityDefers = 0;
+        geometryPressureBytes = 0;
         if (owner != 0 && !failed) {
             reportUploadCapabilities(config);
             String result = probeGeometry(owner, 1);
@@ -333,7 +335,11 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             if (owner != 0 && !failed) {
                 long[] memory = finishGeometryFrame(owner);
                 if (memory != null) {
-                    if (memory[14] != geometryCapacityDefers) { geometryPressure = true; geometryCapacityDefers = memory[14]; }
+                    geometryCapacityDefers = memory[14];
+                    // Already-retired bytes are awaiting their fence, not another
+                    // reason to evict the cache again while that fence is pending.
+                    geometryPressureBytes = Math.max(0, memory[15] - memory[2]);
+                    geometryPressure = geometryPressureBytes > 0;
                     if (memory[8] != 0 && renderAgain != null) renderAgain.run();
                     if (hintStart - geometryStatsAt >= 1_000_000_000L) {
                         geometryStatsAt = hintStart;
@@ -342,7 +348,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
                                 + " maps=" + memory[5] + " unmaps=" + memory[6] + " reuse=" + memory[7]
                                 + " pending=" + memory[8] + " error=" + memory[9]
                                 + " copied=" + memory[10] + " workerNs=" + memory[11] + " submitted=" + memory[12]
-                                + " wakeErrors=" + memory[13] + " capacityDefers=" + memory[14]);
+                                + " wakeErrors=" + memory[13] + " capacityDefers=" + memory[14] + " shortfall=" + memory[15]);
                     }
                 }
             }
@@ -554,12 +560,21 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             Runnable again = renderAgain;
             if ((deferredThisFrame > 0 || animating || liveAgain || labelsAgain || buildingRising) && again != null) again.run();
             Iterator<Map.Entry<Long, Cached>> entries = cache.entrySet().iterator();
+            // Purpose: make enough space for a pending large job, rather than
+            // retiring one empty/small tile per callback indefinitely.
+            // Invocation: post-draw pressure sweep; native shortage arrives in finally.
+            // Contract: all frame/held/fade consumers remain protected. Retirement
+            // stays fence-gated; the native ledger rechecks actual reclaimed space.
+            // CPU queue saturation never requests GPU eviction. No larger frame budget.
+            // Verification: large-job and small-job fence recovery host cases.
             while ((cache.size() > GPU_TILES || gpuBytes > GPU_BUDGET_BYTES || trimRequested || geometryPressure) && entries.hasNext()) {
                 Cached item = entries.next().getValue();
                 if (item.frame == frame) continue;
+                long releasedBytes = item.bytes;
                 evict(item);
                 entries.remove(); perfEvicted++;
-                geometryPressure = false; // reuse existing nonvisible LRU eviction under physical storage pressure
+                geometryPressureBytes = Math.max(0, geometryPressureBytes - releasedBytes);
+                geometryPressure = geometryPressureBytes > 0;
             }
             if (trimRequested) { trimRequested = false; DiagLog.log("memTrim v=1 gpu gpuMB=" + (gpuBytes >> 20) + " gpuTiles=" + cache.size()); }
         } catch (RuntimeException error) { fail(error); }
@@ -1618,7 +1633,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
      * drawTrees. Ground raster, labels, Flyover and satellite are independent owners.
      * IDs publish only after native vertex/index success and structural descriptor validation;
      * estimate mismatches log and adopt native lengths for residency/frame accounting.
-     * Pool capacity defers and trims one nonvisible LRU entry, preserving all current
+     * Pool capacity retains the pending native ID and trims enough nonvisible LRU bytes, preserving all current
      * frame coverage. A recoverable ordinary API error retries immutable bytes under
      * Current; retirement completion wakes WHEN_DIRTY through the existing callback.
      * deferral preserves sources and asks WHEN_DIRTY for another callback. Selection

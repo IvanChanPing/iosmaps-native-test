@@ -154,6 +154,12 @@ public final class verify_gpu_upload {
         int[] submits = {0};
         require(jobs.uploadAsync(async, 20, 2, 20, () -> { submits[0]++; return 31; }, id -> null) == 0,
                 "Pending async allocation was adopted");
+        int beforePendingEvents = events.size();
+        for (int attempt = 0; attempt < 120; ++attempt)
+            require(jobs.uploadAsync(async, 21, 0, 20, () -> { throw new AssertionError("Capacity resubmission"); },
+                    id -> null) == 0, "Capacity pending allocation was adopted before recovery");
+        require(events.size() == beforePendingEvents && jobs.pending() == 1,
+                "Capacity pending emitted failed attempts or duplicated jobs");
         require(jobs.uploadAsync(async, 21, 0, 20, () -> { throw new AssertionError("Async resubmission"); },
                 id -> new GpuUploadJobs.Allocation(new long[]{id,2,9,16,20,0,0,0,1,0},20)) == 31
                 && submits[0] == 1 && jobs.backend(31) == 2, "Async capture/dedup/ready failed");

@@ -98,6 +98,11 @@ Java_com_iosmaps_renderer_demo_NativeGpuRenderer_stopGeometryWriters(JNIEnv* env
 }
 extern "C" JNIEXPORT jlongArray JNICALL
 Java_com_iosmaps_renderer_demo_NativeGpuRenderer_finishGeometryFrame(JNIEnv* env, jclass, jlong handle) {
+    // Purpose: append physical shortage to the existing memory descriptor.
+    // Invocation: callback finally, after every map/fade consumer.
+    // Contract: fields0..14 unchanged; field15 consumes this callback's maximum
+    // shortage. Queue-pending alone is not physical pressure. No GPU wait here.
+    // Verification: host C++ syntax and native recovery/JVM admission cases.
     try {
         auto& renderer = owner(handle);
         const bool pending = renderer.finishGeometryFrame();
@@ -106,9 +111,10 @@ Java_com_iosmaps_renderer_demo_NativeGpuRenderer_finishGeometryFrame(JNIEnv* env
             static_cast<jlong>(s.allocations), static_cast<jlong>(s.updates), static_cast<jlong>(s.maps),
             static_cast<jlong>(s.unmaps), static_cast<jlong>(s.reuses), pending, s.waitError,
             static_cast<jlong>(s.copiedBytes), static_cast<jlong>(s.workerNanos), static_cast<jlong>(s.submitted),
-            static_cast<jlong>(renderer.geometryWakeErrors()), static_cast<jlong>(s.capacityDefers)};
-        auto result = env->NewLongArray(15);
-        if (result) env->SetLongArrayRegion(result, 0, 15, values);
+            static_cast<jlong>(renderer.geometryWakeErrors()), static_cast<jlong>(s.capacityDefers),
+            static_cast<jlong>(renderer.takeGeometryShortfall())};
+        auto result = env->NewLongArray(16);
+        if (result) env->SetLongArrayRegion(result, 0, 16, values);
         return result;
     } catch (const std::exception& error) { fail(env, error); return nullptr; }
 }

@@ -51,6 +51,9 @@ public:
 // Persistent slabs use matching coherent storage/map flags and a bounded CPU writer.
 // Retired CPU leases wait for publication before entering the GPU fence batch;
 // stopWriters must precede EGL context destruction, including no-current teardown.
+// Small new slabs may use the remaining counted capacity below preferred slab size.
+// Physical rejection records the largest shortage for the post-draw eviction sweep;
+// CPU queue saturation has no physical shortage and must not evict GPU residents.
 class GeometryPool {
 public:
     explicit GeometryPool(std::size_t limit = 192U << 20, std::size_t slab = 1U << 20)
@@ -61,6 +64,7 @@ public:
         std::size_t committed = 0, live = 0, retired = 0;
         std::uint64_t allocations = 0, updates = 0, maps = 0, unmaps = 0, reuses = 0;
         std::uint64_t copiedBytes = 0, workerNanos = 0, submitted = 0, capacityDefers = 0;
+        std::size_t capacityShortfall = 0;
         GLenum waitError = GL_NO_ERROR;
     } stats;
 
@@ -77,8 +81,10 @@ public:
             stats.live += bytes; ++stats.reuses;
             return {backend, slab.name, base, bytes, ++revision_};
         }
-        const auto capacity = std::max(size, std::min(slabSize_, limit_));
-        requireCapacity(capacity);
+        // A slab's preferred growth is not a minimum admission size. Reclaim
+        // empty stores first, then let small jobs use the counted budget tail.
+        requireCapacity(size);
+        const auto capacity = std::max(size, std::min(slabSize_, limit_ - stats.committed));
         GLuint name = 0;
         glGenBuffers(1, &name); glBindBuffer(GL_COPY_WRITE_BUFFER, name);
         GLenum error = glGetError();
@@ -283,7 +289,10 @@ private:
                 destroySlab(*slab); stats.committed -= slab->capacity; slab = slabs_.erase(slab);
             } else ++slab;
         }
-        if (bytes > limit_ - stats.committed) throw GeometryDeferred();
+        if (bytes > limit_ - stats.committed) {
+            stats.capacityShortfall = std::max(stats.capacityShortfall, bytes - (limit_ - stats.committed));
+            throw GeometryDeferred();
+        }
     }
 };
 

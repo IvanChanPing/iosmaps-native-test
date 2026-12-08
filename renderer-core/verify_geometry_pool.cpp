@@ -104,7 +104,7 @@ int main(int argc, char** argv) {
         require(viewport[0] == 1 && viewport[1] == 2 && viewport[2] == 3 && viewport[3] == 4
                 && !depthMask && glIsEnabled(GL_SAMPLE_COVERAGE) && glIsEnabled(GL_SAMPLE_ALPHA_TO_COVERAGE), "Probe changed caller state");
         glDisable(GL_SAMPLE_COVERAGE); glDisable(GL_SAMPLE_ALPHA_TO_COVERAGE);
-        std::size_t drawCases = 0, rangeCases = 0, reuseCases = 0, writerCases = 0;
+        std::size_t drawCases = 0, rangeCases = 0, reuseCases = 0, writerCases = 0, capacityCases = 0;
         for (int input = 1; input < argc; ++input) {
             std::ifstream file(argv[input], std::ios::binary);
             std::vector<std::uint8_t> xy((std::istreambuf_iterator<char>(file)), {});
@@ -158,6 +158,52 @@ int main(int argc, char** argv) {
                 if (scratch) glDeleteBuffers(1, &scratch);
                 return bytes;
             };
+            // Purpose: reproduce the phone's sub-slab budget tail and prove that
+            // capacity remains pending until actual fence reclamation, then recovers.
+            // Invocation: first unchanged real XY pool, current/ordinary/persistent.
+            // Contract: large payload repeats real source bytes, not a substitute
+            // capture. No production blocking wait; test waits only after seal.
+            // Verification: 16.3MB byte equality, no per-frame byte cap, tail slab,
+            // strict cap and small-job recovery with no replacement native item.
+            if (input == 1) for (unsigned backend = 0; backend < 3; ++backend) {
+                constexpr std::size_t largeBytes = 16289376, limit = 24U << 20;
+                std::vector<std::uint8_t> large(largeBytes);
+                for (std::size_t offset = 0; offset < large.size(); ++offset) large[offset] = xy[offset % xy.size()];
+                iosmaps::GeometryPool capacity(limit);
+                iosmaps::RetainedGpuBuffer big(GL_ARRAY_BUFFER, &capacity, backend != 0, false, backend);
+                big.replace(large);
+                try { big.upload(); } catch (const iosmaps::GeometryPending&) { big.waitFill(); big.upload(); }
+                require(read(big.slice()) == large && capacity.stats.committed <= limit,
+                        "Oversize single job did not retain equal final bytes within physical cap");
+                const auto fillerBytes = limit - capacity.stats.committed - 128;
+                capacity.reserveDedicated(fillerBytes);
+                GLuint filler = 0; glGenBuffers(1, &filler);
+                glBindBuffer(GL_COPY_WRITE_BUFFER, filler); glBufferData(GL_COPY_WRITE_BUFFER, fillerBytes, nullptr, GL_STATIC_DRAW);
+                iosmaps::RetainedGpuBuffer small(GL_ARRAY_BUFFER, &capacity, backend != 0, false, backend);
+                std::vector<std::uint8_t> tiny(xy.begin(), xy.begin() + 96);
+                small.replace(tiny);
+                try { small.upload(); } catch (const iosmaps::GeometryPending&) { small.waitFill(); small.upload(); }
+                require(read(small.slice()) == tiny && capacity.stats.committed <= limit,
+                        "Small job rejected the available sub-slab tail");
+                iosmaps::RetainedGpuBuffer deferred(GL_ARRAY_BUFFER, &capacity, backend != 0, false, backend);
+                deferred.replace(xy);
+                bool blocked = false;
+                try { deferred.upload(); } catch (const iosmaps::GeometryDeferred&) { blocked = true; }
+                require(blocked && capacity.stats.capacityShortfall > 0 && capacity.stats.committed <= limit,
+                        "Physical saturation was not bounded pending pressure");
+                capacity.retireDedicated(filler, fillerBytes); capacity.seal(); forceTimeout = true;
+                blocked = false;
+                try { deferred.upload(); } catch (const iosmaps::GeometryDeferred&) { blocked = true; }
+                require(capacity.poll() && blocked, "Small job reused capacity before its retirement fence");
+                forceTimeout = false;
+                const auto ready = glClientWaitSync(observedFence, GL_SYNC_FLUSH_COMMANDS_BIT, 1000000000ULL);
+                require(ready == GL_ALREADY_SIGNALED || ready == GL_CONDITION_SATISFIED, "Capacity fence did not signal");
+                capacity.poll();
+                try { deferred.upload(); } catch (const iosmaps::GeometryPending&) { deferred.waitFill(); deferred.upload(); }
+                require(read(deferred.slice()) == xy && read(big.slice()) == large && capacity.stats.committed <= limit,
+                        "Deferred small job failed to recover without corrupting large resident");
+                deferred.release(); small.release(); big.release(); capacity.release(true); ++capacityCases;
+            }
             for (int cycle = 0; cycle < 60; ++cycle) {
                 const auto old = pooled.slice();
                 pooled.update(0, xy.data(), 8);
@@ -236,6 +282,34 @@ int main(int argc, char** argv) {
                 return bytes;
             };
             const auto flat = layout(12), detailed = layout(24);
+            // Purpose: exercise the exact private-native-ID path used by JNI.
+            // Invocation: one saturated renderer for each implemented method.
+            // Contract: repeated polls keep the original ID, no failure/adoption
+            // before retirement, and no new byte-array production after submit.
+            // Verification: same ID becomes ready after the blocker fence signals.
+            if (input == 1) for (unsigned backend = 0; backend < 3; ++backend) {
+                iosmaps::TileGpuRenderer admission(2U << 20);
+                admission.setGeometryMethod(backend);
+                std::vector<std::uint8_t> blocker((2U << 20) / 12 * 12, 0);
+                const auto resident = admission.add(std::move(blocker), {}, false, false);
+                admission.waitGeometry(resident);
+                const auto pending = admission.add(flat, {}, false, false);
+                require(!admission.tryUpload(pending) && admission.takeGeometryShortfall() > 0,
+                        "Native saturated job did not retain pending ID/shortfall");
+                require(admission.takeGeometryShortfall() == 0, "Physical shortage repeated without new admission");
+                for (int attempt = 0; attempt < 120; ++attempt)
+                    require(!admission.tryUpload(pending), "Pending ID adopted at saturated capacity");
+                admission.remove(resident); forceTimeout = true; admission.finishGeometryFrame();
+                require(!admission.tryUpload(pending), "Native pending ID reused unfenced capacity");
+                forceTimeout = false;
+                const auto status = glClientWaitSync(observedFence, GL_SYNC_FLUSH_COMMANDS_BIT, 1000000000ULL);
+                require(status == GL_ALREADY_SIGNALED || status == GL_CONDITION_SATISFIED, "Native pressure fence did not signal");
+                admission.finishGeometryFrame(); admission.waitGeometry(pending);
+                require(admission.allocation(pending).id == pending
+                        && read(admission.allocation(pending).vertices) == flat,
+                        "Original native pending ID did not recover equal bytes");
+                admission.release(true); ++capacityCases;
+            }
             // Purpose: exercise the emitter's packed layouts with real XY rather
             // than reinterpret float bits as shorts or collapse every instance.
             // Invocation: all legacy/terrain building and tree parity variants.
@@ -365,6 +439,7 @@ int main(int argc, char** argv) {
         std::cout << "PASS pool probe=2 stateRestore=1 variants=4 drawCases=" << drawCases
                   << " rangeCases=" << rangeCases << " reuseCases=" << reuseCases
                   << " writerCases=" << writerCases
+                  << " capacityCases=" << capacityCases
                   << " offsets=vertex,index,instance bytes=equal timeout=retained waitError=quarantined budget=bounded contextRestore=equal\n";
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

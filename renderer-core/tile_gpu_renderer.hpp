@@ -24,7 +24,11 @@ namespace iosmaps {
 // Android UI/seams/frame pacing remain subject to APK/Redroid acceptance.
 class TileGpuRenderer {
 public:
-    TileGpuRenderer() : cover_(GL_ARRAY_BUFFER) {
+    // Purpose: keep the production physical cap while allowing bounded host pressure tests.
+    // Invocation: JNI uses the default; correctness verifier supplies a smaller cap.
+    // Contract: one ledger across methods, no production override or preallocation.
+    // Verification: pending native ID recovery after real fence reclamation.
+    explicit TileGpuRenderer(std::size_t geometryLimit = 192U << 20) : cover_(GL_ARRAY_BUFFER), pool_(geometryLimit) {
         GLint stencil = 0;
         glGetIntegerv(GL_STENCIL_BITS, &stencil);
         if (stencil < 8) throw std::runtime_error("Tile renderer requires an eight-bit stencil buffer");
@@ -100,6 +104,15 @@ void main() {
         geometryMethod_ = method; geometryMapped_ = mapped;
     }
     const GeometryPool::Stats& geometryStats() const { return pool_.stats; }
+    // Purpose: transfer physical admission pressure once per callback, separately
+    // from CPU queue saturation. Invocation: finishGeometryFrame JNI telemetry.
+    // Contract: maximum observed shortage, reset after transfer; never a failure.
+    // Verification: capacity recovery host checks and Java pressure integration.
+    std::size_t takeGeometryShortfall() {
+        const auto bytes = pool_.stats.capacityShortfall;
+        pool_.stats.capacityShortfall = 0;
+        return bytes;
+    }
     bool finishGeometryFrame() { pool_.seal(); return pool_.poll(); }
 
     // Purpose: retain one prepared path, uploading only on its first draw.
