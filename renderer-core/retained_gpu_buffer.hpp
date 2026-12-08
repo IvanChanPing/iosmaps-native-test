@@ -12,6 +12,18 @@
 
 namespace iosmaps {
 
+// Purpose: describe a completed geometry allocation without transferring ownership.
+// Invocation: TileGpuRenderer ready publication and JNI adoption, never a CPU lease.
+// Contract: backend 0 owns a dedicated name, base zero, and retained rebuild bytes.
+// Later pool owners must supply their own base/revision and retirement implementation.
+// Verification: retained-buffer and integrated geometry host checks.
+struct GeometrySlice {
+    unsigned backend = 0;
+    GLuint name = 0;
+    std::size_t offset = 0, length = 0;
+    std::uint64_t revision = 0;
+};
+
 // Purpose: retain static tile vertex/index bytes in one GLES buffer across frames.
 // Invocation: render-thread owner calls upload before binding a tile for drawing.
 // Contract: one current GLES context and one owning thread; no internal locking.
@@ -77,17 +89,20 @@ public:
             glGenBuffers(1, &name_);
             check("glGenBuffers");
         }
-        glBindBuffer(target_, name_);
+        // Upload through a neutral binding: an index upload must not change the
+        // element-buffer attachment of a previously drawn tile's VAO.
+        glBindBuffer(GL_COPY_WRITE_BUFFER, name_);
         check("glBindBuffer");
         std::size_t transferred;
         if (!allocated_) {
-            glBufferData(target_, static_cast<GLsizeiptr>(bytes_.size()), bytes_.data(), GL_STATIC_DRAW);
+            glBufferData(GL_COPY_WRITE_BUFFER, static_cast<GLsizeiptr>(bytes_.size()), bytes_.data(), GL_STATIC_DRAW);
             check("glBufferData");
             allocated_ = true;
+            ++revision_;
             transferred = bytes_.size();
         } else {
             transferred = dirtyEnd_ - dirtyBegin_;
-            glBufferSubData(target_, static_cast<GLintptr>(dirtyBegin_),
+            glBufferSubData(GL_COPY_WRITE_BUFFER, static_cast<GLintptr>(dirtyBegin_),
                             static_cast<GLsizeiptr>(transferred), bytes_.data() + dirtyBegin_);
             check("glBufferSubData");
         }
@@ -97,6 +112,11 @@ public:
 
     GLuint name() const { return name_; }
     std::size_t size() const { return bytes_.size(); }
+    GeometrySlice slice() const {
+        if (!bytes_.empty() && (!allocated_ || dirtyBegin_ != dirtyEnd_))
+            throw std::logic_error("Geometry allocation is not ready");
+        return {0, name_, 0, bytes_.size(), revision_};
+    }
 
     // Purpose: release a GPU allocation without discarding recoverable CPU bytes.
     // Invocation: render owner evicts tile or tears down its still-current context.
@@ -132,6 +152,7 @@ private:
     GLenum target_;
     GLuint name_ = 0;
     bool allocated_ = false;
+    std::uint64_t revision_ = 0;
     std::vector<std::uint8_t> bytes_;
     std::size_t dirtyBegin_ = 0, dirtyEnd_ = 0;
 };

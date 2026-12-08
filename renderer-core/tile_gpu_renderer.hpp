@@ -131,19 +131,39 @@ void main() {
         items_.emplace(id, std::move(item)); return id;
     }
 
-    // Purpose: evict only resources no longer retained by the Java tile LRU/scene.
-    // Invocation: render thread after all draws for the current scene.
-    // Contract: driver handles prior in-flight references; no forced glFinish/wait.
-    // Verification: host eviction tests and caller lifetime review.
-    // Claude 2026-12-01: transfer an item now instead of on its first draw. Before, add() only copied bytes and
-    // glBufferData ran inside draw(), so pieces first drawn at a later zoom uploaded during "resident" frames.
+    // Purpose: publish a complete dedicated-current allocation, or roll back all
+    // of its buffers. Invocation: every geometry JNI family and legacy host draws.
+    // Contract: only this owner mutates items/VAOs. Same-context command ordering
+    // makes a successful current upload usable without a CPU GPU-completion wait.
+    // Both halves must succeed before ready; failure deletes partial construction.
+    // Verification: real-tile pan/readback and partial indexed-upload host checks.
     std::size_t uploadNow(std::uint64_t id) {
         auto it = items_.find(id);
         if (it == items_.end()) throw std::invalid_argument("Missing retained tile resource");
-        std::size_t sent = it->second->buffer.upload();
-        if (it->second->indexed) sent += it->second->indices.upload();
-        uploadedBytes += sent; return sent;
+        try {
+            std::size_t sent = it->second->buffer.upload();
+            if (it->second->indexed) sent += it->second->indices.upload();
+            it->second->ready = true;
+            uploadedBytes += sent; return sent;
+        } catch (...) {
+            remove(id);
+            throw;
+        }
     }
+    struct Allocation {
+        std::uint64_t id;
+        GeometrySlice vertices, indices;
+    };
+    Allocation allocation(std::uint64_t id) const {
+        const auto& item = *items_.at(id);
+        if (!item.ready || item.ground) throw std::logic_error("Geometry is not ready for adoption");
+        return {id, item.buffer.slice(), item.indices.slice()};
+    }
+    // Purpose: central retirement for eviction, content replacement and rollback.
+    // Invocation: render owner after the last intended use; never based on age.
+    // Contract: current dedicated objects are deleted, not recycled by the app;
+    // GLES retains in-flight storage. Pooled ranges require explicit fences later.
+    // Verification: eviction/recreate and indexed allocation rollback host checks.
     void remove(std::uint64_t id) {
         auto it = items_.find(id);
         if (it == items_.end()) throw std::invalid_argument("Unknown tile resource");
@@ -192,8 +212,7 @@ void main() {
         if (it == items_.end()) throw std::invalid_argument("Missing retained tile resource");
         Item& item = *it->second;
         if (item.count == 0 || (argb >> 24) == 0) return;
-        uploadedBytes += item.buffer.upload();
-        if (item.indexed) uploadedBytes += item.indices.upload();
+        uploadNow(id);
         glUniform4f(transform_, 2 * unit / width_, 2 * unit / height_, 2 * tx / width_ - 1, 1 - 2 * ty / height_);
         glUniform4fv(clip_, 1, clip); glUniform1f(radius_, radius);
         glUniform4f(colour_, ((argb >> 16) & 255) / 255.f, ((argb >> 8) & 255) / 255.f,
@@ -291,7 +310,7 @@ void main() {
         if (it == items_.end() || !it->second->building) throw std::invalid_argument("Missing building resource");
         Item& item = *it->second;
         if (item.count == 0) return;
-        uploadedBytes += item.buffer.upload();
+        uploadNow(id);
         if (!buildingsOn_) {
             markBuildingStencil(); setMask(true);
             glEnable(GL_DEPTH_TEST); glDepthFunc(GL_LESS); glDepthMask(GL_TRUE);
@@ -403,7 +422,7 @@ void main() {
             if (groundCount < 1 || groundCount > kGroundColours || !groundColours) throw std::invalid_argument("Ground colour count");
             ground = g->second.get();
         }
-        uploadedBytes += item.buffer.upload();
+        uploadNow(id);
         setStencil(false); setMask(true); glDisable(GL_SCISSOR_TEST); glDisable(GL_CULL_FACE);
         glEnable(GL_DEPTH_TEST); glDepthFunc(GL_LEQUAL); glDepthMask(GL_TRUE);
         glUseProgram(surfaceProgram_);
@@ -474,7 +493,7 @@ void main() {
         if (m == items_.end() || !m->second->tree || in == items_.end() || !in->second->treeInstances)
             throw std::invalid_argument("Missing tree resource");
         Item& mi = *m->second; Item& ii = *in->second;
-        uploadedBytes += mi.buffer.upload(); uploadedBytes += ii.buffer.upload();
+        uploadNow(mesh); uploadNow(instances);
         if (!buildingsOn_) {
             markBuildingStencil(); setMask(true);
             glEnable(GL_DEPTH_TEST); glDepthFunc(GL_LESS); glDepthMask(GL_TRUE); buildingsOn_ = true;
@@ -755,6 +774,7 @@ private:
     struct Item {
         explicit Item(bool value) : buffer(GL_ARRAY_BUFFER), indices(GL_ELEMENT_ARRAY_BUFFER), stroke(value) {}
         RetainedGpuBuffer buffer; RetainedGpuBuffer indices; bool stroke; bool indexed = false;
+        bool ready = false;   // both vertex/index stores committed by uploadNow
         bool building = false;   // 12-byte building vertices (bldg142.hpp), drawn only by drawBuildings
         bool absolute = false;   // optional source-Z building/instance layout
         bool surface = false;    // float XYZ/expansion/face normal, drawDetailed only

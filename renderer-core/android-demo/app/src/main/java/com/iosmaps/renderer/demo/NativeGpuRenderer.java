@@ -80,6 +80,9 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         }
     }
     private static final class Cached {
+        final long gpuId;
+        Object treeContent;
+        Cached(long gpuId) { this.gpuId = gpuId; }
         // GPU IDs have no strong references to decoded tile/path arrays after TileStore releases them.
         final LongLongMap paths = new LongLongMap();   // TilePath.gpuId -> GPU id, no boxing per draw
         long frame;
@@ -163,6 +166,12 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
     private final LinkedHashMap<Long, Cached> cache = new LinkedHashMap<>(GPU_TILES, 0.75f, true);
     private final float[] widths = new float[2];
     private long owner, frame;
+    // Purpose: one ready-only geometry authority, including tree and late/LOD work.
+    // Invocation: all current* helpers; explicit eviction and confirmed EGL loss.
+    // Contract: GL-thread confined; dedicated backend deletion remains native.
+    // Verification: production job-owner JVM tests plus native real-data checks.
+    private final GpuUploadJobs geometryJobs = new GpuUploadJobs(this::uploadJobLog, id -> remove(owner, id));
+    private void uploadJobLog(String line) { DiagLog.log(line + " s=" + uploadSession); }
     private int width, height;
     private boolean failed;
     // Purpose: one live terrain choice for the whole GL frame, including flat-copy
@@ -251,6 +260,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         try { System.loadLibrary("iosmaps_renderer"); owner = create(); }
         catch (RuntimeException | UnsatisfiedLinkError error) { fail(error); }
         uploadContext++; uploadRevision = -1;
+        geometryJobs.contextLost(uploadContext);
         if (owner != 0 && !failed) reportUploadCapabilities(config);
     }
     @Override public void onSurfaceChanged(GL10 gl, int w, int h) {
@@ -512,11 +522,11 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         } catch (RuntimeException error) { fail(error); }
     }
     private void evict(Cached item) {
-        item.paths.forEachValue(id -> remove(owner, id));
-        if (item.buildingsId != 0) remove(owner, item.buildingsId);
-        if (item.terrainBuildingsId != 0) remove(owner, item.terrainBuildingsId);
-        if (item.detailedIds != null) for (long id : item.detailedIds) if (id != 0) remove(owner, id);
-        if (item.treeInstanceIds != null) for (long id : item.treeInstanceIds) remove(owner, id);
+        item.paths.forEachValue(geometryJobs::retire);
+        if (item.buildingsId != 0) geometryJobs.retire(item.buildingsId);
+        if (item.terrainBuildingsId != 0) geometryJobs.retire(item.terrainBuildingsId);
+        if (item.detailedIds != null) for (long id : item.detailedIds) if (id != 0) geometryJobs.retire(id);
+        if (item.treeInstanceIds != null) for (long id : item.treeInstanceIds) if (id != 0) geometryJobs.retire(id);
         if (item.groundId != 0) remove(owner, item.groundId);
         gpuBytes -= item.bytes;
     }
@@ -530,9 +540,13 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
     private void release3dAll() {
         long freed = 0;
         for (Cached item : cache.values()) {
-            if (item.buildingsId != 0) { remove(owner, item.buildingsId); item.buildingsId = 0; }
-            if (item.terrainBuildingsId != 0) { remove(owner, item.terrainBuildingsId); item.terrainBuildingsId = 0; }
-            if (item.detailedIds != null) for (long id : item.detailedIds) if (id != 0) remove(owner, id);
+            if (item.buildingsId != 0) { geometryJobs.retire(item.buildingsId); item.buildingsId = 0; }
+            if (item.terrainBuildingsId != 0) { geometryJobs.retire(item.terrainBuildingsId); item.terrainBuildingsId = 0; }
+            if (item.detailedIds != null) for (long id : item.detailedIds) if (id != 0) geometryJobs.retire(id);
+            if (item.treeInstanceIds != null) {
+                for (long id : item.treeInstanceIds) if (id != 0) geometryJobs.retire(id);
+                item.treeInstanceIds = null; item.bytes -= item.treeBytes; gpuBytes -= item.treeBytes; item.treeBytes = 0;
+            }
             if (item.groundId != 0) { remove(owner, item.groundId); item.groundId = 0; }
             item.detailedIds = null; item.token3dFor = null; item.ready3d = false; item.releaseSent = false;
             item.buildingMaterials = null; item.buildingColours = null;
@@ -806,7 +820,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         NativeMapGeometry g = tile.geometry;
         Cached item = cache.get(g.gpuId);
         boolean fresh = item == null || !item.uploaded;
-        if (item == null) { item = new Cached(); cache.put(g.gpuId, item); }
+        if (item == null) { item = new Cached(g.gpuId); cache.put(g.gpuId, item); }
         item.frame = frame;
         // Codex #2 (Claude 2026-12-01): a new tile is sent path by path under a measured 4 ms admission budget across
         // all tiles, and drawn once every path is resident. Before, a whole tile (up to 5.4 MB) went up in one frame.
@@ -853,8 +867,14 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
                 footprints = null;   // already waited long enough: draw the tile now, buildings next frame
             }
             if (footprints != null && !item.footprintsUploaded) {
-                item.footprintsUploaded = true;
-                footprints.fill.releasePacked(); footprints.outline.releasePacked();
+                // Native current keeps immutable rebuild bytes; the footprint disk
+                // cache/legacy buildings remain the source after actual eviction.
+                boolean adopted = (footprints.fill.vertexCount() == 0 || sourceAdopted(item.paths.get(footprints.fill.gpuId)))
+                        && (footprints.outline.vertexCount() == 0 || sourceAdopted(item.paths.get(footprints.outline.gpuId)));
+                if (adopted) {
+                    item.footprintsUploaded = true;
+                    footprints.fill.releasePacked(); footprints.outline.releasePacked();
+                }
             }
         }
         item.drawFootprints = footprints != null;
@@ -996,27 +1016,26 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         if (!terrain) {
             if (g.buildings.length > 0 && item.buildingsId == 0) {
                 if (uploadPiecesFrame > 0 && uploadNanosFrame >= UPLOAD_TIME_BUDGET_NS) return false;
-                long t = System.nanoTime();
-                item.buildingsId = currentBuildings(g.buildings, false);
-                item.bytes += g.buildings.length; item.bytes3d += g.buildings.length; gpuBytes += g.buildings.length;
-                uploadNanosFrame += System.nanoTime() - t;
-                uploadedThisFrame += g.buildings.length; uploadPiecesFrame++;
+                item.buildingsId = currentBuildings(item, g.buildings, false, g.token3d);
+                if (item.buildingsId == 0) return false;
+                long bytes = geometryJobs.bytes(item.buildingsId);
+                item.bytes += bytes; item.bytes3d += bytes; gpuBytes += bytes;
             }
             return true;
         }
         // A flat-only copy (same gpuId as its 3D copy, e.g. drawn as a held stand-in) must never undo the 3D upload.
         if (!g.has3d) return true;
         if (item.token3dFor != g.token3d) {   // first 3D upload, or this gpuId now carries different 3D content
-            if (item.detailedIds != null) for (long id : item.detailedIds) if (id != 0) remove(owner, id);
-            if (item.terrainBuildingsId != 0) { remove(owner, item.terrainBuildingsId); item.terrainBuildingsId = 0; }
-            if (item.buildingsId != 0) { remove(owner, item.buildingsId); item.buildingsId = 0; }
+            if (item.detailedIds != null) for (long id : item.detailedIds) if (id != 0) geometryJobs.retire(id);
+            if (item.terrainBuildingsId != 0) { geometryJobs.retire(item.terrainBuildingsId); item.terrainBuildingsId = 0; }
+            if (item.buildingsId != 0) { geometryJobs.retire(item.buildingsId); item.buildingsId = 0; }
             if (item.groundId != 0) { remove(owner, item.groundId); item.groundId = 0; }
             item.bytes -= item.bytes3d; gpuBytes -= item.bytes3d; item.bytes3d = 0;
             item.detailedIds = null; item.buildingMaterials = null; item.buildingColours = null;
             item.ready3d = false; item.releaseSent = false; item.token3dFor = null;
             // New 3D content may carry a fuller tree set (a Map-mode base lacks finer tree tiles): re-upload trees.
             if (item.treeInstanceIds != null) {
-                for (long id : item.treeInstanceIds) remove(owner, id);
+                for (long id : item.treeInstanceIds) if (id != 0) geometryJobs.retire(id);
                 item.treeInstanceIds = null; item.bytes -= item.treeBytes; gpuBytes -= item.treeBytes; item.treeBytes = 0;
             }
             if (g.cpu3dReleased) {
@@ -1034,11 +1053,10 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         for (int i = 0; i < g.detailed.length; i++) {
             if (item.detailedIds[i] != 0 || (g.cpu3dReleased && g.detailed[i].vertices.length == 0)) continue;
             if (uploadPiecesFrame > 0 && uploadNanosFrame >= UPLOAD_TIME_BUDGET_NS) return false;
-            long t = System.nanoTime();
-            item.detailedIds[i] = currentDetailed(g.detailed[i].vertices);
-            long bytes = g.detailed[i].vertices.length / 24L * 36L; // includes native face normals
-            item.bytes += bytes; item.bytes3d += bytes; gpuBytes += bytes; uploadedThisFrame += bytes;
-            uploadNanosFrame += System.nanoTime() - t; uploadPiecesFrame++;
+            item.detailedIds[i] = currentDetailed(item, g.detailed[i].vertices, i, g.token3d);
+            if (item.detailedIds[i] == 0) return false;
+            long bytes = geometryJobs.bytes(item.detailedIds[i]); // authoritative expanded native length
+            item.bytes += bytes; item.bytes3d += bytes; gpuBytes += bytes;
         }
         // iOS ground raster (main 2026-12-07, one R8 texture per style-58 tile): 3D-only here, uploaded with the tile's other
         // 3D layers and freed with them (release3dAll / 3D content change). Map mode has no detailed surfaces, so no raster.
@@ -1052,24 +1070,39 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         }
         if (g.terrainBuildings.length > 0 && item.terrainBuildingsId == 0) {
             if (uploadPiecesFrame > 0 && uploadNanosFrame >= UPLOAD_TIME_BUDGET_NS) return false;
-            long t = System.nanoTime();
-            item.terrainBuildingsId = currentBuildings(g.terrainBuildings, true);
+            item.terrainBuildingsId = currentBuildings(item, g.terrainBuildings, true, g.token3d);
+            if (item.terrainBuildingsId == 0) return false;
             item.buildingMaterials = buildingMaterials(owner, item.terrainBuildingsId);
             item.buildingColours = new int[item.buildingMaterials.length];
             // Material prefetch (Claude 2026-12-07, dark-flash fix): queue every material colour at upload, not at the
             // first draw, so it is usually resolved before the tile's buildings are shown. Non-blocking (TreeAssets worker).
             for (long id : item.buildingMaterials) TreeAssets.INSTANCE.materialColour(id, 16f);
-            item.bytes += g.terrainBuildings.length; item.bytes3d += g.terrainBuildings.length; gpuBytes += g.terrainBuildings.length;
-            uploadedThisFrame += g.terrainBuildings.length;
-            uploadNanosFrame += System.nanoTime() - t; uploadPiecesFrame++;
+            long bytes = geometryJobs.bytes(item.terrainBuildingsId);
+            item.bytes += bytes; item.bytes3d += bytes; gpuBytes += bytes;
         }
         item.ready3d = true;
         if (!g.cpu3dReleased && !item.releaseSent) {   // step 2: all 3D layers are on the GPU -> TileStore drops the Java copy
-            item.releaseSent = true;
-            java.util.function.Consumer<NativeMapGeometry> cb = on3dUploaded;
-            if (cb != null) cb.accept(g);
+            boolean adopted = true;
+            for (long id : item.detailedIds) if (id != 0) adopted &= sourceAdopted(id);
+            if (item.terrainBuildingsId != 0) adopted &= sourceAdopted(item.terrainBuildingsId);
+            if (adopted) {
+                item.releaseSent = true;
+                java.util.function.Consumer<NativeMapGeometry> cb = on3dUploaded;
+                if (cb != null) cb.accept(g);
+            }
         }
         return true;
+    }
+    /** Purpose: preserve CPU rebuild sources when adoption bookkeeping disagrees.
+     * Invocation: footprint and 3D source-release gates, on the GL owner.
+     * Contract: log through the existing uploader and keep drawing; no forced release
+     * and no render-thread exception. Recheck adoption on the next normal callback.
+     * Verification: host job tests cover ready/adopt separation; Java parser checks callers.
+     */
+    private boolean sourceAdopted(long id) {
+        if (geometryJobs.adopted(id)) return true;
+        uploadJobLog("guMismatch v=1 c=" + uploadContext + " id=" + id + " action=retain-source");
+        return false;
     }
     // Purpose (Claude 2026-12-07, OOM step 2): GL -> UI notices for TileStore (NativeMapView posts them to the UI thread).
     private volatile java.util.function.Consumer<NativeMapGeometry> on3dUploaded, on3dMissing;
@@ -1287,12 +1320,12 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             if (((terrain ? !g.hasTerrainMesh() : g.buildings.length == 0) && !hasTrees) || done.put(g, Boolean.TRUE) != null) continue;
             Cached item = cache.get(g.gpuId);
             if (item == null) continue;
-            if (hasTrees) {   // instances are tiny (24 B each): upload once per resident tile, outside the vertex budget
+            if (hasTrees) {   // instances and shared meshes use the same measured admission gate as other geometry
                 float unit = (float) (s.unit * tile.span);
                 float tx = (float) ((tile.x - s.x) * s.unit + width / 2.0);
                 float ty = (float) ((tile.y + tile.span - s.y) * s.unit + height / 2.0);
                 long treeStart = System.nanoTime();   // treeMaxMs in the gl line: trees+landmarks incl. first texture uploads
-                drawTileTrees(item, g.trees, tx, ty, unit, distance, depthScale(s, tile));
+                drawTileTrees(item, g.trees, g.token3d, tx, ty, unit, distance, depthScale(s, tile));
                 treeNanosFrame += System.nanoTime() - treeStart;
             }
             long buildingId = terrain ? item.terrainBuildingsId : item.buildingsId;
@@ -1445,15 +1478,26 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         treeTilesSeen++;
         if (!g.trees.error.isEmpty()) { treeTileErrors++; if (treeFirstError.isEmpty()) treeFirstError = g.trees.error; }
     }
-    private void drawTileTrees(Cached item, NativeMapGeometry.TreeInstances t, float tx, float ty, float unit, double distance,
+    // Purpose: admit tree instances/models without bypassing the geometry owner.
+    // Invocation: 3D building pass, including retained stand-in tiles.
+    // Contract: a changed content token retires the old instance allocation set;
+    // only its small token survives in Cached, never the CPU arrays. Pending groups
+    // remain absent until adopted and the frame deferral requests another callback.
+    // Verification: shared job-owner tests and full Java syntax/typecheck delta.
+    private void drawTileTrees(Cached item, NativeMapGeometry.TreeInstances t, Object content, float tx, float ty, float unit, double distance,
                                double depth) {
-        if (item.treeInstanceIds == null) {
-            long[] ids = new long[t.groupBytes.length];
-            for (int i = 0; i < ids.length; i++) {
-                ids[i] = currentTreeInstances(t.groupBytes[i]);
-                item.bytes += t.groupBytes[i].length; gpuBytes += t.groupBytes[i].length; item.treeBytes += t.groupBytes[i].length;
-            }
-            item.treeInstanceIds = ids;
+        if (item.treeContent != content) {
+            if (item.treeInstanceIds != null) for (long id : item.treeInstanceIds) if (id != 0) geometryJobs.retire(id);
+            item.treeInstanceIds = null; item.bytes -= item.treeBytes; gpuBytes -= item.treeBytes; item.treeBytes = 0;
+            item.treeContent = content;
+        }
+        if (item.treeInstanceIds == null) item.treeInstanceIds = new long[t.groupBytes.length];
+        for (int i = 0; i < item.treeInstanceIds.length; i++) if (item.treeInstanceIds[i] == 0) {
+            long id = currentTreeInstances(item, t.groupBytes[i], i);
+            if (id == 0) break;
+            item.treeInstanceIds[i] = id;
+            long bytes = geometryJobs.bytes(item.treeInstanceIds[i]);
+            item.bytes += bytes; gpuBytes += bytes; item.treeBytes += bytes;
         }
         int variant = TreeAssets.variant(), zoom = TreeAssets.colourZoom();
         double lod0 = com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_TREE_LOD0_PX", 60d);
@@ -1461,6 +1505,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         boolean textured = com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_TREE_TEXTURES", 1d) >= 0.5;   // DvMt textures on/off
         double minPx = com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_TREE_MIN_PX", 1.5d);
         for (int i = 0; i < t.groupBytes.length; i++) {
+            if (item.treeInstanceIds[i] == 0) { treeGroupsPending++; continue; }
             // Height on screen at this tile's real distance (depthScale: far tilted tiles < 1), not the straight-down size.
             double px = t.groupMeanHeight[i] * unit * depth;
             if (px < minPx) { perfFarTreeSkip++; continue; }   // under ~1.5 px a tree is not visible
@@ -1471,7 +1516,8 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             if (mesh == null) {
                 byte[] bytes = TreeAssets.INSTANCE.mesh(key, t.groupAsset[i], t.groupMap[i], variant, zoom, lod);
                 if (bytes == null) { treeGroupsPending++; continue; }
-                mesh = currentTreeMesh(bytes, TreeAssets.INSTANCE.atlas(key));
+                mesh = currentTreeMesh(meshKey, bytes, TreeAssets.INSTANCE.atlas(key));
+                if (mesh == 0) { treeGroupsPending++; continue; }
                 treeMeshes.put(meshKey, mesh);
             }
             // Landmarks (unique DVas models, e.g. One WTC) are lit brighter than trees: iPhone One WTC measured ~1.34x
@@ -1503,11 +1549,11 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         // Build-7 phone test (CPH2583 gpubench): 8 MB glBufferData ~0.6-0.9 ms warm, so bytes are not the cost; but one
         // frame spent 25 ms in this per-piece path. Budget by measured TIME instead (>=1 piece per frame still progresses).
         if (uploadPiecesFrame > 0 && uploadNanosFrame >= UPLOAD_TIME_BUDGET_NS) return false;
-        long t = System.nanoTime();
-        item.paths.put(path.gpuId, currentPath(path));
-        item.bytes += path.byteSize(); gpuBytes += path.byteSize();
-        uploadNanosFrame += System.nanoTime() - t;
-        uploadedThisFrame += path.byteSize(); uploadPiecesFrame++;
+        long id = currentPath(item, path);
+        if (id == 0) return false;
+        item.paths.put(path.gpuId, id);
+        long bytes = geometryJobs.bytes(id);
+        item.bytes += bytes; gpuBytes += bytes;
         return true;
     }
     private long freshNanosFrame, residentNanosFrame, freshTilesFrame;
@@ -1517,53 +1563,61 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
     private int uploadPiecesFrame; private long perfPiecesMax, perfUploadBytesMax;
     private long perfUploadMax, perfStencilMax, perfDirectMax, perfLate, perfEvicted;
 
-    /** Purpose: count all five synchronous geometry families without changing admission or IDs.
+    /** Purpose: route all five geometry families through one admission/adoption authority.
      * Invocation: normal/footprint/late/LOD paths, both building layouts, detailed and tree uploads.
      * Contract: successful bytes are final GPU geometry lengths (detailed normals expand 24→36);
      * finally records foreground wall time even on errors. Tree mesh setup also copies atlas
      * source bytes in JNI, so its mixed time is separate; actual atlas GL transfer remains in
      * drawTrees. Ground raster, labels, Flyover and satellite are independent owners.
-     * Verification: complete native-call inventory, host source checks; device timing deferred.
+     * IDs publish only after native vertex/index success and structural descriptor validation;
+     * estimate mismatches log and adopt native lengths for residency/frame accounting.
+     * deferral preserves sources and asks WHEN_DIRTY for another callback. Selection
+     * revisions are job metadata, never grounds to reupload a resident allocation.
+     * Verification: production job owner JVM tests, native descriptor/readback tests.
      */
-    private long currentPath(TilePath path) {
+    private long geometry(GpuUploadJobs.Key key, long bytes, boolean treeMesh, java.util.function.LongSupplier fill) {
+        if (uploadPiecesFrame > 0 && uploadNanosFrame >= UPLOAD_TIME_BUDGET_NS) {
+            deferredThisFrame++; return 0;
+        }
         long start = System.nanoTime();
         try {
-            long id = add(owner, path.vertexBytes(), path.indexBytes(), path.wideIndices(), path.isStroke());
-            if (id != 0) geometryBytesFrame += path.byteSize();
+            long id = geometryJobs.upload(key, uploadRevision, uploadRequested, bytes, () -> {
+                long nativeId = fill.getAsLong();
+                long[] descriptor = describeAllocation(owner, nativeId);
+                try { return new GpuUploadJobs.Allocation(descriptor, bytes); }
+                catch (RuntimeException error) { remove(owner, nativeId); throw error; }
+            });
+            if (id != 0) {
+                long actual = geometryJobs.bytes(id);
+                geometryBytesFrame += actual; uploadedThisFrame += actual; uploadPiecesFrame++;
+            }
+            else deferredThisFrame++;
             return id;
-        } finally { geometryNanosFrame += System.nanoTime() - start; }
+        } finally {
+            long spent = System.nanoTime() - start;
+            uploadNanosFrame += spent;
+            if (treeMesh) treeSetupNanosFrame += spent; else geometryNanosFrame += spent;
+        }
     }
-    private long currentBuildings(byte[] bytes, boolean terrain) {
-        long start = System.nanoTime();
-        try {
-            long id = addBuildings(owner, bytes, terrain);
-            if (id != 0) geometryBytesFrame += bytes.length;
-            return id;
-        } finally { geometryNanosFrame += System.nanoTime() - start; }
+    private long currentPath(Cached item, TilePath path) {
+        return geometry(new GpuUploadJobs.Key(item.gpuId, GpuUploadJobs.PATH, path.gpuId, null), path.byteSize(), false,
+                () -> add(owner, path.vertexBytes(), path.indexBytes(), path.wideIndices(), path.isStroke()));
     }
-    private long currentDetailed(byte[] bytes) {
-        long start = System.nanoTime();
-        try {
-            long id = addDetailed(owner, bytes);
-            if (id != 0) geometryBytesFrame += bytes.length / 24L * 36L;
-            return id;
-        } finally { geometryNanosFrame += System.nanoTime() - start; }
+    private long currentBuildings(Cached item, byte[] bytes, boolean terrain, Object content) {
+        return geometry(new GpuUploadJobs.Key(item.gpuId, terrain ? GpuUploadJobs.TERRAIN : GpuUploadJobs.BUILDING, 0, content),
+                bytes.length, false, () -> addBuildings(owner, bytes, terrain));
     }
-    private long currentTreeMesh(byte[] bytes, byte[] atlas) {
-        long start = System.nanoTime();
-        try {
-            long id = addTreeMesh(owner, bytes, atlas);
-            if (id != 0) geometryBytesFrame += bytes.length;
-            return id;
-        } finally { treeSetupNanosFrame += System.nanoTime() - start; }
+    private long currentDetailed(Cached item, byte[] bytes, int index, Object content) {
+        return geometry(new GpuUploadJobs.Key(item.gpuId, GpuUploadJobs.DETAILED, index, content),
+                bytes.length / 24L * 36L, false, () -> addDetailed(owner, bytes));
     }
-    private long currentTreeInstances(byte[] bytes) {
-        long start = System.nanoTime();
-        try {
-            long id = addTreeInstances(owner, bytes);
-            if (id != 0) geometryBytesFrame += bytes.length;
-            return id;
-        } finally { geometryNanosFrame += System.nanoTime() - start; }
+    private long currentTreeMesh(String key, byte[] bytes, byte[] atlas) {
+        return geometry(new GpuUploadJobs.Key(0, GpuUploadJobs.TREE_MESH, key, null),
+                bytes.length, true, () -> addTreeMesh(owner, bytes, atlas));
+    }
+    private long currentTreeInstances(Cached item, byte[] bytes, int group) {
+        return geometry(new GpuUploadJobs.Key(item.gpuId, GpuUploadJobs.TREE_INSTANCES, group, item.treeContent),
+                bytes.length, false, () -> addTreeInstances(owner, bytes));
     }
 
     // Purpose: register one immutable path on first use; subsequent draws send uniforms.
@@ -1583,11 +1637,18 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         long id = item.paths.get(path.gpuId);
         if (id == LongLongMap.MISSING) {
             if (path.vertexBytes() == null) return;   // released footprint whose GPU copy is gone: rebuilt via its tile   // should not happen any more: uploadSome sends every path first (counted as "late")
-            long t = System.nanoTime();
-            id = currentPath(path);
-            uploadNanosFrame += System.nanoTime() - t; if (path == full) perfLate++; else perfLodUploads++;
-            item.bytes += path.byteSize(); gpuBytes += path.byteSize();
-            item.paths.put(path.gpuId, id);
+            id = currentPath(item, path);
+            if (id == 0) {
+                // A missing trimmed copy keeps its resident full path while admission waits.
+                id = item.paths.get(full.gpuId);
+                if (id == LongLongMap.MISSING) return;
+                path = full;
+            } else {
+                if (path == full) perfLate++; else perfLodUploads++;
+                long bytes = geometryJobs.bytes(id);
+                item.bytes += bytes; gpuBytes += bytes;
+                item.paths.put(path.gpuId, id);
+            }
         }
         boolean direct = (color >>> 24) == 255 && (path.isStroke() || path.isTriangles());
         long t = System.nanoTime();   // DEBUG: masked (stencil) vs direct draw submission time
@@ -1674,6 +1735,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         LiveFlyover live = this.live;
         if (live != null) live.glContextLost();   // its GL names died with the context; tiles reload from disk
         cache.clear(); gpuBytes = 0;
+        geometryJobs.contextLost(uploadContext + 1);
         treeMeshes.clear();   // GL names died with the context; rebuilt from TreeAssets' retained bytes
     }
 
@@ -1717,6 +1779,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
     private static native void destroy(long owner, boolean current);
     private static native long add(long owner, byte[] vertices, byte[] indices, boolean wideIndices, boolean stroke);
     private static native void remove(long owner, long item);
+    private static native long[] describeAllocation(long owner, long item);
     private static native void begin(long owner, int width, int height);
     private static native void copyCamera(long owner, float[] matrix);
     private static native void beginLayer(long owner, int width, int height);

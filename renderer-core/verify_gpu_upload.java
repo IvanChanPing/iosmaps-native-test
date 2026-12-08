@@ -17,6 +17,7 @@ public final class verify_gpu_upload {
         if (!value) throw new AssertionError(message);
     }
     public static void main(String[] args) throws Exception {
+        verifyJobs();
         for (int method = 0; method < 5; method++) {
             int[] candidates = GpuUploadMethod.candidates(method);
             boolean[] seen = new boolean[5];
@@ -69,5 +70,80 @@ public final class verify_gpu_upload {
         require(total == 500, "Concurrent drain lost callbacks");
         System.out.println("PASS methods=5 frames=" + tuples + " bytesPer3s=" + bytes
                 + " recordNanos=" + recordNanos + " overflowDropped=76 concurrentFrames=" + total);
+    }
+
+    /** Purpose: check the production ready/adopt contract before introducing workers.
+     * Invocation: same host verifier as enum/telemetry checks; no Android substitute.
+     * Contract: test handles exercise ownership only, never count as phone/GPU proof.
+     * Verification: dedup, pending, revision capture, content replacement, loss and error.
+     */
+    private static void verifyJobs() {
+        List<Long> released = new ArrayList<>();
+        List<String> events = new ArrayList<>();
+        GpuUploadJobs jobs = new GpuUploadJobs(events::add, released::add);
+        jobs.contextLost(1);
+        Object token = new Object();
+        for (int kind = 0; kind < 6; kind++) {
+            final long id = kind + 1;
+            GpuUploadJobs.Key key = new GpuUploadJobs.Key(7, kind, 3, token);
+            long got = jobs.upload(key, 1, 0, 20, () -> allocation(id));
+            require(got == id && jobs.adopted(id), "Ready job was not adopted");
+            require(jobs.upload(key, 2, 4, 20, () -> { throw new AssertionError("Resident resubmission"); }) == id,
+                    "Preference switch invalidated resident");
+        }
+        require(jobs.liveBytes() == 120 && jobs.pending() == 0, "Per-family bytes mismatch");
+        GpuUploadJobs.Key pendingKey = new GpuUploadJobs.Key(8, 3, 0, token);
+        GpuUploadJobs.Job pending = jobs.reserve(pendingKey, 5, 2, 20);
+        require(jobs.reserve(pendingKey, 6, 3, 20) == pending && jobs.pending() == 1,
+                "Pending work duplicated on switch");
+        require(jobs.adopt(pending) == 0, "Published before ready");
+        pending.state = GpuUploadJobs.State.SUBMITTED;
+        require(jobs.ready(pending, allocation(10)) && jobs.adopt(pending) == 10,
+                "Captured preference job rejected");
+        require(pending.revision == 5 && pending.requested == 2, "Captured preference changed");
+        jobs.retire(10);
+        require(released.equals(List.of(10L)) && !jobs.adopted(10), "Retirement ownership mismatch");
+        GpuUploadJobs.Key changed = new GpuUploadJobs.Key(7, 0, 3, new Object());
+        require(jobs.upload(changed, 7, 1, 20, () -> allocation(11)) == 11, "New content reused old ID");
+        GpuUploadJobs.Job obsolete = jobs.reserve(new GpuUploadJobs.Key(9, 0, 0, token), 8, 3, 20);
+        obsolete.state = GpuUploadJobs.State.SUBMITTED;
+        jobs.contextLost(2);
+        require(!jobs.ready(obsolete, allocation(12)) && released.equals(List.of(10L)),
+                "Old-context completion deleted a new-context name");
+        require(jobs.liveBytes() == 0 && jobs.pending() == 0, "Context loss retained allocations");
+        GpuUploadJobs.Key errorKey = new GpuUploadJobs.Key(9, 0, 0, token);
+        boolean failed = false;
+        try { jobs.upload(errorKey, 9, 0, 20, () -> { throw new IllegalStateException("injected upload error"); }); }
+        catch (IllegalStateException expected) { failed = true; }
+        require(failed && jobs.pending() == 0 && jobs.liveBytes() == 0, "Failed upload published bytes");
+        require(jobs.upload(errorKey, 9, 0, 20, () -> allocation(13)) == 13, "Failure poisoned resource identity");
+        boolean malformed = false;
+        try { new GpuUploadJobs.Allocation(new long[]{1,0,0,0,21,0,0,0,1,0}, 20); }
+        catch (IllegalArgumentException expected) { malformed = true; }
+        require(malformed, "Wrong descriptor length was adopted");
+        GpuUploadJobs.Key mismatchKey = new GpuUploadJobs.Key(10, 0, 0, token);
+        require(jobs.upload(mismatchKey, 10, 0, 21, () -> allocation(14)) == 14
+                && jobs.bytes(14) == 20 && jobs.liveBytes() == 40, "Native lengths did not own adoption/accounting");
+        require(events.stream().anyMatch(line -> line.contains("expected=21 actual=20 action=adopt-native")),
+                "Byte mismatch was silent");
+        GpuUploadJobs.Key replacedKey = new GpuUploadJobs.Key(11, 0, 0, token);
+        GpuUploadJobs.Job replaced = jobs.reserve(replacedKey, 11, 0, 20);
+        require(jobs.upload(replacedKey, 11, 0, 20, () -> {
+            replaced.state = GpuUploadJobs.State.SUBMITTED;
+            require(jobs.ready(replaced, allocation(15)), "Replacement setup failed");
+            jobs.adopt(replaced); jobs.retire(15);
+            return allocation(16);
+        }) == 0 && released.contains(16L) && jobs.pending() == 0, "Rejected native allocation leaked");
+        require(jobs.upload(replacedKey, 12, 0, 20, () -> allocation(17)) == 17, "Rejected job did not re-reserve");
+        GpuUploadJobs.Key lostKey = new GpuUploadJobs.Key(12, 0, 0, token);
+        require(jobs.upload(lostKey, 13, 0, 20, () -> {
+            jobs.contextLost(3); return allocation(18);
+        }) == 0 && !released.contains(18L) && jobs.pending() == 0, "Lost-context result deleted a new name");
+        require(jobs.upload(lostKey, 14, 0, 20, () -> allocation(19)) == 19, "Lost job did not re-reserve");
+        require(events.stream().allMatch(line -> line.length() < 560), "Lifecycle log exceeds uploader cap");
+        System.out.println("PASS jobs kinds=6 dedup=6 pending=1 stale=1 releaseAfterAdopt=1 failureRetry=1 mismatch=1 rejectedRetry=2");
+    }
+    private static GpuUploadJobs.Allocation allocation(long id) {
+        return new GpuUploadJobs.Allocation(new long[]{id,0,id,0,20,0,0,0,1,0}, 20);
     }
 }

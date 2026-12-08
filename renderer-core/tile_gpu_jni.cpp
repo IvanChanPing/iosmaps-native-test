@@ -54,6 +54,27 @@ Java_com_iosmaps_renderer_demo_NativeGpuRenderer_remove(JNIEnv* env, jclass, jlo
     try { owner(handle).remove(static_cast<std::uint64_t>(item)); }
     catch (const std::exception& error) { fail(env, error); }
 }
+// Purpose: immutable ready-allocation descriptor for the central Java job owner.
+// Invocation: immediately after any successful geometry add; never for textures.
+// Contract: v1 = id, backend, vertex name/base/bytes, index name/base/bytes,
+// vertex revision, index revision. Context/content/selection live in the Java job.
+// Descriptor allocation failure rolls back the native candidate before returning.
+// Verification: JNI signature/syntax and native allocation host tests.
+extern "C" JNIEXPORT jlongArray JNICALL
+Java_com_iosmaps_renderer_demo_NativeGpuRenderer_describeAllocation(JNIEnv* env, jclass, jlong handle, jlong item) {
+    try {
+        auto& value = owner(handle);
+        const auto a = value.allocation(static_cast<std::uint64_t>(item));
+        const jlong fields[] = {static_cast<jlong>(a.id), a.vertices.backend, a.vertices.name,
+            static_cast<jlong>(a.vertices.offset), static_cast<jlong>(a.vertices.length), a.indices.name,
+            static_cast<jlong>(a.indices.offset), static_cast<jlong>(a.indices.length),
+            static_cast<jlong>(a.vertices.revision), static_cast<jlong>(a.indices.revision)};
+        auto result = env->NewLongArray(10);
+        if (result) env->SetLongArrayRegion(result, 0, 10, fields);
+        if (env->ExceptionCheck()) { value.remove(item); return nullptr; }
+        return result;
+    } catch (const std::exception& error) { fail(env, error); return nullptr; }
+}
 extern "C" JNIEXPORT void JNICALL
 Java_com_iosmaps_renderer_demo_NativeGpuRenderer_begin(JNIEnv* env, jclass, jlong handle, jint width, jint height) {
     try { owner(handle).begin(width, height); }

@@ -41,7 +41,13 @@ int main(int argc, char** argv) {
             std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(input)), {});
             require(!input.bad() && !bytes.empty() && bytes.size() % 8 == 0, "Invalid real XY input");
             buffer.replace(bytes);
+            bool notReady = false;
+            try { buffer.slice(); } catch (const std::logic_error&) { notReady = true; }
+            require(notReady, "Dirty allocation published before upload");
             require(buffer.upload() == bytes.size(), "Initial transfer count differs");
+            auto slice = buffer.slice();
+            require(slice.backend == 0 && slice.name == buffer.name() && slice.offset == 0
+                    && slice.length == bytes.size() && slice.revision != 0, "Dedicated slice descriptor mismatch");
             readback(buffer, bytes);
             const GLuint name = buffer.name();
             for (int frame = 0; frame < 60; ++frame) {
@@ -66,6 +72,18 @@ int main(int argc, char** argv) {
             total += bytes.size() / 8;
             std::cout << argv[i] << " vertices=" << bytes.size() / 8
                       << " clean_reuses=60 dirty_bytes=8 context_restore=PASS readback=PASS\n";
+            // Purpose: verify neutral upload bindings preserve another mesh's VAO.
+            // Invocation: one real-data index buffer upload in each fixture iteration.
+            // Contract: buffer transport checks byte ownership only; these XY bytes
+            // are not submitted as indices. Verification: binding query + readback.
+            GLuint vao = 0;
+            glGenVertexArrays(1, &vao); glBindVertexArray(vao);
+            iosmaps::RetainedGpuBuffer index(GL_ELEMENT_ARRAY_BUFFER);
+            index.replace(bytes); index.upload();
+            GLint attached = -1; glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &attached);
+            require(attached == 0, "Upload changed a draw VAO's index attachment");
+            readback(index, bytes); index.release();
+            glBindVertexArray(0); glDeleteVertexArrays(1, &vao);
         }
         buffer.release();
         std::cout << "PASS pools=" << argc - 1 << " vertices=" << total << '\n';
