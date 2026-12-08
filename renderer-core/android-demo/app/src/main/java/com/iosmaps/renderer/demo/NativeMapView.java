@@ -909,6 +909,26 @@ public final class NativeMapView extends GLSurfaceView {
         appleColors = enabled;
         publishFrame(false);
     }
+    // Screen refresh choice (Claude 2026-12-08, user: "I want 60 90 120 opt"). FrameDiag log 6d9ad2d: displayModes
+    // current=60 Hz on a phone that supports 60/90/120, so every map frame waited for a 60 Hz slot. MapActivity's
+    // "Screen ... Hz" button pins the window display mode (preferredDisplayModeId) and this asks the map surface for the
+    // same rate (Surface.setFrameRate, API 30+; docs: a hint by default, the mode pin is what forces it). Re-applied
+    // whenever the surface is created again. 0 = no request (system default). Log: "refreshRate surface ...".
+    private float frameRateHz;
+    public void setFrameRateHz(float hz) { frameRateHz = hz; applyFrameRate(); }
+    private void applyFrameRate() {
+        if (!(frameRateHz > 0f) || android.os.Build.VERSION.SDK_INT < 30) return;
+        android.view.Surface surface = getHolder().getSurface();
+        if (surface == null || !surface.isValid()) return;
+        try {
+            if (android.os.Build.VERSION.SDK_INT >= 31) surface.setFrameRate(frameRateHz,
+                    android.view.Surface.FRAME_RATE_COMPATIBILITY_DEFAULT, android.view.Surface.CHANGE_FRAME_RATE_ALWAYS);
+            else surface.setFrameRate(frameRateHz, android.view.Surface.FRAME_RATE_COMPATIBILITY_DEFAULT);
+            DiagLog.log("refreshRate surface hz=" + frameRateHz);
+        } catch (RuntimeException error) { DiagLog.log("refreshRate surface failed " + error); }
+    }
+    @Override public void surfaceCreated(android.view.SurfaceHolder holder) { super.surfaceCreated(holder); applyFrameRate(); }
+
     /** Purpose: retain loader choice before lazy creation and switch without resetting camera/GPU.
      * Invocation: MapActivity's loader switch. Contract: UI flag; live owner posts planner work.
      * Visual: Flyover remains at the same camera. Verification: parse/host tests; UI unbuilt. */

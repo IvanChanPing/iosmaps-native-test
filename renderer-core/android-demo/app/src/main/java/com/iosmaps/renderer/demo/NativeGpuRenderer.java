@@ -299,7 +299,11 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             boolean tileFade = !satGround && sceneFadeEnabled && transitionFrom == null && (value.demand == null || holdReleased
                     || value.mode == NativeMapView.MODE_FLYOVER);
             if (!tileFade) fades.clear();
-            if (transitionFrom != null) drawOutgoingScene(new Scene(value, transitionFrom), styles, z);
+            if (transitionFrom != null) {
+                Scene outgoing = new Scene(value, transitionFrom);
+                if (outgoingUnchanged(value, styles, z)) { for (Tile t : transitionFrom) prepare(t, outgoing); perfOutgoingReuse++; }
+                else drawOutgoingScene(outgoing, styles, z);
+            }
             java.util.ArrayList<Tile> fading = tileFade ? classifyFades(value, now) : NO_TILES;
             if (!fading.isEmpty()) {
                 beginLayer(owner, width, height);
@@ -665,6 +669,24 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
      * depth stays on the default target for labels; current camera/style are used for both cohorts.
      * Visual: ground, detailed surfaces and raised buildings fade on one clock, with no tile-sized masks.
      * Verification: native layer/depth source contract and Java parsing; GPU/UI presentation untested. */
+    // Outgoing-picture reuse (Claude 2026-12-08, FrameDiag log 6d9ad2d: the fade-out of the previous view, drawOutgoingScene,
+    // re-drew every old tile into the fade layer on every frame of the 300 ms fade, up to 53 ms per frame). While the camera,
+    // screen size, palette and the fade itself are unchanged, the layer already holds exactly that picture (nothing else
+    // draws into it during a scene fade: per-tile fades are off while transitionFrom is set), so it is composited again
+    // without re-drawing. Map mode only (3D buildings can still be rising). Old tiles stay marked as used (prepare).
+    // Hook TESTAPP_OUTGOING_REUSE (1 on, 0 = always re-draw). Count: gl3d outgoingReuse.
+    private Tile[] outFrom; private long outStart; private double outX, outY, outUnit; private float outPitch, outBearing, outZ;
+    private int outW, outH, outMode; private boolean outApple; private IosRoadStyles outStyles;
+    private long perfOutgoingReuse;
+    private boolean outgoingUnchanged(Scene v, IosRoadStyles styles, float z) {
+        boolean same = com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_OUTGOING_REUSE", 1d) >= 0.5
+                && v.mode == NativeMapView.MODE_MAP && outFrom == transitionFrom && outStart == transitionStart
+                && outX == v.x && outY == v.y && outUnit == v.unit && outPitch == v.pitch && outBearing == v.bearing && outZ == z
+                && outW == width && outH == height && outMode == v.mode && outApple == v.appleColors && outStyles == styles;
+        outFrom = transitionFrom; outStart = transitionStart; outX = v.x; outY = v.y; outUnit = v.unit; outPitch = v.pitch;
+        outBearing = v.bearing; outZ = z; outW = width; outH = height; outMode = v.mode; outApple = v.appleColors; outStyles = styles;
+        return same;
+    }
     private void drawOutgoingScene(Scene outgoing, IosRoadStyles styles, float z) {
         beginLayer(owner, width, height);
         begin(owner, width, height); // opaque ground, with the layer's own depth/stencil attachment
@@ -1523,10 +1545,10 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             // Separate line (the gl line above is cut at DiagLog MAX_LINE 600 characters).
             DiagLog.log(String.format(java.util.Locale.US,
                     "gl3d farFlat=%d farTreeSkip=%d tallTiles=%d tinyTiles=%d sectionTiles=%d keptBuildingDraws=%d keptBuildingTiles=%d"
-                    + " triFull/f=%d triDrawn/f=%d lodPaths/f=%d lodUploads=%d lodBuiltKB=%d",
+                    + " triFull/f=%d triDrawn/f=%d lodPaths/f=%d lodUploads=%d lodBuiltKB=%d outgoingReuse=%d",
                     perfFarFlat, perfFarTreeSkip, perfTallTiles, perfTinyTiles, perfSectionTiles, perfKeptBuildingDraws, keptBuildings.size(),
-                    perfTriFull / perfFrames, perfTriDrawn / perfFrames, perfLodPaths / perfFrames, perfLodUploads, TilePath.LOD_BYTES.get() >> 10));
-            perfKeptBuildingDraws = 0;
+                    perfTriFull / perfFrames, perfTriDrawn / perfFrames, perfLodPaths / perfFrames, perfLodUploads, TilePath.LOD_BYTES.get() >> 10, perfOutgoingReuse));
+            perfKeptBuildingDraws = 0; perfOutgoingReuse = 0;
             perfFarFlat = perfFarTreeSkip = perfTallTiles = perfTinyTiles = perfSectionTiles = 0;
             perfTriFull = perfTriDrawn = perfLodPaths = perfLodUploads = 0;
             perfMaterialWait = 0; perfHoldMixed = 0; perfCoverFades = perfEmptyFrames = perfEmptyScene = perfEmptyNoFade = 0;

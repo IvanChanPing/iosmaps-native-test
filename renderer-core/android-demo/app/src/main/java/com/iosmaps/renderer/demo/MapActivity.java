@@ -146,6 +146,26 @@ public final class MapActivity extends Activity {
         LinearLayout.LayoutParams loaderLayout = new LinearLayout.LayoutParams(-2, -2);
         loaderLayout.gravity = Gravity.CENTER_HORIZONTAL;
         controls.addView(loaderToggle, loaderLayout);
+        // refreshRateButton — small centred system button "Screen 120 Hz" under the loader switch (Claude 2026-12-08,
+        // user: "I want 60 90 120 opt"). Each tap cycles 60 -> 90 -> 120 Hz, saved in prefs "display"/"hz" (default 120),
+        // and pins the window display mode with that rate (same resolution) plus asks the map surface for it.
+        android.content.SharedPreferences displayPrefs = getSharedPreferences("display", MODE_PRIVATE);
+        Button refreshRateButton = new Button(this);
+        int[] rates = {60, 90, 120};
+        int savedHz = displayPrefs.getInt("hz", 120);
+        refreshRateButton.setText("Screen " + savedHz + " Hz");
+        refreshRateButton.setContentDescription("Screen refresh rate");
+        applyRefreshRate(map, savedHz);
+        refreshRateButton.setOnClickListener(view -> {
+            int now = displayPrefs.getInt("hz", 120), next = rates[0];
+            for (int i = 0; i < rates.length; i++) if (rates[i] == now) next = rates[(i + 1) % rates.length];
+            displayPrefs.edit().putInt("hz", next).apply();
+            refreshRateButton.setText("Screen " + next + " Hz");
+            applyRefreshRate(map, next);
+        });
+        LinearLayout.LayoutParams refreshLayout = new LinearLayout.LayoutParams(-2, -2);
+        refreshLayout.gravity = Gravity.CENTER_HORIZONTAL;
+        controls.addView(refreshRateButton, refreshLayout);
         controls.addView(modeRow, new LinearLayout.LayoutParams(-1, -2));
         controls.addView(zoomRow, new LinearLayout.LayoutParams(-1, -2));
         // Bottom row (Claude 5zer 2026-12-02): "+", "−", "Reset", then the three map mode buttons "Map", "3D", "Flyover"
@@ -598,6 +618,26 @@ public final class MapActivity extends Activity {
     // Purpose/Visual: centered bottom switch names the selected loading policy.
     // Invocation: restore or tap. Contract: label/accessibility mirror state; no full iOS parity claim.
     // Verification: Java parse; actual screen/tap path unbuilt.
+    /** Pins the window to the display mode with {@code hz} at the current resolution (preferredDisplayModeId) and asks the
+     *  map surface for the same rate. Logs the pick and, 1 s later, the rate the display actually runs. UI thread. */
+    private void applyRefreshRate(NativeMapView map, int hz) {
+        android.hardware.display.DisplayManager dm = getSystemService(android.hardware.display.DisplayManager.class);
+        android.view.Display display = dm == null ? null : dm.getDisplay(android.view.Display.DEFAULT_DISPLAY);
+        int modeId = 0;
+        if (display != null) {
+            android.view.Display.Mode current = display.getMode();
+            for (android.view.Display.Mode m : display.getSupportedModes())
+                if (m.getPhysicalWidth() == current.getPhysicalWidth() && m.getPhysicalHeight() == current.getPhysicalHeight()
+                        && Math.abs(m.getRefreshRate() - hz) < 1f) { modeId = m.getModeId(); break; }
+        }
+        android.view.WindowManager.LayoutParams lp = getWindow().getAttributes();
+        lp.preferredDisplayModeId = modeId;
+        getWindow().setAttributes(lp);
+        map.setFrameRateHz(hz);
+        DiagLog.log("refreshRate pick hz=" + hz + " modeId=" + modeId);
+        if (display != null) map.postDelayed(() -> DiagLog.log("refreshRate now hz=" + display.getRefreshRate()), 1000);
+    }
+
     private static void showLoader(Switch toggle, boolean resource) {
         toggle.setText(resource ? "iOS-style queue (experimental)" : "Current Flyover loader");
         toggle.setContentDescription(resource ? "iOS-style resource queue; switch to current loader"
