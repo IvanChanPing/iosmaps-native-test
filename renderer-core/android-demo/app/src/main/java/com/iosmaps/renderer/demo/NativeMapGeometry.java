@@ -71,6 +71,9 @@ public final class NativeMapGeometry {
     // Why: phone crash 2 (2026-12-07 09:09) was a 14.8 MB terrainBuildings array read in flat Map mode, which never
     // draws it. TileStore reloads the 3D part (same gpuId, see with3dFrom) when 3D mode is switched on.
     boolean has3d = true;
+    /** True when this 3D tile was built without its street-level detail (detailed ground surfaces and/or finer
+     *  tree tiles) because its level is only shown zoomed out (NativeTileClient.wantsDetail). Decoded-cache marker. */
+    boolean detailSkipped;
     // Purpose (Claude 2026-12-07, OOM step 2; MapLibre FillExtrusionBucket::upload releases CPU vertices once uploaded):
     // token3d identifies this tile's 3D layer content (copies share it, a re-read 3D copy gets a new one), so the GPU
     // knows it already holds them. cpu3dReleased = a light copy whose terrain mesh / detailed vertices were dropped
@@ -474,7 +477,7 @@ public final class NativeMapGeometry {
         crosswalks = source.crosswalks; surfaces = source.surfaces; lanes = source.lanes;
         buildings = source.buildings;
         terrainBuildings = source.terrainBuildings;
-        has3d = source.has3d;
+        has3d = source.has3d; detailSkipped = source.detailSkipped;
         token3d = source.token3d; cpu3dReleased = source.cpu3dReleased; terrainReleased = source.terrainReleased;
         trees = source.trees;
         detailed = source.detailed;
@@ -498,6 +501,7 @@ public final class NativeMapGeometry {
     NativeMapGeometry with3dFrom(NativeMapGeometry full) {
         NativeMapGeometry copy = new NativeMapGeometry(this, places);
         copy.detailed = full.detailed; copy.terrainBuildings = full.terrainBuildings; copy.has3d = true;
+        copy.detailSkipped = full.detailSkipped;
         copy.trees = full.trees;   // a Map-mode base lacks the finer tree tiles (Map-mode load fix); 3D takes the full set
         copy.token3d = new Object(); copy.cpu3dReleased = false; copy.terrainReleased = false;
         return copy;
@@ -607,6 +611,12 @@ public final class NativeMapGeometry {
     /** keep3d=false (Claude 2026-12-07, Map-mode tile load): the 3D street-surface section is skipped, not built, and the
      *  result is marked flat (has3d=false); 3D mode re-reads the tile in full. */
     public static NativeMapGeometry read(InputStream stream, IosRoadStyles styles, boolean keep3d) throws IOException {
+        return read(stream, styles, keep3d, keep3d);
+    }
+    /** keepDetail=false with keep3d=true (Claude 2026-12-08, user: far less ground shape from high up): a 3D tile whose
+     *  level is only shown zoomed out skips the detailed street-surface section (kerbs, sidewalks, rounded corners);
+     *  the rest of its 3D data (ground raster, trees in the tile itself) stays. */
+    public static NativeMapGeometry read(InputStream stream, IosRoadStyles styles, boolean keep3d, boolean keepDetail) throws IOException {
         DataInputStream input = new DataInputStream(stream);
         long[] dbg = DBG_DECODE.get(); long dbgT = System.nanoTime();   // DBG/decode
         int version;
@@ -885,7 +895,7 @@ public final class NativeMapGeometry {
         TreeInstances trees = version >= 9 ? TreeInstances.readWire(input) : TreeInstances.EMPTY;
         dbgT = dbgLap(dbg, 7, dbgT);   // DBG/decode
         DetailedSurface[] detailed = DetailedSurface.EMPTY;
-        if (version >= 10) { if (keep3d) detailed = DetailedSurface.readWire(input, styles); else DetailedSurface.skipWire(input); }
+        if (version >= 10) { if (keep3d && keepDetail) detailed = DetailedSurface.readWire(input, styles); else DetailedSurface.skipWire(input); }
         dbgT = dbgLap(dbg, 8, dbgT);   // DBG/decode
         if (version >= 11) trees = trees.readElevations(input);
         dbgT = dbgLap(dbg, 9, dbgT);   // DBG/decode
