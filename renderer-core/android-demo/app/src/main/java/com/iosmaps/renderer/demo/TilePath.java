@@ -123,10 +123,113 @@ final class TilePath {
             }
         }
         if (at != vertices.length) throw new IllegalStateException("Incomplete tile vertex packing");
+        ArrayList<float[]> source = contours;
         contours = null; current = null;
         pack();
         prepared = true;
         if (!keepLegacyForTest) vertices = null;
+        if (wantLods) buildLods(source, asStroke);
+    }
+
+    // Distance copies (Claude 2026-12-08, user: "make one or two trimmed copies of its street and area outlines, each
+    // for a step further away; draw the copy that matches how far away the tile really is; drop shapes smaller than a
+    // pixel; record the triangle counts"). Sources: Leaflet Polyline smoothFactor and OpenLayers SIMPLIFY_TOLERANCE
+    // (Douglas-Peucker to ~0.5 px), tippecanoe per-zoom simplification + tiny-polygon reduction. Coordinates here are
+    // tile-normalized (0..1), so LOD_TOLERANCE[i] is the error in tile widths: copy i is exact to 1 px while the tile
+    // is at most 1/LOD_TOLERANCE[i] px wide on screen (256 px and 64 px). Fill rings smaller than the tolerance are
+    // dropped (they would be sub-pixel); road lines are never dropped (tile-edge stubs join neighbours). A copy is kept
+    // only when it saves at least a quarter of the vertices. Built on the tile worker; never on the GL thread.
+    static final float[] LOD_TOLERANCE = {1f / 256f, 1f / 64f};
+    static final AtomicLong LOD_PATHS = new AtomicLong(), LOD_BYTES = new AtomicLong();
+    private boolean wantLods;
+    private TilePath[] lods;   // null or LOD_TOLERANCE.length entries, each null (no saving) or a prepared copy
+    void prepareWithLods(boolean asStroke) { if (!prepared) wantLods = true; prepare(asStroke); }
+    private void buildLods(ArrayList<float[]> source, boolean asStroke) {
+        if (source == null || vertexCount < 64) return;
+        TilePath[] out = new TilePath[LOD_TOLERANCE.length];
+        boolean any = false;
+        for (int l = 0; l < out.length; l++) {
+            float tol = LOD_TOLERANCE[l];
+            TilePath copy = new TilePath();
+            int kept = 0;
+            for (float[] c : source) {
+                float[] r = simplify(c, tol);
+                if (asStroke) { if (r.length < 4) continue; }
+                else {
+                    if (r.length < 8) continue;   // fewer than 3 distinct points + closing point: sub-pixel sliver
+                    float minX = Float.MAX_VALUE, maxX = -Float.MAX_VALUE, minY = Float.MAX_VALUE, maxY = -Float.MAX_VALUE;
+                    for (int i = 0; i < c.length; i += 2) {
+                        minX = Math.min(minX, c[i]); maxX = Math.max(maxX, c[i]);
+                        minY = Math.min(minY, c[i + 1]); maxY = Math.max(maxY, c[i + 1]);
+                    }
+                    if (Math.max(maxX - minX, maxY - minY) < tol) continue;   // shape smaller than a pixel
+                }
+                copy.moveTo(r[0], r[1]);
+                for (int i = 2; i < r.length; i += 2) copy.lineTo(r[i], r[i + 1]);
+                kept++;
+            }
+            if (kept == 0) continue;
+            copy.prepare(asStroke);
+            if (copy.vertexCount > vertexCount * 3 / 4) continue;
+            out[l] = copy; any = true;
+            LOD_PATHS.incrementAndGet(); LOD_BYTES.addAndGet(copy.byteSize());
+        }
+        if (any) lods = out;
+    }
+    /** Douglas-Peucker on an x,y array (iterative); keeps both end points (a closed ring keeps its closing point). */
+    static float[] simplify(float[] c, float tol) {
+        int n = c.length / 2;
+        if (n <= 2) return c;
+        boolean[] keep = new boolean[n];
+        keep[0] = true; keep[n - 1] = true;
+        int[] stack = new int[2 * n]; int sp = 0;
+        stack[sp++] = 0; stack[sp++] = n - 1;
+        double tol2 = (double) tol * tol;
+        while (sp > 0) {
+            int b = stack[--sp], a = stack[--sp];
+            if (b - a < 2) continue;
+            double ax = c[2 * a], ay = c[2 * a + 1], dx = c[2 * b] - ax, dy = c[2 * b + 1] - ay, len2 = dx * dx + dy * dy;
+            double best = -1; int at = -1;
+            for (int i = a + 1; i < b; i++) {
+                double px = c[2 * i] - ax, py = c[2 * i + 1] - ay, d2;
+                if (len2 == 0) d2 = px * px + py * py;
+                else { double t = Math.max(0, Math.min(1, (px * dx + py * dy) / len2)); double ex = px - t * dx, ey = py - t * dy; d2 = ex * ex + ey * ey; }
+                if (d2 > best) { best = d2; at = i; }
+            }
+            if (best > tol2) { keep[at] = true; stack[sp++] = a; stack[sp++] = at; stack[sp++] = at; stack[sp++] = b; }
+        }
+        int m = 0; for (boolean k : keep) if (k) m++;
+        float[] r = new float[2 * m]; int j = 0;
+        for (int i = 0; i < n; i++) if (keep[i]) { r[j++] = c[2 * i]; r[j++] = c[2 * i + 1]; }
+        return r;
+    }
+    /** The copy to draw for a tile shown tilePx screen pixels wide (1 px error budget * pxBudget); this when none fits. */
+    TilePath lodFor(double tilePx, double pxBudget) {
+        if (lods == null) return this;
+        for (int l = lods.length - 1; l >= 0; l--)
+            if (lods[l] != null && tilePx * LOD_TOLERANCE[l] <= pxBudget) return lods[l];
+        return this;
+    }
+    /** Java heap held by this path and its distance copies (the LRU counts it; GPU bytes stay byteSize()). */
+    long heapSize() {
+        long t = byteSize();
+        if (lods != null) for (TilePath l : lods) if (l != null) t += l.byteSize();
+        return t;
+    }
+    /** Triangles this path draws (strokes: 2 per 4-vertex quad; fills: plain triangle list or fan). */
+    long triangleCount() { return stroke ? vertexCount / 2 : vertexCount / 3; }
+    // Decoded-tile cache for the distance copies (cache format 22); only the map layers that carry copies use these.
+    void writeLods(java.io.DataOutputStream out) throws java.io.IOException {
+        out.writeByte(lods == null ? 0 : lods.length);
+        if (lods != null) for (TilePath l : lods) { out.writeBoolean(l != null); if (l != null) l.writePacked(out); }
+    }
+    void readLods(java.io.DataInputStream in) throws java.io.IOException {
+        int n = in.readByte();
+        if (n < 0 || n > LOD_TOLERANCE.length) throw new java.io.IOException("Bad cached LOD count");
+        if (n == 0) return;
+        TilePath[] r = new TilePath[LOD_TOLERANCE.length];
+        for (int l = 0; l < n; l++) if (in.readBoolean()) { r[l] = new TilePath(); r[l].readPacked(in); }
+        lods = r;
     }
 
     // Stroke vertices above come in groups of 6 = two triangles A,B,C + C,B,D (round-cap disk quad, then segment

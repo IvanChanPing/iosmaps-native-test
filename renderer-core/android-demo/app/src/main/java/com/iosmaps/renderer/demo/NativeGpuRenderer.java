@@ -790,6 +790,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
     private void drawPrepared(Tile tile, Scene s, IosRoadStyles styles, float z, NativeMapGeometry g, Cached item,
                               BuildingFootprints footprints) {
         float unit = (float) (s.unit * tile.span);
+        lodTilePx = unit * depthScale(s, tile);   // on-screen tile width at its real distance: picks path distance copies
         float tx = (float) ((tile.x - s.x) * s.unit + width / 2.0);
         float ty = (float) ((tile.y + tile.span - s.y) * s.unit + height / 2.0);
         if (s.appleColors && styles != null) item.prepareOrder(g, styles, z);
@@ -1140,6 +1141,8 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         return z >= com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_DETAIL_MIN_DRAW_Z", 15d);
     }
     private long perfFarFlat, perfFarTreeSkip, perfTallTiles, perfTinyTiles, perfSectionTiles;
+    private long perfTriFull, perfTriDrawn, perfLodPaths, perfLodUploads;   // flat-layer triangles: full vs drawn (distance copies)
+    private double lodTilePx = Double.MAX_VALUE;
     private boolean buildingRising;   // a horizon section's buildings are still rising: keep drawing frames
     private void drawBuildingPass(Scene s, java.util.List<Tile> drawn) {
         java.util.IdentityHashMap<NativeMapGeometry, Boolean> done = new java.util.IdentityHashMap<>();
@@ -1406,12 +1409,19 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
     private void path(Cached item, TilePath path, Tile tile, float tx, float ty, float unit,
                       float radius, int color, float a, float b, float c, float stripe) {
         if (path.vertexCount() == 0) return;
+        // Distance copy (TilePath.lodFor, 2026-12-08): a tile shown small on screen (far at tilt, or a small stand-in)
+        // draws its trimmed outlines; error budget TESTAPP_LOD_PX device px (default 1; 0 = always full detail).
+        TilePath full = path;
+        double lodPx = com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_LOD_PX", 1d);
+        if (lodPx > 0) path = path.lodFor(lodTilePx, lodPx);
+        perfTriFull += full.triangleCount(); perfTriDrawn += path.triangleCount();
+        if (path != full) perfLodPaths++;
         long id = item.paths.get(path.gpuId);
         if (id == LongLongMap.MISSING) {
             if (path.vertexBytes() == null) return;   // released footprint whose GPU copy is gone: rebuilt via its tile   // should not happen any more: uploadSome sends every path first (counted as "late")
             long t = System.nanoTime();
             id = add(owner, path.vertexBytes(), path.indexBytes(), path.wideIndices(), path.isStroke());
-            uploadNanosFrame += System.nanoTime() - t; perfLate++;
+            uploadNanosFrame += System.nanoTime() - t; if (path == full) perfLate++; else perfLodUploads++;
             item.bytes += path.byteSize(); gpuBytes += path.byteSize();
             item.paths.put(path.gpuId, id);
         }
@@ -1455,7 +1465,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
                     + " avgMs=%.2f maxMs=%.2f tiles/f=%.1f direct/f=%.0f stencil/f=%.0f gpuCache=%d gpuMB=%d javaHeapMB=%d deferred=%d"
                     + " freshTiles=%d freshMaxMs=%.2f residentMaxMs=%.2f uploadMaxMs=%.2f stencilMaxMs=%.2f directMaxMs=%.2f"
                     + " late=%d evicted=%d piecesMax=%d uploadKBMax=%d held=%d fadeUnderMiss=%d treeMaxMs=%.2f matWaitTiles=%d holdMixed=%d"
-                    + " coverFades=%d emptyFrames=%d emptyScene=%d emptyNoFade=%d farFlat=%d farTreeSkip=%d tallTiles=%d tinyTiles=%d sectionTiles=%d",
+                    + " coverFades=%d emptyFrames=%d emptyScene=%d emptyNoFade=%d farFlat=%d farTreeSkip=%d tallTiles=%d tinyTiles=%d sectionTiles=%d triFull/f=%d triDrawn/f=%d lodPaths/f=%d lodUploads=%d lodBuiltKB=%d",
                     perfFrames, perfHoldFrames, perfHoldSwitches, perfHoldTimeouts, perfHoldNoCover,
                     perfHoldWaitTiles, perfHoldDataWaitTiles, perfHoldGpuWaitTiles, perfHoldTargets, perfSceneFades,
                     perfNanos / 1e6 / perfFrames, perfMax / 1e6, (double) perfTiles / perfFrames,
@@ -1463,8 +1473,10 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
                     perfFreshTiles, perfFreshMaxNanos / 1e6, perfResidentMaxNanos / 1e6, perfUploadMax / 1e6,
                     perfStencilMax / 1e6, perfDirectMax / 1e6, perfLate, perfEvicted, perfPiecesMax, perfUploadBytesMax >> 10, perfHeld, perfFadeUnderMiss, perfTreeMax / 1e6, perfMaterialWait, perfHoldMixed,
                     perfCoverFades, perfEmptyFrames, perfEmptyScene, perfEmptyNoFade, perfFarFlat, perfFarTreeSkip,
-                    perfTallTiles, perfTinyTiles, perfSectionTiles));
+                    perfTallTiles, perfTinyTiles, perfSectionTiles, perfTriFull / perfFrames, perfTriDrawn / perfFrames,
+                    perfLodPaths / perfFrames, perfLodUploads, TilePath.LOD_BYTES.get() >> 10));
             perfFarFlat = perfFarTreeSkip = perfTallTiles = perfTinyTiles = perfSectionTiles = 0;
+            perfTriFull = perfTriDrawn = perfLodPaths = perfLodUploads = 0;
             perfMaterialWait = 0; perfHoldMixed = 0; perfCoverFades = perfEmptyFrames = perfEmptyScene = perfEmptyNoFade = 0;
             perfHeld = 0; perfFadeUnderMiss = 0; perfHoldFrames = perfHoldSwitches = perfHoldTimeouts = perfHoldNoCover = 0;
             perfHoldWaitTiles = perfHoldDataWaitTiles = perfHoldGpuWaitTiles = perfHoldTargets = perfSceneFades = 0;

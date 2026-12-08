@@ -968,10 +968,11 @@ public final class NativeMapGeometry {
     // Verification: host Java/real-data checks; Android delivery remains unbuilt.
     void prepareGpu() {
         if (gpuPrepared) return;
-        water.prepare(false);
-        for (PolygonGroup group : polygons) group.path.prepare(false);
-        for (RoadGroup group : roads) group.path.prepare(true);
-        for (SurfaceGroup group : surfaces) group.path.prepare(false);
+        // Distance copies (TilePath.prepareWithLods, 2026-12-08) for the big flat layers: water, land, roads, surfaces.
+        water.prepareWithLods(false);
+        for (PolygonGroup group : polygons) group.path.prepareWithLods(false);
+        for (RoadGroup group : roads) group.path.prepareWithLods(true);
+        for (SurfaceGroup group : surfaces) group.path.prepareWithLods(false);
         for (LaneGroup group : lanes) group.path.prepare(true);
         for (Crosswalk group : crosswalks) group.path.prepare(false);
         for (int i = 0; i < points.length; i += 2) pointPath.moveTo(points[i], points[i + 1]);
@@ -996,7 +997,8 @@ public final class NativeMapGeometry {
     // Appearance group style/attrs are serialized explicitly: composed base-label groups may not be drawn roads.
     // Readback interns groups within a tile; no per-label 24-row appearance array is allocated.
     // Verification: source/reader order and real NXYP/7 labels checked; Android presentation remains separate.
-    static final int CACHE_FORMAT = 21;   // 21 (2026-12-07): ground raster cell (span/col/row) for rasters borrowed from an ancestor.
+    static final int CACHE_FORMAT = 22;   // 22 (2026-12-08): TilePath distance copies after water/polygon/road/surface paths.
+    // was 21   // 21 (2026-12-07): ground raster cell (span/col/row) for rasters borrowed from an ancestor.
     // was 20   // 20 (2026-12-07): iOS ground material raster (GroundRaster) after terrain buildings.
     // was 19   // 19 (2026-12-05): detailed ground re-based onto the flat map (no floating).
     // was 18   // 18 (2026-12-05): native building materials, AO base and normals in 3D vertices.
@@ -1005,15 +1007,15 @@ public final class NativeMapGeometry {
     void writeCache(java.io.DataOutputStream out) throws IOException {
         if (!gpuPrepared) throw new IllegalStateException("Prepare before caching");
         out.writeInt(0x4e4d4731); out.writeInt(CACHE_FORMAT);
-        water.writePacked(out); pointPath.writePacked(out);
+        water.writePacked(out); water.writeLods(out); pointPath.writePacked(out);
         out.writeInt(polygons.length);
-        for (PolygonGroup g : polygons) { out.writeInt(g.style); writeAttrs(out, g.attrs); g.path.writePacked(out); }
+        for (PolygonGroup g : polygons) { out.writeInt(g.style); writeAttrs(out, g.attrs); g.path.writePacked(out); g.path.writeLods(out); }
         out.writeInt(roads.length);
-        for (RoadGroup g : roads) { out.writeInt(g.style); writeAttrs(out, g.attrs); g.path.writePacked(out); }
+        for (RoadGroup g : roads) { out.writeInt(g.style); writeAttrs(out, g.attrs); g.path.writePacked(out); g.path.writeLods(out); }
         out.writeInt(unmatchedRoads);
         out.writeInt(surfaces.length);
         for (SurfaceGroup g : surfaces) {
-            out.writeInt(g.style); out.writeInt(g.order); writeAttrs(out, g.attrs); g.path.writePacked(out);
+            out.writeInt(g.style); out.writeInt(g.order); writeAttrs(out, g.attrs); g.path.writePacked(out); g.path.writeLods(out);
         }
         out.writeInt(lanes.length);
         for (LaneGroup g : lanes) { out.writeInt(g.style); out.writeInt(g.color); g.path.writePacked(out); }
@@ -1045,26 +1047,26 @@ public final class NativeMapGeometry {
     /** keep3d=false (flat Map/Flyover modes): the 3D-only sections are skipped on disk instead of allocated. */
     static NativeMapGeometry readCache(java.io.DataInputStream in, IosRoadStyles styles, boolean keep3d) throws IOException {
         if (in.readInt() != 0x4e4d4731 || in.readInt() != CACHE_FORMAT) throw new IOException("Old decoded-tile cache");
-        TilePath water = new TilePath(); water.readPacked(in);
+        TilePath water = new TilePath(); water.readPacked(in); water.readLods(in);
         TilePath points = new TilePath(); points.readPacked(in);
         PolygonGroup[] polygons = new PolygonGroup[count(in)];
         for (int i = 0; i < polygons.length; i++) {
             int style = readStyle(in, styles);
             polygons[i] = new PolygonGroup(style, readAttrs(in, 40), styles);
-            polygons[i].path.readPacked(in);
+            polygons[i].path.readPacked(in); polygons[i].path.readLods(in);
         }
         RoadGroup[] roads = new RoadGroup[count(in)];
         for (int i = 0; i < roads.length; i++) {
             int style = readStyle(in, styles);
             roads[i] = new RoadGroup(style, readAttrs(in, 40), styles);
-            roads[i].path.readPacked(in);
+            roads[i].path.readPacked(in); roads[i].path.readLods(in);
         }
         int unmatched = in.readInt();
         SurfaceGroup[] surfaces = new SurfaceGroup[count(in)];
         for (int i = 0; i < surfaces.length; i++) {
             int style = readStyle(in, styles), order = in.readInt();
             surfaces[i] = new SurfaceGroup(style, order, readAttrs(in, 40), styles);
-            surfaces[i].path.readPacked(in);
+            surfaces[i].path.readPacked(in); surfaces[i].path.readLods(in);
         }
         LaneGroup[] lanes = new LaneGroup[count(in)];
         for (int i = 0; i < lanes.length; i++) { lanes[i] = new LaneGroup(in.readInt(), in.readInt()); lanes[i].path.readPacked(in); }
@@ -1169,13 +1171,13 @@ public final class NativeMapGeometry {
 
     // Bytes held by the prepared vertex arrays (TileStore sizes its LRU by this; Claude 2026-12-01).
     long byteSize() {
-        long total = water.byteSize() + pointPath.byteSize() + buildings.length + terrainBuildings.length + trees.byteSize();   // footprints are transient (see requestFootprints)
-        for (PolygonGroup group : polygons) total += group.path.byteSize();
+        long total = water.heapSize() + pointPath.byteSize() + buildings.length + terrainBuildings.length + trees.byteSize();   // footprints are transient (see requestFootprints)
+        for (PolygonGroup group : polygons) total += group.path.heapSize();
         java.util.IdentityHashMap<RoadLabelGroup, Boolean> appearanceGroups = new java.util.IdentityHashMap<>();
         for (RoadGroup group : roads) {
-            total += group.path.byteSize(); appearanceGroups.put(group.labelStyle, Boolean.TRUE);
+            total += group.path.heapSize(); appearanceGroups.put(group.labelStyle, Boolean.TRUE);
         }
-        for (SurfaceGroup group : surfaces) total += group.path.byteSize();
+        for (SurfaceGroup group : surfaces) total += group.path.heapSize();
         for (DetailedSurface group : detailed) total += group.vertices.length + 128L + group.attrs.size() * 64L;
         for (LaneGroup group : lanes) total += group.path.byteSize();
         for (Crosswalk group : crosswalks) total += group.path.byteSize();
