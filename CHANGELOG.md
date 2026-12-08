@@ -1,5 +1,6 @@
 # Changelog
 
+- 2026-12-08: Fixed the test build failing to compile on Android after the background-copy change (one line used the desktop-only form of a Java hookup call).
 - 2026-12-08: Map loading now makes room for large map pieces and lets small ones use the memory that is still free, so pieces no longer get stuck retrying and never showing up.
 - 2026-12-08: Map shapes can now be copied into graphics memory in the background (GPU upload choice 2), while the tiles already on screen stay visible.
 - 2026-12-08: Map drawing can now reuse shared graphics memory instead of making a new buffer for every piece of map, with checks that roads, buildings and trees still show up and look the same.

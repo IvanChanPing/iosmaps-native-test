@@ -44,7 +44,12 @@ struct GeometryWake {
             JavaVM* vm; JNIEnv* env = nullptr; bool attached = false;
             explicit Attachment(JavaVM* value) : vm(value) {
                 if (vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) == JNI_EDETACHED)
-                    attached = vm->functions->AttachCurrentThread(vm, reinterpret_cast<void**>(&env), nullptr) == JNI_OK;
+#if defined(__ANDROID__)
+                    // Android NDK jni.h declares AttachCurrentThread(JNIEnv**, void*); desktop JDK uses void**.
+                    attached = vm->AttachCurrentThread(&env, nullptr) == JNI_OK;
+#else
+                    attached = vm->AttachCurrentThread(reinterpret_cast<void**>(&env), nullptr) == JNI_OK;
+#endif
             }
             ~Attachment() { if (attached) vm->DetachCurrentThread(); }
         };
