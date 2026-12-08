@@ -61,12 +61,12 @@ final class MapRoadLabels {
     // DEBUG (Claude 2026-12-08, frame drops): per-FRAME split of this label pass for NativeGpuRenderer's slowFrame line.
     // roadLabelDiag v=2 only has per-second sums, which cannot say what makes a single 20-35 ms label frame.
     private long frStageNs, frUploadNs, frPageNs, frPlaceNs, frFadeNs, frEmitNs, frOccNs, frEntriesNs, frExitsNs, frFlushNs;
-    private int frUploads, frEntries;
+    private int frUploads, frEntries, frExits; private long frExitMaxNs;
     String frameSplit() {
         return " lStage=" + frStageNs / 1000 + " lEnt=" + frEntriesNs / 1000 + " lPlace=" + frPlaceNs / 1000
                 + " lFade=" + frFadeNs / 1000 + " lEmit=" + frEmitNs / 1000 + " lOcc=" + frOccNs / 1000
                 + " lUp=" + frUploadNs / 1000 + " lUps=" + frUploads + " lPage=" + frPageNs / 1000
-                + " lExit=" + frExitsNs / 1000 + " lFlush=" + frFlushNs / 1000 + " lN=" + frEntries;
+                + " lExit=" + frExitsNs / 1000 + " lExits=" + frExits + " lExitMax=" + frExitMaxNs / 1000 + " lFlush=" + frFlushNs / 1000 + " lN=" + frEntries;
     }
     private FloatBuffer quad = ByteBuffer.allocateDirect(1024 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer();
     private final float[] vertices = new float[16];
@@ -134,7 +134,7 @@ final class MapRoadLabels {
     boolean draw(NativeGpuRenderer.Scene snapshot, List<NativeGpuRenderer.Tile> tiles, int width, int height, float zoom,
                  float[] camera, long depthVersion) {
         frStageNs = frUploadNs = frPageNs = frPlaceNs = frFadeNs = frEmitNs = frOccNs = frEntriesNs = frExitsNs = frFlushNs = 0;
-        frUploads = frEntries = 0;
+        frUploads = frEntries = frExits = 0; frExitMaxNs = 0;
         if (width <= 0 || height <= 0) return false;
         this.width = width; this.height = height;
         IosRoadStyles sheet = IosRoadStyles.loaded();
@@ -256,7 +256,10 @@ final class MapRoadLabels {
             if (gl.projectWorld(place.x, place.y, anchor))
                 drawGlyph(glyph, 0f, place.opacity, placeScale * glyph.sourceHeight / 10f);
         }
+        long exitLoopStarted = System.nanoTime();
         for (RoadLabelFade.Placement label : fades.endFrame()) {
+            long oneExitStarted = System.nanoTime(); frExits++;
+            frExitMaxNs = Math.max(frExitMaxNs, oneExitStarted - exitLoopStarted); exitLoopStarted = oneExitStarted;
             wanted.add(label.text); // pin the existing word texture until the exit completes
             deferred = true;
             Glyph glyph = glyphs.get(label.text);
@@ -364,6 +367,7 @@ final class MapRoadLabels {
             }
             GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, page.texture);
             GLUtils.texSubImage2D(GLES30.GL_TEXTURE_2D, 0, slot[0], slot[1], bitmap);
+            if (!page.cleared) clearRing(slot[0], slot[1], w, h);
             Glyph value = new Glyph(page, slot[0], slot[1], w, h, raster.left, raster.top, look.height);
             glyphs.put(key, value); rasterCount++; diagUploads++; frUploads++;
             return value;
@@ -371,6 +375,21 @@ final class MapRoadLabels {
     }
 
     private volatile Runnable renderAgain;
+
+    // Purpose (Claude 2026-12-08, frame drops: slowFrame lPage 10-23 ms = newPage zero-filling a whole 1024x1024 page,
+    // 4 MB, in one frame): only the one-texel transparent border around each word is ever sampled outside the word
+    // (LabelAtlasLayout keeps a 1-texel border; GL_LINEAR without mipmaps reads at most one texel past the UV edge),
+    // so a page made with TESTAPP_LABEL_PAGE_RING=1 skips the full clear and zeroes just that ring after each upload.
+    // Same sampled texels as before. 0 = old full clear.
+    private ByteBuffer ringZero;
+    private void clearRing(int x, int y, int w, int h) {
+        int longest = Math.max(w, h) + 2;
+        if (ringZero == null || ringZero.capacity() < longest * 4) ringZero = ByteBuffer.allocateDirect(longest * 4);
+        ringZero.rewind(); GLES30.glTexSubImage2D(GLES30.GL_TEXTURE_2D, 0, x - 1, y - 1, w + 2, 1, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, ringZero);
+        ringZero.rewind(); GLES30.glTexSubImage2D(GLES30.GL_TEXTURE_2D, 0, x - 1, y + h, w + 2, 1, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, ringZero);
+        ringZero.rewind(); GLES30.glTexSubImage2D(GLES30.GL_TEXTURE_2D, 0, x - 1, y, 1, h, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, ringZero);
+        ringZero.rewind(); GLES30.glTexSubImage2D(GLES30.GL_TEXTURE_2D, 0, x + w, y, 1, h, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, ringZero);
+    }
 
     // Purpose: allocate one stable RGBA atlas page; GL-thread invocation on a packed-page miss.
     // Contract: immutable storage, linear sampling and initialized transparent gutters; physical page
@@ -386,12 +405,15 @@ final class MapRoadLabels {
             GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE);
             GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE);
             GLES30.glTexStorage2D(GLES30.GL_TEXTURE_2D, 1, GLES30.GL_RGBA8, side, side);
+            page.cleared = com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_LABEL_PAGE_RING", 1d) < 0.5;
+            if (page.cleared) {
             // Clear by rows: avoid allocating a second full atlas-sized CPU bitmap.
             int rows = Math.min(32, side);
             ByteBuffer zero = ByteBuffer.allocateDirect(side * rows * 4);
             for (int row = 0; row < side; row += rows) {
                 zero.rewind(); GLES30.glTexSubImage2D(GLES30.GL_TEXTURE_2D, 0, 0, row, side, Math.min(rows, side - row),
                         GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, zero);
+            }
             }
             pages.add(page); cacheBytes += (long) side * side * 4;
             return page;
@@ -544,6 +566,7 @@ final class MapRoadLabels {
     private static final class Page {
         final int texture;
         final LabelAtlasLayout layout;
+        boolean cleared = true;   // false = ring mode: each word's border is zeroed at upload (clearRing)
         Page(int texture, int side) { this.texture = texture; layout = new LabelAtlasLayout(side); }
     }
 
