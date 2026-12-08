@@ -201,6 +201,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
     @Override public void onSurfaceCreated(GL10 gl, EGLConfig config) {
         abandon(); failed = false;
         glass.contextLost();
+        FrameDiag.contextLost();
         nav.contextLost();
         try { System.loadLibrary("iosmaps_renderer"); owner = create(); }
         catch (RuntimeException | UnsatisfiedLinkError error) { fail(error); }
@@ -240,7 +241,9 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
     // Verification: projection JVM test and javac; device presentation not exercised.
     @Override public void onDrawFrame(GL10 gl) {
         long hintStart = System.nanoTime();
+        FrameDiag.frameStart(scene);   // DEBUG frame-drop instruments (FrameDiag 2026-12-08): phase laps, CPU/GPU time, waits
         try { drawFrameBody(gl); } finally {
+            FrameDiag.gpuEnd(); FrameDiag.frameEnd();
             long total = System.nanoTime() - hintStart;
             glHint.report(total);
             slowFrame(total);
@@ -270,6 +273,8 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
                 + " labelUs=" + labelNanosFrame / 1000 + " retireUs=" + retireNanosFrame / 1000 + " evicted=" + evictedFrame
                 + " once=" + onceDrawsFrame + (labelNanosFrame > 0 ? roadLabels.frameSplit() : "")
                 + " otherUs=" + Math.max(0, total - mapNanosFrame - retireNanosFrame) / 1000);
+        String phases = FrameDiag.slowLine(frame);   // same frame's full phase split (FrameDiag), separate line: 600-char cap
+        if (phases != null) DiagLog.log(phases);
     }
     private void drawFrameBody(GL10 gl) {
         mapNanosFrame = labelNanosFrame = retireNanosFrame = evictedFrame = onceDrawsFrame = 0;
@@ -279,7 +284,9 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         if (failed || owner == 0 || width <= 0 || height <= 0) return;
         try { nav.draw(s, navigation, width, height, labelCamera); }   // same camera that produced this frame's building depth
         catch (RuntimeException error) { DiagLog.log("iosnav gl-layer failed: " + error); fail(error); return; }
+        FrameDiag.lap(FrameDiag.NAV);
         glass.draw(width, height, s == null ? 3f : s.density);
+        FrameDiag.lap(FrameDiag.GLASS);
     }
 
     private void drawMapFrame(GL10 gl, Scene value) {
@@ -290,6 +297,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             setPitch(owner, value == null ? 0f : value.pitch);   // camera pitch for this frame (begin builds the camera)
             setBearing(owner, value == null ? 0f : value.bearing);
             begin(owner, width, height);
+            FrameDiag.lap(FrameDiag.BEGIN); FrameDiag.gpuBegin();   // timer query only here: begin() has just checked/cleared GL errors
             if (value == null) return;
             // Purpose: pure satellite bypasses every vector, label, tree and fade path (iOS mode 3).
             // Invocation: GL frame. Contract: reuse native camera; Activity overlays remain above GL.
@@ -330,7 +338,9 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             if (TileStore.pressureLevel() >= 2 && (complete != null || transitionFrom != null || prevTiles != null || !fades.isEmpty())) {
                 resetSceneHold(); perfPressureResets++;
             }
+            FrameDiag.lap(FrameDiag.REL3D);
             value = holdOrSwitch(value);
+            FrameDiag.lap(FrameDiag.HOLD);
             long now = System.nanoTime(); // sample after holdOrSwitch can commit the shared transition start
             // Flyover photo ground (NativeMapView.flyoverSatelliteGround): the raster replaces the vector ground, so
             // vector tile fades are off (their layer would blend the standard map over the photos).
@@ -340,6 +350,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
                     || value.mode == NativeMapView.MODE_FLYOVER);
             if (!tileFade) fades.clear();
             if (transitionFrom != null) drawOutgoingScene(new Scene(value, transitionFrom), styles, z);
+            FrameDiag.lap(FrameDiag.OUT);
             java.util.ArrayList<Tile> fading = tileFade ? classifyFades(value, now) : NO_TILES;
             if (!fading.isEmpty()) {
                 beginLayer(owner, width, height);
@@ -356,6 +367,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
                 endLayer(owner);
                 begin(owner, width, height);
             }
+            FrameDiag.lap(FrameDiag.FADE);
             java.util.ArrayList<Tile> drawn = new java.util.ArrayList<>(value.tiles.length);
             for (Tile tile : value.tiles) {
                 Fade fade = fading.isEmpty() ? null : fades.get(tile.geometry);
@@ -383,6 +395,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             // Empty-frame trace (Claude 2026-12-08, video 07:38 ~0:03: one frame of street labels on bare cream during a
             // zoom-out). Counts frames whose map pass drew no tile at all, split by whether the scene even had tiles,
             // and whether an outgoing fade picture was under it. gl line: emptyFrames / emptyScene / emptyNoFade.
+            FrameDiag.lap(FrameDiag.TILES);
             if (drawn.isEmpty()) {
                 if (value.tiles.length == 0) perfEmptyScene++; else perfEmptyFrames++;
                 if (transitionFrom == null) perfEmptyNoFade++;
@@ -403,12 +416,17 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
                     android.opengl.GLES30.glEnable(android.opengl.GLES30.GL_BLEND); android.opengl.GLES30.glBlendFunc(android.opengl.GLES30.GL_SRC_ALPHA, android.opengl.GLES30.GL_ONE_MINUS_SRC_ALPHA);
                 }
                 liveAgain = live.glFrame(new LiveFlyover.Cam(value.x, value.y, value.unit, value.pitch, value.bearing, width, height), liveGl);
+                FrameDiag.lap(FrameDiag.FLY);
             } else {
                 if (live != null && live.hasGpuTiles()) live.glReleaseAll(liveGl);
+                FrameDiag.lap(FrameDiag.FLY);
                 if (value.mode == NativeMapView.MODE_3D) {
                     drawDetailedPass(value, drawn);
+                    FrameDiag.lap(FrameDiag.DETAIL);
                     drawBuildingPass(value, withKeptBuildings(value, drawn));
+                    FrameDiag.lap(FrameDiag.BLDG);
                     countPending3d(value);
+                    FrameDiag.lap(FrameDiag.PEND);
                 }
             }
             boolean animating = transitionFrom != null;
@@ -460,6 +478,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             // Purpose: isolate the final label pass from existing geometry/upload timings.
             // Invocation: same GL frame. Contract: balanced platform trace; wall time, not GPU completion;
             // no extra frames or changes to label admission. Verification: source-only, phone untested.
+            FrameDiag.lap(FrameDiag.COMP);
             long labelsStarted = System.nanoTime();
             boolean labelsAgain;
             android.os.Trace.beginSection("map.labels.draw");
@@ -469,6 +488,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
                 long labelsSpent = System.nanoTime() - labelsStarted;
                 perfLabelNanos += labelsSpent; perfLabelMax = Math.max(perfLabelMax, labelsSpent);
                 labelNanosFrame = labelsSpent;
+                FrameDiag.lap(FrameDiag.LABEL);
             }
             if (labelsAgain) perfLabelAgain++;
             perf(started, value.tiles.length);
@@ -483,6 +503,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
                 entries.remove(); perfEvicted++; evictedFrame++;
             }
             retireNanosFrame = System.nanoTime() - retireStart;
+            FrameDiag.lap(FrameDiag.RETIRE);
             if (trimRequested) { trimRequested = false; DiagLog.log("memTrim v=1 gpu gpuMB=" + (gpuBytes >> 20) + " gpuTiles=" + cache.size()); }
         } catch (RuntimeException error) { fail(error); }
     }

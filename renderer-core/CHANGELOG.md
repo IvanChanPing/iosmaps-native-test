@@ -1,6 +1,7 @@
 # Changelog
 
 ## 2026-12-07 3D ground shows its real colours (green cemeteries and parks)
+- 2026-12-08: Test build with a full stutter check: every step of drawing a frame is now timed, plus how long the graphics chip takes, how long the phone waits between frames, main-thread camera work, memory clean-ups, phone heat, processor speed and the busiest background jobs. The map looks the same.
 - Fewer hitches when new street names appear: starting a new page for name images no longer clears 4 MB in one frame, only the thin border around each name.
 - Test builds now record, for each slow frame, which part of drawing street and place names took the time, so the next label speed-up can target the right step.
 - See-through filled shapes made of triangles are drawn the careful way again, so overlapping pieces can never show an extra tinted patch; see-through lines keep the faster one-pass drawing.
