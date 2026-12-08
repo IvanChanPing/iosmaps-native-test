@@ -294,11 +294,9 @@ public final class NativeMapView extends GLSurfaceView {
             // host count: <= 10 tiles at zoom 15+ pitch 60 (vs 30-48 at ~13.6, the lag case, which keeps per-tile LOD).
             double styleZoom = Math.log(16.0 * unit() / getResources().getDisplayMetrics().density) / Math.log(2);
             boolean buildingsToHorizon = mode == MODE_3D
-                    && styleZoom >= com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_BUILDINGS_HORIZON_Z", 99d);
-            // Default now OFF (Claude 2026-12-08, user: "should only show 3D tiles below a certain zoom height"; video 00:31
-            // asked 24-27 finest tiles in 3D vs 15 in Map, 12 blank). 3D uses per-tile detail like iOS FlatTileSelector and
-            // MapLibre tileLod: near tiles are finest and carry buildings, far ground is coarser and flat (OpenFreeMap
-            // Liberty building-3d minzoom 14 = same cut). Set the hook to 15 to bring buildings-to-horizon back.
+                    && styleZoom >= buildingsHorizonZ();
+            // 2026-12-08: 006e428 briefly defaulted this off; the user clarified "you should be on 15 or more for buildings",
+            // so it is back at 15 and NativeGpuRenderer.drawBuildingPass draws no buildings below TESTAPP_BUILDINGS_MIN_Z (15).
             if (mode != MODE_SATELLITE && !buildingsToHorizon
                     && com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_TILE_LOD", 1d) >= 0.5) {
                 java.util.TreeSet<Integer> available = new java.util.TreeSet<>();
@@ -726,6 +724,9 @@ public final class NativeMapView extends GLSurfaceView {
     // Warm-ahead keys (Claude 2026-12-08, user "Ye" to: while Map is idle also prepare the far tiles 3D will need). The
     // tiles the 3D view would request from this camera: same ground window + per-tile detail rule (TileLod) as
     // updateVisible, but at the 3D mode pitch. Nearest first. Hook TESTAPP_WARM3D_AHEAD (1 on / 0 off). UI thread.
+    private static double buildingsHorizonZ() {
+        return com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_BUILDINGS_HORIZON_Z", 15d);
+    }
     private List<TileKey> keysFor3dTilt() {
         if (com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_WARM3D_AHEAD", 1d) < 0.5
                 || com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_TILE_LOD", 1d) < 0.5
@@ -738,6 +739,21 @@ public final class NativeMapView extends GLSurfaceView {
             l = Math.min(l, g[0]); r = Math.max(r, g[0]); t = Math.min(t, g[1]); b = Math.max(b, g[1]);
         }
         int z = tiles.levelFor((int) Math.floor(12 + Math.log(zoom) / Math.log(2)));
+        double styleZoom = Math.log(16.0 * unit() / getResources().getDisplayMetrics().density) / Math.log(2);
+        if (styleZoom >= buildingsHorizonZ()) {   // 3D will ask every finest tile in the window (buildings to the horizon)
+            double span = Math.scalb(1.0, 12 - z);
+            int extent = 1 << z;
+            int gl = (int) Math.floor((centerX + l / unit()) / span), gr = (int) Math.floor((centerX + r / unit()) / span);
+            int gt = Math.max(0, (int) Math.floor((centerY + t / unit()) / span));
+            int gb = Math.min(extent - 1, (int) Math.floor((centerY + b / unit()) / span));
+            List<double[]> grid = new ArrayList<>();
+            for (int y = gt; y <= gb; y++) for (int x = gl; x <= gr; x++)
+                grid.add(new double[] {Math.hypot((x + 0.5) * span - centerX, (y + 0.5) * span - centerY), x, y});
+            grid.sort((a, c) -> Double.compare(a[0], c[0]));
+            List<TileKey> out = new ArrayList<>(grid.size());
+            for (double[] o : grid) out.add(new TileKey(z, Math.floorMod((int) o[1], extent), (int) o[2]));
+            return out;
+        }
         java.util.TreeSet<Integer> available = new java.util.TreeSet<>();
         for (int d = 0; d <= z; d++) { int lv = tiles.levelFor(d); if (lv <= z) available.add(lv); }
         available.add(z);

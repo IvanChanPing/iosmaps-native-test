@@ -1070,6 +1070,11 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         java.util.IdentityHashMap<NativeMapGeometry, Boolean> done = new java.util.IdentityHashMap<>();
         double distance = (height / 2.0) / Math.tan(Math.toRadians(BUILDING_FOV_DEG) / 2);
         boolean trees = com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_TREES", 1d) > 0d;
+        // Buildings only from zoom 15 in (Claude 2026-12-08, user: "you should be on 15 or more for buildings"). Same style
+        // zoom as the 3D logic (Google's scale; Google shows 3D buildings from 17). Trees and the 3D ground still draw.
+        // Live hook TESTAPP_BUILDINGS_MIN_Z (default 15; 0 = always).
+        boolean buildingsOn = Math.log(16.0 * s.unit / s.density) / Math.log(2)
+                >= com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_BUILDINGS_MIN_Z", 15d);
         for (Tile tile : drawn) {
             NativeMapGeometry g = tile.geometry;
             boolean hasTrees = trees && g.trees.groupAsset.length > 0;
@@ -1085,6 +1090,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
                 drawTileTrees(item, g.trees, tx, ty, unit, distance);
                 treeNanosFrame += System.nanoTime() - treeStart;
             }
+            if (!buildingsOn) continue;
             long buildingId = terrain ? item.terrainBuildingsId : item.buildingsId;
             if (buildingId == 0 || (terrain && item.token3dFor != g.token3d)) continue;
             float unit = (float) (s.unit * tile.span);
