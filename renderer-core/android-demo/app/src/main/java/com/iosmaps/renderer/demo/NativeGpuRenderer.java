@@ -725,7 +725,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         long tileStart = System.nanoTime();   // DEBUG perf: split frame time into first-draw (upload) vs resident tiles
         if (!prepare(tile, s)) return false;
         Cached item = cache.get(g.gpuId);
-        BuildingFootprints footprints = item.drawFootprints ? item.footprints : null;
+        BuildingFootprints footprints = item.drawFootprints && footprintsEverywhere(s) ? item.footprints : null;
         drawPrepared(tile, s, styles, z, g, item, footprints);
         long spent = System.nanoTime() - tileStart;
         if (fresh) { freshNanosFrame += spent; freshTilesFrame++; } else residentNanosFrame += spent;
@@ -1148,6 +1148,26 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
     }
     private long perfFarFlat, perfFarTreeSkip, perfTallTiles, perfTinyTiles, perfSectionTiles;
 
+    // Building shapes all on screen or none (Claude 2026-12-08, user screenshot 8:52 tilted Map mode: "I don't like that
+    // there are building shapes that then abruptly stop. It should be all on the screen or nothing"). Building shapes
+    // exist only on z14 tiles (NativeTileClient.BUILDING_MAP_LEVEL); a tilted view asks for coarser tiles far away
+    // (view lod=12:3,14:12), so shapes ended in a hard line. Rule: draw the flat building shapes only when EVERY tile the
+    // view asks for (Scene.required, the exact plan, not transient stand-ins) is at the building level; else none at all.
+    // Live hook TESTAPP_FOOTPRINTS_ALL_OR_NONE (1 on, 0 = old per-tile behaviour). gl3d footprintsHiddenFrames.
+    private Scene footprintScene; private boolean footprintScenePass; private long perfFootprintsHidden;
+    private boolean footprintsEverywhere(Scene s) {
+        if (s == footprintScene) return footprintScenePass;
+        boolean pass = true;
+        if (com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_FOOTPRINTS_ALL_OR_NONE", 1d) >= 0.5) {
+            double buildingSpan = Math.scalb(1.0, 12 - NativeTileClient.BUILDING_MAP_LEVEL);
+            Tile[] plan = s.required != null && s.required.length > 0 ? s.required : s.tiles;
+            for (Tile t : plan) if (t.span > buildingSpan * 1.0001) { pass = false; break; }
+        }
+        if (!pass) perfFootprintsHidden++;
+        footprintScene = s; footprintScenePass = pass;
+        return pass;
+    }
+
     // Existing buildings never vanish while the view changes (Claude 2026-12-08, user: "when zoom and pan sometimes the
     // building layer would disappear and then reappear ... I don't want the existing buildings to disappear").
     // VERIFIED cause (phone log 2026-12-08 12:34Z, build 60eeb44, 3D): cacheDiag uniformUp=2 at 90.4 s and 97.5 s = the
@@ -1526,11 +1546,11 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
                     perfCoverFades, perfEmptyFrames, perfEmptyScene, perfEmptyNoFade));
             // Separate line (the gl line above is cut at DiagLog MAX_LINE 600 characters).
             DiagLog.log(String.format(java.util.Locale.US,
-                    "gl3d farFlat=%d farTreeSkip=%d tallTiles=%d tinyTiles=%d sectionTiles=%d keptBuildingDraws=%d keptBuildingTiles=%d"
+                    "gl3d footprintsHiddenFrames=%d farFlat=%d farTreeSkip=%d tallTiles=%d tinyTiles=%d sectionTiles=%d keptBuildingDraws=%d keptBuildingTiles=%d"
                     + " triFull/f=%d triDrawn/f=%d lodPaths/f=%d lodUploads=%d lodBuiltKB=%d",
-                    perfFarFlat, perfFarTreeSkip, perfTallTiles, perfTinyTiles, perfSectionTiles, perfKeptBuildingDraws, keptBuildings.size(),
+                    perfFootprintsHidden, perfFarFlat, perfFarTreeSkip, perfTallTiles, perfTinyTiles, perfSectionTiles, perfKeptBuildingDraws, keptBuildings.size(),
                     perfTriFull / perfFrames, perfTriDrawn / perfFrames, perfLodPaths / perfFrames, perfLodUploads, TilePath.LOD_BYTES.get() >> 10));
-            perfKeptBuildingDraws = 0;
+            perfKeptBuildingDraws = 0; perfFootprintsHidden = 0;
             perfFarFlat = perfFarTreeSkip = perfTallTiles = perfTinyTiles = perfSectionTiles = 0;
             perfTriFull = perfTriDrawn = perfLodPaths = perfLodUploads = 0;
             perfMaterialWait = 0; perfHoldMixed = 0; perfCoverFades = perfEmptyFrames = perfEmptyScene = perfEmptyNoFade = 0;
