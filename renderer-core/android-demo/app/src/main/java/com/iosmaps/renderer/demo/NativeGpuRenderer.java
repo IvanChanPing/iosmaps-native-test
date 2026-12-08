@@ -119,15 +119,22 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         // Invocation: resident Apple-color tile before draw; exact zoom/style identity invalidates.
         // Contract: stable original tie order, primitive indices only; never retain tile/path arrays.
         // Visual: identical draw order and zoom-dependent styles. Verification: host stable-sort check.
+        // Sort once per whole zoom level (Claude 2026-12-08, Codex frame-drop plan B3): appleOrder reads only
+        // max(0,min(23,(int)z)) (IosRoadStyles.appleOrder), so every fractional pinch step re-sorted every tile for
+        // nothing. Key = that same integer bucket; colours/widths still use the exact fractional z. Hook
+        // TESTAPP_ORDER_BUCKET_CACHE (1 on, 0 = old exact-float key). gl3d sortBuilds counts rebuilds.
         void prepareOrder(NativeMapGeometry g, IosRoadStyles styles, float z) {
-            if (orderStyles == styles && Float.floatToIntBits(orderZoom) == Float.floatToIntBits(z) && orderDetailed == g.detailed) return;
+            boolean bucketed = com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_ORDER_BUCKET_CACHE", 1d) >= 0.5;
+            float key = bucketed ? Math.max(0, Math.min(23, (int) z)) : z;
+            if (orderStyles == styles && Float.floatToIntBits(orderZoom) == Float.floatToIntBits(key) && orderDetailed == g.detailed) return;
+            SORT_BUILDS.incrementAndGet();
             orderDetailed = g.detailed;   // a tile's 3D copy (same gpuId) brings a different detailed array
             polygons = TileDrawOrder.sorted(g.polygons.length, i -> styles.appleOrder(g.polygons[i].style, g.polygons[i].variant, z));
             roads = TileDrawOrder.sorted(g.roads.length, i -> styles.appleOrder(g.roads[i].style, g.roads[i].variant, z));
             surfaces = TileDrawOrder.sorted(g.surfaces.length, i -> styles.appleOrder(g.surfaces[i].style, g.surfaces[i].variant, z));
             detailed = TileDrawOrder.sorted(g.detailed.length, i -> g.detailed[i].style < 0 ? -1
                     : styles.appleOrder(g.detailed[i].style, g.detailed[i].variant, z));
-            orderStyles = styles; orderZoom = z;
+            orderStyles = styles; orderZoom = key;
         }
     }
     // Upload budget (Claude 2026-12-01 perf): phone trace showed 40-144 ms frames exactly when several new tiles
@@ -200,7 +207,10 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
     }
     @Override public void onSurfaceChanged(GL10 gl, int w, int h) {
         width = w; height = h;
-        if (!benchDone && owner != 0 && !failed) {   // DEBUG: once per process, measures this phone's GPU upload speed
+        // Startup GPU speed test OFF by default (Claude 2026-12-08, Codex frame-drop plan C1): 15 uploads of up to 8 MB,
+        // each followed by glFinish, on the GL thread before the first map frame. Hook TESTAPP_GPU_BENCH (0 off, 1 old).
+        if (!benchDone && owner != 0 && !failed
+                && com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_GPU_BENCH", 0d) >= 0.5) {   // DEBUG: once per process, measures this phone's GPU upload speed
             benchDone = true;
             try {
                 for (int size : new int[] {256 << 10, 1 << 20, 2 << 20, 4 << 20, 8 << 20})
@@ -230,9 +240,38 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
     // Verification: projection JVM test and javac; device presentation not exercised.
     @Override public void onDrawFrame(GL10 gl) {
         long hintStart = System.nanoTime();
-        try { drawFrameBody(gl); } finally { glHint.report(System.nanoTime() - hintStart); }
+        try { drawFrameBody(gl); } finally {
+            long total = System.nanoTime() - hintStart;
+            glHint.report(total);
+            slowFrame(total);
+        }
+    }
+    // Slow-frame record (Claude 2026-12-08, Codex frame-drop plan C1): the gl line only keeps per-second maxima of each
+    // phase, so a 148 ms frame could not be split into its parts. Every callback over TESTAPP_SLOW_FRAME_MS (12) logs
+    // one "slowFrame" line with that frame's own phases (us): map pass total, uploads, fresh/resident tile draws,
+    // direct/stencil paths, trees, labels, GPU-tile retirement, and other = callback - map - retire (nav, glass, hint).
+    // Bounded: at most TESTAPP_SLOW_FRAME_PER_S (8) lines per second, the rest counted in slowFrameDropped.
+    private long mapNanosFrame, labelNanosFrame, retireNanosFrame, evictedFrame;
+    private long slowWindow, slowLogged, slowDropped;
+    private void slowFrame(long total) {
+        com.iosmaps.rea.flyover.FlyoverRules r = com.iosmaps.rea.flyover.FlyoverRules.INSTANCE;
+        if (total < (long) (r.dbl("TESTAPP_SLOW_FRAME_MS", 12d) * 1e6)) return;
+        long now = System.nanoTime();
+        if (now - slowWindow >= 1_000_000_000L) {
+            if (slowDropped > 0) DiagLog.log("slowFrameDropped n=" + slowDropped);
+            slowWindow = now; slowLogged = 0; slowDropped = 0;
+        }
+        if (slowLogged >= (long) r.dbl("TESTAPP_SLOW_FRAME_PER_S", 8d)) { slowDropped++; return; }
+        slowLogged++;
+        DiagLog.log("slowFrame f=" + frame + " totalUs=" + total / 1000 + " mapUs=" + mapNanosFrame / 1000
+                + " uploadUs=" + uploadNanosFrame / 1000 + " pieces=" + uploadPiecesFrame + " uploadKB=" + (uploadedThisFrame >> 10)
+                + " freshUs=" + freshNanosFrame / 1000 + " freshTiles=" + freshTilesFrame + " residentUs=" + residentNanosFrame / 1000
+                + " directUs=" + directNanosFrame / 1000 + " stencilUs=" + stencilNanosFrame / 1000 + " treeUs=" + treeNanosFrame / 1000
+                + " labelUs=" + labelNanosFrame / 1000 + " retireUs=" + retireNanosFrame / 1000 + " evicted=" + evictedFrame
+                + " otherUs=" + Math.max(0, total - mapNanosFrame - retireNanosFrame) / 1000);
     }
     private void drawFrameBody(GL10 gl) {
+        mapNanosFrame = labelNanosFrame = retireNanosFrame = evictedFrame = 0;
         Scene s = scene;
         NavGlLayer.DrawList navigation = nav.snapshot();
         drawMapFrame(gl, s);
@@ -428,18 +467,21 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
                 android.os.Trace.endSection();
                 long labelsSpent = System.nanoTime() - labelsStarted;
                 perfLabelNanos += labelsSpent; perfLabelMax = Math.max(perfLabelMax, labelsSpent);
+                labelNanosFrame = labelsSpent;
             }
             if (labelsAgain) perfLabelAgain++;
             perf(started, value.tiles.length);
             Runnable again = renderAgain;
             if ((deferredThisFrame > 0 || animating || liveAgain || labelsAgain || buildingRising) && again != null) again.run();
+            long retireStart = System.nanoTime();
             Iterator<Map.Entry<Long, Cached>> entries = cache.entrySet().iterator();
             while ((cache.size() > GPU_TILES || gpuBytes > GPU_BUDGET_BYTES || trimRequested) && entries.hasNext()) {
                 Cached item = entries.next().getValue();
                 if (item.frame == frame) continue;
                 evict(item);
-                entries.remove(); perfEvicted++;
+                entries.remove(); perfEvicted++; evictedFrame++;
             }
+            retireNanosFrame = System.nanoTime() - retireStart;
             if (trimRequested) { trimRequested = false; DiagLog.log("memTrim v=1 gpu gpuMB=" + (gpuBytes >> 20) + " gpuTiles=" + cache.size()); }
         } catch (RuntimeException error) { fail(error); }
     }
@@ -1491,6 +1533,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
     private long freshNanosFrame, residentNanosFrame, freshTilesFrame;
     private long perfFreshMaxNanos, perfFreshTiles, perfResidentMaxNanos;
     private long uploadNanosFrame, stencilNanosFrame, directNanosFrame, treeNanosFrame, perfTreeMax;
+    static final java.util.concurrent.atomic.AtomicLong SORT_BUILDS = new java.util.concurrent.atomic.AtomicLong();   // prepareOrder rebuilds (gl3d sortBuilds)
     private static final long UPLOAD_TIME_BUDGET_NS = 4_000_000L;   // of an 11.1 ms (90 Hz) frame
     private int uploadPiecesFrame; private long perfPiecesMax, perfUploadBytesMax;
     private long perfUploadMax, perfStencilMax, perfDirectMax, perfLate, perfEvicted;
@@ -1535,6 +1578,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
     private long perfLabelNanos, perfLabelMax, perfLabelAgain;
     private void perf(long started, int tiles) {
         long spent = System.nanoTime() - started;
+        mapNanosFrame = spent;
         long s = stats(owner);
         perfFrames++; perfNanos += spent; perfMax = Math.max(perfMax, spent);
         perfDirect += s >>> 32; perfStencil += s & 0xffffffffL; perfTiles += tiles; perfDeferred += deferredThisFrame;
@@ -1569,10 +1613,10 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             // Separate line (the gl line above is cut at DiagLog MAX_LINE 600 characters).
             DiagLog.log(String.format(java.util.Locale.US,
                     "gl3d footprintsHiddenFrames=%d farFlat=%d farTreeSkip=%d tallTiles=%d tinyTiles=%d sectionTiles=%d keptBuildingDraws=%d keptBuildingTiles=%d"
-                    + " triFull/f=%d triDrawn/f=%d lodPaths/f=%d lodUploads=%d lodBuiltKB=%d roadBedHiddenFrames=%d",
+                    + " triFull/f=%d triDrawn/f=%d lodPaths/f=%d lodUploads=%d lodBuiltKB=%d roadBedHiddenFrames=%d sortBuilds=%d",
                     perfFootprintsHidden, perfFarFlat, perfFarTreeSkip, perfTallTiles, perfTinyTiles, perfSectionTiles, perfKeptBuildingDraws, keptBuildings.size(),
                     perfTriFull / perfFrames, perfTriDrawn / perfFrames, perfLodPaths / perfFrames, perfLodUploads, TilePath.LOD_BYTES.get() >> 10,
-                    perfRoadBedHidden));
+                    perfRoadBedHidden, SORT_BUILDS.getAndSet(0)));
             perfKeptBuildingDraws = 0; perfFootprintsHidden = 0; perfRoadBedHidden = 0;
             perfFarFlat = perfFarTreeSkip = perfTallTiles = perfTinyTiles = perfSectionTiles = 0;
             perfTriFull = perfTriDrawn = perfLodPaths = perfLodUploads = 0;
