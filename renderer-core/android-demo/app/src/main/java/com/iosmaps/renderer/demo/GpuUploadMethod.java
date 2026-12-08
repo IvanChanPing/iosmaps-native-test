@@ -2,7 +2,8 @@ package com.iosmaps.renderer.demo;
 
 /** Purpose: stable upload preference names and the Build 1 acyclic candidate order.
  * Invocation: Map's five-choice GPU upload button and GL frame selection.
- * Contract: only Current is built in step 1; preference changes never migrate residents.
+ * Contract: all five are built (3 = shared-EGL-context worker, 4 = AHB-backed persistent slabs);
+ * each is eligible only after its own onSurfaceCreated probe. Preference changes never migrate residents.
  * Verification: host JVM checks all five permutations, rejection and fallback order.
  */
 final class GpuUploadMethod {

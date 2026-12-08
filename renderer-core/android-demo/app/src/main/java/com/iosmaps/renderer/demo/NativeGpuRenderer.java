@@ -200,7 +200,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
     private long uploadFrame, uploadContext, uploadRevision = -1, uploadPreviousStart;
     private int uploadRequested;
     private int uploadActive;
-    private boolean ordinaryPoolAvailable, persistentPoolAvailable, geometryPressure;
+    private boolean ordinaryPoolAvailable, persistentPoolAvailable, sharedContextAvailable, hardwareBufferAvailable, geometryPressure;
     private long geometryStatsAt;
     private long geometryCapacityDefers;
     private long geometryPressureBytes;
@@ -223,12 +223,13 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         uploadActive = 0;
         for (int i = 0; i < candidates.length; i++) {
             if (candidates[i] == 0 || (candidates[i] == 1 && ordinaryPoolAvailable)
-                    || (candidates[i] == 2 && persistentPoolAvailable)) {
+                    || (candidates[i] == 2 && persistentPoolAvailable) || (candidates[i] == 3 && sharedContextAvailable)
+                    || (candidates[i] == 4 && hardwareBufferAvailable)) {
                 uploadActive = candidates[i]; break;
             }
             DiagLog.log("guFallback v=1 s=" + uploadSession + " c=" + uploadContext + " rev=" + uploadRevision
                     + " method=" + candidates[i] + " next=" + candidates[i + 1]
-                    + " reason=" + (candidates[i] == 1 || candidates[i] == 2 ? "probe-failed" : "not-built"));
+                    + " reason=probe-failed");
         }
         DiagLog.log("guSwitch v=1 s=" + uploadSession + " c=" + uploadContext + " rev=" + uploadRevision
                 + " old=" + previous + " requested=" + uploadRequested + " active=" + uploadActive + " origin=" + selection.getOrigin()
@@ -277,7 +278,8 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         catch (RuntimeException | UnsatisfiedLinkError error) { fail(error); }
         uploadContext++; uploadRevision = -1;
         geometryJobs.contextLost(uploadContext);
-        ordinaryPoolAvailable = persistentPoolAvailable = false; geometryPressure = false; geometryCapacityDefers = 0;
+        ordinaryPoolAvailable = persistentPoolAvailable = sharedContextAvailable = hardwareBufferAvailable = false;
+        geometryPressure = false; geometryCapacityDefers = 0;
         geometryPressureBytes = 0;
         if (owner != 0 && !failed) {
             reportUploadCapabilities(config);
@@ -287,6 +289,14 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             result = probeGeometry(owner, 2);
             persistentPoolAvailable = "ok".equals(result);
             uploadJobLog("guCap v=1 c=" + uploadContext + " method=2 flags=write,persistent,coherent fill=array-copy probe=" + result.replace(' ', '_'));
+            // Method 3: worker thread with a second EGL context sharing this one (dedicated buffers, fence adopt).
+            result = probeGeometry(owner, 3);
+            sharedContextAvailable = "ok".equals(result);
+            uploadJobLog("guCap v=1 c=" + uploadContext + " method=3 storage=dedicated fill=shared-context-worker probe=" + result.replace(' ', '_'));
+            // Method 4: AHardwareBuffer BLOB slabs imported via GL_EXT_external_buffer, persistent map, CPU writer.
+            result = probeGeometry(owner, 4);
+            hardwareBufferAvailable = "ok".equals(result);
+            uploadJobLog("guCap v=1 c=" + uploadContext + " method=4 storage=ahb-blob flags=write,persistent,coherent fill=array-copy probe=" + result.replace(' ', '_'));
         }
     }
     @Override public void onSurfaceChanged(GL10 gl, int w, int h) {
@@ -348,7 +358,9 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
                                 + " maps=" + memory[5] + " unmaps=" + memory[6] + " reuse=" + memory[7]
                                 + " pending=" + memory[8] + " error=" + memory[9]
                                 + " copied=" + memory[10] + " workerNs=" + memory[11] + " submitted=" + memory[12]
-                                + " wakeErrors=" + memory[13] + " capacityDefers=" + memory[14] + " shortfall=" + memory[15]);
+                                + " wakeErrors=" + memory[13] + " capacityDefers=" + memory[14] + " shortfall=" + memory[15]
+                                + (memory.length >= 20 ? " sharedSubmitted=" + memory[16] + " sharedAdopted=" + memory[17]
+                                        + " sharedFailed=" + memory[18] + " ahbSlabs=" + memory[19] : ""));
                     }
                 }
             }

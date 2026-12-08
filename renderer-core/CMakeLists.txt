@@ -11,4 +11,4 @@ target_compile_features(iosmaps_renderer PRIVATE cxx_std_17)
 target_compile_options(iosmaps_renderer PRIVATE -O2)
 # Persistent storage resolves its extension in the current EGL context; CPU copies
 # use the platform C++ threading runtime, without a second GL context.
-target_link_libraries(iosmaps_renderer PRIVATE z GLESv3 EGL)
+target_link_libraries(iosmaps_renderer PRIVATE z GLESv3 EGL android)

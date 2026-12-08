@@ -50,7 +50,7 @@ final class GpuUploadJobs {
         final long id, vertexName, vertexBase, vertexBytes, indexName, indexBase, indexBytes, vertexRevision, indexRevision;
         final int backend;
         Allocation(long[] a, long bytes) {
-            if (a == null || a.length != 10 || a[0] <= 0 || a[1] < 0 || a[1] > 2 || a[2] < 0 || a[3] < 0
+            if (a == null || a.length != 10 || a[0] <= 0 || a[1] < 0 || a[1] > 4 || a[2] < 0 || a[3] < 0
                     || a[4] < 0 || a[5] < 0 || a[6] < 0 || a[7] < 0 || a[8] < 0 || a[9] < 0
                     || (a[1] == 0 && (a[3] != 0 || a[6] != 0))
                     || a[4] > Long.MAX_VALUE - a[7]

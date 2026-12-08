@@ -4,6 +4,11 @@
 #include <GLES2/gl2ext.h>
 #include <EGL/egl.h>
 #include "geometry_writer.hpp"
+#include "shared_geometry_uploader.hpp"
+#if defined(__ANDROID__)
+#include <EGL/eglext.h>
+#include <android/hardware_buffer.h>
+#endif
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -65,11 +70,12 @@ public:
         std::uint64_t allocations = 0, updates = 0, maps = 0, unmaps = 0, reuses = 0;
         std::uint64_t copiedBytes = 0, workerNanos = 0, submitted = 0, capacityDefers = 0;
         std::size_t capacityShortfall = 0;
+        std::uint64_t sharedSubmitted = 0, sharedAdopted = 0, sharedFailures = 0, hardwareSlabs = 0;
         GLenum waitError = GL_NO_ERROR;
     } stats;
 
     GeometrySlice allocate(std::size_t bytes, unsigned backend = 1) {
-        if (backend != 1 && backend != 2) throw std::invalid_argument("Invalid slab backend");
+        if (backend != 1 && backend != 2 && backend != 4) throw std::invalid_argument("Invalid slab backend");
         if (bytes == 0) return {backend, 0, 0, 0, ++revision_};
         if (bytes > limit_ || bytes > static_cast<std::size_t>(PTRDIFF_MAX) - 15) throw GeometryDeferred();
         const auto size = align(bytes);
@@ -90,7 +96,13 @@ public:
         GLenum error = glGetError();
         const char* operation = "slab-create";
         void* pointer = nullptr;
-        if (error == GL_NO_ERROR && backend == 2) {
+        void* hardware = nullptr;
+        if (error == GL_NO_ERROR && backend == 4) {
+            // Method 4: the slab's storage is an AHardwareBuffer BLOB imported with
+            // GL_EXT_external_buffer, then mapped persistent/coherent exactly like method 2,
+            // so the same CPU writer and offset code fill it. Any step failing names itself.
+            operation = importHardware(capacity, &hardware, &pointer, error);
+        } else if (error == GL_NO_ERROR && backend == 2) {
             auto storage = reinterpret_cast<PFNGLBUFFERSTORAGEEXTPROC>(eglGetProcAddress("glBufferStorageEXT"));
             if (!storage) { glDeleteBuffers(1, &name); throw std::runtime_error("persistent storage function unavailable"); }
             constexpr GLbitfield flags = GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT_EXT | GL_MAP_COHERENT_BIT_EXT;
@@ -104,11 +116,14 @@ public:
             glBufferData(GL_COPY_WRITE_BUFFER, static_cast<GLsizeiptr>(capacity), nullptr, GL_STATIC_DRAW);
             error = glGetError(); operation = "ordinary-storage";
         }
-        if (!name || error != GL_NO_ERROR || (backend == 2 && !pointer)) {
+        if (!name || error != GL_NO_ERROR || ((backend == 2 || backend == 4) && !pointer)) {
+            if (pointer) glUnmapBuffer(GL_COPY_WRITE_BUFFER);
             if (name) glDeleteBuffers(1, &name);
+            releaseHardware(hardware);
             throw std::runtime_error(std::string(operation) + " GLES error " + std::to_string(error));
         }
-        Slab slab{name, capacity, {}, backend, pointer};
+        Slab slab{name, capacity, {}, backend, pointer, hardware};
+        if (hardware) ++stats.hardwareSlabs;
         if (capacity > size) slab.free.emplace(size, capacity - size);
         slabs_.push_back(std::move(slab));
         stats.committed += capacity; stats.live += bytes; ++stats.allocations;
@@ -123,7 +138,7 @@ public:
     std::shared_ptr<GeometryWriter::Task> submit(const GeometrySlice& slice,
             std::shared_ptr<const std::vector<std::uint8_t>> bytes) {
         auto& slab = find(slice.name);
-        if (slice.backend != 2 || !slab.pointer || bytes->size() != slice.length
+        if ((slice.backend != 2 && slice.backend != 4) || !slab.pointer || bytes->size() != slice.length
                 || slice.offset > slab.capacity || slice.length > slab.capacity - slice.offset)
             throw std::invalid_argument("Invalid persistent fill range");
         // Reserve tracking before starting the write: a tracking allocation failure
@@ -137,9 +152,60 @@ public:
         return task;
     }
     bool wait(const std::shared_ptr<GeometryWriter::Task>& task) { return writer_.wait(task); }
-    void stopWriters() { writer_.stop(); }
-    void setWake(std::function<bool()> wake) { writer_.setWake(std::move(wake)); }
-    std::uint64_t wakeErrors() const { return writer_.wakeErrors.load(); }
+    void stopWriters() { writer_.stop(); shared_.stop(); }
+    void setWake(std::function<bool()> wake) { shared_.setWake(wake); writer_.setWake(std::move(wake)); }
+    std::uint64_t wakeErrors() const { return writer_.wakeErrors.load() + shared_.wakeErrors.load(); }
+
+    // Purpose: method 3 shared-context uploads, charged like dedicated method-0 stores.
+    // Invocation: RetainedGpuBuffer backend 3 on the GL thread (map context current).
+    // Contract: submitShared reserves the physical bytes first (may throw GeometryDeferred);
+    // a null task means the worker queue is saturated: the reservation is undone and the
+    // caller stays pending without physical pressure. pollShared never waits: Pending,
+    // Ready (fence signalled, sync deleted, name owned by the caller) or Failed (the
+    // caller uploads the same bytes the current way and the failure is counted).
+    // Verification: verify_shared_upload host checks; Adreno behaviour in the phone run.
+    enum class SharedState { Pending, Ready, Failed };
+    std::shared_ptr<SharedGeometryUploader::Task> submitShared(std::shared_ptr<const std::vector<std::uint8_t>> bytes) {
+        const auto size = bytes->size();
+        reserveDedicated(size);
+        std::shared_ptr<SharedGeometryUploader::Task> task;
+        try { if (shared_.start()) task = shared_.submit(std::move(bytes)); }
+        catch (...) { stats.committed -= size; stats.live -= size; throw; }
+        if (!task) {
+            stats.committed -= size; stats.live -= size;
+            if (!shared_.accepting()) {   // setup failed or stopped: caller uploads the current way
+                ++stats.sharedFailures;
+                throw std::runtime_error("shared-context unavailable: " + shared_.setup());
+            }
+            throw GeometryDeferred();   // queue saturation only; capacityShortfall untouched
+        }
+        ++stats.sharedSubmitted;
+        return task;
+    }
+    SharedState pollShared(const std::shared_ptr<SharedGeometryUploader::Task>& task) {
+        if (!task->done.load(std::memory_order_acquire)) return SharedState::Pending;
+        if (!task->failure.empty()) { stats.committed -= task->source->size(); stats.live -= task->source->size(); ++stats.sharedFailures; return SharedState::Failed; }
+        const auto status = glClientWaitSync(task->fence, 0, 0);
+        if (status == GL_TIMEOUT_EXPIRED) return SharedState::Pending;
+        glDeleteSync(task->fence); task->fence = nullptr;
+        if (status == GL_WAIT_FAILED) {
+            task->failure = "client-wait gl=" + std::to_string(glGetError());
+            glDeleteBuffers(1, &task->name); task->name = 0;
+            stats.committed -= task->source->size(); stats.live -= task->source->size(); ++stats.sharedFailures;
+            return SharedState::Failed;
+        }
+        stats.copiedBytes += task->source->size(); stats.workerNanos += task->nanos; ++stats.sharedAdopted;
+        return SharedState::Ready;
+    }
+    void abandonShared(const std::shared_ptr<SharedGeometryUploader::Task>& task) {
+        if (!task) return;
+        // Only unconsumed tasks reach here (a polled Ready/Failed task is no longer held),
+        // so its reservation is always still charged.
+        shared_.abandon(task);
+        stats.committed -= task->source->size(); stats.live -= task->source->size();
+    }
+    bool waitShared(const std::shared_ptr<SharedGeometryUploader::Task>& task) { return shared_.wait(task); }
+    const std::string& sharedSetup() const { return shared_.setup(); }
 
     // Purpose: compare core subdata and ordinary map/unmap using identical slices.
     // Invocation: one final native CPU-vector copy, not a producer-direct claim.
@@ -238,12 +304,13 @@ public:
     }
 
 private:
-    struct Slab { GLuint name; std::size_t capacity; std::map<std::size_t, std::size_t> free; unsigned backend; void* pointer; };
+    struct Slab { GLuint name; std::size_t capacity; std::map<std::size_t, std::size_t> free; unsigned backend; void* pointer; void* hardware; };
     struct Batch { GLsync fence; std::vector<GeometrySlice> slices; bool quarantined; };
     std::vector<Slab> slabs_;
     std::vector<GeometrySlice> pending_;
     std::vector<Batch> batches_;
     GeometryWriter writer_;
+    SharedGeometryUploader shared_;   // declared after writer_: destroyed (joined) first
     std::map<std::uint64_t, std::shared_ptr<GeometryWriter::Task>> tasks_;
     std::vector<GeometrySlice> cpuRetired_;
     void collectWriters() {
@@ -260,6 +327,47 @@ private:
     static void destroySlab(const Slab& slab) {
         if (slab.pointer) { glBindBuffer(GL_COPY_WRITE_BUFFER, slab.name); glUnmapBuffer(GL_COPY_WRITE_BUFFER); }
         glDeleteBuffers(1, &slab.name);
+        releaseHardware(slab.hardware);   // after the GL name: the import no longer references it
+    }
+    static void releaseHardware(void* hardware) {
+#if defined(__ANDROID__)
+        if (hardware) AHardwareBuffer_release(static_cast<AHardwareBuffer*>(hardware));
+#else
+        (void) hardware;
+#endif
+    }
+    // Purpose: method 4 slab storage. BLOB AHB (CPU_WRITE_OFTEN | GPU_DATA_BUFFER),
+    // eglGetNativeClientBufferANDROID, glBufferStorageExternalEXT with the method-2
+    // flags, then one persistent map. Returns the failing operation name; error is set
+    // nonzero on any failure so the caller rolls back and the probe reports the step.
+    static const char* importHardware(std::size_t capacity, void** hardware, void** pointer, GLenum& error) {
+#if defined(__ANDROID__)
+        auto client = reinterpret_cast<PFNEGLGETNATIVECLIENTBUFFERANDROIDPROC>(eglGetProcAddress("eglGetNativeClientBufferANDROID"));
+        auto external = reinterpret_cast<PFNGLBUFFERSTORAGEEXTERNALEXTPROC>(eglGetProcAddress("glBufferStorageExternalEXT"));
+        if (!client || !external) { error = GL_INVALID_OPERATION; return "ahb-functions-unavailable"; }
+        if (capacity > 0xffffffffu) { error = GL_INVALID_VALUE; return "ahb-too-large"; }
+        AHardwareBuffer_Desc desc{};
+        desc.width = static_cast<std::uint32_t>(capacity); desc.height = 1; desc.layers = 1;
+        desc.format = AHARDWAREBUFFER_FORMAT_BLOB;
+        desc.usage = AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN | AHARDWAREBUFFER_USAGE_GPU_DATA_BUFFER;
+        AHardwareBuffer* buffer = nullptr;
+        const int allocated = AHardwareBuffer_allocate(&desc, &buffer);
+        if (allocated != 0 || !buffer) { error = static_cast<GLenum>(allocated ? allocated : -1); return "ahb-allocate"; }
+        *hardware = buffer;
+        EGLClientBuffer native = client(buffer);
+        if (!native) { error = static_cast<GLenum>(eglGetError()); return "ahb-client-buffer"; }
+        constexpr GLbitfield flags = GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT_EXT | GL_MAP_COHERENT_BIT_EXT;
+        external(GL_COPY_WRITE_BUFFER, 0, static_cast<GLsizeiptr>(capacity), native, flags);
+        error = glGetError();
+        if (error != GL_NO_ERROR) return "ahb-import";
+        *pointer = glMapBufferRange(GL_COPY_WRITE_BUFFER, 0, static_cast<GLsizeiptr>(capacity), flags);
+        error = glGetError();
+        if (!*pointer && error == GL_NO_ERROR) error = GL_INVALID_OPERATION;
+        return "ahb-map";
+#else
+        (void) capacity; (void) hardware; (void) pointer;
+        error = GL_INVALID_OPERATION; return "ahb-not-android";
+#endif
     }
     std::size_t limit_, slabSize_;
     std::uint64_t revision_ = 0;

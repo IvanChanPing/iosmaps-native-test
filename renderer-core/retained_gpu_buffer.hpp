@@ -91,11 +91,15 @@ public:
     std::size_t upload() {
         if (bytes_->empty()) return 0;
         if (allocated_ && dirtyBegin_ == dirtyEnd_) return 0;
-        if (pool_ && pooled_) {
+        if (pool_ && pooled_ && backend_ == 3) {
+            if (const auto sent = uploadShared()) return sent;
+            // Shared-context failure: fall through to the current dedicated upload of the
+            // same bytes. slice_ reports backend 0 so the descriptor shows the real owner.
+        } else if (pool_ && pooled_) {
             GeometrySlice candidate;
-            if (backend_ == 2) {
+            if (backend_ == 2 || backend_ == 4) {   // 4 = same writer path on AHB-backed slabs
                 if (!fill_) {
-                    candidate_ = pool_->allocate(bytes_->size(), 2);
+                    candidate_ = pool_->allocate(bytes_->size(), backend_);
                     try { fill_ = pool_->submit(candidate_, bytes_); }
                     catch (...) { pool_->discard(candidate_); candidate_ = {}; throw; }
                 }
@@ -106,12 +110,12 @@ public:
                 try { pool_->fill(candidate, bytes_->data(), mapped_); }
                 catch (...) { pool_->discard(candidate); throw; }
             }
-            if (slice_.length) pool_->retire(slice_);
+            retireOwned();
             slice_ = candidate; name_ = candidate.name; revision_ = candidate.revision;
             allocated_ = true; dirtyBegin_ = dirtyEnd_ = 0;
             return bytes_->size();
         }
-        if (pool_ && !allocated_) {
+        if (pool_ && (!allocated_ || (pooled_ && backend_ == 3))) {
             // Dedicated method 0 remains a distinct store; its physical bytes stay
             // charged until a frame fence permits deletion of any superseded name.
             pool_->reserveDedicated(bytes_->size());
@@ -121,8 +125,9 @@ public:
                 glBindBuffer(GL_COPY_WRITE_BUFFER, candidate); check("glBindBuffer");
                 glBufferData(GL_COPY_WRITE_BUFFER, bytes_->size(), bytes_->data(), GL_STATIC_DRAW); check("glBufferData");
             } catch (...) { pool_->cancelDedicated(candidate, bytes_->size()); throw; }
-            if (name_) pool_->retireDedicated(name_, dedicatedBytes_);
+            retireOwned();
             name_ = candidate; dedicatedBytes_ = bytes_->size(); allocated_ = true; ++revision_;
+            if (pooled_) slice_ = {0, candidate, 0, bytes_->size(), revision_};   // method-3 fallback
             dirtyBegin_ = dirtyEnd_ = 0; return bytes_->size();
         }
         if (name_ == 0) {
@@ -153,7 +158,12 @@ public:
     GLuint name() const { return name_; }
     std::size_t size() const { return bytes_->size(); }
     // Isolated correctness probes only; production never calls the blocking path.
-    void waitFill() { if (fill_ && !pool_->wait(fill_)) throw std::runtime_error("CPU fill probe deadline exceeded"); }
+    void waitFill() {
+        if (fill_ && !pool_->wait(fill_)) throw std::runtime_error("CPU fill probe deadline exceeded");
+        if (shared_ && !pool_->waitShared(shared_)) throw std::runtime_error("Shared-context probe deadline exceeded");
+        if (shared_ && shared_->fence) glClientWaitSync(shared_->fence, 0, 1000000000ull);   // probe only
+    }
+    const std::string& sharedFailure() const { return sharedFailure_; }
     GeometrySlice slice() const {
         if (!bytes_->empty() && (!allocated_ || dirtyBegin_ != dirtyEnd_))
             throw std::logic_error("Geometry allocation is not ready");
@@ -169,11 +179,7 @@ public:
     // Verification: host deletion followed by recreation and exact readback.
     void release() {
         cancelFill();
-        if (pool_) {
-            if (pooled_) { if (slice_.length) pool_->retire(slice_); }
-            else if (name_) pool_->retireDedicated(name_, dedicatedBytes_);
-            contextLost(); return;
-        }
+        if (pool_) { retireOwned(); contextLost(); return; }
         if (name_ != 0) {
             glDeleteBuffers(1, &name_);
             check("glDeleteBuffers");
@@ -187,6 +193,7 @@ public:
     // Verification: host destroys/recreates EGL context before reupload/readback.
     void contextLost() {
         fill_.reset(); candidate_ = {}; // pool shutdown has joined writers before this path
+        shared_.reset();
         name_ = 0;
         slice_ = {}; dedicatedBytes_ = 0;
         allocated_ = false;
@@ -197,6 +204,36 @@ public:
 private:
     void cancelFill() {
         if (fill_) { pool_->retire(candidate_); fill_.reset(); candidate_ = {}; }
+        if (shared_) { pool_->abandonShared(shared_); shared_.reset(); }
+    }
+    // Retire whatever store this buffer currently owns behind the frame fence:
+    // slab slices (1/2/4) free their range; dedicated names (0, 3, method-3 fallback) delete.
+    void retireOwned() {
+        if (pooled_) {
+            if (!slice_.length) return;
+            if (slice_.backend == 0 || slice_.backend == 3) pool_->retireDedicated(slice_.name, slice_.length);
+            else pool_->retire(slice_);
+            slice_ = {};
+        } else if (name_) pool_->retireDedicated(name_, dedicatedBytes_);
+    }
+    // Purpose: method 3 — hand the bytes to the shared-context worker, adopt on its fence.
+    // Returns bytes adopted, or 0 when the worker failed (caller uploads them inline).
+    // Pending/queue saturation/physical capacity throw GeometryPending/GeometryDeferred.
+    std::size_t uploadShared() {
+        if (!shared_) {
+            try { shared_ = pool_->submitShared(bytes_); }
+            catch (const GeometryDeferred&) { throw; }
+            catch (const std::exception& error) { sharedFailure_ = error.what(); return 0; }
+        }
+        const auto state = pool_->pollShared(shared_);
+        if (state == GeometryPool::SharedState::Pending) throw GeometryPending();
+        auto task = std::move(shared_); shared_.reset();
+        if (state == GeometryPool::SharedState::Failed) { sharedFailure_ = task->failure; return 0; }
+        retireOwned();
+        ++revision_;
+        slice_ = {3, task->name, 0, bytes_->size(), revision_};
+        name_ = task->name; allocated_ = true; dirtyBegin_ = dirtyEnd_ = 0;
+        return bytes_->size();
     }
     static void check(const char* operation) {
         GLenum error = glGetError();
@@ -210,6 +247,8 @@ private:
     unsigned backend_ = 1;
     GeometrySlice candidate_;
     std::shared_ptr<GeometryWriter::Task> fill_;
+    std::shared_ptr<SharedGeometryUploader::Task> shared_;
+    std::string sharedFailure_;
     GeometrySlice slice_;
     std::size_t dedicatedBytes_ = 0;
     GLuint name_ = 0;

@@ -68,14 +68,24 @@ private:
         GL_STENCIL_TEST, GL_DITHER, GL_RASTERIZER_DISCARD, GL_SAMPLE_COVERAGE, GL_SAMPLE_ALPHA_TO_COVERAGE};
 };
 
-inline bool probeOrdinaryGeometry(unsigned method = 1) {
-    if (method == 2) {
-        const auto* extensions = reinterpret_cast<const char*>(glGetString(GL_EXTENSIONS));
-        if (!extensions || (std::string(" ") + extensions + " ").find(" GL_EXT_buffer_storage ") == std::string::npos
-                || !eglGetProcAddress("glBufferStorageEXT")) return false;
+// Purpose: the same isolated smoke draw for every Build 1 method, returning "ok" or the
+// first failing step (extension, AHB import operation, shared-context setup/fallback,
+// zero base, bytes, pixel). Methods 3/4 additionally require the descriptor to report
+// the method itself, so a silent fallback to current storage cannot pass as method 3.
+// Invocation: onSurfaceCreated (JNI probeGeometry) and host verifiers.
+inline std::string probeGeometry(unsigned method = 1) {
+    const auto* extensions = reinterpret_cast<const char*>(glGetString(GL_EXTENSIONS));
+    const std::string gl = std::string(" ") + (extensions ? extensions : "") + " ";
+    if ((method == 2 || method == 4) && (gl.find(" GL_EXT_buffer_storage ") == std::string::npos
+            || !eglGetProcAddress("glBufferStorageEXT"))) return "no-GL_EXT_buffer_storage";
+    if (method == 4) {
+        if (gl.find(" GL_EXT_external_buffer ") == std::string::npos) return "no-GL_EXT_external_buffer";
+        const char* egl = eglQueryString(eglGetCurrentDisplay(), EGL_EXTENSIONS);
+        if (!egl || (std::string(" ") + egl + " ").find(" EGL_ANDROID_get_native_client_buffer ") == std::string::npos)
+            return "no-EGL_ANDROID_get_native_client_buffer";
     }
     GeometryProbeTarget target;
-    if (!target.complete()) return false;
+    if (!target.complete()) return "probe-target-incomplete";
     TileGpuRenderer scratch;
     try {
         const float xy[] = {0, 0, 1, 0, 0, 1};
@@ -89,29 +99,40 @@ inline bool probeOrdinaryGeometry(unsigned method = 1) {
             std::vector<std::uint8_t> elements(sizeof(indices)); std::memcpy(elements.data(), indices, sizeof(indices));
             auto id = scratch.add(bytes, elements, false, false); scratch.waitGeometry(id);
             const auto a = scratch.allocation(id);
-            if (!a.vertices.offset || !a.indices.offset) { scratch.release(true); return false; }
+            if (method == 3) {
+                if (a.vertices.backend != 3 || a.indices.backend != 3) {
+                    const auto why = "shared-fallback " + scratch.sharedGeometrySetup() + " " + scratch.sharedGeometryFailure(id);
+                    scratch.release(true); return why;
+                }
+            } else if (!a.vertices.offset || !a.indices.offset) { scratch.release(true); return "zero-base"; }
             glBindBuffer(GL_COPY_READ_BUFFER, a.vertices.name);
             GLuint readback = 0;
-            if (method == 2) {
+            if (method == 2 || method == 4) {
                 // Correctness only: persistent write-only mapping stays untouched.
                 glGenBuffers(1, &readback); glBindBuffer(GL_COPY_WRITE_BUFFER, readback);
                 glBufferData(GL_COPY_WRITE_BUFFER, a.vertices.length, nullptr, GL_STREAM_READ);
                 glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, a.vertices.offset, 0, a.vertices.length);
                 glBindBuffer(GL_COPY_READ_BUFFER, readback);
             }
-            const void* p = glMapBufferRange(GL_COPY_READ_BUFFER, method == 2 ? 0 : a.vertices.offset, a.vertices.length, GL_MAP_READ_BIT);
-            if (!p) { if (readback) glDeleteBuffers(1, &readback); scratch.release(true); return false; }
+            const void* p = glMapBufferRange(GL_COPY_READ_BUFFER, readback ? 0 : a.vertices.offset, a.vertices.length, GL_MAP_READ_BIT);
+            if (!p) { if (readback) glDeleteBuffers(1, &readback); scratch.release(true); return "readback-map"; }
             const bool equal = std::memcmp(p, bytes.data(), bytes.size()) == 0;
             const bool unmapped = glUnmapBuffer(GL_COPY_READ_BUFFER);
             if (readback) glDeleteBuffers(1, &readback);
             scratch.begin(4, 4); scratch.draw(id, 0, 4, 4, clip, 0, 0xff276fc0, stripe, true);
             const auto pixel = target.pixel();
             if (!equal || !unmapped || pixel != std::array<std::uint8_t,4>{39,111,192,255} || glGetError() != GL_NO_ERROR) {
-                scratch.release(true); return false;
+                const std::string why = !equal ? "bytes-differ" : !unmapped ? "unmap-invalid"
+                    : pixel != std::array<std::uint8_t,4>{39,111,192,255} ? "pixel-differ" : "gl-error";
+                scratch.release(true); return why;
             }
             scratch.remove(id); scratch.remove(padding); scratch.finishGeometryFrame();
         }
-        scratch.release(true); return true;
+        scratch.release(true); return "ok";
     } catch (...) { scratch.release(true); throw; }
 }
 } // namespace iosmaps
+
+namespace iosmaps {
+inline bool probeOrdinaryGeometry(unsigned method = 1) { return probeGeometry(method) == "ok"; }
+}

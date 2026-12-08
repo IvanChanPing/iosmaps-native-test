@@ -96,11 +96,13 @@ void main() {
 
     // Purpose: choose storage for new items while preserving mixed resident owners.
     // Invocation: frame/job selection after a successful isolated capability probe.
-    // Contract: 0 is dedicated current, 1 ordinary pool, 2 coherent worker pool; mapped is a host comparison
-    // variant under method 1. Existing item owners never change when this is called.
+    // Contract: 0 is dedicated current, 1 ordinary pool, 2 coherent worker pool, 3 dedicated
+    // buffers uploaded by a shared-EGL-context worker, 4 coherent worker pool whose slabs
+    // are imported AHardwareBuffers; mapped is a host comparison variant under method 1.
+    // Existing item owners never change when this is called.
     // Verification: byte/pixel parity, both fill variants and mixed-residency tests.
     void setGeometryMethod(unsigned method, bool mapped = false) {
-        if (method > 2) throw std::invalid_argument("Geometry backend not built");
+        if (method > 4) throw std::invalid_argument("Geometry backend not built");
         geometryMethod_ = method; geometryMapped_ = mapped;
     }
     const GeometryPool::Stats& geometryStats() const { return pool_.stats; }
@@ -195,6 +197,14 @@ void main() {
         throw std::runtime_error("Geometry probe remained pending after both buffer publications");
     }
     void stopGeometryWriters() { pool_.stopWriters(); }
+    const std::string& sharedGeometrySetup() const { return pool_.sharedSetup(); }
+    // Last method-3 worker failure on either buffer of an item ("" = none); probe/diagnostics.
+    std::string sharedGeometryFailure(std::uint64_t id) const {
+        auto it = items_.find(id);
+        if (it == items_.end()) return {};
+        const auto& vertex = it->second->buffer.sharedFailure();
+        return vertex.empty() ? it->second->indices.sharedFailure() : vertex;
+    }
     void setGeometryWake(std::function<bool()> wake) { pool_.setWake(std::move(wake)); }
     std::uint64_t geometryWakeErrors() const { return pool_.wakeErrors(); }
     struct Allocation {

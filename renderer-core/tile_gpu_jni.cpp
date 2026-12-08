@@ -84,7 +84,7 @@ Java_com_iosmaps_renderer_demo_NativeGpuRenderer_destroy(JNIEnv* env, jclass, jl
 // Verification: native probe/pool tests, JNI syntax and Java declarations.
 extern "C" JNIEXPORT jstring JNICALL
 Java_com_iosmaps_renderer_demo_NativeGpuRenderer_probeGeometry(JNIEnv* env, jclass, jlong handle, jint method) {
-    try { owner(handle); return env->NewStringUTF(iosmaps::probeOrdinaryGeometry(method) ? "ok" : "byte-or-pixel-probe-failed"); }
+    try { owner(handle); return env->NewStringUTF(iosmaps::probeGeometry(static_cast<unsigned>(method)).c_str()); }
     catch (const std::exception& error) { return env->NewStringUTF(error.what()); }
 }
 extern "C" JNIEXPORT void JNICALL
@@ -117,9 +117,12 @@ Java_com_iosmaps_renderer_demo_NativeGpuRenderer_finishGeometryFrame(JNIEnv* env
             static_cast<jlong>(s.unmaps), static_cast<jlong>(s.reuses), pending, s.waitError,
             static_cast<jlong>(s.copiedBytes), static_cast<jlong>(s.workerNanos), static_cast<jlong>(s.submitted),
             static_cast<jlong>(renderer.geometryWakeErrors()), static_cast<jlong>(s.capacityDefers),
-            static_cast<jlong>(renderer.takeGeometryShortfall())};
-        auto result = env->NewLongArray(16);
-        if (result) env->SetLongArrayRegion(result, 0, 16, values);
+            static_cast<jlong>(renderer.takeGeometryShortfall()),
+            // fields 16..19: method 3 submitted/adopted/failed, method 4 AHB slabs created
+            static_cast<jlong>(s.sharedSubmitted), static_cast<jlong>(s.sharedAdopted),
+            static_cast<jlong>(s.sharedFailures), static_cast<jlong>(s.hardwareSlabs)};
+        auto result = env->NewLongArray(20);
+        if (result) env->SetLongArrayRegion(result, 0, 20, values);
         return result;
     } catch (const std::exception& error) { fail(env, error); return nullptr; }
 }
