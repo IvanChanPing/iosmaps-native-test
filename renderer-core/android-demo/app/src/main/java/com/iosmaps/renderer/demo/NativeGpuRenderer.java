@@ -1567,7 +1567,12 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         boolean direct = (color >>> 24) == 255 && unionSafe;
         // See-through union-safe paths go to the native single-pass stencil draw (tile_gpu_renderer draw(): direct=true
         // with alpha < 255) instead of clear + mark + cover. Hook TESTAPP_STENCIL_ONCE (1 on, 0 = old 3-step path).
-        boolean once = !direct && unionSafe && (color >>> 24) != 0
+        // Triangle fills stay on the old winding path when see-through (Codex UI review 2026-12-08): two overlapping
+        // triangles with opposite winding cancel under the winding count but would get one coat under single-pass.
+        // Hook TESTAPP_STENCIL_ONCE_TRIS (0 = strokes only, the safe default; 1 = also see-through triangle fills).
+        boolean onceSafe = path.isStroke()
+                || (path.isTriangles() && com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_STENCIL_ONCE_TRIS", 0d) >= 0.5);
+        boolean once = !direct && onceSafe && (color >>> 24) != 0
                 && com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_STENCIL_ONCE", 1d) >= 0.5;
         if (once) { perfOnceDraws++; onceDrawsFrame++; }
         long t = System.nanoTime();   // DEBUG: masked (stencil) vs direct draw submission time
