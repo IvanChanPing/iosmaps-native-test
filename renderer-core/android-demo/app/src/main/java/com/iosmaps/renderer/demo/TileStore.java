@@ -188,6 +188,7 @@ public final class TileStore {
             }
         }
         if (!closed && memoryPressure < 2) keepAncestors(requested, resident, nextPins);
+        if (!closed) keepStandInLevel(requested, resident, nextPins);
         pinned = nextPins;
         sceneKeys = new ArrayList<>(requested);
         sceneGeneration = dataGeneration;
@@ -265,6 +266,14 @@ public final class TileStore {
     private volatile java.util.Set<TileKey> ringSnapshot = java.util.Collections.emptySet();
     private long ringStarted;
     public void update(List<TileKey> keys, List<TileKey> visible, List<TileKey> ring) {
+        update(keys, visible, ring, java.util.Collections.emptyList());
+    }
+    // Stand-in keys (Claude 2026-12-08): the coarse prefetch levels covering the view (z-2, z-4). Like MapLibre's pan
+    // tiles they load at normal priority - exempt from the motion idle hold and the low-memory "visible only" hold -
+    // so the protected stand-in level (keepStandInLevel) exists before a zoom needs it. Off with TESTAPP_STANDIN_PIN_UP 0.
+    private volatile java.util.Set<TileKey> standInSnapshot = java.util.Collections.emptySet();
+    public void update(List<TileKey> keys, List<TileKey> visible, List<TileKey> ring, List<TileKey> standIn) {
+        standInSnapshot = java.util.Collections.unmodifiableSet(new java.util.HashSet<>(standIn));
         ringSnapshot = java.util.Collections.unmodifiableSet(new java.util.HashSet<>(ring));
         if (!keys.equals(wanted)) lastWantedChange = SystemClock.uptimeMillis();
         wanted = new ArrayList<>(keys);
@@ -310,6 +319,30 @@ public final class TileStore {
         }
         ancestorPins = count; ancestorPinBytes = bytes;
     }
+    // Protected stand-in level (Claude 2026-12-08, user video 00:31: zooming in went near-blank ~1 s because the only
+    // complete coarser level was 4 up (cacheDiag uniformUp=4) after memTrim emptied the LRU and the 8-tile ancestor cap
+    // filled with 1-up parents). References read 2026-12-08: iOS VectorKit md::World::purge (memory warning ->
+    // MapEngine::prune -> purge(0)) trims each layer's geo::MarkedLRUCache only up to its mark, so data the current scene
+    // uses survives; MapLibre Native TilePyramid keeps "pan tiles" (prefetchZoomDelta levels out) in its retained set and
+    // reduceMemoryUse() only clears the unused cache. Here every requested key's ancestor TESTAPP_STANDIN_PIN_UP levels
+    // out (default 2 = iOS getFallbackDataForTile's 2 levels up) stays pinned whatever the heap pressure, so the uniform
+    // stand-in is at most that far. A few flat tiles (wanted/16 + edges). 0 = off. Diag: memDiag standInPins/MB.
+    private int standInPins; private long standInPinBytes;
+    static int standInUp() {
+        return (int) Math.max(0, com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_STANDIN_PIN_UP", 2d));
+    }
+    private void keepStandInLevel(List<TileKey> requested, Map<TileKey, NativeMapGeometry> resident,
+                                  Map<TileKey, NativeMapGeometry> pins) {
+        int up = standInUp(), count = 0; long bytes = 0;
+        if (up > 0) for (TileKey key : requested) {
+            if (key.z - up < 0) continue;
+            TileKey ancestor = new TileKey(key.z - up, key.x >> up, key.y >> up);
+            NativeMapGeometry geometry = resident.get(ancestor);
+            if (geometry == null) continue;
+            if (pins.put(ancestor, geometry) == null) { count++; bytes += Math.max(1, geometry.byteSize()); }
+        }
+        standInPins = count; standInPinBytes = bytes;
+    }
     private long pinnedOutsideBytes;
     /** Last heap pressure (0/1/2) for the GL thread: at 2 the renderer drops its held/fading old tiles (OOM fix 2026-12-07). */
     private static volatile int pressureLevel;
@@ -349,6 +382,21 @@ public final class TileStore {
     // Reference: MapLibre/our TESTAPP_PREFETCH_IDLE_MS idle prefetch. Live hook TESTAPP_WARM3D (1 on / 0 off). UI thread.
     private final java.util.Set<TileKey> warmed3d = new java.util.HashSet<>();
     private TileKey warm3dKey;
+    // Warm ahead (Claude 2026-12-08, user video 00:31: after tapping 3D, 3dPreload ready=false pending=8 and 12/24 tiles
+    // blank). NativeMapView hands the tiles the 3D tilt will show (same per-tile detail rule at the 3D pitch); after the
+    // visible ones they are decoded in full into the decoded disk cache too, one at a time while idle, even if not
+    // loaded yet. Hook TESTAPP_WARM3D_AHEAD (1/0, read in NativeMapView). Log: warm3d ... ahead.
+    private volatile List<TileKey> warm3dAhead = java.util.Collections.emptyList();
+    private volatile java.util.Set<TileKey> warm3dAheadSet = java.util.Collections.emptySet();
+    public void setWarm3dAhead(List<TileKey> keys) {
+        warm3dAhead = new ArrayList<>(keys);
+        warm3dAheadSet = java.util.Collections.unmodifiableSet(new java.util.HashSet<>(keys));
+    }
+    private List<TileKey> warmCandidates() {
+        List<TileKey> out = new ArrayList<>(visibleWanted);
+        for (TileKey key : warm3dAhead) if (!visibleSnapshot.contains(key)) out.add(key);
+        return out;
+    }
     private long released3dTiles, released3dBytes, reload3dRequests;
     private TileKey residentKey(NativeMapGeometry g) {
         for (Map.Entry<TileKey, NativeMapGeometry> e : pinned.entrySet())
@@ -464,7 +512,9 @@ public final class TileStore {
                     + " pinned=" + pinned.size() + " pinnedOutsideMB=" + (pinnedOutsideBytes >> 20)
                     + " inFlight=" + inFlight.size() + " mode3d=" + mode3d + " resident3dMB=" + (resident3dBytes() >> 20)
                     + " rel3dTiles=" + released3dTiles + " rel3dMB=" + (released3dBytes >> 20) + " reload3d=" + reload3dRequests
-                    + " ancestorPins=" + ancestorPins + " ancestorPinMB=" + (ancestorPinBytes >> 20));
+                    + " ancestorPins=" + ancestorPins + " ancestorPinMB=" + (ancestorPinBytes >> 20)
+                    + " standInPins=" + standInPins + " standInPinMB=" + (standInPinBytes >> 20)
+                    + " warm3dAhead=" + warm3dAhead.size());
             prefetchHeld = 0;
         }
         main.removeCallbacks(retry);
@@ -478,10 +528,11 @@ public final class TileStore {
         for (TileKey key : wanted) {
             if (inFlight.size() >= (memoryPressure == 2 ? 2 : WORKERS)) break;
             boolean isVisible = visibleSnapshot.contains(key);
-            if (!isVisible && memoryPressure > 0) { prefetchHeld++; continue; }   // low memory: visible tiles only
+            boolean isStandIn = standInUp() > 0 && standInSnapshot.contains(key);
+            if (!isVisible && !isStandIn && memoryPressure > 0) { prefetchHeld++; continue; }   // low memory: visible tiles only
             boolean ringNormal = com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_RING_NORMAL", 1d) >= 0.5;
             boolean isRing = ringNormal && ringSnapshot.contains(key);
-            if (!isVisible && !isRing && idleMs > 0 && (visiblePending || sinceChange < idleMs)) {
+            if (!isVisible && !isRing && !isStandIn && idleMs > 0 && (visiblePending || sinceChange < idleMs)) {
                 // Hold all non-visible keys; a visible completion re-pumps, motion ending is a timed re-pump.
                 prefetchHeld++;
                 if (!visiblePending) wait = Math.min(wait, idleMs - sinceChange);
@@ -577,9 +628,11 @@ public final class TileStore {
         if (!mode3d && warm3dKey == null && memoryPressure == 0 && inFlight.isEmpty()
                 && com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_WARM3D", 1d) >= 0.5) {
             if (idleMs > 0 && sinceChange < idleMs) wait = Math.min(wait, idleMs - sinceChange);
-            else for (TileKey key : visibleWanted) {
-                if (warmed3d.contains(key) || get(key) == null) continue;
+            else for (TileKey key : warmCandidates()) {
+                boolean ahead = !visibleSnapshot.contains(key);
+                if (warmed3d.contains(key) || (!ahead && get(key) == null)) continue;
                 final TileKey warmKey = key;
+                final String aheadTag = ahead ? " ahead" : "";
                 warm3dKey = warmKey;
                 worker.execute(() -> {
                     long started = SystemClock.uptimeMillis();
@@ -587,14 +640,15 @@ public final class TileStore {
                     try {
                         if (source.hasFullDecoded(warmKey)) outcome = "cached";
                         else {
-                            NativeMapGeometry full = source.fetch(warmKey, () -> wantedSnapshot.contains(warmKey), true);
+                            NativeMapGeometry full = source.fetch(warmKey,
+                                    () -> wantedSnapshot.contains(warmKey) || warm3dAheadSet.contains(warmKey), true);
                             source.writeDecoded(warmKey, full);
                             outcome = "built";
                         }
                     } catch (NativeTileClient.TileSkipped skipped) { outcome = "skipped";
                     } catch (IOException | RuntimeException failed) { outcome = "fail:" + failed.getClass().getSimpleName(); }
                     String result = outcome;
-                    DiagLog.log("warm3d v=1 key=" + warmKey.z + "/" + warmKey.x + "/" + warmKey.y + " " + result
+                    DiagLog.log("warm3d v=1 key=" + warmKey.z + "/" + warmKey.x + "/" + warmKey.y + aheadTag + " " + result
                             + " ms=" + (SystemClock.uptimeMillis() - started));
                     main.post(() -> {
                         warm3dKey = null;

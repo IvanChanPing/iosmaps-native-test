@@ -294,7 +294,11 @@ public final class NativeMapView extends GLSurfaceView {
             // host count: <= 10 tiles at zoom 15+ pitch 60 (vs 30-48 at ~13.6, the lag case, which keeps per-tile LOD).
             double styleZoom = Math.log(16.0 * unit() / getResources().getDisplayMetrics().density) / Math.log(2);
             boolean buildingsToHorizon = mode == MODE_3D
-                    && styleZoom >= com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_BUILDINGS_HORIZON_Z", 15d);
+                    && styleZoom >= com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_BUILDINGS_HORIZON_Z", 99d);
+            // Default now OFF (Claude 2026-12-08, user: "should only show 3D tiles below a certain zoom height"; video 00:31
+            // asked 24-27 finest tiles in 3D vs 15 in Map, 12 blank). 3D uses per-tile detail like iOS FlatTileSelector and
+            // MapLibre tileLod: near tiles are finest and carry buildings, far ground is coarser and flat (OpenFreeMap
+            // Liberty building-3d minzoom 14 = same cut). Set the hook to 15 to bring buildings-to-horizon back.
             if (mode != MODE_SATELLITE && !buildingsToHorizon
                     && com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_TILE_LOD", 1d) >= 0.5) {
                 java.util.TreeSet<Integer> available = new java.util.TreeSet<>();
@@ -354,6 +358,7 @@ public final class NativeMapView extends GLSurfaceView {
             // visible tiles, load the few tiles covering the view 4 levels out. Apple's fallback
             // (native_coverage.hpp, up to 5 ancestors) then always has something to draw while detail loads.
             List<TileKey> primary = new ArrayList<>(visibleKeys);
+            List<TileKey> standIn = new ArrayList<>();   // the coarse levels below: normal priority (TileStore stand-in keys)
             // Two levels (z-2 then z-4): zooming out shows a sharper stand-in sooner; both are inside Apple's
             // 5-ancestor fallback. levelFor maps to the manifest's real levels (style 1: 1-8,10,12,14).
             for (int prefetchZ : new int[] {tiles.levelFor(z - 2), tiles.levelFor(z - 4)})
@@ -366,7 +371,7 @@ public final class NativeMapView extends GLSurfaceView {
                 int pb = Math.min(pExtent - 1, (int) Math.floor((centerY + exB / unit()) / pSpan));
                 for (int y = pt; y <= pb; y++) for (int x = pl; x <= pr; x++) {
                     TileKey key = new TileKey(prefetchZ, Math.floorMod(x, pExtent), y);
-                    if (!primary.contains(key)) primary.add(key);
+                    if (!primary.contains(key)) { primary.add(key); standIn.add(key); }
                 }
             }
             List<TileKey> planned = TileRequestPlan.withBorder(primary, z, left, right, top, bottom,
@@ -374,7 +379,8 @@ public final class NativeMapView extends GLSurfaceView {
             java.util.HashSet<TileKey> primarySet = new java.util.HashSet<>(primary);
             List<TileKey> ring = new ArrayList<>();   // the one-tile border withBorder added (normal priority, Forbid-Holes style)
             for (TileKey k : planned) if (!primarySet.contains(k)) ring.add(k);
-            tiles.update(planned, visibleKeys, ring);
+            if (windowChanged) tiles.setWarm3dAhead(mode == MODE_MAP ? keysFor3dTilt() : java.util.Collections.emptyList());
+            tiles.update(planned, visibleKeys, ring, standIn);
             List<TileKey> requests = new ArrayList<>();
             for (Placement placement : visible) requests.add(placement.key);
             List<TileStore.DrawTile> coverage = tiles.coverage(requests);
@@ -703,7 +709,9 @@ public final class NativeMapView extends GLSurfaceView {
     // renderer's camera: perspective(30 deg) * translate(0,0,-D) * rotateX(-pitch), D = (height/2)/tan(15 deg)
     // (tile_gpu_renderer.hpp buildCamera). Camera sits at (0, -D sin p, D cos p) in flat px (y up); the pixel's ray
     // hits the ground plane z = 0. Pitch 0 returns exactly (x - width/2, y - height/2), the old flat mapping.
-    private void groundOffset(float sx, float sy, double[] out) {
+    private void groundOffset(float sx, float sy, double[] out) { groundOffset(sx, sy, out, pitch); }
+    // Same projection for any pitch (Claude 2026-12-08: warm-ahead asks what the 3D tilt will show without moving the camera).
+    private void groundOffset(float sx, float sy, double[] out, float pitch) {
         int w = getWidth(), h = getHeight();
         if (pitch == 0f || w <= 0 || h <= 0) { out[0] = sx - w / 2.0; out[1] = sy - h / 2.0; unrotate(out); return; }
         double tanH = Math.tan(Math.toRadians(NativeGpuRenderer.BUILDING_FOV_DEG) / 2), d = (h / 2.0) / tanH;
@@ -714,6 +722,40 @@ public final class NativeMapView extends GLSurfaceView {
         out[0] = t * ex;
         out[1] = -(-s * d + t * (c * ey + s));
         unrotate(out);
+    }
+    // Warm-ahead keys (Claude 2026-12-08, user "Ye" to: while Map is idle also prepare the far tiles 3D will need). The
+    // tiles the 3D view would request from this camera: same ground window + per-tile detail rule (TileLod) as
+    // updateVisible, but at the 3D mode pitch. Nearest first. Hook TESTAPP_WARM3D_AHEAD (1 on / 0 off). UI thread.
+    private List<TileKey> keysFor3dTilt() {
+        if (com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_WARM3D_AHEAD", 1d) < 0.5
+                || com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_TILE_LOD", 1d) < 0.5
+                || tiles == null || getWidth() <= 0 || getHeight() <= 0) return java.util.Collections.emptyList();
+        float p3d = modePitch(MODE_3D);
+        double[] g = new double[2];
+        double l = Double.MAX_VALUE, r = -Double.MAX_VALUE, t = Double.MAX_VALUE, b = -Double.MAX_VALUE;
+        for (int corner = 0; corner < 4; corner++) {
+            groundOffset((corner & 1) == 0 ? 0 : getWidth(), (corner & 2) == 0 ? 0 : getHeight(), g, p3d);
+            l = Math.min(l, g[0]); r = Math.max(r, g[0]); t = Math.min(t, g[1]); b = Math.max(b, g[1]);
+        }
+        int z = tiles.levelFor((int) Math.floor(12 + Math.log(zoom) / Math.log(2)));
+        java.util.TreeSet<Integer> available = new java.util.TreeSet<>();
+        for (int d = 0; d <= z; d++) { int lv = tiles.levelFor(d); if (lv <= z) available.add(lv); }
+        available.add(z);
+        int[] levels = new int[available.size()];
+        int li = 0; for (int lv : available) levels[li++] = lv;
+        List<int[]> picked = TileLod.select(levels, centerX, centerY, unit(), getWidth(), getHeight(), p3d, bearing,
+                NativeGpuRenderer.BUILDING_FOV_DEG, centerX + l / unit(), centerY + t / unit(),
+                centerX + r / unit(), centerY + b / unit(),
+                com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_TILE_LOD_BIAS", 0d));
+        List<double[]> order = new ArrayList<>();
+        for (int[] p : picked) {
+            double span = Math.scalb(1.0, 12 - p[0]);
+            order.add(new double[] {Math.hypot((p[1] + 0.5) * span - centerX, (p[2] + 0.5) * span - centerY), p[0], p[1], p[2]});
+        }
+        order.sort((a, c) -> Double.compare(a[0], c[0]));
+        List<TileKey> out = new ArrayList<>(order.size());
+        for (double[] o : order) { int oz = (int) o[1]; out.add(new TileKey(oz, Math.floorMod((int) o[2], 1 << oz), (int) o[3])); }
+        return out;
     }
     // Screen-aligned ground offset (x right, y down) -> map-aligned offset for the current bearing: the inverse of the
     // renderer's rotateZ(bearing) in flat px (y up). Bearing 0 leaves it unchanged.
