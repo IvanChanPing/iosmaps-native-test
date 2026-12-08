@@ -791,7 +791,9 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         // Purpose: replace only the same detailed source records in 3D, never roads
         // beneath a bridge. Contract: MAP/Flyover and older XY-only streams unchanged.
         // Visual: no duplicate flat bridge/paint. Verification: real-tile source checks.
-        boolean detailed3d = terrain && g.detailed.length > 0;
+        boolean far = terrain && g.detailed.length > 0 && !nearDetail(s, tile);
+        if (far) perfFarFlat++;
+        boolean detailed3d = terrain && g.detailed.length > 0 && !far;
         // Purpose: draw matched Apple landcover from full feature attrs before higher-order water.
         // Invocation: one resident tile in Apple-colors mode; current-colors mode omits these new fills.
         // Contract: reuse stable PID104 index order; paths and tile geometry remain immutable.
@@ -801,7 +803,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         // (100=3 PINETerrain, style 7263) covers the whole tile and is #e7e1dc from z16; drawn after the land fills it
         // painted over every park/cemetery green (host: s58 14/4828/6161 -> SURF 7263 z14 f9f5ed, z16 e7e1dc). Like 3D,
         // the ground goes under the land fills; the surfaces loop below skips it.
-        if (!detailed3d && styles != null) {
+        if (!detailed3d && !groundUnder && styles != null) {
             for (int i = 0; i < g.surfaces.length; i++) {
                 NativeMapGeometry.SurfaceGroup surface = g.surfaces[s.appleColors ? item.surfaces[i] : i];
                 if (!Integer.valueOf(3).equals(surface.attrs.get(100))) continue;
@@ -1033,6 +1035,8 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         for (Tile tile : drawn) {
             Cached item = cache.get(tile.geometry.gpuId);
             if (item == null || !detailedReady(item, tile.geometry)) continue;
+            // Far tilted tiles keep only the 3D ground; their flat roads/paths/sidewalks drew in drawPrepared (nearDetail).
+            if (s.mode == NativeMapView.MODE_3D && !nearDetail(s, tile)) continue;
             // 3D draws the ground (PINETerrain) first, inside drawPrepared; this pass adds everything else on top.
             drawDetailedTile(s, tile, styles, z, item, s.mode == NativeMapView.MODE_3D ? 2 : 0);
         }
@@ -1098,6 +1102,32 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
     // centre, distance = (height / 2) / tan(BUILDING_FOV_DEG / 2). BUILDING_FOV_DEG is OUR value - VectorKit's camera
     // field of view has not been read yet. lift = screen px per ground metre / distance (TileGpuRenderer::drawBuildings).
     static final double BUILDING_FOV_DEG = NavProjection.FOV_DEG;
+
+    // Distance detail (Claude 2026-12-08, user: "far tiles at tilt should be treated as if they were even farther away ...
+    // not change what tile we use but how detailed it is drawn"). MapLibre tile_cover.cpp (TileLodMode::Distance) compares
+    // camera-to-tile with camera-to-centre distance; here depthScale = screen size of the tile's NEAREST corner relative to
+    // the screen centre (camera as TileLod.project: D = (h/2)/tan(fov/2), den = D + sin(pitch) * forward offset).
+    // 1 straight down, < 1 toward the horizon, > 1 below the centre. Effective zoom = style zoom + log2(depthScale).
+    double depthScale(Scene s, Tile tile) {
+        if (s.pitch <= 0f) return 1;
+        double d = (height / 2.0) / Math.tan(Math.toRadians(BUILDING_FOV_DEG) / 2);
+        double sb = Math.sin(s.bearing), cb = Math.cos(s.bearing), minUp = Double.MAX_VALUE;
+        for (int i = 0; i < 4; i++) {
+            double wx = tile.x + ((i == 1 || i == 2) ? tile.span : 0), wy = tile.y + (i >= 2 ? tile.span : 0);
+            double ox = (wx - s.x) * s.unit, oyUp = -(wy - s.y) * s.unit;
+            minUp = Math.min(minUp, sb * ox + cb * oyUp);
+        }
+        double den = d + Math.sin(s.pitch) * minUp;
+        return den <= d * 1e-3 ? 1e3 : d / den;
+    }
+    // Full 3D street detail (raised sidewalks, kerbs, 3D crosswalks) only where the effective zoom is at least
+    // TESTAPP_DETAIL_MIN_DRAW_Z (default 15, same line as buildings); farther tiles draw the flat versions of the same
+    // roads/paths/sidewalks over the 3D ground. Which tiles are used is unchanged.
+    boolean nearDetail(Scene s, Tile tile) {
+        double z = Math.log(16.0 * s.unit / s.density) / Math.log(2) + Math.log(depthScale(s, tile)) / Math.log(2);
+        return z >= com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_DETAIL_MIN_DRAW_Z", 15d);
+    }
+    private long perfFarFlat, perfFarTreeSkip;
     private void drawBuildingPass(Scene s, java.util.List<Tile> drawn) {
         java.util.IdentityHashMap<NativeMapGeometry, Boolean> done = new java.util.IdentityHashMap<>();
         double distance = (height / 2.0) / Math.tan(Math.toRadians(BUILDING_FOV_DEG) / 2);
@@ -1119,7 +1149,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
                 float tx = (float) ((tile.x - s.x) * s.unit + width / 2.0);
                 float ty = (float) ((tile.y + tile.span - s.y) * s.unit + height / 2.0);
                 long treeStart = System.nanoTime();   // treeMaxMs in the gl line: trees+landmarks incl. first texture uploads
-                drawTileTrees(item, g.trees, tx, ty, unit, distance);
+                drawTileTrees(item, g.trees, tx, ty, unit, distance, depthScale(s, tile));
                 treeNanosFrame += System.nanoTime() - treeStart;
             }
             if (!buildingsOn) continue;
@@ -1258,7 +1288,8 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         treeTilesSeen++;
         if (!g.trees.error.isEmpty()) { treeTileErrors++; if (treeFirstError.isEmpty()) treeFirstError = g.trees.error; }
     }
-    private void drawTileTrees(Cached item, NativeMapGeometry.TreeInstances t, float tx, float ty, float unit, double distance) {
+    private void drawTileTrees(Cached item, NativeMapGeometry.TreeInstances t, float tx, float ty, float unit, double distance,
+                               double depth) {
         if (item.treeInstanceIds == null) {
             long[] ids = new long[t.groupBytes.length];
             for (int i = 0; i < ids.length; i++) {
@@ -1271,8 +1302,11 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         double lod0 = com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_TREE_LOD0_PX", 60d);
         double lod1 = com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_TREE_LOD1_PX", 20d);
         boolean textured = com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_TREE_TEXTURES", 1d) >= 0.5;   // DvMt textures on/off
+        double minPx = com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_TREE_MIN_PX", 1.5d);
         for (int i = 0; i < t.groupBytes.length; i++) {
-            double px = t.groupMeanHeight[i] * unit;
+            // Height on screen at this tile's real distance (depthScale: far tilted tiles < 1), not the straight-down size.
+            double px = t.groupMeanHeight[i] * unit * depth;
+            if (px < minPx) { perfFarTreeSkip++; continue; }   // under ~1.5 px a tree is not visible
             int lod = px >= lod0 ? 0 : px >= lod1 ? 1 : 2;
             String key = TreeAssets.key(t.groupAsset[i], t.groupMap[i], variant, zoom);
             String meshKey = key + "/" + lod;
@@ -1382,14 +1416,15 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
                     + " avgMs=%.2f maxMs=%.2f tiles/f=%.1f direct/f=%.0f stencil/f=%.0f gpuCache=%d gpuMB=%d javaHeapMB=%d deferred=%d"
                     + " freshTiles=%d freshMaxMs=%.2f residentMaxMs=%.2f uploadMaxMs=%.2f stencilMaxMs=%.2f directMaxMs=%.2f"
                     + " late=%d evicted=%d piecesMax=%d uploadKBMax=%d held=%d fadeUnderMiss=%d treeMaxMs=%.2f matWaitTiles=%d holdMixed=%d"
-                    + " coverFades=%d emptyFrames=%d emptyScene=%d emptyNoFade=%d",
+                    + " coverFades=%d emptyFrames=%d emptyScene=%d emptyNoFade=%d farFlat=%d farTreeSkip=%d",
                     perfFrames, perfHoldFrames, perfHoldSwitches, perfHoldTimeouts, perfHoldNoCover,
                     perfHoldWaitTiles, perfHoldDataWaitTiles, perfHoldGpuWaitTiles, perfHoldTargets, perfSceneFades,
                     perfNanos / 1e6 / perfFrames, perfMax / 1e6, (double) perfTiles / perfFrames,
                     (double) perfDirect / perfFrames, (double) perfStencil / perfFrames, cache.size(), gpuBytes >> 20, javaHeapMB, perfDeferred,
                     perfFreshTiles, perfFreshMaxNanos / 1e6, perfResidentMaxNanos / 1e6, perfUploadMax / 1e6,
                     perfStencilMax / 1e6, perfDirectMax / 1e6, perfLate, perfEvicted, perfPiecesMax, perfUploadBytesMax >> 10, perfHeld, perfFadeUnderMiss, perfTreeMax / 1e6, perfMaterialWait, perfHoldMixed,
-                    perfCoverFades, perfEmptyFrames, perfEmptyScene, perfEmptyNoFade));
+                    perfCoverFades, perfEmptyFrames, perfEmptyScene, perfEmptyNoFade, perfFarFlat, perfFarTreeSkip));
+            perfFarFlat = perfFarTreeSkip = 0;
             perfMaterialWait = 0; perfHoldMixed = 0; perfCoverFades = perfEmptyFrames = perfEmptyScene = perfEmptyNoFade = 0;
             perfHeld = 0; perfFadeUnderMiss = 0; perfHoldFrames = perfHoldSwitches = perfHoldTimeouts = perfHoldNoCover = 0;
             perfHoldWaitTiles = perfHoldDataWaitTiles = perfHoldGpuWaitTiles = perfHoldTargets = perfSceneFades = 0;
