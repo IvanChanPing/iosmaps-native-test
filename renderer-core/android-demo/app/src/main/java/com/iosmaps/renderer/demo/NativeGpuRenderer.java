@@ -426,6 +426,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
                 entries.remove(); perfEvicted++;
             }
             if (trimRequested) { trimRequested = false; DiagLog.log("memTrim v=1 gpu gpuMB=" + (gpuBytes >> 20) + " gpuTiles=" + cache.size()); }
+            reportGpu();
         } catch (RuntimeException error) { fail(error); }
     }
     private void evict(Cached item) {
@@ -875,6 +876,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         if (!terrain) {
             if (g.buildings.length > 0 && item.buildingsId == 0) {
                 if (uploadPiecesFrame > 0 && uploadNanosFrame >= UPLOAD_TIME_BUDGET_NS) return false;
+                if (!gpuFits(g.buildings.length)) return false;
                 long t = System.nanoTime();
                 item.buildingsId = addBuildings(owner, g.buildings, false);
                 item.bytes += g.buildings.length; item.bytes3d += g.buildings.length; gpuBytes += g.buildings.length;
@@ -913,6 +915,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         for (int i = 0; i < g.detailed.length; i++) {
             if (item.detailedIds[i] != 0 || (g.cpu3dReleased && g.detailed[i].vertices.length == 0)) continue;
             if (uploadPiecesFrame > 0 && uploadNanosFrame >= UPLOAD_TIME_BUDGET_NS) return false;
+            if (!gpuFits(g.detailed[i].vertices.length / 24L * 36L)) return false;
             long t = System.nanoTime();
             item.detailedIds[i] = addDetailed(owner, g.detailed[i].vertices);
             long bytes = g.detailed[i].vertices.length / 24L * 36L; // includes native face normals
@@ -923,6 +926,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         // 3D layers and freed with them (release3dAll / 3D content change). Map mode has no detailed surfaces, so no raster.
         if (g.ground.present() && item.groundId == 0 && g.detailed.length > 0) {
             if (uploadPiecesFrame > 0 && uploadNanosFrame >= UPLOAD_TIME_BUDGET_NS) return false;
+            if (!gpuFits((long) g.ground.width * g.ground.height)) return false;
             long t = System.nanoTime();
             item.groundId = addGround(owner, g.ground.chapter);
             long bytes = (long) g.ground.width * g.ground.height;
@@ -931,6 +935,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         }
         if (g.terrainBuildings.length > 0 && item.terrainBuildingsId == 0) {
             if (uploadPiecesFrame > 0 && uploadNanosFrame >= UPLOAD_TIME_BUDGET_NS) return false;
+            if (!gpuFits(g.terrainBuildings.length)) return false;
             long t = System.nanoTime();
             item.terrainBuildingsId = addBuildings(owner, g.terrainBuildings, true);
             item.buildingMaterials = buildingMaterials(owner, item.terrainBuildingsId);
@@ -1222,6 +1227,9 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
     }
     private void drawTileTrees(Cached item, NativeMapGeometry.TreeInstances t, float tx, float ty, float unit, double distance) {
         if (item.treeInstanceIds == null) {
+            long need = 0;
+            for (byte[] group : t.groupBytes) need += group.length;
+            if (!gpuFits(need)) { treeGroupsPending += t.groupBytes.length; return; }   // trees wait; tile stays drawn
             long[] ids = new long[t.groupBytes.length];
             for (int i = 0; i < ids.length; i++) {
                 ids[i] = addTreeInstances(owner, t.groupBytes[i]);
@@ -1269,8 +1277,33 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
     }
     /** Uploads one path if the frame budget allows (always at least one per frame, so a single path larger
      *  than the budget still progresses). False = not resident yet; stops further uploads this frame. */
+    // Whole-app memory budget (Claude 2026-12-08, MemoryGovernor): every GPU upload piece must fit the app-wide G budget
+    // (and N: the renderer keeps a native copy of each buffer for context-loss recovery) BEFORE it is allocated. Room is
+    // made by dropping GPU tiles not drawn in this or the previous frame (so held/fading cover is never evicted for it);
+    // if it still does not fit, the tile waits undrawn and the current cover stays on screen. Owner "gpuTiles".
+    static final String GOV_OWNER = "gpuTiles";
+    private long perfGovRefused, perfGovEvicted;
+    private boolean gpuFits(long bytes) {
+        MemoryGovernor gov = MemoryGovernor.INSTANCE;
+        if (gov.fits(MemoryGovernor.G, bytes, true) && gov.fits(MemoryGovernor.N, bytes, true)) return true;
+        Iterator<Map.Entry<Long, Cached>> entries = cache.entrySet().iterator();   // least recently used first
+        while (entries.hasNext()) {
+            Cached old = entries.next().getValue();
+            if (old.frame >= frame - 1) continue;
+            evict(old); entries.remove(); perfGovEvicted++;
+            reportGpu();
+            if (gov.fits(MemoryGovernor.G, bytes, true) && gov.fits(MemoryGovernor.N, bytes, true)) return true;
+        }
+        perfGovRefused++;
+        return false;
+    }
+    private void reportGpu() {
+        MemoryGovernor.INSTANCE.report(GOV_OWNER, MemoryGovernor.G, gpuBytes);
+        MemoryGovernor.INSTANCE.report(GOV_OWNER, MemoryGovernor.N, gpuBytes);   // retained native copy per buffer
+    }
     private boolean upload(Cached item, TilePath path) {
         if (path.vertexCount() == 0 || item.paths.containsKey(path.gpuId)) return true;
+        if (!gpuFits(path.byteSize())) return false;
         // Build-7 phone test (CPH2583 gpubench): 8 MB glBufferData ~0.6-0.9 ms warm, so bytes are not the cost; but one
         // frame spent 25 ms in this per-piece path. Budget by measured TIME instead (>=1 piece per frame still progresses).
         if (uploadPiecesFrame > 0 && uploadNanosFrame >= UPLOAD_TIME_BUDGET_NS) return false;
@@ -1343,13 +1376,13 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
                     + " holdWaitTiles=%d holdDataWaitTiles=%d holdGpuWaitTiles=%d holdTargets=%d sceneFades=%d"
                     + " avgMs=%.2f maxMs=%.2f tiles/f=%.1f direct/f=%.0f stencil/f=%.0f gpuCache=%d gpuMB=%d javaHeapMB=%d deferred=%d"
                     + " freshTiles=%d freshMaxMs=%.2f residentMaxMs=%.2f uploadMaxMs=%.2f stencilMaxMs=%.2f directMaxMs=%.2f"
-                    + " late=%d evicted=%d piecesMax=%d uploadKBMax=%d held=%d fadeUnderMiss=%d treeMaxMs=%.2f matWaitTiles=%d",
+                    + " late=%d evicted=%d piecesMax=%d uploadKBMax=%d held=%d fadeUnderMiss=%d treeMaxMs=%.2f matWaitTiles=%d govRefused=%d govEvicted=%d",
                     perfFrames, perfHoldFrames, perfHoldSwitches, perfHoldTimeouts, perfHoldNoCover,
                     perfHoldWaitTiles, perfHoldDataWaitTiles, perfHoldGpuWaitTiles, perfHoldTargets, perfSceneFades,
                     perfNanos / 1e6 / perfFrames, perfMax / 1e6, (double) perfTiles / perfFrames,
                     (double) perfDirect / perfFrames, (double) perfStencil / perfFrames, cache.size(), gpuBytes >> 20, javaHeapMB, perfDeferred,
                     perfFreshTiles, perfFreshMaxNanos / 1e6, perfResidentMaxNanos / 1e6, perfUploadMax / 1e6,
-                    perfStencilMax / 1e6, perfDirectMax / 1e6, perfLate, perfEvicted, perfPiecesMax, perfUploadBytesMax >> 10, perfHeld, perfFadeUnderMiss, perfTreeMax / 1e6, perfMaterialWait));
+                    perfStencilMax / 1e6, perfDirectMax / 1e6, perfLate, perfEvicted, perfPiecesMax, perfUploadBytesMax >> 10, perfHeld, perfFadeUnderMiss, perfTreeMax / 1e6, perfMaterialWait, perfGovRefused, perfGovEvicted));
             perfMaterialWait = 0;
             perfHeld = 0; perfFadeUnderMiss = 0; perfHoldFrames = perfHoldSwitches = perfHoldTimeouts = perfHoldNoCover = 0;
             perfHoldWaitTiles = perfHoldDataWaitTiles = perfHoldGpuWaitTiles = perfHoldTargets = perfSceneFades = 0;
@@ -1377,7 +1410,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         if (raster != null) raster.release(false);
         LiveFlyover live = this.live;
         if (live != null) live.glContextLost();   // its GL names died with the context; tiles reload from disk
-        cache.clear(); gpuBytes = 0;
+        cache.clear(); gpuBytes = 0; reportGpu();
         treeMeshes.clear();   // GL names died with the context; rebuilt from TreeAssets' retained bytes
     }
 

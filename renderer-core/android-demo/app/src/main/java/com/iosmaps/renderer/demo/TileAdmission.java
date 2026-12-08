@@ -21,6 +21,8 @@ final class TileAdmission {
     void retain(Set<TileKey> wanted) { measured.keySet().retainAll(wanted); }
     void remember(TileKey key, long bytes) { measured.put(key, Math.max(1, bytes)); }
     void clear() { measured.clear(); }
+    /** Last measured decoded size of this key, else the caller's estimate (MemoryGovernor job reservation, 2026-12-08). */
+    long measuredOr(TileKey key, long fallback) { return measured.getOrDefault(key, Math.max(1, fallback)); }
 
     /** Purpose: compute a stable admitted prefix using current residency and remembered missing sizes.
      * Invocation: TileStore before starting work and after learning a completion's actual size.

@@ -171,7 +171,15 @@ final class SatelliteTiles {
         main.removeCallbacks(retry); source.cancelObsolete();
     }
     /** Purpose/Invocation: detach teardown. Contract: no joins on UI and shared source stays owned by TileStore. */
+    private long govWaits;
+    /** Textures (G) and decoded-but-not-uploaded pixels (N, direct buffers) for the whole-app budget. */
+    private void reportGovernor() {
+        long n; synchronized (lock) { n = readyBytes; }
+        MemoryGovernor.INSTANCE.report("satellite", MemoryGovernor.G, gpuBytes);
+        MemoryGovernor.INSTANCE.report("satellite", MemoryGovernor.N, n);
+    }
     void close() {
+        MemoryGovernor.INSTANCE.forget("satellite");
         deactivate(); synchronized (lock) { closed = true; }
         main.removeCallbacksAndMessages(null); worker.shutdownNow();
     }
@@ -369,7 +377,14 @@ final class SatelliteTiles {
             Decoded d;
             synchronized (lock) {
                 Iterator<Decoded> it = ready.values().iterator(); if (!it.hasNext()) break;
-                d = it.next(); it.remove(); readyBytes -= d.size();
+                d = it.next();
+                // Whole-app memory budget (Claude 2026-12-08, MemoryGovernor owner "satellite"): a texture that does not fit
+                // stays queued in `ready` (no eviction, no re-download) and is retried next frame; drawn cells keep their
+                // stand-ins meanwhile. A full ready pool also pauses fetching, so nothing is downloaded and thrown away.
+                if (d.generation == epoch && !MemoryGovernor.INSTANCE.fits(MemoryGovernor.G, mipBytes(d.width, d.height, 4), false)) {
+                    govWaits++; break;
+                }
+                it.remove(); readyBytes -= d.size();
                 if (d.generation == epoch) uploading.add(d.key);
             }
             if (d.generation != epoch) continue;
@@ -398,6 +413,7 @@ final class SatelliteTiles {
             } finally { synchronized (lock) { uploading.remove(d.key); } }
             if (System.nanoTime() >= until) break;
         }
+        reportGovernor();
         try { ensureProgram(); }
         catch (RuntimeException error) { DiagLog.log("sat program FAILED " + error.getMessage()); throw error; }
         GLES30.glUseProgram(program); GLES30.glBindVertexArray(vao);
@@ -512,6 +528,7 @@ final class SatelliteTiles {
             if (vao != 0) GLES30.glDeleteVertexArrays(1, new int[] {vao}, 0);
         }
         textures.clear(); gpuBytes = 0; program = vao = 0; glGeneration = -1;
+        MemoryGovernor.INSTANCE.report("satellite", MemoryGovernor.G, 0);
         synchronized (lock) { resident.clear(); budgetHeld.clear(); uploading.clear(); }
     }
 }

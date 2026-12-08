@@ -655,7 +655,7 @@ public final class MapActivity extends Activity {
     @Override public void onTrimMemory(int level) {
         super.onTrimMemory(level);
         if (level < TRIM_MEMORY_UI_HIDDEN && level != TRIM_MEMORY_RUNNING_LOW && level != TRIM_MEMORY_RUNNING_CRITICAL) return;
-        if (tiles != null) tiles.trimMemory(level);
+        if (tiles != null) tiles.trimMemory(level);   // also holds new prefetch grants for 2 s (MemoryGovernor.trim)
         if (map != null) map.trimMemory(level);
     }
     @Override protected void onDestroy() {

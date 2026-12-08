@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-12-08 One memory budget for the whole app (test branch claude/mem-governor)
+- The app now has one memory budget shared by everything: map tiles in memory, map data on the graphics chip, satellite photos, Flyover 3D and street-name text. Before, each part had its own limit and nothing stopped them adding up, which is how the app ran out of memory and closed (three times on the phone).
+- Every tile load now reserves the memory it will need BEFORE it starts. If it does not fit, it is not started at all: the map keeps showing what is already on screen (the same tiles, or the slightly blurrier zoomed-out ones), so you should not see blank squares, and nothing is downloaded and then thrown away (no reload loops). It starts as soon as memory frees up.
+- To make room it first drops cached tiles that are no longer wanted anywhere (never the ones on screen or about to be), and on the graphics side only map pieces not drawn in the last two frames.
+- When Android says memory is low, loading ahead of time pauses for 2 seconds; what is on screen keeps loading.
+- The future "detail mode" will use this same budget instead of adding its own.
+- The limits can be changed live without a new build (TESTAPP_MEM_* keys, TESTAPP_MEM_GOV 0 = old behaviour). The diagnostics build reports once a second how much each part holds. Not yet checked on the phone.
+
 ## 2026-12-07 3D ground shows its real colours (green cemeteries and parks)
 - 3D, zoomed in: park and cemetery edges along sidewalks were jagged or wavy instead of straight. Up close the app was stretching the zoomed-out ground colour map (about 1-2 m squares), so a straight edge became a big staircase. iOS does not use that map up close and draws the real shapes instead. Now, from zoom 16 in (where iOS stops using that map), parks, cemeteries and other land areas are drawn from their real outlines on top of the 3D ground (the same colours as Map mode), so edges stay straight; roads and paths still draw on top. (The first try only switched over for tiles borrowing a zoomed-out map; the phone showed the tiles up close use their own zoom-14 map, so it never switched.) Not yet checked on the phone.
 - 3D: the ground colour edges were jagged (square steps) when zoomed in, because the ground colour map is magnified past the zoom iOS uses it at. Each point now looks at the 4 nearest map pixels and draws the border between two colours as a smooth line with a soft edge, instead of squares. Checked on the computer (8x magnified render: steps became straight edges); not yet checked on the phone.

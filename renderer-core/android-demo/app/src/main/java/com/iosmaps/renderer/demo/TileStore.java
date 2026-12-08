@@ -77,6 +77,14 @@ public final class TileStore {
     /** UI thread: running average decoded tile size for not-yet-loaded keys in the pump budget. */
     private long typicalTileBytes = 3L << 20;
     private final TileAdmission admission = new TileAdmission();
+    // Whole-app memory budget (Claude 2026-12-08, MemoryGovernor): every decode job reserves its Java peak BEFORE it
+    // starts; a job that does not fit is not started (no download, no decode, nothing to throw away), so the screen keeps
+    // its current tiles/stand-ins and the job is retried when memory frees. Visible tiles may use the replacement
+    // workspace; prefetch/ring/warm-up may not. Live hooks: TESTAPP_MEM_GOV (1 on / 0 = old behaviour, still logged),
+    // TESTAPP_MEM_J_MB/N_MB/G_MB, TESTAPP_MEM_WS_J_MB/WS_N_MB/WS_G_MB, TESTAPP_MEM_JOB_FACTOR (job peak = tile bytes x this).
+    static final String GOV_OWNER = "tiles";
+    private final MemoryGovernor gov = MemoryGovernor.INSTANCE;
+    private long govDeferred, govEvicted, govEvictedBytes;
     private final java.util.Set<TileKey> inFlight = new java.util.HashSet<>();
     /** Read by workers: keys the camera still wants (replaced, never mutated, on each update). */
     private volatile java.util.Set<TileKey> wantedSnapshot = java.util.Collections.emptySet();
@@ -138,6 +146,48 @@ public final class TileStore {
         this.source = new NativeTileClient(assets);
         this.source.setDiskCache(diskCache);
         this.listener = listener;
+        // Heap-guard refusals may be uncollected garbage: one background GC request (at most every 2 s, governor-limited).
+        gov.setGcHint(() -> {
+            try { placeWorker.execute(() -> Runtime.getRuntime().gc()); } catch (RuntimeException closedPool) { /* store closed */ }
+            return 0;
+        });
+    }
+    /** UI thread, every pump: push live caps and this store's resident decoded bytes (each tile object counted once). */
+    private void governorTick() {
+        com.iosmaps.rea.flyover.FlyoverRules r = com.iosmaps.rea.flyover.FlyoverRules.INSTANCE;
+        long heapMb = Runtime.getRuntime().maxMemory() >> 20;
+        gov.configure(r.dbl("TESTAPP_MEM_GOV", 1d) >= 0.5,
+                (long) r.dbl("TESTAPP_MEM_J_MB", Math.min(256, heapMb / 2)) << 20,
+                (long) r.dbl("TESTAPP_MEM_N_MB", 256) << 20, (long) r.dbl("TESTAPP_MEM_G_MB", 448) << 20,
+                (long) r.dbl("TESTAPP_MEM_WS_J_MB", 64) << 20, (long) r.dbl("TESTAPP_MEM_WS_N_MB", 64) << 20,
+                (long) r.dbl("TESTAPP_MEM_WS_G_MB", 48) << 20);
+        gov.report(GOV_OWNER, MemoryGovernor.J, residentBytes());
+    }
+    private long residentBytes() {
+        java.util.IdentityHashMap<NativeMapGeometry, Boolean> seen = new java.util.IdentityHashMap<>();
+        long total = 0;
+        for (NativeMapGeometry g : cache.snapshot().values()) if (seen.put(g, Boolean.TRUE) == null) total += g.byteSize();
+        for (NativeMapGeometry g : pinned.values()) if (seen.put(g, Boolean.TRUE) == null) total += g.byteSize();
+        return total;
+    }
+    /** Reserve one decode job's Java peak; on refusal first drop cached tiles nobody wants (never pinned or wanted ones,
+     *  so nothing is reloaded right after), then try once more. Null = leave the job for later. UI thread. */
+    private MemoryGovernor.Grant reserveJob(TileKey key, boolean replacement) {
+        double factor = com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_MEM_JOB_FACTOR", 2d);
+        long need = (long) (Math.max(1d, factor) * admission.measuredOr(key, typicalTileBytes));
+        MemoryGovernor.Grant grant = gov.tryReserve(GOV_OWNER, need, 0, 0, replacement);
+        if (grant != null) return grant;
+        long freed = 0;
+        for (Map.Entry<TileKey, NativeMapGeometry> e : cache.snapshot().entrySet()) {   // least recently used first
+            if (freed >= need) break;
+            TileKey k = e.getKey();
+            if (wantedSnapshot.contains(k) || pinned.containsKey(k)) continue;
+            cache.remove(k); freed += e.getValue().byteSize(); govEvicted++;
+        }
+        if (freed == 0) return null;
+        govEvictedBytes += freed;
+        gov.report(GOV_OWNER, MemoryGovernor.J, residentBytes());
+        return gov.tryReserve(GOV_OWNER, need, 0, 0, replacement);
     }
     public int levelFor(int desired) { return source.levelFor(desired); }
     /** Purpose: share the existing geo-manifest/transport with Satellite.
@@ -389,6 +439,8 @@ public final class TileStore {
         if (closed) return;
         long before = cache.size();
         cache.evictAll();
+        gov.trim();
+        gov.report(GOV_OWNER, MemoryGovernor.J, residentBytes());
         DiagLog.log("memTrim v=1 level=" + level + " lruFreedMB=" + (before >> 20) + " pinned=" + pinned.size());
     }
     private void fitMemoryBudget() {
@@ -449,6 +501,7 @@ public final class TileStore {
     private void pump() {
         if (closed) return;
         fitMemoryBudget();
+        governorTick();
         long diagnosticNow = SystemClock.uptimeMillis();
         if (diagnosticNow - diagnosticWindow >= 1000) {
             diagnosticWindow = diagnosticNow;
@@ -465,6 +518,8 @@ public final class TileStore {
                     + " inFlight=" + inFlight.size() + " mode3d=" + mode3d + " resident3dMB=" + (resident3dBytes() >> 20)
                     + " rel3dTiles=" + released3dTiles + " rel3dMB=" + (released3dBytes >> 20) + " reload3d=" + reload3dRequests
                     + " ancestorPins=" + ancestorPins + " ancestorPinMB=" + (ancestorPinBytes >> 20));
+            DiagLog.log(gov.diag(android.os.Debug.getNativeHeapAllocatedSize()) + " deferred=" + govDeferred
+                    + " evictedForGrant=" + govEvicted + " evictedForGrantMB=" + (govEvictedBytes >> 20));
             prefetchHeld = 0;
         }
         main.removeCallbacks(retry);
@@ -502,6 +557,10 @@ public final class TileStore {
             long until = priorFailure == null ? 0 : priorFailure.until;
             if (until > now) { wait = Math.min(wait, until - now); continue; }
             if (isVisible) visiblePending = true;
+            // Whole-app budget: reserve before starting. Does not fit -> not started; current cover stays on screen;
+            // a local re-check (no network) runs in 500 ms or sooner on any completion/camera change.
+            MemoryGovernor.Grant grant = reserveJob(key, isVisible);
+            if (grant == null) { govDeferred++; prefetchHeld++; wait = Math.min(wait, 500); continue; }
             if (ringSnapshot.contains(key)) ringStarted++;
             inFlight.add(key);
             Long evictedAt = diagnosticEvicted.remove(key);
@@ -547,6 +606,7 @@ public final class TileStore {
                         failure == null ? (fromDecodedCache ? "ok decodedCache" : "ok") : skipped ? "SKIP" : "FAIL " + failure));
                 main.post(() -> {
                     inFlight.remove(key);
+                    grant.release();   // the published result (if any) is now counted as resident by governorTick
                     if (closed) return;
                     String current = source.versionKey();
                     boolean matching = result != null && (current == null || current.equals(result.sourceVersion));
@@ -579,6 +639,10 @@ public final class TileStore {
             if (idleMs > 0 && sinceChange < idleMs) wait = Math.min(wait, idleMs - sinceChange);
             else for (TileKey key : visibleWanted) {
                 if (warmed3d.contains(key) || get(key) == null) continue;
+                // Idle warm-up is ordinary work: it must fit outside the replacement workspace, else it waits.
+                MemoryGovernor.Grant warmGrant = gov.tryReserve(GOV_OWNER,
+                        2 * admission.measuredOr(key, typicalTileBytes), 0, 0, false);
+                if (warmGrant == null) { govDeferred++; break; }
                 final TileKey warmKey = key;
                 warm3dKey = warmKey;
                 worker.execute(() -> {
@@ -597,6 +661,7 @@ public final class TileStore {
                     DiagLog.log("warm3d v=1 key=" + warmKey.z + "/" + warmKey.x + "/" + warmKey.y + " " + result
                             + " ms=" + (SystemClock.uptimeMillis() - started));
                     main.post(() -> {
+                        warmGrant.release();
                         warm3dKey = null;
                         if (!"skipped".equals(result)) { if (warmed3d.size() > 4096) warmed3d.clear(); warmed3d.add(warmKey); }
                         if (!closed) pump();
@@ -675,6 +740,8 @@ public final class TileStore {
         cache.evictAll(); pinned.clear(); wanted.clear(); failures.clear(); placeFailures.clear();
         diagnosticEvicted.clear();
         admission.clear();
+        gov.setGcHint(null);
+        gov.forget(GOV_OWNER);   // drops this store's resident report and any grant a cancelled job still held
         visibleWanted.clear();
         if (sceneHandoff.get() == sceneDemand) sceneHandoff.remove();
         sceneDemand = null; desiredTarget = null;

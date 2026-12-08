@@ -368,6 +368,7 @@ final class MapRoadLabels {
                         GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, zero);
             }
             pages.add(page); cacheBytes += (long) side * side * 4;
+            MemoryGovernor.INSTANCE.report("labels", MemoryGovernor.G, cacheBytes);
             return page;
         } catch (RuntimeException error) {
             names[0] = page.texture; GLES30.glDeleteTextures(1, names, 0); throw error;
@@ -465,6 +466,7 @@ final class MapRoadLabels {
             names[0] = page.texture; GLES30.glDeleteTextures(1, names, 0);
             cacheBytes -= (long) page.layout.side * page.layout.side * 4; entries.remove();
         }
+        MemoryGovernor.INSTANCE.report("labels", MemoryGovernor.G, cacheBytes);   // whole-app budget (Claude 2026-12-08)
     }
 
     // Purpose: create the current context's text shader and reusable quad resources once.
@@ -513,7 +515,7 @@ final class MapRoadLabels {
     // Purpose: forget names only after EGL destruction, or after the render thread has joined.
     // Contract: no GL calls; Android destroys the old context's resources. Constructor Paint survives.
     // Verification: both existing NativeGpuRenderer.abandon entry points reviewed.
-    void abandon() { rasters.reset(); glyphs.clear(); pages.clear(); runs.clear(); wanted.clear(); hiddenEntries.clear(); hidden = java.util.Collections.emptySet(); stager.clear(); fades.clear(); placeFades.clear(); occlusion.abandon(); cacheBytes = 0; program = vao = vbo = 0; }
+    void abandon() { rasters.reset(); glyphs.clear(); pages.clear(); runs.clear(); wanted.clear(); hiddenEntries.clear(); hidden = java.util.Collections.emptySet(); stager.clear(); fades.clear(); placeFades.clear(); occlusion.abandon(); cacheBytes = 0; MemoryGovernor.INSTANCE.report("labels", MemoryGovernor.G, 0); program = vao = vbo = 0; }
 
     private static final class Page {
         final int texture;

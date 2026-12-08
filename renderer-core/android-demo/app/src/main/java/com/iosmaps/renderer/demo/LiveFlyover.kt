@@ -982,6 +982,7 @@ class LiveFlyover(context: Context, private val requestRender: () -> Unit) {
                 total -= t.bytes; evicted++
             }
         }
+        MemoryGovernor.INSTANCE.report("flyover", MemoryGovernor.G, total)   // whole-app budget (Claude 2026-12-08)
         synchronized(stateLock) {
             val capacity = total < GPU_BUDGET_MB * 1_000_000L
             if (capacity && !gpuHasCapacity) capacityVersion++
@@ -1127,6 +1128,7 @@ class LiveFlyover(context: Context, private val requestRender: () -> Unit) {
             if (!closed && cam != null) submitCameraLocked(cam, snapshot.epoch)
         }
         glTiles.clear(); shownAt.clear(); underOf.clear(); prevOut = emptyList()
+        MemoryGovernor.INSTANCE.report("flyover", MemoryGovernor.G, 0)
         gpuHasCapacity = true
     }
 
@@ -1138,6 +1140,7 @@ class LiveFlyover(context: Context, private val requestRender: () -> Unit) {
             synchronized(stateLock) { state.remove(k, UPLOADED) }
         }
         glTiles.clear(); shownAt.clear(); underOf.clear(); prevOut = emptyList()
+        MemoryGovernor.INSTANCE.report("flyover", MemoryGovernor.G, 0)
         synchronized(stateLock) { gpuHasCapacity = true; capacityVersion++; requestMissingLocked(); stateLock.notifyAll() }
         DiagLog.log("flyover off: GPU tiles released")
     }
