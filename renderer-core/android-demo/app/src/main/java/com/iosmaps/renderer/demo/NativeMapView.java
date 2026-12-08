@@ -371,6 +371,19 @@ public final class NativeMapView extends GLSurfaceView {
                     TileKey key = new TileKey(prefetchZ, Math.floorMod(x, pExtent), y);
                     if (!primary.contains(key)) { primary.add(key); standIn.add(key); }
                 }
+                // Coarse ring (Claude 2026-12-08, user: fast zoom-out to an area never loaded went blank). MapLibre's
+                // pan tiles (tile_pyramid.cpp) cover only the view 4 levels out, so a zoom-out wider than that view shows
+                // background. Google US9569463B1: pre-fetch radius grows at coarser zoom levels while the amount of data
+                // stays constant. So only the coarsest prefetch level also loads a ring of tiles around the view; after
+                // the cover, so it never delays it. Hook TESTAPP_STANDIN_RING (tiles of ring, 0 = off).
+                int ringN = prefetchZ == tiles.levelFor(z - 4)
+                        ? (int) Math.max(0, com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_STANDIN_RING", 1d)) : 0;
+                for (int y = Math.max(0, pt - ringN); y <= Math.min(pExtent - 1, pb + ringN); y++)
+                for (int x = pl - ringN; x <= pr + ringN; x++) {
+                    if (x >= pl && x <= pr && y >= pt && y <= pb) continue;
+                    TileKey key = new TileKey(prefetchZ, Math.floorMod(x, pExtent), y);
+                    if (!primary.contains(key)) { primary.add(key); standIn.add(key); }
+                }
             }
             List<TileKey> planned = TileRequestPlan.withBorder(primary, z, left, right, top, bottom,
                     centerX, centerY, span, tiles.requestCapacity());
