@@ -1,7 +1,7 @@
 package com.iosmaps.renderer.demo;
 
 import android.content.Context;
-import android.opengl.GLSurfaceView;
+import android.widget.FrameLayout;
 import android.os.Bundle;
 import android.view.GestureDetector;
 import android.view.MotionEvent;
@@ -15,7 +15,9 @@ import java.util.List;
 /**
  * Purpose: embeddable native geometry viewport with finger drag and focal pinch zoom.
  * Invocation: host supplies TileStore; camera/size changes publish visible XYZ keys.
- * Contract: UI owns camera/coverage, GL owns retained drawing resources, and the
+ * Contract: this stable FrameLayout owns input/camera/coverage; one noninteractive
+ * rendering child owns its surface/thread through MapGpuBackend. GLES is the only
+ * enabled backend during development. GL owns retained drawing resources, and the
  * existing tile worker prepares immutable paths. Camera uses z12 world tile units.
  * Latest-only snapshots drive on-demand frames, with no animation timer. Resize preserves
  * center and zoom; host saves/restores through Bundle. Limits are demo policy,
@@ -24,8 +26,8 @@ import java.util.List;
  * source styling limitations remain explicit in NativeGpuRenderer's layer owner.
  * Verification: Java parse-only check; actual gestures/rendering await Android build.
  */
-public final class NativeMapView extends GLSurfaceView {
-    private final NativeGpuRenderer gpu;
+public final class NativeMapView extends FrameLayout {
+    private final MapGpuBackend gpu;
     private Consumer<String> renderErrorListener;
     private String renderFailure;
     private final GestureDetector gestures;
@@ -79,19 +81,13 @@ public final class NativeMapView extends GLSurfaceView {
         maxZoom = 256f * context.getResources().getDisplayMetrics().density;
         touchSlop = ViewConfiguration.get(context).getScaledTouchSlop();
         DiagLog.log("camera maxZoom=" + maxZoom + " (Apple VKCameraController maximumZoomLevel 21 @256pt tiles)");
-        gpu = new NativeGpuRenderer(context, message -> post(() -> {
+        gpu = new GlesMapSurface(context, message -> post(() -> {
             renderFailure = message;
             if (renderErrorListener != null) renderErrorListener.accept(message);
-        }));
-        setEGLContextClientVersion(3);
-        setEGLConfigChooser(NativeGpuRenderer::choose);
-        setPreserveEGLContextOnPause(false);
-        setRenderer(gpu);
-        gpu.setRenderAgain(this::requestRender);   // upload-budget follow-up frames (GLSurfaceView.requestRender is thread-safe)
-        // OOM step 2 (2026-12-07): GL thread -> UI thread notices; TileStore drops / re-reads a tile's Java 3D copy.
-        gpu.setTile3dCallbacks(g -> post(() -> { if (tiles != null) tiles.release3dCpu(g); }),
+        }), g -> post(() -> { if (tiles != null) tiles.release3dCpu(g); }),
                 g -> post(() -> { if (tiles != null) tiles.reload3d(g); }));
-        setRenderMode(RENDERMODE_WHEN_DIRTY);
+        // OOM step 2 (2026-12-07): GL thread -> UI thread notices; TileStore drops / re-reads a tile's Java 3D copy.
+        addView(gpu.view(), new FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
         setContentDescription("Native map. Drag to pan. Pinch to zoom.");
         setFocusable(true);
 
@@ -588,6 +584,22 @@ public final class NativeMapView extends GLSurfaceView {
         removeCallbacks(zoomStep);
     }
 
+    /** Purpose: preserve external redraw and Activity lifecycle calls on the stable host.
+     * Invocation: tile workers, navigation overlays and MapActivity. Contract: redraw remains
+     * thread-safe; lifecycle runs on UI and affects only the rendering child, never camera/store.
+     * Verification: caller inventory and javac comparison; phone pause/resume deferred to CI.
+     */
+    public void requestRender() { gpu.requestRender(); }
+    public void onPause() { gpu.onPause(); }
+    public void onResume() { gpu.onResume(); }
+
+    /** Purpose: keep every map gesture on the stable host rather than the surface child.
+     * Invocation: Android touch dispatch. Contract: overlays remain sibling views; the child
+     * has no independent gesture or accessibility state. Visual: existing drag/pinch/rotate map.
+     * Verification: Android ViewGroup contract and source; phone gesture acceptance deferred.
+     */
+    @Override public boolean onInterceptTouchEvent(MotionEvent event) { return true; }
+
     // Purpose: bind pending tile work to this view's attachment lifetime.
     // Invocation: Android attach/detach callbacks, including activity recreation.
     // Contract: remove the exact pending callback on detach; recompute on reattach.
@@ -608,8 +620,7 @@ public final class NativeMapView extends GLSurfaceView {
         removeCallbacks(frameRefresh);
         refreshQueued = false;
         super.onDetachedFromWindow();
-        // GLSurfaceView has joined the render thread and destroyed its EGL context.
-        gpu.abandon();
+        // ViewGroup detached the child first; GlesMapSurface joined GL and abandoned its owner.
         if (satellite != null) { satellite.close(); satellite = null; gpu.setSatellite(null); }
         if (live != null) { live.shutdown(); live = null; gpu.setLive(null); }   // stop Flyover downloads with the view
     }
@@ -833,7 +844,7 @@ public final class NativeMapView extends GLSurfaceView {
      * Invocation: NavMapOverlay session/status/live-rule updates. Contract: list owns
      * immutable numeric data and retained artwork; GL captures it once per frame.
      * Visual: navigation is inside the map surface, below glass. Verification: javac only. */
-    void setNavDrawList(NavGlLayer.DrawList list) { gpu.nav.submit(list); requestRender(); }
+    void setNavDrawList(NavGlLayer.DrawList list) { gpu.submitNavigation(list); requestRender(); }
 
     static double worldX(double lng) { return (lng + 180.0) / 360.0 * 4096.0; }
     static double worldY(double lat) {
@@ -896,7 +907,7 @@ public final class NativeMapView extends GLSurfaceView {
     static final String[] MODE_NAMES = {"Map", "3D", "Flyover", "Satellite"};
     public int mode() { return mode; }
     /** Round nav buttons' screen circles for the frosted glass under them (IosNavView -> GlassBlurPass). */
-    void setGlassRegions(float[] regions) { gpu.glass.setRegions(regions); requestRender(); }
+    void setGlassRegions(float[] regions) { gpu.setGlassRegions(regions); requestRender(); }
     double centerLat() { return latOf(centerY); }   // where the camera looks now (NavMapOverlay nav entry glide start)
     double centerLng() { return lngOf(centerX); }
     // Purpose: switch palette uniforms without refetching or repacking resident tile geometry.
@@ -928,7 +939,7 @@ public final class NativeMapView extends GLSurfaceView {
         // Satellite and (photo-ground) Flyover share the raster loader; release it only when leaving both.
         if ((mode == MODE_SATELLITE || mode == MODE_FLYOVER) && value != MODE_SATELLITE && value != MODE_FLYOVER && satellite != null) {
             SatelliteTiles leaving = satellite;
-            leaving.deactivate(); queueEvent(() -> leaving.release(true));
+            gpu.releaseSatellite(leaving);
         }
         if (value == MODE_SATELLITE && tiles != null)
             tiles.update(java.util.Collections.emptyList(), java.util.Collections.emptyList());

@@ -186,6 +186,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
      * immutable scene carries placements. Verification: caller review. */
     void setSatellite(SatelliteTiles value) { satellite = value; }
 
+    private long surfaceGeneration;
     // Purpose: create a fresh context owner and forget only genuinely lost GL names.
     // Invocation: platform onSurfaceCreated (new EGL context), including resume.
     // Contract: previous context is already lost; false destruction makes no GL calls.
@@ -193,6 +194,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
     // Verification: AOSP lifecycle source reviewed; Android lifecycle test pending.
     @Override public void onSurfaceCreated(GL10 gl, EGLConfig config) {
         abandon(); failed = false;
+        DiagLog.log("backend.surface active=gles generation=" + (++surfaceGeneration) + " event=create");
         glass.contextLost();
         nav.contextLost();
         try { System.loadLibrary("iosmaps_renderer"); owner = create(); }
@@ -1547,8 +1549,12 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
     // Invocation: onSurfaceCreated or UI thread only after super.onDetachedFromWindow
     // has joined the GL thread. Never called during a live frame or transient pause.
     // Contract: destroy(false) makes no GL calls; cache identities cannot survive contexts.
+    // GlesMapSurface owns detach invocation after its platform thread join. Resource totals and
+    // surface generation go through the existing bounded auto-uploader, without map coordinates.
     // Verification: AOSP join/finally ordering reviewed; host context-loss tests pass.
     void abandon() {
+        DiagLog.log("backend.resources active=gles generation=" + surfaceGeneration
+                + " event=abandon tiles=" + cache.size() + " geometryBytes=" + gpuBytes);
         resetSceneHold();
         if (owner != 0) { destroy(owner, false); owner = 0; }
         roadLabels.abandon(); // old context destroyed, or GL thread already joined: no GL calls

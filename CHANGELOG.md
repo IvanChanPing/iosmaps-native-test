@@ -1,5 +1,6 @@
 # Changelog
 
+- 2026-12-08: Behind the scenes, the map screen is now a holder with the drawing surface inside it, so a second (Vulkan) drawing engine can be added later. The map looks and works the same; it still uses the current engine.
 - 2026-12-07: The street map no longer goes blank on some phone networks: map tile requests are now sent the same way iPhones send them, so Apple's servers stop refusing them.
 - 2026-12-05: 3D ground, roads and the bridge frame are no longer washed out and too bright; they now show their real colours like on iPhone.
 - 2026-12-05: When Apple's server refuses one map layer, the other layers keep loading, so the map no longer goes half blank.
