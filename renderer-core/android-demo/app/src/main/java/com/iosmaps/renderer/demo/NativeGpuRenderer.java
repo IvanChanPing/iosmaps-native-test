@@ -367,7 +367,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
                 if (live != null && live.hasGpuTiles()) live.glReleaseAll(liveGl);
                 if (value.mode == NativeMapView.MODE_3D) {
                     drawDetailedPass(value, drawn);
-                    drawBuildingPass(value, drawn);
+                    drawBuildingPass(value, withKeptBuildings(value, drawn));
                     countPending3d(value);
                 }
             }
@@ -1147,6 +1147,47 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         return z >= com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_DETAIL_MIN_DRAW_Z", 15d);
     }
     private long perfFarFlat, perfFarTreeSkip, perfTallTiles, perfTinyTiles, perfSectionTiles;
+
+    // Existing buildings never vanish while the view changes (Claude 2026-12-08, user: "when zoom and pan sometimes the
+    // building layer would disappear and then reappear ... I don't want the existing buildings to disappear").
+    // VERIFIED cause (phone log 2026-12-08 12:34Z, build 60eeb44, 3D): cacheDiag uniformUp=2 at 90.4 s and 97.5 s = the
+    // whole view was drawn from stand-in tiles two levels coarser (z12) while z14 loaded; Apple 3D buildings exist only on
+    // z14 tiles (NativeTileClient BUILDING_MAP_LEVEL), so every building left the screen until the switch back.
+    // How others do it: 3DTilesRenderer LRUCache.markUsed keeps every tile still in use from eviction, and Cesium keeps
+    // rendering already-loaded tiles until their replacements are ready ("would cause a part of the model ... to suddenly
+    // vanish, only to reappear a moment later"); MapLibre retains loaded tiles while replacements load.
+    // Here: a tile whose buildings drew last frame keeps drawing ITS BUILDINGS (and trees) while no drawn tile with
+    // buildings covers its area, it is still on the GPU, and for at most TESTAPP_BUILDING_KEEP_MS (3000; 0 = off).
+    // The ground/roads still follow the scene; only the 3D layer is carried over. gl3d keptBuildingDraws/Tiles.
+    private java.util.ArrayList<Tile> keptBuildings = new java.util.ArrayList<>();
+    private final java.util.IdentityHashMap<NativeMapGeometry, Long> buildingMissingSince = new java.util.IdentityHashMap<>();
+    private long perfKeptBuildingDraws;
+    private java.util.List<Tile> withKeptBuildings(Scene s, java.util.List<Tile> drawn) {
+        double keepMs = com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_BUILDING_KEEP_MS", 3000d);
+        java.util.ArrayList<Tile> withBuildings = new java.util.ArrayList<>();
+        for (Tile t : drawn) if (t.geometry != null && (terrain ? t.geometry.hasTerrainMesh() : t.geometry.buildings.length > 0)) withBuildings.add(t);
+        if (!(keepMs > 0)) { keptBuildings = withBuildings; buildingMissingSince.clear(); return drawn; }
+        long now = System.nanoTime();
+        java.util.ArrayList<Tile> out = new java.util.ArrayList<>(drawn);
+        java.util.ArrayList<Tile> next = new java.util.ArrayList<>(withBuildings);
+        java.util.IdentityHashMap<NativeMapGeometry, Boolean> present = new java.util.IdentityHashMap<>();
+        for (Tile t : withBuildings) { present.put(t.geometry, Boolean.TRUE); buildingMissingSince.remove(t.geometry); }
+        for (Tile k : keptBuildings) {
+            if (present.containsKey(k.geometry)) continue;
+            boolean covered = false;
+            for (Tile t : withBuildings)
+                if (t.x <= k.x + 1e-9 && t.y <= k.y + 1e-9 && t.x + t.span >= k.x + k.span - 1e-9 && t.y + t.span >= k.y + k.span - 1e-9) { covered = true; break; }
+            if (covered) { buildingMissingSince.remove(k.geometry); continue; }
+            Long since = buildingMissingSince.get(k.geometry);
+            if (since == null) { since = now; buildingMissingSince.put(k.geometry, since); }
+            if (now - since > (long) (keepMs * 1e6)) { buildingMissingSince.remove(k.geometry); continue; }
+            if (!prepare(k, s)) { buildingMissingSince.remove(k.geometry); continue; }   // also marks it used: no GPU eviction
+            out.add(k); next.add(k); present.put(k.geometry, Boolean.TRUE); perfKeptBuildingDraws++;
+        }
+        buildingMissingSince.keySet().retainAll(present.keySet());
+        keptBuildings = next;
+        return out;
+    }
     private long perfTriFull, perfTriDrawn, perfLodPaths, perfLodUploads;   // flat-layer triangles: full vs drawn (distance copies)
     private double lodTilePx = Double.MAX_VALUE;
     private boolean buildingRising;   // a horizon section's buildings are still rising: keep drawing frames
@@ -1471,16 +1512,21 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
                     + " avgMs=%.2f maxMs=%.2f tiles/f=%.1f direct/f=%.0f stencil/f=%.0f gpuCache=%d gpuMB=%d javaHeapMB=%d deferred=%d"
                     + " freshTiles=%d freshMaxMs=%.2f residentMaxMs=%.2f uploadMaxMs=%.2f stencilMaxMs=%.2f directMaxMs=%.2f"
                     + " late=%d evicted=%d piecesMax=%d uploadKBMax=%d held=%d fadeUnderMiss=%d treeMaxMs=%.2f matWaitTiles=%d holdMixed=%d"
-                    + " coverFades=%d emptyFrames=%d emptyScene=%d emptyNoFade=%d farFlat=%d farTreeSkip=%d tallTiles=%d tinyTiles=%d sectionTiles=%d triFull/f=%d triDrawn/f=%d lodPaths/f=%d lodUploads=%d lodBuiltKB=%d",
+                    + " coverFades=%d emptyFrames=%d emptyScene=%d emptyNoFade=%d",
                     perfFrames, perfHoldFrames, perfHoldSwitches, perfHoldTimeouts, perfHoldNoCover,
                     perfHoldWaitTiles, perfHoldDataWaitTiles, perfHoldGpuWaitTiles, perfHoldTargets, perfSceneFades,
                     perfNanos / 1e6 / perfFrames, perfMax / 1e6, (double) perfTiles / perfFrames,
                     (double) perfDirect / perfFrames, (double) perfStencil / perfFrames, cache.size(), gpuBytes >> 20, javaHeapMB, perfDeferred,
                     perfFreshTiles, perfFreshMaxNanos / 1e6, perfResidentMaxNanos / 1e6, perfUploadMax / 1e6,
                     perfStencilMax / 1e6, perfDirectMax / 1e6, perfLate, perfEvicted, perfPiecesMax, perfUploadBytesMax >> 10, perfHeld, perfFadeUnderMiss, perfTreeMax / 1e6, perfMaterialWait, perfHoldMixed,
-                    perfCoverFades, perfEmptyFrames, perfEmptyScene, perfEmptyNoFade, perfFarFlat, perfFarTreeSkip,
-                    perfTallTiles, perfTinyTiles, perfSectionTiles, perfTriFull / perfFrames, perfTriDrawn / perfFrames,
-                    perfLodPaths / perfFrames, perfLodUploads, TilePath.LOD_BYTES.get() >> 10));
+                    perfCoverFades, perfEmptyFrames, perfEmptyScene, perfEmptyNoFade));
+            // Separate line (the gl line above is cut at DiagLog MAX_LINE 600 characters).
+            DiagLog.log(String.format(java.util.Locale.US,
+                    "gl3d farFlat=%d farTreeSkip=%d tallTiles=%d tinyTiles=%d sectionTiles=%d keptBuildingDraws=%d keptBuildingTiles=%d"
+                    + " triFull/f=%d triDrawn/f=%d lodPaths/f=%d lodUploads=%d lodBuiltKB=%d",
+                    perfFarFlat, perfFarTreeSkip, perfTallTiles, perfTinyTiles, perfSectionTiles, perfKeptBuildingDraws, keptBuildings.size(),
+                    perfTriFull / perfFrames, perfTriDrawn / perfFrames, perfLodPaths / perfFrames, perfLodUploads, TilePath.LOD_BYTES.get() >> 10));
+            perfKeptBuildingDraws = 0;
             perfFarFlat = perfFarTreeSkip = perfTallTiles = perfTinyTiles = perfSectionTiles = 0;
             perfTriFull = perfTriDrawn = perfLodPaths = perfLodUploads = 0;
             perfMaterialWait = 0; perfHoldMixed = 0; perfCoverFades = perfEmptyFrames = perfEmptyScene = perfEmptyNoFade = 0;
