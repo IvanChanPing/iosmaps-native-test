@@ -132,7 +132,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
     }
     // Upload budget (Claude 2026-12-01 perf): phone trace showed 40-144 ms frames exactly when several new tiles
     // (avg 1.3 MB, up to 5.4 MB of vertices) were first drawn in one frame. A frame now uploads new tiles only
-    // until ~2 MB is spent; the rest draw on the next frames (requestRender), so panning keeps moving.
+    // until 4 ms of measured upload work is spent; at least one piece progresses even when it exceeds 4 ms.
     private long uploadedThisFrame;
     private int deferredThisFrame;
     private volatile Runnable renderAgain;
@@ -180,6 +180,59 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         glHint = new GlPerfHint(context);
     }
     private final GlPerfHint glHint;   // ADPF frame hint for this GL thread (GlPerfHint, 2026-12-08)
+    /** Purpose: frame-boundary selection and isolated geometry telemetry for step 1.
+     * Invocation: outer GL callback, context creation and Activity status observer.
+     * Contract: only Current is eligible. Requested revision is immutable for a callback;
+     * switching never reuploads residents. Callbacks post UI status via NativeMapView.
+     * Geometry timing includes JNI preparation/copy/API; excludes nav/glass/swap/textures.
+     * Verification: host selection/schema and Java parsing; phone interaction deferred.
+     */
+    private final long uploadSession = System.nanoTime();
+    private long uploadFrame, uploadContext, uploadRevision = -1, uploadPreviousStart;
+    private int uploadRequested;
+    private long geometryBytesFrame, geometryNanosFrame, treeSetupNanosFrame;
+    private volatile Consumer<String> uploadStatusListener;
+    private volatile String uploadStatus;
+    void setUploadStatusListener(Consumer<String> listener) {
+        uploadStatusListener = listener;
+        String status = uploadStatus;
+        if (listener != null && status != null) listener.accept(status);
+    }
+
+    private void selectUploadMethod(com.iosmaps.rea.flyover.FlyoverRules.UploadSelection selection) {
+        if (uploadRevision == selection.getRevision()) return;
+        int previous = uploadRequested;
+        uploadRequested = selection.getMethod(); uploadRevision = selection.getRevision();
+        int[] candidates = GpuUploadMethod.candidates(uploadRequested);
+        for (int i = 0; i < candidates.length && candidates[i] != 0; i++) {
+            DiagLog.log("guFallback v=1 s=" + uploadSession + " c=" + uploadContext + " rev=" + uploadRevision
+                    + " method=" + candidates[i] + " next=" + candidates[i + 1] + " reason=not-built");
+        }
+        DiagLog.log("guSwitch v=1 s=" + uploadSession + " c=" + uploadContext + " rev=" + uploadRevision
+                + " old=" + previous + " requested=" + uploadRequested + " active=0 origin=" + selection.getOrigin()
+                + " reason=" + (uploadRequested == 0 ? "selected" : "not-built"));
+        uploadStatus = "GPU upload: " + GpuUploadMethod.NAMES[uploadRequested] + " → Current"
+                + (uploadRequested == 0 ? "" : " (not built)");
+        Consumer<String> listener = uploadStatusListener;
+        if (listener != null) listener.accept(uploadStatus);
+    }
+
+    private void reportUploadCapabilities(EGLConfig config) {
+        // Extension exposure is evidence only; function resolution/draw probes are not built for methods 1..4.
+        String extensions = " " + android.opengl.GLES30.glGetString(android.opengl.GLES30.GL_EXTENSIONS) + " ";
+        DiagLog.log("guCap v=1 s=" + uploadSession + " c=" + uploadContext + " build=" + BuildConfig.DIAGNOSTIC_BUILD_ID
+                + " model=" + android.os.Build.MODEL + " sdk=" + android.os.Build.VERSION.SDK_INT + " eligible=0");
+        for (int name : new int[]{android.opengl.GLES30.GL_VENDOR, android.opengl.GLES30.GL_RENDERER, android.opengl.GLES30.GL_VERSION})
+            DiagLog.log("guCap v=1 s=" + uploadSession + " c=" + uploadContext + " name=" + name
+                    + " value=" + android.opengl.GLES30.glGetString(name));
+        EGL10 egl = (EGL10) javax.microedition.khronos.egl.EGLContext.getEGL();
+        EGLDisplay display = egl.eglGetCurrentDisplay();
+        int[] id = new int[1];
+        boolean hasId = egl.eglGetConfigAttrib(display, config, EGL10.EGL_CONFIG_ID, id);
+        DiagLog.log("guCap v=1 s=" + uploadSession + " c=" + uploadContext + " egl=" + egl.eglQueryString(display, EGL10.EGL_VERSION)
+                + " config=" + (hasId ? id[0] : -1) + " storage=" + extensions.contains(" GL_EXT_buffer_storage ")
+                + " external=" + extensions.contains(" GL_EXT_external_buffer ") + " functions=not-built probe=not-built");
+    }
     void submit(Scene value) { scene = value; }
     private volatile SatelliteTiles satellite;
     /** Purpose/Invocation: attach UI-created raster owner. Contract: GL resources stay on GL;
@@ -197,6 +250,8 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         nav.contextLost();
         try { System.loadLibrary("iosmaps_renderer"); owner = create(); }
         catch (RuntimeException | UnsatisfiedLinkError error) { fail(error); }
+        uploadContext++; uploadRevision = -1;
+        if (owner != 0 && !failed) reportUploadCapabilities(config);
     }
     @Override public void onSurfaceChanged(GL10 gl, int w, int h) {
         width = w; height = h;
@@ -230,10 +285,25 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
     // Verification: projection JVM test and javac; device presentation not exercised.
     @Override public void onDrawFrame(GL10 gl) {
         long hintStart = System.nanoTime();
-        try { drawFrameBody(gl); } finally { glHint.report(System.nanoTime() - hintStart); }
+        long interval = uploadPreviousStart == 0 ? 0 : hintStart - uploadPreviousStart;
+        uploadPreviousStart = hintStart; uploadFrame++;
+        geometryBytesFrame = geometryNanosFrame = treeSetupNanosFrame = 0;
+        uploadedThisFrame = 0; deferredThisFrame = 0; freshNanosFrame = residentNanosFrame = freshTilesFrame = 0;
+        uploadNanosFrame = stencilNanosFrame = directNanosFrame = 0; uploadPiecesFrame = 0; treeNanosFrame = 0;
+        com.iosmaps.rea.flyover.FlyoverRules.UploadSelection selection = com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.getUploadSelection();
+        Scene callbackScene = scene;
+        boolean completed = false;
+        try { selectUploadMethod(selection); drawFrameBody(gl, callbackScene); completed = true; }
+        finally {
+            long wall = System.nanoTime() - hintStart;
+            DiagLog.frame(uploadSession, uploadFrame, uploadContext, selection.getRevision(), selection.getMethod(),
+                    callbackScene == null ? -1 : callbackScene.mode, (hintStart - uploadSession) / 1000, interval / 1000,
+                    wall / 1000, geometryBytesFrame, geometryNanosFrame / 1000, treeSetupNanosFrame / 1000,
+                    !completed || failed ? 2 : owner == 0 || width <= 0 || height <= 0 ? 1 : 0);
+            glHint.report(wall);
+        }
     }
-    private void drawFrameBody(GL10 gl) {
-        Scene s = scene;
+    private void drawFrameBody(GL10 gl, Scene s) {
         NavGlLayer.DrawList navigation = nav.snapshot();
         drawMapFrame(gl, s);
         if (failed || owner == 0 || width <= 0 || height <= 0) return;
@@ -270,8 +340,6 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             frame++;
             IosRoadStyles styles = IosRoadStyles.loaded();
             float z = (float) (Math.log(16.0 * value.unit / value.density) / Math.log(2));
-            uploadedThisFrame = 0; deferredThisFrame = 0; freshNanosFrame = residentNanosFrame = freshTilesFrame = 0;
-            uploadNanosFrame = stencilNanosFrame = directNanosFrame = 0; uploadPiecesFrame = 0; treeNanosFrame = 0;
             // No-flash hand-over (Claude 2026-12-01, user: "noticeable flash when it switches from one tile to the next";
             // build-11 log: 125 tile-frames where a chosen tile was still uploading and drew NOTHING -> bare land).
             // Like Apple's pending scene, keep showing what was on screen there until the new tile is GPU-ready:
@@ -740,7 +808,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         boolean fresh = item == null || !item.uploaded;
         if (item == null) { item = new Cached(); cache.put(g.gpuId, item); }
         item.frame = frame;
-        // Codex #2 (Claude 2026-12-01): a new tile is sent to the GPU path by path, at most ~2 MB per frame across
+        // Codex #2 (Claude 2026-12-01): a new tile is sent path by path under a measured 4 ms admission budget across
         // all tiles, and drawn once every path is resident. Before, a whole tile (up to 5.4 MB) went up in one frame.
         if (fresh) {
             if (!uploadSome(item, g)) { deferredThisFrame++; return false; }
@@ -929,7 +997,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             if (g.buildings.length > 0 && item.buildingsId == 0) {
                 if (uploadPiecesFrame > 0 && uploadNanosFrame >= UPLOAD_TIME_BUDGET_NS) return false;
                 long t = System.nanoTime();
-                item.buildingsId = addBuildings(owner, g.buildings, false);
+                item.buildingsId = currentBuildings(g.buildings, false);
                 item.bytes += g.buildings.length; item.bytes3d += g.buildings.length; gpuBytes += g.buildings.length;
                 uploadNanosFrame += System.nanoTime() - t;
                 uploadedThisFrame += g.buildings.length; uploadPiecesFrame++;
@@ -967,7 +1035,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             if (item.detailedIds[i] != 0 || (g.cpu3dReleased && g.detailed[i].vertices.length == 0)) continue;
             if (uploadPiecesFrame > 0 && uploadNanosFrame >= UPLOAD_TIME_BUDGET_NS) return false;
             long t = System.nanoTime();
-            item.detailedIds[i] = addDetailed(owner, g.detailed[i].vertices);
+            item.detailedIds[i] = currentDetailed(g.detailed[i].vertices);
             long bytes = g.detailed[i].vertices.length / 24L * 36L; // includes native face normals
             item.bytes += bytes; item.bytes3d += bytes; gpuBytes += bytes; uploadedThisFrame += bytes;
             uploadNanosFrame += System.nanoTime() - t; uploadPiecesFrame++;
@@ -985,7 +1053,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         if (g.terrainBuildings.length > 0 && item.terrainBuildingsId == 0) {
             if (uploadPiecesFrame > 0 && uploadNanosFrame >= UPLOAD_TIME_BUDGET_NS) return false;
             long t = System.nanoTime();
-            item.terrainBuildingsId = addBuildings(owner, g.terrainBuildings, true);
+            item.terrainBuildingsId = currentBuildings(g.terrainBuildings, true);
             item.buildingMaterials = buildingMaterials(owner, item.terrainBuildingsId);
             item.buildingColours = new int[item.buildingMaterials.length];
             // Material prefetch (Claude 2026-12-07, dark-flash fix): queue every material colour at upload, not at the
@@ -1382,7 +1450,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         if (item.treeInstanceIds == null) {
             long[] ids = new long[t.groupBytes.length];
             for (int i = 0; i < ids.length; i++) {
-                ids[i] = addTreeInstances(owner, t.groupBytes[i]);
+                ids[i] = currentTreeInstances(t.groupBytes[i]);
                 item.bytes += t.groupBytes[i].length; gpuBytes += t.groupBytes[i].length; item.treeBytes += t.groupBytes[i].length;
             }
             item.treeInstanceIds = ids;
@@ -1403,7 +1471,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             if (mesh == null) {
                 byte[] bytes = TreeAssets.INSTANCE.mesh(key, t.groupAsset[i], t.groupMap[i], variant, zoom, lod);
                 if (bytes == null) { treeGroupsPending++; continue; }
-                mesh = addTreeMesh(owner, bytes, TreeAssets.INSTANCE.atlas(key));
+                mesh = currentTreeMesh(bytes, TreeAssets.INSTANCE.atlas(key));
                 treeMeshes.put(meshKey, mesh);
             }
             // Landmarks (unique DVas models, e.g. One WTC) are lit brighter than trees: iPhone One WTC measured ~1.34x
@@ -1436,7 +1504,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         // frame spent 25 ms in this per-piece path. Budget by measured TIME instead (>=1 piece per frame still progresses).
         if (uploadPiecesFrame > 0 && uploadNanosFrame >= UPLOAD_TIME_BUDGET_NS) return false;
         long t = System.nanoTime();
-        item.paths.put(path.gpuId, add(owner, path.vertexBytes(), path.indexBytes(), path.wideIndices(), path.isStroke()));
+        item.paths.put(path.gpuId, currentPath(path));
         item.bytes += path.byteSize(); gpuBytes += path.byteSize();
         uploadNanosFrame += System.nanoTime() - t;
         uploadedThisFrame += path.byteSize(); uploadPiecesFrame++;
@@ -1448,6 +1516,55 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
     private static final long UPLOAD_TIME_BUDGET_NS = 4_000_000L;   // of an 11.1 ms (90 Hz) frame
     private int uploadPiecesFrame; private long perfPiecesMax, perfUploadBytesMax;
     private long perfUploadMax, perfStencilMax, perfDirectMax, perfLate, perfEvicted;
+
+    /** Purpose: count all five synchronous geometry families without changing admission or IDs.
+     * Invocation: normal/footprint/late/LOD paths, both building layouts, detailed and tree uploads.
+     * Contract: successful bytes are final GPU geometry lengths (detailed normals expand 24→36);
+     * finally records foreground wall time even on errors. Tree mesh setup also copies atlas
+     * source bytes in JNI, so its mixed time is separate; actual atlas GL transfer remains in
+     * drawTrees. Ground raster, labels, Flyover and satellite are independent owners.
+     * Verification: complete native-call inventory, host source checks; device timing deferred.
+     */
+    private long currentPath(TilePath path) {
+        long start = System.nanoTime();
+        try {
+            long id = add(owner, path.vertexBytes(), path.indexBytes(), path.wideIndices(), path.isStroke());
+            if (id != 0) geometryBytesFrame += path.byteSize();
+            return id;
+        } finally { geometryNanosFrame += System.nanoTime() - start; }
+    }
+    private long currentBuildings(byte[] bytes, boolean terrain) {
+        long start = System.nanoTime();
+        try {
+            long id = addBuildings(owner, bytes, terrain);
+            if (id != 0) geometryBytesFrame += bytes.length;
+            return id;
+        } finally { geometryNanosFrame += System.nanoTime() - start; }
+    }
+    private long currentDetailed(byte[] bytes) {
+        long start = System.nanoTime();
+        try {
+            long id = addDetailed(owner, bytes);
+            if (id != 0) geometryBytesFrame += bytes.length / 24L * 36L;
+            return id;
+        } finally { geometryNanosFrame += System.nanoTime() - start; }
+    }
+    private long currentTreeMesh(byte[] bytes, byte[] atlas) {
+        long start = System.nanoTime();
+        try {
+            long id = addTreeMesh(owner, bytes, atlas);
+            if (id != 0) geometryBytesFrame += bytes.length;
+            return id;
+        } finally { treeSetupNanosFrame += System.nanoTime() - start; }
+    }
+    private long currentTreeInstances(byte[] bytes) {
+        long start = System.nanoTime();
+        try {
+            long id = addTreeInstances(owner, bytes);
+            if (id != 0) geometryBytesFrame += bytes.length;
+            return id;
+        } finally { geometryNanosFrame += System.nanoTime() - start; }
+    }
 
     // Purpose: register one immutable path on first use; subsequent draws send uniforms.
     // Invocation: render's ordered layer passes, including reuse for road casing/fill.
@@ -1467,7 +1584,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         if (id == LongLongMap.MISSING) {
             if (path.vertexBytes() == null) return;   // released footprint whose GPU copy is gone: rebuilt via its tile   // should not happen any more: uploadSome sends every path first (counted as "late")
             long t = System.nanoTime();
-            id = add(owner, path.vertexBytes(), path.indexBytes(), path.wideIndices(), path.isStroke());
+            id = currentPath(path);
             uploadNanosFrame += System.nanoTime() - t; if (path == full) perfLate++; else perfLodUploads++;
             item.bytes += path.byteSize(); gpuBytes += path.byteSize();
             item.paths.put(path.gpuId, id);

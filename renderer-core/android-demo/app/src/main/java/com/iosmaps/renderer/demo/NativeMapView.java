@@ -88,6 +88,9 @@ public final class NativeMapView extends GLSurfaceView {
         setPreserveEGLContextOnPause(false);
         setRenderer(gpu);
         gpu.setRenderAgain(this::requestRender);   // upload-budget follow-up frames (GLSurfaceView.requestRender is thread-safe)
+        com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.refreshOnce(context.getFilesDir(), message -> {
+            DiagLog.log(message); return kotlin.Unit.INSTANCE;
+        });
         // OOM step 2 (2026-12-07): GL thread -> UI thread notices; TileStore drops / re-reads a tile's Java 3D copy.
         gpu.setTile3dCallbacks(g -> post(() -> { if (tiles != null) tiles.release3dCpu(g); }),
                 g -> post(() -> { if (tiles != null) tiles.reload3d(g); }));
@@ -595,6 +598,10 @@ public final class NativeMapView extends GLSurfaceView {
     // Verification: source lifecycle review; Android execution remains unverified.
     @Override protected void onAttachedToWindow() {
         super.onAttachedToWindow();
+        com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.addUploadListener(uploadRulesChanged);
+        gpu.setUploadStatusListener(message -> post(() -> {
+            if (isAttachedToWindow() && uploadStatusListener != null) uploadStatusListener.accept(message);
+        }));
         refreshVisible();
     }
     // Purpose (Claude 2026-12-07, OOM fix): forward Android's memory signal to the GPU tile cache (decoded tiles are
@@ -604,6 +611,8 @@ public final class NativeMapView extends GLSurfaceView {
         gpu.trimMemory();
     }
     @Override protected void onDetachedFromWindow() {
+        com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.removeUploadListener(uploadRulesChanged);
+        gpu.setUploadStatusListener(null);
         stopMotion();
         removeCallbacks(frameRefresh);
         refreshQueued = false;
@@ -715,6 +724,24 @@ public final class NativeMapView extends GLSurfaceView {
         if (renderFailure != null && listener != null) listener.accept(renderFailure);
     }
     public String renderFailure() { return renderFailure; }
+
+    /** Purpose: forward the saved/user upload choice without touching resident geometry.
+     * Invocation: MapActivity GPU upload chooser. Contract: validated rules snapshot, idle
+     * redraw, UI-only status callback; exact rules listener is attached/detached with view.
+     * Visual: bottom GPU upload button shows requested and active methods plus fallback.
+     * Verification: source/parser and selection host tests; phone controls deferred.
+     */
+    private final Runnable uploadRulesChanged = this::requestRender;
+    private Consumer<String> uploadStatusListener;
+    public void setUploadStatusListener(Consumer<String> listener) { uploadStatusListener = listener; }
+    public boolean setGpuUploadMethod(int method, String origin) {
+        if (!com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.setUploadMethod(method, origin)) {
+            DiagLog.log("guReject v=1 requested=" + method + " reason=invalid-selection");
+            return false;
+        }
+        requestRender();
+        return true;
+    }
 
     // Screen point -> ground point under it, as screen-offset px from the screen centre (x right, y down), for the
     // renderer's camera: perspective(30 deg) * translate(0,0,-D) * rotateX(-pitch), D = (height/2)/tan(15 deg)

@@ -21,6 +21,56 @@ ROOT = Path(__file__).resolve().parent
 REAL_LOG = Path(os.environ["RENDERER_REAL_LOG"])
 
 
+class UploadSchemaTest(unittest.TestCase):
+    """Purpose: exercise v1 numeric tuples, not fabricated phone/collector records.
+    Invocation: unittest UploadSchemaTest. Contract: pure values plus production JVM
+    serializer output when explicitly supplied. Verification: retry/loss/gap/limits.
+    """
+
+    def test_numeric_frame_schema(self):
+        metrics = Metrics()
+        row = "1,1,0,2,0,10,0,1000,64,200,0,0"
+        metrics.add(0, "guFrame v=1 s=7 rows=" + row)
+        metrics.add(1, "guFrame v=1 s=7 rows=" + row)
+        summary = metrics.finish()["geometry_upload"]
+        self.assertEqual(1, summary["frames"])
+        self.assertEqual(1, summary["duplicate_frames"])
+        self.assertEqual(64, summary["current_geometry_bytes"])
+        self.assertEqual(1, summary["callback_p95_ms"])
+        self.assertFalse(summary["capture_tail_proven"])
+        self.assertIsNone(metrics.finish()["gl_individual_frame_p95_ms"])
+        metrics.add(2, "guFrame v=1 s=7 rows=3,1,0,2,0,30,10,2000,0,0,0,0")
+        self.assertEqual(1, metrics.finish()["geometry_upload"]["sequence_gaps"])
+        self.assertIsNone(metrics.finish()["geometry_upload"]["callback_p95_ms"])
+
+    def test_conflict_loss_and_malformed(self):
+        for value in ("", "-", "--1", "1.5", "9" * 21):
+            metrics = Metrics()
+            metrics.add(0, "guFrame v=1 s=7 rows=1,1,0,0,0,10,0,1000," + value + ",0,0,0")
+            self.assertEqual(1, metrics.finish()["malformed_metric_rows"])
+            self.assertEqual(0, metrics.finish()["geometry_upload"]["frames"])
+        metrics = Metrics()
+        metrics.add(0, "guFrame v=1 s=7 rows=1,1,0,0,0,10,0,1000,1,0,0,0")
+        metrics.add(0, "guFrame v=1 s=7 rows=1,1,0,0,0,10,0,1000,2,0,0,0")
+        self.assertEqual(1, metrics.finish()["geometry_upload"]["conflicting_frames"])
+        metrics.add(1, "guLoss v=1 frameDropped=0 queueDropped=1 high=360")
+        self.assertIsNone(metrics.finish()["geometry_upload"]["callback_p99_ms"])
+
+    def test_production_serializer(self):
+        path = os.environ.get("GPU_UPLOAD_HOST_ROWS")
+        if not path:
+            self.skipTest("Supply output from verify_gpu_upload for JVM integration")
+        metrics = Metrics()
+        for row in Path(path).read_text().splitlines():
+            metrics.add(0, row)
+        summary = metrics.finish()["geometry_upload"]
+        self.assertEqual(0, metrics.malformed)
+        self.assertEqual(360, summary["frames"])
+        self.assertEqual(0, summary["sequence_gaps"])
+        self.assertEqual(180 * 1048576, summary["current_geometry_bytes"])
+        self.assertEqual(1.342, summary["callback_p95_ms"])
+
+
 class RendererToolsTest(unittest.TestCase):
     """Purpose: actual-file integration and numerical edge tests; Invocation: unittest.
     Contract: source capture must exist unchanged; absence fails rather than skips.

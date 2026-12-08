@@ -28,6 +28,8 @@ final class DiagLog {
     private static final int MAX_BATCH_BYTES = 64 * 1024;
     private static final ArrayDeque<String> queue = new ArrayDeque<>();
     private static int queueChars;   // guarded by queue; extended summaries must not enlarge the old aggregate RAM bound
+    private static long queueDropped; // cumulative, including failed-batch requeue overflow
+    private static final GpuUploadTrace uploadTrace = new GpuUploadTrace();
     private static volatile ConnectivityManager connectivity;
     private static Thread uploader;
     private static volatile Context appContext;
@@ -64,10 +66,23 @@ final class DiagLog {
         Log.i("DBG/perf", text);
         if (ENDPOINT.isEmpty()) return;
         synchronized (queue) {
-            while (queue.size() >= MAX_QUEUE || queueChars + text.length() > MAX_QUEUE_CHARS) queueChars -= queue.removeFirst().length();
+            while (queue.size() >= MAX_QUEUE || queueChars + text.length() > MAX_QUEUE_CHARS) {
+                queueChars -= queue.removeFirst().length(); queueDropped++;
+            }
             queue.addLast(text);
             queueChars += text.length();
         }
+    }
+
+    /** Purpose: bounded per-callback collection without GL-thread text formatting or I/O.
+     * Invocation: NativeGpuRenderer's outer finally, including zero/failed callbacks.
+     * Contract: debug-gated numeric ring; existing uploader serializes it before each batch.
+     * Verification: host ring/schema tests; actual collector arrival awaits diagnostic CI build.
+     */
+    static void frame(long session, long frame, long context, long revision, int requested, int mode,
+                      long startUs, long intervalUs, long wallUs, long bytes, long foregroundUs, long treeSetupUs, int outcome) {
+        if (enabled && !ENDPOINT.isEmpty()) uploadTrace.record(session, frame, context, revision, requested, mode,
+                startUs, intervalUs, wallUs, bytes, foregroundUs, treeSetupUs, outcome);
     }
 
     /** Purpose: deliver bounded diagnostic batches through the existing uploader without HTTP413 loops.
@@ -77,6 +92,9 @@ final class DiagLog {
     private static void run() {
         while (true) {
             try { Thread.sleep(3000); } catch (InterruptedException e) { return; }
+            long lost;
+            synchronized (queue) { lost = queueDropped; }
+            for (String line : uploadTrace.drain(lost)) log(line);
             StringBuilder body = new StringBuilder();
             synchronized (queue) {
                 int batchBytes = 0;
@@ -108,8 +126,10 @@ final class DiagLog {
             Log.w("DBG/perf", "upload failed (" + failedBatches + "): " + error);
             synchronized (queue) {
                 String[] lines = body.toString().split("\n");
-                for (int i = lines.length - 1; i >= 0 && queue.size() < MAX_QUEUE; i--) {
-                    if (queueChars + lines[i].length() > MAX_QUEUE_CHARS) break;
+                for (int i = lines.length - 1; i >= 0; i--) {
+                    if (queue.size() >= MAX_QUEUE || queueChars + lines[i].length() > MAX_QUEUE_CHARS) {
+                        queueDropped += i + 1; break;
+                    }
                     queue.addFirst(lines[i]); queueChars += lines[i].length();
                 }
             }

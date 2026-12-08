@@ -73,6 +73,31 @@ benchmark workflow only after that workflow produces repeatable real captures.
 
 ## Verification
 
+Build 1 adds `guCap`, `guSwitch`, `guFallback`, `guReject`, `guLoss` and
+compact `guFrame v=1 s=<renderer-session> rows=<tuples>` records through the same
+uploader. Each integer tuple is
+`frame,context,revision,requested,mode,startUs,intervalUs,wallUs,bytes,foregroundUs,treeSetupUs,outcome`.
+`mode=-1` means no scene; outcomes 0/1/2 mean completed/no usable surface/error.
+All callbacks are recorded, including zero-upload callbacks. Times are monotonic:
+start is relative to the renderer session, interval is callback-start spacing,
+wall is callback duration. Neither is presentation time. Current is the only
+eligible method at step 1; bytes count final written/submitted/adopted geometry,
+including expanded detailed normals, late paths, both building layouts and trees.
+Foreground includes JNI preparation/copy/API together; independent pack/copy/API
+fields stay null. Tree mesh setup includes the existing JNI atlas-source copy, so
+its mixed cost is reported separately as `treeSetupUs`, rather than attributed to
+geometry submission alone. Texture GL uploads, navigation, glass and swap are excluded.
+
+The reducer retains legacy GL window meanings. `geometry_upload` separately reports
+observed callback percentiles only when sequence 1 through each observed maximum is
+present without reported ring/uploader loss, malformed rows or conflicting retries.
+Exact frame retries deduplicate across uploads. Missing capture tails cannot be
+proved, even for a contiguous observed prefix. A fixed 1024-frame ring drops oldest
+with cumulative `guLoss` counters; frame serialization runs on the uploader thread
+in timestamp-safe lines of at most 560 characters, within its existing 64KiB batch.
+`UploadSchemaTest` accepts pure numeric cases and the production host serializer's
+output via `GPU_UPLOAD_HOST_ROWS`; those records are not a phone capture.
+
 ```bash
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest -v test_renderer_tools
 ```

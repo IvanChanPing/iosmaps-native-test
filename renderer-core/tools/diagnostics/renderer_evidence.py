@@ -171,6 +171,87 @@ class Metrics:
         self.first = self.last = None
         self.extra_max = {}
         self.malformed = 0
+        self.upload_frames = {}
+        self.upload_duplicates = self.upload_conflicts = 0
+        self.upload_loss = {"frameDropped": 0, "queueDropped": 0, "high": 0}
+        self.upload_events = collections.Counter()
+
+    def add_upload(self, body):
+        """Purpose: parse compact v1 current-method callbacks and explicit loss.
+        Invocation: add before the legacy aggregate branches. Contract: integer-only,
+        bounded tuples keyed by renderer session/frame; exact retries deduplicate,
+        conflicting duplicates/gaps/loss invalidate observed-frame percentiles. Numeric
+        metadata only; no raw vendor/build/error/URL text is exported. Old GL meanings
+        remain unchanged. Verification: JVM-produced records plus numeric edge cases.
+        """
+        if body.startswith("guFrame "):
+            match = re.fullmatch(r"guFrame v=1 s=([0-9]{1,20}) rows=([0-9,;\-]+)", body)
+            if not match:
+                return False
+            session = int(match[1])
+            tuples = match[2].split(";")
+            if len(tuples) > 16:
+                return False
+            decoded = []
+            for entry in tuples:
+                fields = entry.split(",")
+                if len(fields) != 12 or any(not re.fullmatch(r"-?[0-9]{1,19}", f) for f in fields):
+                    return False
+                row = tuple(int(f) for f in fields)
+                seq, context, revision, requested, mode, start, interval, wall, size, foreground, tree_setup, outcome = row
+                if (seq < 1 or context < 0 or revision < 0 or requested not in range(5)
+                        or mode not in range(-1, 4) or min(start, interval, wall, size, foreground, tree_setup) < 0
+                        or outcome not in range(3)):
+                    return False
+                decoded.append((session, row))
+            if len(self.upload_frames) + len(decoded) > MAX_ROWS:
+                raise ValueError("upload_frame_limit")
+            for session, row in decoded:
+                key = session, row[0]
+                previous = self.upload_frames.get(key)
+                if previous is not None:
+                    if previous == row:
+                        self.upload_duplicates += 1
+                    else:
+                        self.upload_conflicts += 1
+                else:
+                    self.upload_frames[key] = row
+            return True
+        pairs = {key: int(value) for key, value in re.findall(r"(?:^|\s)(\w+)=([0-9]{1,20})(?=\s|$)", body)}
+        if pairs.get("v") != 1:
+            return False
+        if body.startswith("guLoss "):
+            if not all(key in pairs for key in self.upload_loss):
+                return False
+            for key in self.upload_loss:
+                self.upload_loss[key] = max(self.upload_loss[key], pairs[key])
+        else:
+            self.upload_events[body.split()[0]] += 1
+        return True
+
+    def upload_summary(self):
+        """Purpose: report observed callback distributions with explicit completeness.
+        Invocation: finish. Contract: require frame 1 through each observed maximum;
+        any malformed row/conflict/reported loss suppresses percentiles. Cannot prove
+        capture tail, presentation or phone equivalence. Verification: gap/loss tests.
+        """
+        by_session = collections.defaultdict(list)
+        for (session, seq), row in self.upload_frames.items():
+            by_session[session].append(row)
+        gaps = sum(max(r[0] for r in rows) - len(rows) for rows in by_session.values())
+        valid = bool(self.upload_frames) and not (gaps or self.upload_conflicts or self.malformed
+                    or self.upload_loss["frameDropped"] or self.upload_loss["queueDropped"])
+        rows = list(self.upload_frames.values())
+        return {"schema": 1, "frames": len(rows), "sessions": len(by_session), "sequence_gaps": gaps,
+                "duplicate_frames": self.upload_duplicates, "conflicting_frames": self.upload_conflicts,
+                "loss": dict(self.upload_loss), "events": dict(self.upload_events),
+                "observed_contiguous_from_first": valid, "capture_tail_proven": False,
+                "current_geometry_bytes": sum(r[8] for r in rows),
+                "callback_p95_ms": percentile([r[7] / 1000 for r in rows], .95) if valid else None,
+                "callback_p99_ms": percentile([r[7] / 1000 for r in rows], .99) if valid else None,
+                "foreground_p95_ms": percentile([r[9] / 1000 for r in rows], .95) if valid else None,
+                "mixed_tree_setup_p95_ms": percentile([r[10] / 1000 for r in rows], .95) if valid else None,
+                "independent_pack_copy_api_us": None, "effective_method": 0 if rows else None}
 
     def add(self, elapsed, body):
         self.rows += 1
@@ -181,7 +262,12 @@ class Metrics:
             self.http[code] += 1
         if re.search(r"FATAL EXCEPTION|OutOfMemoryError|SIGABRT", body):
             self.fatal += 1
-        if body.startswith("gl frames="):
+        if body.startswith(("guFrame ", "guLoss ", "guCap ", "guSwitch ", "guFallback ", "guReject ")):
+            if self.add_upload(body):
+                self.recognized += 1
+            else:
+                self.malformed += 1
+        elif body.startswith("gl frames="):
             if not all(key in pairs for key in ("frames", "avgMs", "maxMs")):
                 self.malformed += 1
                 return
@@ -235,6 +321,7 @@ class Metrics:
 
     def finish(self):
         return {
+            "geometry_upload": self.upload_summary(),
             "elapsed_start_s": self.first, "elapsed_end_s": self.last,
             "timestamped_rows": self.rows, "recognized_rows": self.recognized,
             "unrecognized_rows": self.rows - self.recognized,

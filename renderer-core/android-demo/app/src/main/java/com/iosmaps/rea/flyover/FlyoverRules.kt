@@ -35,6 +35,7 @@ object FlyoverRules {
         // negative AO U/Q/C selects reported port equivalents until native calibration.
         // Verification: source/default parity with flyover-rules.json and host shaders.
         tune = mapOf(
+            "TESTAPP_GPU_UPLOAD_METHOD" to 0.0,
             "TESTAPP_SURFACE_STEEPNESS_FACTOR" to 0.0,
             "TESTAPP_LIGHTING" to 1.0,
             "TESTAPP_LIGHT_AZIMUTH" to 270.0, "TESTAPP_LIGHT_ALTITUDE" to 70.0,
@@ -56,10 +57,39 @@ object FlyoverRules {
 
     private val started = AtomicBoolean(false)
 
+    /** Purpose: publish the one upload preference atomically at a frame boundary.
+     * Invocation: Map's GPU upload chooser, saved startup choice and rule application.
+     * Contract: integral 0..4 only; an explicit session choice outranks late cache/network
+     * responses. Other tuning keys retain their existing once/process behavior. Listeners
+     * only schedule work; they never perform GL calls on the publishing thread.
+     * Verification: host selection tests and Java/Kotlin source checks; phone taps deferred.
+     */
+    class UploadSelection(val method: Int, val revision: Long, val origin: String)
+    @Volatile var uploadSelection = UploadSelection(0, 0, "startup")
+        private set
+    private var uploadOverride: Int? = null
+    private val uploadListeners = java.util.concurrent.CopyOnWriteArrayList<Runnable>()
+
+    fun addUploadListener(listener: Runnable) { uploadListeners.addIfAbsent(listener) }
+    fun removeUploadListener(listener: Runnable) { uploadListeners.remove(listener) }
+
+    @Synchronized fun setUploadMethod(value: Double, origin: String): Boolean {
+        if (!value.isFinite() || value !in 0.0..4.0 || value != value.toInt().toDouble()) return false
+        uploadOverride = value.toInt()
+        publishUpload(value.toInt(), origin)
+        return true
+    }
+
+    private fun publishUpload(value: Int, origin: String) {
+        val previous = uploadSelection
+        uploadSelection = UploadSelection(value, previous.revision + 1, origin)
+        uploadListeners.forEach { it.run() }
+    }
+
     /** Live setting lookups (rules "tune" object, else the caller's built-in default). */
-    fun int(key: String, def: Int): Int = current.tune[key]?.toInt() ?: def
-    fun long(key: String, def: Long): Long = current.tune[key]?.toLong() ?: def
-    fun dbl(key: String, def: Double): Double = current.tune[key] ?: def
+    fun int(key: String, def: Int): Int = if (key == "TESTAPP_GPU_UPLOAD_METHOD") uploadSelection.method else current.tune[key]?.toInt() ?: def
+    fun long(key: String, def: Long): Long = if (key == "TESTAPP_GPU_UPLOAD_METHOD") uploadSelection.method.toLong() else current.tune[key]?.toLong() ?: def
+    fun dbl(key: String, def: Double): Double = if (key == "TESTAPP_GPU_UPLOAD_METHOD") uploadSelection.method.toDouble() else current.tune[key] ?: def
 
     /** Once per process (= per app open). Never blocks the caller. */
     fun refreshOnce(filesDir: File, log: (String) -> Unit = {}) {
@@ -88,7 +118,10 @@ object FlyoverRules {
     }
 
     /** Cache is applied first, then the validated repository copy, including intentional rule rollbacks. */
-    private fun apply(r: Rules) { current = r }
+    @Synchronized private fun apply(r: Rules) {
+        current = r
+        if (uploadOverride == null) publishUpload((r.tune["TESTAPP_GPU_UPLOAD_METHOD"] ?: 0.0).toInt(), "startup")
+    }
 
     /** Strict parse; throws on anything malformed so a bad file never replaces good rules. */
     fun parse(text: String, source: String): Rules {
@@ -105,6 +138,9 @@ object FlyoverRules {
         }
         val tune = HashMap<String, Double>()
         o.optJSONObject("tune")?.let { j -> for (k in j.keys()) { val v = j.getDouble(k); require(v.isFinite()) { "bad tune.$k" }; tune[k] = v } }
+        tune["TESTAPP_GPU_UPLOAD_METHOD"]?.let { v ->
+            require(v in 0.0..4.0 && v == v.toInt().toDouble()) { "bad tune.TESTAPP_GPU_UPLOAD_METHOD" }
+        }
         return Rules(ver, markers, versions("pinVersion"), versions("fallbackVersion"), source, tune)
     }
 

@@ -146,6 +146,25 @@ public final class MapActivity extends Activity {
         LinearLayout.LayoutParams loaderLayout = new LinearLayout.LayoutParams(-2, -2);
         loaderLayout.gravity = Gravity.CENTER_HORIZONTAL;
         controls.addView(loaderToggle, loaderLayout);
+        // Purpose: choose one of five upload methods while keeping the map/cache/camera resident.
+        // Invocation: bottom GPU upload button opens the platform single-choice dialog.
+        // Contract: saved explicit taps override startup rules; no automatic dialog callback writes
+        // a preference. Only Current is eligible at step 1; GL publishes the effective status.
+        // Visual: full-width system button between loader switch and mode row; shows requested,
+        // active and short fallback reason. Verification: Java parsing; phone taps deferred.
+        android.content.SharedPreferences uploadPrefs = getSharedPreferences("gpu-upload", MODE_PRIVATE);
+        if (uploadPrefs.contains("method")) map.setGpuUploadMethod(uploadPrefs.getInt("method", 0), "startup");
+        Button gpuUploadChoiceButton = new Button(this);
+        gpuUploadChoiceButton.setText("GPU upload: waiting for render context");
+        map.setUploadStatusListener(gpuUploadChoiceButton::setText);
+        gpuUploadChoiceButton.setOnClickListener(view -> new android.app.AlertDialog.Builder(this)
+                .setTitle("GPU upload method")
+                .setSingleChoiceItems(GpuUploadMethod.NAMES,
+                        com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.getUploadSelection().getMethod(), (dialog, method) -> {
+                    if (map.setGpuUploadMethod(method, "ui")) uploadPrefs.edit().putInt("method", method).apply();
+                    dialog.dismiss();
+                }).setNegativeButton("Cancel", null).show());
+        controls.addView(gpuUploadChoiceButton, new LinearLayout.LayoutParams(-1, -2));
         controls.addView(modeRow, new LinearLayout.LayoutParams(-1, -2));
         controls.addView(zoomRow, new LinearLayout.LayoutParams(-1, -2));
         // Bottom row (Claude 5zer 2026-12-02): "+", "−", "Reset", then the three map mode buttons "Map", "3D", "Flyover"
@@ -659,6 +678,7 @@ public final class MapActivity extends Activity {
         if (map != null) map.trimMemory(level);
     }
     @Override protected void onDestroy() {
+        if (map != null) map.setUploadStatusListener(null);
         if (tiles != null) tiles.close();
         if (navView != null) navView.release();   // drop the demo clock and shut down text-to-speech
         super.onDestroy();
