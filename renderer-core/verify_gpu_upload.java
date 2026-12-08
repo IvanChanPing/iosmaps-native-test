@@ -146,7 +146,25 @@ public final class verify_gpu_upload {
         }) == 0 && !released.contains(18L) && jobs.pending() == 0, "Lost-context result deleted a new name");
         require(jobs.upload(lostKey, 14, 0, 20, () -> allocation(19)) == 19, "Lost job did not re-reserve");
         require(events.stream().allMatch(line -> line.length() < 560), "Lifecycle log exceeds uploader cap");
+        // Purpose: exercise actual frame-spanning submission without fabricated GL.
+        // Invocation: production uploadAsync owner. Contract: one native submission,
+        // pending survives selection changes; only a ready descriptor is adopted.
+        // Verification: dedup, native method identity, explicit cancel and loss.
+        GpuUploadJobs.Key async = new GpuUploadJobs.Key(21, 0, 0, token);
+        int[] submits = {0};
+        require(jobs.uploadAsync(async, 20, 2, 20, () -> { submits[0]++; return 31; }, id -> null) == 0,
+                "Pending async allocation was adopted");
+        require(jobs.uploadAsync(async, 21, 0, 20, () -> { throw new AssertionError("Async resubmission"); },
+                id -> new GpuUploadJobs.Allocation(new long[]{id,2,9,16,20,0,0,0,1,0},20)) == 31
+                && submits[0] == 1 && jobs.backend(31) == 2, "Async capture/dedup/ready failed");
+        GpuUploadJobs.Key cancel = new GpuUploadJobs.Key(22, 3, 0, token);
+        require(jobs.uploadAsync(cancel, 22, 2, 20, () -> 32, id -> null) == 0, "Cancel fixture was ready");
+        jobs.cancelPending(22, GpuUploadJobs.BUILDING);
+        jobs.cancelPending(22, GpuUploadJobs.BUILDING);
+        require(released.stream().filter(id -> id == 32).count() == 1 && jobs.pending() == 0,
+                "Async cancellation leaked or repeated native retirement");
         System.out.println("PASS jobs kinds=6 dedup=6 pending=1 stale=1 releaseAfterAdopt=1 failureRetry=1 mismatch=1 rejectedRetry=2");
+        System.out.println("PASS async submit=1 switched=1 pending=1 method=2 cancelOnce=1");
     }
     private static GpuUploadJobs.Allocation allocation(long id) {
         return new GpuUploadJobs.Allocation(new long[]{id,0,id,0,20,0,0,0,1,0}, 20);

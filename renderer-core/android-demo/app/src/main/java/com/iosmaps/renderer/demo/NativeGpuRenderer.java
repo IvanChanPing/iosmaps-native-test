@@ -191,7 +191,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
     private final GlPerfHint glHint;   // ADPF frame hint for this GL thread (GlPerfHint, 2026-12-08)
     /** Purpose: frame-boundary selection and isolated geometry telemetry for step 1.
      * Invocation: outer GL callback, context creation and Activity status observer.
-     * Contract: Current and a successfully probed ordinary pool are eligible. Requested revision is immutable for a callback;
+     * Contract: Current and successfully probed ordinary/coherent pools are eligible. Requested revision is immutable for a callback;
      * switching never reuploads residents. Callbacks post UI status via NativeMapView.
      * Geometry timing includes JNI preparation/copy/API; excludes nav/glass/swap/textures.
      * Verification: host selection/schema and Java parsing; phone interaction deferred.
@@ -200,8 +200,9 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
     private long uploadFrame, uploadContext, uploadRevision = -1, uploadPreviousStart;
     private int uploadRequested;
     private int uploadActive;
-    private boolean ordinaryPoolAvailable, geometryPressure;
+    private boolean ordinaryPoolAvailable, persistentPoolAvailable, geometryPressure;
     private long geometryStatsAt;
+    private long geometryCapacityDefers;
     private long geometryBytesFrame, geometryNanosFrame, treeSetupNanosFrame;
     // Actual adopted backend, independent of the requested method and mixed residency.
     private final long[] geometryMethodBytes = new long[5], geometryMethodNanos = new long[5];
@@ -220,12 +221,13 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         int[] candidates = GpuUploadMethod.candidates(uploadRequested);
         uploadActive = 0;
         for (int i = 0; i < candidates.length; i++) {
-            if (candidates[i] == 0 || (candidates[i] == 1 && ordinaryPoolAvailable)) {
+            if (candidates[i] == 0 || (candidates[i] == 1 && ordinaryPoolAvailable)
+                    || (candidates[i] == 2 && persistentPoolAvailable)) {
                 uploadActive = candidates[i]; break;
             }
             DiagLog.log("guFallback v=1 s=" + uploadSession + " c=" + uploadContext + " rev=" + uploadRevision
                     + " method=" + candidates[i] + " next=" + candidates[i + 1]
-                    + " reason=" + (candidates[i] == 1 ? "probe-failed" : "not-built"));
+                    + " reason=" + (candidates[i] == 1 || candidates[i] == 2 ? "probe-failed" : "not-built"));
         }
         DiagLog.log("guSwitch v=1 s=" + uploadSession + " c=" + uploadContext + " rev=" + uploadRevision
                 + " old=" + previous + " requested=" + uploadRequested + " active=" + uploadActive + " origin=" + selection.getOrigin()
@@ -250,7 +252,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         boolean hasId = egl.eglGetConfigAttrib(display, config, EGL10.EGL_CONFIG_ID, id);
         DiagLog.log("guCap v=1 s=" + uploadSession + " c=" + uploadContext + " egl=" + egl.eglQueryString(display, EGL10.EGL_VERSION)
                 + " config=" + (hasId ? id[0] : -1) + " storage=" + extensions.contains(" GL_EXT_buffer_storage ")
-                + " external=" + extensions.contains(" GL_EXT_external_buffer ") + " functions=not-built probe=not-built");
+                + " external=" + extensions.contains(" GL_EXT_external_buffer ") + " functions=per-method probe=separate");
     }
     void submit(Scene value) { scene = value; }
     private volatile SatelliteTiles satellite;
@@ -267,16 +269,22 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         abandon(); failed = false;
         glass.contextLost();
         nav.contextLost();
-        try { System.loadLibrary("iosmaps_renderer"); owner = create(); }
+        try {
+            System.loadLibrary("iosmaps_renderer");
+            owner = create(() -> { Runnable again = renderAgain; if (again != null) again.run(); });
+        }
         catch (RuntimeException | UnsatisfiedLinkError error) { fail(error); }
         uploadContext++; uploadRevision = -1;
         geometryJobs.contextLost(uploadContext);
-        ordinaryPoolAvailable = false; geometryPressure = false;
+        ordinaryPoolAvailable = persistentPoolAvailable = false; geometryPressure = false; geometryCapacityDefers = 0;
         if (owner != 0 && !failed) {
             reportUploadCapabilities(config);
-            String result = probeGeometry(owner);
+            String result = probeGeometry(owner, 1);
             ordinaryPoolAvailable = "ok".equals(result);
             uploadJobLog("guCap v=1 c=" + uploadContext + " method=1 functions=core probe=" + result.replace(' ', '_'));
+            result = probeGeometry(owner, 2);
+            persistentPoolAvailable = "ok".equals(result);
+            uploadJobLog("guCap v=1 c=" + uploadContext + " method=2 flags=write,persistent,coherent fill=array-copy probe=" + result.replace(' ', '_'));
         }
     }
     @Override public void onSurfaceChanged(GL10 gl, int w, int h) {
@@ -325,13 +333,16 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             if (owner != 0 && !failed) {
                 long[] memory = finishGeometryFrame(owner);
                 if (memory != null) {
+                    if (memory[14] != geometryCapacityDefers) { geometryPressure = true; geometryCapacityDefers = memory[14]; }
                     if (memory[8] != 0 && renderAgain != null) renderAgain.run();
                     if (hintStart - geometryStatsAt >= 1_000_000_000L) {
                         geometryStatsAt = hintStart;
                         uploadJobLog("guPool v=1 c=" + uploadContext + " committed=" + memory[0] + " live=" + memory[1]
                                 + " retired=" + memory[2] + " alloc=" + memory[3] + " updates=" + memory[4]
                                 + " maps=" + memory[5] + " unmaps=" + memory[6] + " reuse=" + memory[7]
-                                + " pending=" + memory[8] + " error=" + memory[9]);
+                                + " pending=" + memory[8] + " error=" + memory[9]
+                                + " copied=" + memory[10] + " workerNs=" + memory[11] + " submitted=" + memory[12]
+                                + " wakeErrors=" + memory[13] + " capacityDefers=" + memory[14]);
                     }
                 }
             }
@@ -554,6 +565,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         } catch (RuntimeException error) { fail(error); }
     }
     private void evict(Cached item) {
+        geometryJobs.cancelPending(item.gpuId, GpuUploadJobs.PATH);
         item.paths.forEachValue(geometryJobs::retire);
         if (item.buildingsId != 0) geometryJobs.retire(item.buildingsId);
         if (item.terrainBuildingsId != 0) geometryJobs.retire(item.terrainBuildingsId);
@@ -572,6 +584,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
     private void release3dAll() {
         long freed = 0;
         for (Cached item : cache.values()) {
+            geometryJobs.cancelPending(item.gpuId, GpuUploadJobs.BUILDING);
             if (item.buildingsId != 0) { geometryJobs.retire(item.buildingsId); item.buildingsId = 0; }
             if (item.terrainBuildingsId != 0) { geometryJobs.retire(item.terrainBuildingsId); item.terrainBuildingsId = 0; }
             if (item.detailedIds != null) for (long id : item.detailedIds) if (id != 0) geometryJobs.retire(id);
@@ -1058,6 +1071,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         // A flat-only copy (same gpuId as its 3D copy, e.g. drawn as a held stand-in) must never undo the 3D upload.
         if (!g.has3d) return true;
         if (item.token3dFor != g.token3d) {   // first 3D upload, or this gpuId now carries different 3D content
+            geometryJobs.cancelPending(item.gpuId, GpuUploadJobs.BUILDING);
             if (item.detailedIds != null) for (long id : item.detailedIds) if (id != 0) geometryJobs.retire(id);
             if (item.terrainBuildingsId != 0) { geometryJobs.retire(item.terrainBuildingsId); item.terrainBuildingsId = 0; }
             if (item.buildingsId != 0) { geometryJobs.retire(item.buildingsId); item.buildingsId = 0; }
@@ -1519,6 +1533,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
     private void drawTileTrees(Cached item, NativeMapGeometry.TreeInstances t, Object content, float tx, float ty, float unit, double distance,
                                double depth) {
         if (item.treeContent != content) {
+            geometryJobs.cancelPending(item.gpuId, GpuUploadJobs.TREE_INSTANCES);
             if (item.treeInstanceIds != null) for (long id : item.treeInstanceIds) if (id != 0) geometryJobs.retire(id);
             item.treeInstanceIds = null; item.bytes -= item.treeBytes; gpuBytes -= item.treeBytes; item.treeBytes = 0;
             item.treeContent = content;
@@ -1619,16 +1634,20 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         long start = System.nanoTime();
         int adoptedBackend = -1;
         try {
-            long id = geometryJobs.upload(key, uploadRevision, uploadRequested, bytes, () -> {
+            long id = geometryJobs.uploadAsync(key, uploadRevision, uploadRequested, bytes, () -> {
                 setGeometryMethod(owner, uploadActive);
+                geometryJobs.submitting(key, uploadActive);
                 long nativeId;
                 try { nativeId = fill.getAsLong(); }
                 catch (RuntimeException error) {
                     if (uploadActive == 0 || "geometry-capacity-defer".equals(error.getMessage())) throw error;
-                    uploadJobLog("guFallback v=1 c=" + uploadContext + " method=1 next=0 operation=upload reason=" + error.getMessage());
-                    setGeometryMethod(owner, 0); nativeId = fill.getAsLong();
+                    uploadJobLog("guFallback v=1 c=" + uploadContext + " method=" + uploadActive + " next=0 operation=upload reason=" + error.getMessage());
+                    setGeometryMethod(owner, 0); geometryJobs.submitting(key, 0); nativeId = fill.getAsLong();
                 }
+                return nativeId;
+            }, nativeId -> {
                 long[] descriptor = describeAllocation(owner, nativeId);
+                if (descriptor == null) return null;
                 try { return new GpuUploadJobs.Allocation(descriptor, bytes); }
                 catch (RuntimeException error) { remove(owner, nativeId); throw error; }
             });
@@ -1637,7 +1656,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
                 adoptedBackend = geometryJobs.backend(id); geometryMethodBytes[adoptedBackend] += actual;
                 geometryBytesFrame += actual; uploadedThisFrame += actual; uploadPiecesFrame++;
             }
-            else deferredThisFrame++;
+            else { deferredThisFrame++; adoptedBackend = geometryJobs.backendFor(key); }
             return id;
         } catch (RuntimeException error) {
             if (!"geometry-capacity-defer".equals(error.getMessage())) throw error;
@@ -1791,6 +1810,26 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         treeMeshes.clear();   // GL names died with the context; rebuilt from TreeAssets' retained bytes
     }
 
+    /** Purpose: stop CPU mapped writers before GLSurfaceView destroys their storage.
+     * Invocation: context factory registered before setRenderer; called on GL owner.
+     * Contract: AOSP may already have unbound/destroyed the surface, so this path
+     * makes no GL calls. The worker never waits for UI/GL and joins outside its lock.
+     * Context loss later uses abandon(false) and rebuilds the existing CPU sources.
+     * Verification: host mid-fill teardown and Android declaration/type delta checks.
+     */
+    GLSurfaceView.EGLContextFactory geometryContextFactory() {
+        return new GLSurfaceView.EGLContextFactory() {
+            @Override public javax.microedition.khronos.egl.EGLContext createContext(EGL10 egl, EGLDisplay display, EGLConfig config) {
+                return egl.eglCreateContext(display, config, EGL10.EGL_NO_CONTEXT, new int[]{0x3098, 3, EGL10.EGL_NONE});
+            }
+            @Override public void destroyContext(EGL10 egl, EGLDisplay display, javax.microedition.khronos.egl.EGLContext context) {
+                if (owner != 0) stopGeometryWriters(owner);
+                if (!egl.eglDestroyContext(display, context))
+                    DiagLog.log("guContext v=1 destroyError=" + egl.eglGetError());
+            }
+        };
+    }
+
     // Purpose: select supported multisampling for the old anti-aliased map appearance.
     // Invocation: NativeMapView before setRenderer; EGL owns configuration enumeration.
     // Contract: require GLES3/RGBA8/stencil8 window configs; select greatest available
@@ -1827,12 +1866,13 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         return best;
     }
 
-    private static native long create();
+    private static native long create(Runnable wake);
     private static native void destroy(long owner, boolean current);
     private static native long add(long owner, byte[] vertices, byte[] indices, boolean wideIndices, boolean stroke);
     private static native void remove(long owner, long item);
     private static native long[] describeAllocation(long owner, long item);
-    private static native String probeGeometry(long owner);
+    private static native String probeGeometry(long owner, int method);
+    private static native void stopGeometryWriters(long owner);
     private static native void setGeometryMethod(long owner, int method);
     private static native long[] finishGeometryFrame(long owner);
     private static native void begin(long owner, int width, int height);

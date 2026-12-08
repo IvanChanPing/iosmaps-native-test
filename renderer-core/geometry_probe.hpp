@@ -68,7 +68,12 @@ private:
         GL_STENCIL_TEST, GL_DITHER, GL_RASTERIZER_DISCARD, GL_SAMPLE_COVERAGE, GL_SAMPLE_ALPHA_TO_COVERAGE};
 };
 
-inline bool probeOrdinaryGeometry() {
+inline bool probeOrdinaryGeometry(unsigned method = 1) {
+    if (method == 2) {
+        const auto* extensions = reinterpret_cast<const char*>(glGetString(GL_EXTENSIONS));
+        if (!extensions || (std::string(" ") + extensions + " ").find(" GL_EXT_buffer_storage ") == std::string::npos
+                || !eglGetProcAddress("glBufferStorageEXT")) return false;
+    }
     GeometryProbeTarget target;
     if (!target.complete()) return false;
     TileGpuRenderer scratch;
@@ -78,18 +83,27 @@ inline bool probeOrdinaryGeometry() {
         for (int i = 0; i < 3; ++i) std::memcpy(bytes.data() + i * 12, xy + i * 2, 8);
         const float clip[] = {0, 0, 1, 1}, stripe[] = {0, 0, 0, 0};
         for (bool mapped : {false, true}) {
-            scratch.setGeometryMethod(1, mapped);
-            auto padding = scratch.add(bytes, {}, false, false); scratch.uploadNow(padding);
+            scratch.setGeometryMethod(method, mapped);
+            auto padding = scratch.add(bytes, {}, false, false); scratch.waitGeometry(padding);
             const std::uint16_t indices[] = {0, 1, 2};
             std::vector<std::uint8_t> elements(sizeof(indices)); std::memcpy(elements.data(), indices, sizeof(indices));
-            auto id = scratch.add(bytes, elements, false, false); scratch.uploadNow(id);
+            auto id = scratch.add(bytes, elements, false, false); scratch.waitGeometry(id);
             const auto a = scratch.allocation(id);
             if (!a.vertices.offset || !a.indices.offset) { scratch.release(true); return false; }
             glBindBuffer(GL_COPY_READ_BUFFER, a.vertices.name);
-            const void* p = glMapBufferRange(GL_COPY_READ_BUFFER, a.vertices.offset, a.vertices.length, GL_MAP_READ_BIT);
-            if (!p) { scratch.release(true); return false; }
+            GLuint readback = 0;
+            if (method == 2) {
+                // Correctness only: persistent write-only mapping stays untouched.
+                glGenBuffers(1, &readback); glBindBuffer(GL_COPY_WRITE_BUFFER, readback);
+                glBufferData(GL_COPY_WRITE_BUFFER, a.vertices.length, nullptr, GL_STREAM_READ);
+                glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, a.vertices.offset, 0, a.vertices.length);
+                glBindBuffer(GL_COPY_READ_BUFFER, readback);
+            }
+            const void* p = glMapBufferRange(GL_COPY_READ_BUFFER, method == 2 ? 0 : a.vertices.offset, a.vertices.length, GL_MAP_READ_BIT);
+            if (!p) { if (readback) glDeleteBuffers(1, &readback); scratch.release(true); return false; }
             const bool equal = std::memcmp(p, bytes.data(), bytes.size()) == 0;
             const bool unmapped = glUnmapBuffer(GL_COPY_READ_BUFFER);
+            if (readback) glDeleteBuffers(1, &readback);
             scratch.begin(4, 4); scratch.draw(id, 0, 4, 4, clip, 0, 0xff276fc0, stripe, true);
             const auto pixel = target.pixel();
             if (!equal || !unmapped || pixel != std::array<std::uint8_t,4>{39,111,192,255} || glGetError() != GL_NO_ERROR) {

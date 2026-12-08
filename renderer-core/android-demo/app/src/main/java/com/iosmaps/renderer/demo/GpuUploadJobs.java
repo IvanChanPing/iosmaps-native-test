@@ -4,6 +4,8 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.function.Consumer;
 import java.util.function.LongConsumer;
+import java.util.function.LongFunction;
+import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 
 /** Purpose: one geometry submission/adoption/retirement authority for every family.
@@ -11,7 +13,8 @@ import java.util.function.Supplier;
  * Contract: render-owner confined. Keys retain identity tokens, never geometry arrays.
  * A job captures context/content/preference; selection changes do not cancel it.
  * Pending is distinct from resident. Only complete ready descriptors publish IDs.
- * Current owns dedicated buffers; the ordinary pool publishes synchronous slices.
+ * Current owns dedicated buffers; ordinary slices publish synchronously and coherent
+ * slices publish after a bounded CPU copy. Explicit cancellation covers pending IDs.
  * Lifecycle records retain the actual buffer names/bases/lengths for offset auditing.
  * Verification: verify_gpu_upload exercises deduplication, stale completion, source
  * lifetime ordering, retirement and preference changes with the production owner.
@@ -47,7 +50,7 @@ final class GpuUploadJobs {
         final long id, vertexName, vertexBase, vertexBytes, indexName, indexBase, indexBytes, vertexRevision, indexRevision;
         final int backend;
         Allocation(long[] a, long bytes) {
-            if (a == null || a.length != 10 || a[0] <= 0 || a[1] < 0 || a[1] > 1 || a[2] < 0 || a[3] < 0
+            if (a == null || a.length != 10 || a[0] <= 0 || a[1] < 0 || a[1] > 2 || a[2] < 0 || a[3] < 0
                     || a[4] < 0 || a[5] < 0 || a[6] < 0 || a[7] < 0 || a[8] < 0 || a[9] < 0
                     || (a[1] == 0 && (a[3] != 0 || a[6] != 0))
                     || a[4] > Long.MAX_VALUE - a[7]
@@ -65,6 +68,8 @@ final class GpuUploadJobs {
         final int requested;
         State state = State.RESERVED;
         Allocation allocation;
+        long nativeId;
+        int submittedBackend = -1;
         Job(Key key, long context, long revision, int requested, long bytes, long number) {
             this.key = key; this.context = context; this.revision = revision;
             this.requested = requested; this.bytes = bytes; expectedBytes = bytes;
@@ -140,6 +145,54 @@ final class GpuUploadJobs {
         }
     }
 
+    /** Purpose: submit once and poll immutable native completion across frames.
+     * Invocation: every production geometry family; legacy synchronous host API stays.
+     * Contract: null descriptor means pending and preserves captured preference/source.
+     * No enqueue-only ID becomes resident. Native poll rolls back an errored item;
+     * explicit eviction/content cancellation retires still-pending native ownership.
+     * Pending admission is bounded to 32 jobs and 192 MiB of estimated source bytes.
+     * Verification: pending/switch/dedup/cancel and full-family host tests.
+     */
+    long uploadAsync(Key key, long revision, int requested, long bytes, LongSupplier submit, LongFunction<Allocation> poll) {
+        Job job = jobs.get(key);
+        if (job == null) {
+            long pendingBytes = 0;
+            for (Job value : jobs.values()) if (value.state != State.ADOPTED) pendingBytes += value.bytes;
+            if (pending() >= 32 || bytes > (192L << 20) - pendingBytes) return 0;
+            job = reserve(key, revision, requested, bytes);
+        }
+        if (job.state == State.ADOPTED) return job.allocation.id;
+        try {
+            if (job.state == State.RESERVED) {
+                job.state = State.FILLING;
+                job.nativeId = submit.getAsLong(); job.state = State.SUBMITTED;
+                event(job, "submit");
+            }
+            Allocation allocation = poll.apply(job.nativeId);
+            if (allocation == null) return 0;
+            return ready(job, allocation) ? adopt(job) : 0;
+        } catch (RuntimeException error) {
+            jobs.remove(key, job); job.state = State.RETIRED; event(job, "failed");
+            throw error;
+        }
+    }
+
+    /** Purpose: central cancellation gate for explicit tile/content/3D removal.
+     * Invocation: eviction, leaving 3D or replacing its actual content token.
+     * Contract: pending CPU leases retire natively behind writer completion; no
+     * selection change or transient missing callback invokes cancellation.
+     * Verification: pending cancellation releases exactly once in JVM tests.
+     */
+    void cancelPending(long tile, int minimumKind) {
+        java.util.Iterator<Job> values = jobs.values().iterator();
+        while (values.hasNext()) {
+            Job job = values.next();
+            if (job.key.tile != tile || job.key.kind < minimumKind || job.state == State.ADOPTED) continue;
+            if (job.nativeId != 0) release.accept(job.nativeId);
+            values.remove(); job.state = State.RETIRED; event(job, "cancel");
+        }
+    }
+
     /** Purpose: central explicit terminal gate; absence/timeouts never call it.
      * Invocation: actual eviction/content replacement or confirmed context destruction.
      * Contract: native retirement fences gate both dedicated deletion and pool reuse.
@@ -161,13 +214,15 @@ final class GpuUploadJobs {
     long liveBytes() { return liveBytes; }
     long bytes(long id) { Job job = residents.get(id); return job == null ? 0 : job.bytes; }
     int backend(long id) { return residents.get(id).allocation.backend; }
+    int backendFor(Key key) { Job job = jobs.get(key); return job == null ? -1 : job.submittedBackend; }
+    void submitting(Key key, int backend) { jobs.get(key).submittedBackend = backend; }
     boolean adopted(long id) { return residents.containsKey(id); }
     int pending() { return jobs.size() - residents.size(); }
     private void event(Job job, String state) {
         log.accept("guJob v=1 c=" + job.context + " rev=" + job.revision + " j=" + job.number
                 + " tile=" + job.key.tile + " kind=" + job.key.kind + " bytes=" + job.bytes
                 + " content=" + System.identityHashCode(job.key.content)
-                + " requested=" + job.requested + " method=" + (job.allocation == null ? -1 : job.allocation.backend) + " states=" + state
+                + " requested=" + job.requested + " method=" + (job.allocation == null ? job.submittedBackend : job.allocation.backend) + " states=" + state
                 + (job.allocation == null ? "" : " vertex=" + job.allocation.vertexName + "/" + job.allocation.vertexBase
                         + "/" + job.allocation.vertexBytes + " index=" + job.allocation.indexName + "/"
                         + job.allocation.indexBase + "/" + job.allocation.indexBytes)

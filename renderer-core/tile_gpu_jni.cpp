@@ -16,11 +16,55 @@ iosmaps::TileGpuRenderer& owner(jlong handle) {
     if (!handle) throw std::invalid_argument("Missing GPU renderer");
     return *reinterpret_cast<iosmaps::TileGpuRenderer*>(handle);
 }
+
+// Purpose: wake WHEN_DIRTY after CPU publication through the existing view callback.
+// Invocation: one renderer-owned Runnable; writer invokes it outside all native locks.
+// Contract: only JavaVM/global reference cross threads. Each worker obtains its own
+// JNIEnv and detaches on exit; destroy joins first, then releases the global on its
+// calling Java thread. Callback failure increments guPool wakeErrors, never disappears.
+// Verification: JNI signatures/syntax and shutdown ownership review; Android callback
+// delivery is part of the later CI phone phase.
+struct GeometryWake {
+    JavaVM* vm = nullptr;
+    jobject runnable = nullptr;
+    jmethodID run = nullptr;
+    explicit GeometryWake(JNIEnv* env, jobject value) {
+        env->GetJavaVM(&vm);
+        auto type = env->GetObjectClass(value);
+        if (type) { run = env->GetMethodID(type, "run", "()V"); env->DeleteLocalRef(type); }
+        if (run) runnable = env->NewGlobalRef(value);
+        if (!runnable) throw std::runtime_error("Geometry wake callback unavailable");
+    }
+    ~GeometryWake() {
+        JNIEnv* env = nullptr;
+        if (vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) == JNI_OK) env->DeleteGlobalRef(runnable);
+    }
+    bool operator()() {
+        struct Attachment {
+            JavaVM* vm; JNIEnv* env = nullptr; bool attached = false;
+            explicit Attachment(JavaVM* value) : vm(value) {
+                if (vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) == JNI_EDETACHED)
+                    attached = vm->functions->AttachCurrentThread(vm, reinterpret_cast<void**>(&env), nullptr) == JNI_OK;
+            }
+            ~Attachment() { if (attached) vm->DetachCurrentThread(); }
+        };
+        thread_local Attachment thread(vm);
+        if (!thread.env) return false;
+        thread.env->CallVoidMethod(runnable, run);
+        if (thread.env->ExceptionCheck()) { thread.env->ExceptionClear(); return false; }
+        return true;
+    }
+};
 }
 
 extern "C" JNIEXPORT jlong JNICALL
-Java_com_iosmaps_renderer_demo_NativeGpuRenderer_create(JNIEnv* env, jclass) {
-    try { return reinterpret_cast<jlong>(new iosmaps::TileGpuRenderer()); }
+Java_com_iosmaps_renderer_demo_NativeGpuRenderer_create(JNIEnv* env, jclass, jobject runnable) {
+    try {
+        auto wake = std::make_shared<GeometryWake>(env, runnable);
+        auto renderer = std::make_unique<iosmaps::TileGpuRenderer>();
+        renderer->setGeometryWake([wake] { return (*wake)(); });
+        return reinterpret_cast<jlong>(renderer.release());
+    }
     catch (const std::exception& error) { fail(env, error); return 0; }
 }
 extern "C" JNIEXPORT void JNICALL
@@ -34,13 +78,22 @@ Java_com_iosmaps_renderer_demo_NativeGpuRenderer_destroy(JNIEnv* env, jclass, jl
 // after every consumer. Capacity is a defer signal, never an empty adopted resource.
 // Verification: native probe/pool tests, JNI syntax and Java declarations.
 extern "C" JNIEXPORT jstring JNICALL
-Java_com_iosmaps_renderer_demo_NativeGpuRenderer_probeGeometry(JNIEnv* env, jclass, jlong handle) {
-    try { owner(handle); return env->NewStringUTF(iosmaps::probeOrdinaryGeometry() ? "ok" : "byte-or-pixel-probe-failed"); }
+Java_com_iosmaps_renderer_demo_NativeGpuRenderer_probeGeometry(JNIEnv* env, jclass, jlong handle, jint method) {
+    try { owner(handle); return env->NewStringUTF(iosmaps::probeOrdinaryGeometry(method) ? "ok" : "byte-or-pixel-probe-failed"); }
     catch (const std::exception& error) { return env->NewStringUTF(error.what()); }
 }
 extern "C" JNIEXPORT void JNICALL
 Java_com_iosmaps_renderer_demo_NativeGpuRenderer_setGeometryMethod(JNIEnv* env, jclass, jlong handle, jint method) {
     try { owner(handle).setGeometryMethod(static_cast<unsigned>(method)); }
+    catch (const std::exception& error) { fail(env, error); }
+}
+// Purpose: revoke/join CPU writers before the platform destroys mapped storage.
+// Invocation: EGLContextFactory.destroyContext, where no context may be current.
+// Contract: CPU-only, no JNI refs or GL calls; normal uploads never join.
+// Verification: teardown-during-fill host test and Java factory source review.
+extern "C" JNIEXPORT void JNICALL
+Java_com_iosmaps_renderer_demo_NativeGpuRenderer_stopGeometryWriters(JNIEnv* env, jclass, jlong handle) {
+    try { owner(handle).stopGeometryWriters(); }
     catch (const std::exception& error) { fail(env, error); }
 }
 extern "C" JNIEXPORT jlongArray JNICALL
@@ -51,9 +104,11 @@ Java_com_iosmaps_renderer_demo_NativeGpuRenderer_finishGeometryFrame(JNIEnv* env
         const auto& s = renderer.geometryStats();
         const jlong values[] = {static_cast<jlong>(s.committed), static_cast<jlong>(s.live), static_cast<jlong>(s.retired),
             static_cast<jlong>(s.allocations), static_cast<jlong>(s.updates), static_cast<jlong>(s.maps),
-            static_cast<jlong>(s.unmaps), static_cast<jlong>(s.reuses), pending, s.waitError};
-        auto result = env->NewLongArray(10);
-        if (result) env->SetLongArrayRegion(result, 0, 10, values);
+            static_cast<jlong>(s.unmaps), static_cast<jlong>(s.reuses), pending, s.waitError,
+            static_cast<jlong>(s.copiedBytes), static_cast<jlong>(s.workerNanos), static_cast<jlong>(s.submitted),
+            static_cast<jlong>(renderer.geometryWakeErrors()), static_cast<jlong>(s.capacityDefers)};
+        auto result = env->NewLongArray(15);
+        if (result) env->SetLongArrayRegion(result, 0, 15, values);
         return result;
     } catch (const std::exception& error) { fail(env, error); return nullptr; }
 }
@@ -75,7 +130,7 @@ Java_com_iosmaps_renderer_demo_NativeGpuRenderer_add(JNIEnv* env, jclass, jlong 
         if (env->ExceptionCheck()) return 0;
         auto& value = owner(handle);
         const auto id = value.add(std::move(bytes), std::move(index), wide == JNI_TRUE, stroke == JNI_TRUE);
-        value.uploadNow(id);   // real GL transfer happens here, inside the Java upload budget
+        value.tryUpload(id);   // pending CPU fill keeps this ID private until descriptor readiness
         return static_cast<jlong>(id);
     } catch (const std::exception& error) { fail(env, error); return 0; }
 }
@@ -94,6 +149,7 @@ extern "C" JNIEXPORT jlongArray JNICALL
 Java_com_iosmaps_renderer_demo_NativeGpuRenderer_describeAllocation(JNIEnv* env, jclass, jlong handle, jlong item) {
     try {
         auto& value = owner(handle);
+        if (!value.tryUpload(static_cast<std::uint64_t>(item))) return nullptr;
         const auto a = value.allocation(static_cast<std::uint64_t>(item));
         const jlong fields[] = {static_cast<jlong>(a.id), a.vertices.backend, a.vertices.name,
             static_cast<jlong>(a.vertices.offset), static_cast<jlong>(a.vertices.length), a.indices.name,
@@ -168,7 +224,7 @@ Java_com_iosmaps_renderer_demo_NativeGpuRenderer_addDetailed(JNIEnv* env, jclass
         if (!bytes.empty()) env->GetByteArrayRegion(vertices, 0, static_cast<jsize>(bytes.size()), reinterpret_cast<jbyte*>(bytes.data()));
         if (env->ExceptionCheck()) return 0;
         auto& value = owner(handle);
-        const auto id = value.addDetailed(std::move(bytes)); value.uploadNow(id);
+        const auto id = value.addDetailed(std::move(bytes)); value.tryUpload(id);
         return static_cast<jlong>(id);
     } catch (const std::exception& error) { fail(env, error); return 0; }
 }
@@ -220,7 +276,7 @@ Java_com_iosmaps_renderer_demo_NativeGpuRenderer_addBuildings(JNIEnv* env, jclas
         if (env->ExceptionCheck()) return 0;
         auto& value = owner(handle);
         const auto id = value.addBuildings(std::move(bytes), terrain == JNI_TRUE);
-        value.uploadNow(id);
+        value.tryUpload(id);
         return static_cast<jlong>(id);
     } catch (const std::exception& error) { fail(env, error); return 0; }
 }
@@ -284,7 +340,7 @@ Java_com_iosmaps_renderer_demo_NativeGpuRenderer_addTreeMesh(JNIEnv* env, jclass
         if (env->ExceptionCheck()) return 0;
         auto& value = owner(handle);
         const auto id = value.addTreeMesh(std::move(bytes), std::move(astc));
-        value.uploadNow(id);
+        value.tryUpload(id);
         return static_cast<jlong>(id);
     } catch (const std::exception& error) { fail(env, error); return 0; }
 }
@@ -297,7 +353,7 @@ Java_com_iosmaps_renderer_demo_NativeGpuRenderer_addTreeInstances(JNIEnv* env, j
         if (env->ExceptionCheck()) return 0;
         auto& value = owner(handle);
         const auto id = value.addTreeInstances(std::move(bytes), true);
-        value.uploadNow(id);
+        value.tryUpload(id);
         return static_cast<jlong>(id);
     } catch (const std::exception& error) { fail(env, error); return 0; }
 }

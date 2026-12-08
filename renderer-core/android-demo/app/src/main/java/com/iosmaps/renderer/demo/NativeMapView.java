@@ -85,6 +85,8 @@ public final class NativeMapView extends GLSurfaceView {
         }));
         setEGLContextClientVersion(3);
         setEGLConfigChooser(NativeGpuRenderer::choose);
+        // Join mapped CPU writers before the platform destroys their EGL storage.
+        setEGLContextFactory(gpu.geometryContextFactory());
         setPreserveEGLContextOnPause(false);
         setRenderer(gpu);
         gpu.setRenderAgain(this::requestRender);   // upload-budget follow-up frames (GLSurfaceView.requestRender is thread-safe)

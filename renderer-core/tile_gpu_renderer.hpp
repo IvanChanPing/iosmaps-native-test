@@ -92,11 +92,11 @@ void main() {
 
     // Purpose: choose storage for new items while preserving mixed resident owners.
     // Invocation: frame/job selection after a successful isolated capability probe.
-    // Contract: 0 is dedicated current, 1 ordinary pool; mapped is a host comparison
+    // Contract: 0 is dedicated current, 1 ordinary pool, 2 coherent worker pool; mapped is a host comparison
     // variant under method 1. Existing item owners never change when this is called.
     // Verification: byte/pixel parity, both fill variants and mixed-residency tests.
     void setGeometryMethod(unsigned method, bool mapped = false) {
-        if (method > 1) throw std::invalid_argument("Geometry backend not built");
+        if (method > 2) throw std::invalid_argument("Geometry backend not built");
         geometryMethod_ = method; geometryMapped_ = mapped;
     }
     const GeometryPool::Stats& geometryStats() const { return pool_.stats; }
@@ -157,11 +157,33 @@ void main() {
             if (it->second->indexed) sent += it->second->indices.upload();
             it->second->ready = true;
             uploadedBytes += sent; return sent;
-        } catch (...) {
+        } catch (const GeometryPending&) { throw; }
+        catch (const GeometryDeferred&) { throw; }
+        catch (...) {
             remove(id);
             throw;
         }
     }
+    // Purpose: poll final CPU publication without treating pending as an error.
+    // Invocation: every JNI add and descriptor poll; only ready IDs may draw.
+    // Contract: item maps/VAOs stay on GL; no wait or repeated JNI array copy.
+    // Verification: all-family persistent parity and Java pending adoption tests.
+    bool tryUpload(std::uint64_t id) {
+        try { uploadNow(id); return true; }
+        catch (const GeometryPending&) { return false; }
+        catch (const GeometryDeferred&) { ++pool_.stats.capacityDefers; return false; }
+    }
+    void waitGeometry(std::uint64_t id) {
+        // Correctness probes only: at most vertex and index publication waits.
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            if (tryUpload(id)) return;
+            auto& item = *items_.at(id); item.buffer.waitFill(); item.indices.waitFill();
+        }
+        throw std::runtime_error("Geometry probe remained pending after both buffer publications");
+    }
+    void stopGeometryWriters() { pool_.stopWriters(); }
+    void setGeometryWake(std::function<bool()> wake) { pool_.setWake(std::move(wake)); }
+    std::uint64_t geometryWakeErrors() const { return pool_.wakeErrors(); }
     struct Allocation {
         std::uint64_t id;
         GeometrySlice vertices, indices;
@@ -673,6 +695,7 @@ void main() {
     // Contract: false makes no GL calls and must follow actual old-context destruction.
     // Verification: context recreation uses the previously host-tested buffer owner.
     void release(bool current) {
+        stopGeometryWriters();
         if (current && coverVao_) glDeleteVertexArrays(1, &coverVao_);
         coverVao_ = coverVaoBuffer_ = 0;
         for (auto& pair : items_) {
@@ -788,8 +811,8 @@ private:
     static constexpr std::size_t kStride = 12;
     struct Item {
         explicit Item(bool value, GeometryPool& pool, unsigned method, bool mapped)
-            : buffer(GL_ARRAY_BUFFER, &pool, method == 1, mapped),
-              indices(GL_ELEMENT_ARRAY_BUFFER, &pool, method == 1, mapped), stroke(value) {}
+            : buffer(GL_ARRAY_BUFFER, &pool, method != 0, mapped, method),
+              indices(GL_ELEMENT_ARRAY_BUFFER, &pool, method != 0, mapped, method), stroke(value) {}
         RetainedGpuBuffer buffer; RetainedGpuBuffer indices; bool stroke; bool indexed = false;
         bool ready = false;   // both vertex/index stores committed by uploadNow
         bool building = false;   // 12-byte building vertices (bldg142.hpp), drawn only by drawBuildings

@@ -1,3 +1,4 @@
+#define IOSMAPS_GEOMETRY_WRITER_TEST
 #include <GLES3/gl3.h>
 #include <GLES2/gl2ext.h>
 #include <stdexcept>
@@ -97,12 +98,13 @@ int main(int argc, char** argv) {
         glEnable(GL_SAMPLE_COVERAGE); glEnable(GL_SAMPLE_ALPHA_TO_COVERAGE);
         glDepthMask(GL_FALSE); glViewport(1, 2, 3, 4);
         require(iosmaps::probeOrdinaryGeometry(), "Ordinary pool smoke probe failed");
+        require(iosmaps::probeOrdinaryGeometry(2), "Persistent pool smoke probe failed");
         GLint viewport[4]; glGetIntegerv(GL_VIEWPORT, viewport);
         GLboolean depthMask; glGetBooleanv(GL_DEPTH_WRITEMASK, &depthMask);
         require(viewport[0] == 1 && viewport[1] == 2 && viewport[2] == 3 && viewport[3] == 4
                 && !depthMask && glIsEnabled(GL_SAMPLE_COVERAGE) && glIsEnabled(GL_SAMPLE_ALPHA_TO_COVERAGE), "Probe changed caller state");
         glDisable(GL_SAMPLE_COVERAGE); glDisable(GL_SAMPLE_ALPHA_TO_COVERAGE);
-        std::size_t drawCases = 0, rangeCases = 0, reuseCases = 0;
+        std::size_t drawCases = 0, rangeCases = 0, reuseCases = 0, writerCases = 0;
         for (int input = 1; input < argc; ++input) {
             std::ifstream file(argv[input], std::ios::binary);
             std::vector<std::uint8_t> xy((std::istreambuf_iterator<char>(file)), {});
@@ -141,10 +143,19 @@ int main(int argc, char** argv) {
                 std::vector<std::uint8_t> bytes(slice.length);
                 if (!slice.length) return bytes;
                 glBindBuffer(GL_COPY_READ_BUFFER, slice.name);
-                const void* mapped = glMapBufferRange(GL_COPY_READ_BUFFER, slice.offset, slice.length, GL_MAP_READ_BIT);
+                GLuint scratch = 0;
+                if (slice.backend == 2) {
+                    // Correctness-only readback copy; never used in measured uploads.
+                    glGenBuffers(1, &scratch); glBindBuffer(GL_COPY_WRITE_BUFFER, scratch);
+                    glBufferData(GL_COPY_WRITE_BUFFER, slice.length, nullptr, GL_STREAM_READ);
+                    glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, slice.offset, 0, slice.length);
+                    glBindBuffer(GL_COPY_READ_BUFFER, scratch);
+                }
+                const void* mapped = glMapBufferRange(GL_COPY_READ_BUFFER, scratch ? 0 : slice.offset, slice.length, GL_MAP_READ_BIT);
                 require(mapped != nullptr, "Slice readback mapping failed");
                 std::memcpy(bytes.data(), mapped, slice.length);
                 require(glUnmapBuffer(GL_COPY_READ_BUFFER), "Slice readback unmap failed");
+                if (scratch) glDeleteBuffers(1, &scratch);
                 return bytes;
             };
             for (int cycle = 0; cycle < 60; ++cycle) {
@@ -170,6 +181,53 @@ int main(int argc, char** argv) {
             require(current.upload() == xy.size() && pooled.upload() == xy.size()
                     && read(current.slice()) == xy && read(pooled.slice()) == xy, "Mixed context restore differs");
             current.release(); pooled.release(); stress.release(true);
+
+            // Purpose: prove a retired CPU lease cannot enter reusable GPU space
+            // before publication, and shutdown joins before destroying its mapping.
+            // Invocation: one deterministic gate per real input, host-only macro.
+            // Contract: gate stalls before memcpy; no sleep, timing guess or GPU
+            // wait controls CPU safety. stopWriters has no GL/current dependency.
+            // Verification: byte parity after cancellation and actual EGL recreation.
+            iosmaps::GeometryPool persistent(aligned * 3, aligned * 3);
+            std::mutex gateMutex; std::condition_variable gate;
+            bool entered = false, proceed = false;
+            iosmaps::GeometryWriter::beforeCopy = [&] {
+                std::unique_lock<std::mutex> lock(gateMutex);
+                entered = true; gate.notify_all(); gate.wait(lock, [&] { return proceed; });
+            };
+            auto retired = persistent.allocate(xy.size(), 2);
+            auto task = persistent.submit(retired, std::make_shared<const std::vector<std::uint8_t>>(xy));
+            {
+                std::unique_lock<std::mutex> lock(gateMutex);
+                require(gate.wait_for(lock, std::chrono::seconds(1), [&] { return entered; }), "CPU gate did not start");
+            }
+            persistent.retire(retired); persistent.seal();
+            auto live = persistent.allocate(xy.size(), 2);
+            require(live.offset != retired.offset && persistent.stats.retired == xy.size()
+                    && persistent.poll(), "CPU-pending range was recycled");
+            {
+                std::lock_guard<std::mutex> lock(gateMutex); proceed = true;
+            }
+            gate.notify_all();
+            persistent.stopWriters(); // returns only after memcpy and wake callback finish
+            require(task->done.load(std::memory_order_acquire) && read(retired) == xy,
+                    "Shutdown returned before CPU publication");
+            iosmaps::GeometryWriter::beforeCopy = {};
+            persistent.discard(live); persistent.seal();
+            persistent.release(true);
+            context.recreate();
+            {
+                iosmaps::GeometryProbeTarget target;
+                iosmaps::TileGpuRenderer restored;
+                restored.setGeometryMethod(2);
+                std::vector<std::uint8_t> rebuilt(xy.size() / 8 * 12, 0);
+                for (std::size_t v = 0; v < xy.size() / 8; ++v)
+                    std::memcpy(rebuilt.data() + v * 12, xy.data() + v * 8, 8);
+                auto id = restored.add(rebuilt, {}, false, false); restored.waitGeometry(id);
+                require(read(restored.allocation(id).vertices) == rebuilt, "Persistent source recreation differs");
+                restored.release(true);
+            }
+            ++writerCases;
 
             const auto count = xy.size() / 8 / 3 * 3;
             auto layout = [&](std::size_t stride) {
@@ -214,14 +272,15 @@ int main(int argc, char** argv) {
             // opposite-winding triangles. Compare each method to its own draw mode.
             std::vector<std::vector<std::uint8_t>> reference(16);
             std::vector<std::vector<std::uint8_t>> referenceVertices(8), referenceIndices(8);
-            for (int variant = 0; variant < 3; ++variant) {
+            for (int variant = 0; variant < 4; ++variant) {
                 for (int family = 0; family < 8; ++family) {
                     iosmaps::GeometryProbeTarget target(extent);
                     require(target.complete(), "Parity FBO incomplete");
                     iosmaps::TileGpuRenderer renderer;
-                    renderer.setGeometryMethod(variant ? 1 : 0, variant == 2);
-                    auto padding = renderer.add(flat, {}, false, false); renderer.uploadNow(padding);
-                    drawContext = "input=" + std::string(argv[input]) + " method=" + std::to_string(variant ? 1 : 0)
+                    const auto method = variant == 3 ? 2 : variant ? 1 : 0;
+                    renderer.setGeometryMethod(method, variant == 2);
+                    auto padding = renderer.add(flat, {}, false, false); renderer.waitGeometry(padding);
+                    drawContext = "input=" + std::string(argv[input]) + " method=" + std::to_string(method)
                         + " variant=" + std::to_string(variant) + " family=" + std::to_string(family);
                     checkPhase("before-family");
                     std::uint64_t id = 0, instances = 0;
@@ -239,9 +298,9 @@ int main(int argc, char** argv) {
                     else {
                         id = renderer.addTreeMesh(trees, {});
                         instances = renderer.addTreeInstances(family == 6 ? instances24 : instances28, family == 7);
-                        renderer.uploadNow(instances); instanceBase = renderer.allocation(instances).vertices.offset;
+                        renderer.waitGeometry(instances); instanceBase = renderer.allocation(instances).vertices.offset;
                     }
-                    renderer.uploadNow(id);
+                    renderer.waitGeometry(id);
                     const auto allocation = renderer.allocation(id);
                     vertexBase = allocation.vertices.offset; indexBase = allocation.indices.offset;
                     const auto& stats = renderer.geometryStats();
@@ -292,12 +351,20 @@ int main(int argc, char** argv) {
                     }
                     if (instances) renderer.remove(instances);
                     renderer.remove(id);
-                    renderer.remove(padding); renderer.finishGeometryFrame(); renderer.release(true);
+                    renderer.remove(padding); renderer.finishGeometryFrame();
+                    if (method == 2) {
+                        const auto& counters = renderer.geometryStats();
+                        require(counters.maps == counters.allocations && counters.updates == 0 && counters.unmaps == 0
+                                && counters.submitted > 0 && counters.copiedBytes > 0,
+                                "Persistent copy used per-item map/update or omitted publication accounting");
+                    }
+                    renderer.release(true);
                 }
             }
         }
-        std::cout << "PASS pool probe=1 stateRestore=1 variants=3 drawCases=" << drawCases
+        std::cout << "PASS pool probe=2 stateRestore=1 variants=4 drawCases=" << drawCases
                   << " rangeCases=" << rangeCases << " reuseCases=" << reuseCases
+                  << " writerCases=" << writerCases
                   << " offsets=vertex,index,instance bytes=equal timeout=retained waitError=quarantined budget=bounded contextRestore=equal\n";
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }
