@@ -63,3 +63,5 @@
 - Adds decode_material_raster for the iOS ground material raster (chapter 155) so 3D ground can take per-pixel material colours; it matches the python reference on host checks but has not been tested on a device.
 
 - Lane-marking polyline meshes from dv3d tiles are now returned in Apple's mesh-index (km) order, and every other mesh keeps its position.
+
+- Adds a "Tile compare on emulator" GitHub workflow and camLat/camLng/camZoom launch extras in MapActivity, so CI can screenshot the app at a chosen spot and zoom for side-by-side comparison with iOS.

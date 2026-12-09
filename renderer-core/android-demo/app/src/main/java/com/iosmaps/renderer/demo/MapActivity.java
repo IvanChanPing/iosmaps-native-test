@@ -81,6 +81,20 @@ public final class MapActivity extends Activity {
                 map.restoreCamera(last);
             }
         }
+        // Test launch camera (Claude 2026-12-09, user: render one real tile next to iOS). Only when started with
+        // extras camLat/camLng (degrees) + camZoom (Apple zoom level, 256-pt tiles): app zoom = density * 2^(z-13)
+        // (NativeMapView: world = 2^21*zoom px, Apple z = 256*2^z pt). North up, flat. Normal launches unchanged.
+        // Invocation: adb shell am start -n com.iosmaps.renderer.demo/.MapActivity --ef camLat .. --ef camLng .. --ef camZoom 17
+        if (getIntent() != null && getIntent().hasExtra("camLat") && getIntent().hasExtra("camLng")) {
+            float appleZ = getIntent().getFloatExtra("camZoom", 17f);
+            Bundle cam = new Bundle();
+            cam.putDouble("map.centerX", NativeMapView.worldX(getIntent().getFloatExtra("camLng", 0f)));
+            cam.putDouble("map.centerY", NativeMapView.worldY(getIntent().getFloatExtra("camLat", 0f)));
+            cam.putFloat("map.zoom", (float) (getResources().getDisplayMetrics().density * Math.pow(2, appleZ - 13)));
+            map.restoreCamera(cam);
+            DiagLog.log("test camera lat=" + getIntent().getFloatExtra("camLat", 0f) + " lng="
+                    + getIntent().getFloatExtra("camLng", 0f) + " appleZ=" + appleZ);
+        }
         root.addView(map, new FrameLayout.LayoutParams(-1, -1));
         FrameLayout ui = new FrameLayout(this);
         ui.setClipToPadding(false);   // map-coordinate overlay and nav tray may draw into system-bar areas

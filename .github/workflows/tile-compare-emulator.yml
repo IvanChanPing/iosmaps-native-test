@@ -1,0 +1,132 @@
+# Purpose (Claude 2026-12-09, user: "render the same tile for real ... next to iOS"): build this branch's app and
+# screenshot it on an Android emulator at one exact spot, for a side-by-side with an iOS Simulator capture.
+# Invocation: push to claude/nav-screens touching this file, or manual dispatch (lat/lng/zoom inputs).
+# Contract: fixed signing key (NATIVE_TEST_DEBUG_KEYSTORE_BASE64, cert 546d860d...); no release, no product upload.
+# The app opens at the spot via MapActivity test extras camLat/camLng/camZoom (Apple zoom level).
+# SwiftShader graphics: pixels are a software-GPU rendering, timings are not phone timings.
+# Verification: the run's artifact (screenshots + logcat + apk hash) is the only proof of what rendered.
+name: Tile compare on emulator
+
+on:
+  push:
+    branches:
+      - claude/nav-screens
+    paths:
+      - .github/workflows/tile-compare-emulator.yml
+  workflow_dispatch:
+    inputs:
+      lat:
+        description: Latitude
+        default: '40.739974'
+      lng:
+        description: Longitude
+        default: '-73.991547'
+      zoom:
+        description: Apple zoom level
+        default: '17'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tile-compare-emulator
+  cancel-in-progress: false
+
+jobs:
+  capture:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      NATIVE_TEST_DIAGNOSTIC_URL: ''
+      NAV_TTS_TOKEN: ''
+      CAM_LAT: ${{ inputs.lat || '40.739974' }}
+      CAM_LNG: ${{ inputs.lng || '-73.991547' }}
+      CAM_ZOOM: ${{ inputs.zoom || '17' }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+
+      - name: Set up Java
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@0b6dd653ba04f4f93bf581ec31e66cbd7dcb644d
+
+      - name: Install the app toolchain
+        run: |
+          set -euo pipefail
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-37.1" "build-tools;36.0.0" \
+            "cmake;3.22.1" "ndk;28.2.13676358"
+
+      - name: Prepare fixed signing keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.NATIVE_TEST_DEBUG_KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/native-test-android"
+          echo "ANDROID_USER_HOME=$RUNNER_TEMP/native-test-android" >> "$GITHUB_ENV"
+          test -n "$KEYSTORE_BASE64" || { echo 'Missing NATIVE_TEST_DEBUG_KEYSTORE_BASE64 repository secret'; exit 1; }
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/native-test-android/debug.keystore"
+          chmod 600 "$RUNNER_TEMP/native-test-android/debug.keystore"
+          keytool -exportcert -alias androiddebugkey \
+            -keystore "$RUNNER_TEMP/native-test-android/debug.keystore" \
+            -storepass android > "$RUNNER_TEMP/native-test-cert.der"
+          echo "546d860da2ea86704965aedc65fdf95a2e5cdbf6c0ff8aa365a8cbd006910154  $RUNNER_TEMP/native-test-cert.der" | sha256sum --check -
+
+      - name: Build the app
+        run: |
+          set -euo pipefail
+          bash ./gradlew --no-daemon --max-workers=2 \
+            -Dorg.gradle.jvmargs=-Xmx4g \
+            -Pkotlin.compiler.execution.strategy=in-process \
+            -p renderer-core/android-demo :app:assembleDebug
+          cp renderer-core/android-demo/app/build/outputs/apk/debug/app-debug.apk iosmaps-native-test-debug.apk
+          mkdir -p capture
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs iosmaps-native-test-debug.apk > capture/signature.txt
+          grep 'certificate SHA-256 digest: 546d860da2ea86704965aedc65fdf95a2e5cdbf6c0ff8aa365a8cbd006910154' capture/signature.txt
+          sha256sum iosmaps-native-test-debug.apk > capture/apk.sha256
+          git rev-parse HEAD > capture/source-commit.txt
+
+      - name: Enable KVM
+        run: |
+          set -euo pipefail
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          sudo udevadm settle --timeout=30
+          test -r /dev/kvm && test -w /dev/kvm
+
+      - name: Open the app at the spot and screenshot it
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
+        with:
+          api-level: 35
+          arch: x86_64
+          target: google_apis
+          profile: pixel_7_pro
+          ram-size: 3072M
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim
+          script: |
+            adb install -r iosmaps-native-test-debug.apk
+            adb shell wm size > capture/wm-size.txt; adb shell wm density > capture/wm-density.txt
+            adb logcat -c
+            adb shell am start -W -n com.iosmaps.renderer.demo/.MapActivity --ef camLat "$CAM_LAT" --ef camLng "$CAM_LNG" --ef camZoom "$CAM_ZOOM" > capture/am-start.txt
+            sleep 45; adb exec-out screencap -p > capture/tile-45s.png
+            sleep 45; adb exec-out screencap -p > capture/tile-90s.png
+            sleep 60; adb exec-out screencap -p > capture/tile-150s.png
+            adb logcat -d > capture/logcat.txt
+
+      - name: Keep the screenshots
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: tile-compare-${{ github.run_id }}
+          path: |
+            capture/
+            iosmaps-native-test-debug.apk
+          if-no-files-found: warn
+          retention-days: 7
