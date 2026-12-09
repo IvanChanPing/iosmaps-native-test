@@ -24,12 +24,17 @@ on:
       zoom:
         description: Apple zoom level
         default: '17'
+      # Bisect (Claude 2026-12-09, user: "what did you change that fucked it up"): build the app from an older commit with
+      # this commit's test steps, to see whether the post-zoom emulator crash exists without today's road-marking changes.
+      app_ref:
+        description: Build the app from this older commit (full SHA); empty = this commit
+        default: ''
 
 permissions:
   contents: read
 
 concurrency:
-  group: tile-compare-emulator-${{ github.ref }}
+  group: tile-compare-emulator-${{ github.ref }}-${{ inputs.app_ref }}
   cancel-in-progress: false
 
 jobs:
@@ -55,6 +60,16 @@ jobs:
     steps:
       - name: Check out
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+
+      - name: Use older app code (bisect only)
+        if: inputs.app_ref
+        env:
+          APP_REF: ${{ inputs.app_ref }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=1 origin "$APP_REF"
+          git checkout FETCH_HEAD -- renderer-core
+          mkdir -p capture && echo "$APP_REF" > capture/app-ref.txt
 
       - name: Set up Java
         uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961
