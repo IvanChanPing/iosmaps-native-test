@@ -29,12 +29,18 @@ permissions:
   contents: read
 
 concurrency:
-  group: tile-compare-emulator
+  group: tile-compare-emulator-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
   capture:
     runs-on: ubuntu-24.04
+    # Run 48213514457 (swiftshader_indirect): map area showed only the land colour and a Pixel Launcher ANR dialog
+    # covered it. Google calls swiftshader_indirect deprecated; '-gpu software' picks the best software backend. Try both.
+    strategy:
+      fail-fast: false
+      matrix:
+        gpu: [swiftshader_indirect, software]
     timeout-minutes: 45
     env:
       NATIVE_TEST_DIAGNOSTIC_URL: ''
@@ -109,22 +115,22 @@ jobs:
           profile: pixel_7_pro
           ram-size: 3072M
           disable-animations: true
-          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim
+          emulator-options: -no-window -gpu ${{ matrix.gpu }} -no-snapshot -noaudio -no-boot-anim
           script: |
             adb install -r iosmaps-native-test-debug.apk
             adb shell wm size > capture/wm-size.txt; adb shell wm density > capture/wm-density.txt
+            adb shell settings put global hide_error_dialogs 1
+            adb shell dumpsys SurfaceFlinger | grep -iE 'GLES|renderer|vulkan' > capture/gl-renderer.txt || true
             adb logcat -c
             adb shell am start -W -n com.iosmaps.renderer.demo/.MapActivity --ef camLat "$CAM_LAT" --ef camLng "$CAM_LNG" --ef camZoom "$CAM_ZOOM" > capture/am-start.txt
-            sleep 45; adb exec-out screencap -p > capture/tile-45s.png
-            sleep 45; adb exec-out screencap -p > capture/tile-90s.png
-            sleep 60; adb exec-out screencap -p > capture/tile-150s.png
+            for t in 30 60 90 120 150; do sleep 30; adb shell am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS > /dev/null; adb exec-out screencap -p > capture/tile-${t}s.png; done
             adb logcat -d > capture/logcat.txt
 
       - name: Keep the screenshots
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: tile-compare-${{ github.run_id }}
+          name: tile-compare-${{ github.run_id }}-${{ matrix.gpu }}
           path: |
             capture/
             iosmaps-native-test-debug.apk
