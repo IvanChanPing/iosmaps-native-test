@@ -108,6 +108,7 @@ jobs:
           bash ./gradlew --no-daemon --max-workers=2 \
             -Dorg.gradle.jvmargs=-Xmx4g \
             -Pkotlin.compiler.execution.strategy=in-process \
+            -PnativeAbis=arm64-v8a \
             -p renderer-core/android-demo :app:assembleDebug
 
       - name: Verify and stage native test APK

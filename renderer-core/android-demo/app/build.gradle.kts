@@ -13,6 +13,11 @@ require(navTtsToken.matches(Regex("[0-9a-f]*")))
 // Verification: workflow/env/static checks; final APK checks run in the existing CI stage.
 val vkValidation = providers.environmentVariable("NATIVE_TEST_VK_VALIDATION").orElse("false").get()
 require(vkValidation == "true" || vkValidation == "false")
+// CI speed (user 2026-12-10: "APK should build on GitHub faster"): -PnativeAbis=arm64-v8a compiles the C++ engine for one CPU
+// type instead of four. Android NDK docs: Gradle builds every non-deprecated ABI unless abiFilters is set; React Native's CI
+// uses the same Gradle-property -> abiFilters pattern. Unset = all ABIs, exactly as before.
+val nativeAbis = providers.gradleProperty("nativeAbis").orElse("").get().split(',').map { it.trim() }.filter { it.isNotEmpty() }
+require(nativeAbis.all { it in setOf("arm64-v8a", "armeabi-v7a", "x86", "x86_64") })
 
 android {
     namespace = "com.iosmaps.renderer.demo"
@@ -28,6 +33,7 @@ android {
         buildConfigField("String", "NAV_TTS_TOKEN", "\"$navTtsToken\"")
         buildConfigField("boolean", "VULKAN_VALIDATION", vkValidation)
         externalNativeBuild { cmake { cppFlags += "-std=c++17" } }
+        if (nativeAbis.isNotEmpty()) ndk { abiFilters += nativeAbis }
     }
     buildFeatures { buildConfig = true }
     compileOptions {

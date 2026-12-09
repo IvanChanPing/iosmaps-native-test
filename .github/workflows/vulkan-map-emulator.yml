@@ -76,6 +76,7 @@ jobs:
           bash ./gradlew --no-daemon --max-workers=2 \
             -Dorg.gradle.jvmargs=-Xmx4g \
             -Pkotlin.compiler.execution.strategy=in-process \
+            -PnativeAbis=x86_64 \
             -p renderer-core/android-demo :app:assembleDebug
           cp renderer-core/android-demo/app/build/outputs/apk/debug/app-debug.apk iosmaps-native-test-debug.apk
           mkdir -p capture
