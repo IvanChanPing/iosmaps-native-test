@@ -155,6 +155,7 @@ VKAPI_ATTR VkResult VKAPI_CALL reset(VkDevice, uint32_t n, const VkFence* p) {
 }
 VKAPI_ATTR VkResult VKAPI_CALL acquire(VkDevice, VkSwapchainKHR, uint64_t timeout, VkSemaphore sem, VkFence, uint32_t* p) {
     driver.acquireCalls++; require(timeout != UINT64_MAX, "unbounded acquire");
+    require(timeout > 16'666'667, "acquire timeout shorter than one 60 Hz frame");
     require(!driver.semaphores.at(sem), "reused signaled acquire semaphore");
     if (driver.acquire == VK_SUCCESS || driver.acquire == VK_SUBOPTIMAL_KHR) {
         driver.semaphores[sem] = true; driver.acquired.insert(sem); *p = driver.imageIndex;

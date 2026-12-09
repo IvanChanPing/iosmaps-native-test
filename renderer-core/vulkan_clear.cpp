@@ -30,9 +30,16 @@ bool has(const std::vector<VkExtensionProperties>& values, const char* name) {
     for (const auto& value : values) if (std::strcmp(value.extensionName, name) == 0) return true;
     return false;
 }
-// One display interval bounds each normal GPU/acquire wait. Retain redraw on timeout;
+// One display interval bounds each normal GPU fence wait. Retain redraw on timeout;
 // it is never evidence of device loss or permission to destroy a pending resource.
 constexpr uint64_t kWaitNs = 16'000'000;
+// Image acquisition is the FIFO back-pressure wait: on Android it is BufferQueue dequeueBuffer (libvulkan
+// swapchain.cpp passes the timeout to NATIVE_WINDOW_SET_DEQUEUE_TIMEOUT), normally lasting until the next
+// vsync frees a buffer. 16 ms cut that off just before a 60 Hz buffer freed (phone log 2026-12-09: timeout
+// 21 ms after the last present, success 2 ms later). Bounded like Apple's CAMetalLayer nextDrawable
+// (allowsNextDrawableTimeout, default YES: gives up after one second) and Flutter Impeller's earlier Android
+// swapchain (acquireNextImageKHR 1'000'000'000 ns). Still finite, so a stalled compositor still defers.
+constexpr uint64_t kAcquireWaitNs = 1'000'000'000;
 }
 
 std::string WsiResult::record() const {
@@ -504,7 +511,7 @@ WsiResult VulkanClearRenderer::draw(uint32_t width, uint32_t height) {
         if (map->failure() != VK_SUCCESS) return failure("map_prepare", map->failure());
     }
     if (!frame.acquirePending) {
-        result = api.vkAcquireNextImageKHR(device, swapchain, kWaitNs, frame.acquired, VK_NULL_HANDLE, &frame.acquiredIndex);
+        result = api.vkAcquireNextImageKHR(device, swapchain, kAcquireWaitNs, frame.acquired, VK_NULL_HANDLE, &frame.acquiredIndex);
         if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR) return failure("acquire", result);
         frame.acquirePending = true; frame.suboptimal = result == VK_SUBOPTIMAL_KHR;
     }

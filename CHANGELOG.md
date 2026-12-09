@@ -1,5 +1,6 @@
 # Changelog
 
+- 2026-12-10: The Vulkan test map no longer gives up on a frame while waiting for the screen to free a picture. It used to stop waiting after 16 ms, just short of one 60 Hz screen refresh, so about 30 frames per pan were thrown away and redone. It now waits up to one second, like the iPhone does.
 - 2026-12-10: The Vulkan test map now loads new map shapes only while a frame has time left (4 ms of loading work per frame, the same limit the normal map uses), so loading a lot at once no longer makes the map stutter.
 - 2026-12-10: The Vulkan test map fills in much faster: each frame now sends many map shapes to the graphics chip instead of one, and the shapes share a few large memory blocks instead of getting one block each.
 - 2026-12-10: Fixed a crash when the app is restarted quickly (for example after a screen change) while the voice was still starting up.
