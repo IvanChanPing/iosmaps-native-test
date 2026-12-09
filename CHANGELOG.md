@@ -1,5 +1,7 @@
 # Changelog
 
+- 2026-12-09: Fixed the map going blank after tapping zoom in: the streets already on screen stay drawn while the road markings for the new zoom load, then the markings switch over.
+
 - 2026-12-09: Road markings that are hidden at the current zoom no longer hold back a map area from appearing; markings that become visible when you zoom in are loaded then.
 - 2026-12-09: Road markings (lane arrows, crosswalk paint) load much faster: each marking style is sent to the graphics chip once instead of once per piece, and drawing them no longer stops to ask the chip questions it already answered.
 - 2026-12-09: Map pieces now load onto the graphics chip in a few big batches instead of one tiny upload each, so a new area finishes loading much sooner (it never finished on the slow test emulator).

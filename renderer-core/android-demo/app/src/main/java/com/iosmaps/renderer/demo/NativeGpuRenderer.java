@@ -91,6 +91,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         int[] buildingColours;
         long[] detailedIds;  // float source surfaces; same upload budget and LRU as other geometry
         long[] paintIds;     // road glyphs belong to flat+3D, never released by release3dAll
+        float paintZoom = Float.NaN;   // last style zoom at which every glyph visible there was resident (NaN = never)
         // iOS ground material raster (Claude 2026-12-07): GL_R8 index texture of this tile's style-58 chapter 155
         // (0 = none / not uploaded) and its stack colours for groundZoom (null = materials still loading).
         long groundId;
@@ -558,6 +559,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
     }
     private long perfHeld, perfFadeUnderMiss, perfHoldFrames, perfHoldSwitches, perfHoldTimeouts, perfHoldNoCover;
     private long perfHoldMixed;   // frames the old view was kept whole because the new plan was a per-tile mix
+    private long perfPaintStale;  // tile draws using the previous paint zoom while newly visible glyphs upload
     private long perfCoverFades, perfEmptyFrames, perfEmptyScene, perfEmptyNoFade;
     private long perfHoldWaitTiles, perfHoldDataWaitTiles, perfHoldGpuWaitTiles, perfHoldTargets, perfSceneFades;
 
@@ -763,7 +765,19 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             if (!uploadSome(item, g)) { deferredThisFrame++; return false; }
             item.uploaded = true;
         }
-        if (!uploadPaint(item, g, styleZoom(s))) { deferredThisFrame++; return false; }
+        // Blank-map fix (Claude 2026-12-09, emulator run 48323525237): after the "+" tap (z17 -> z18) every frame drew no
+        // tile (gl emptyFrames = frames, holdGpuWaitTiles = frames, direct/f 0, screenshot all cream) for 11 s, because this
+        // gate made an already-shown tile undrawable until every newly visible glyph was uploaded, and the held fallback
+        // skips identical geometry. Google patent US8937627 claims 9-10: keep showing a tile with the previous zoom's style
+        // while its new-zoom data arrives, then switch once it is complete. A tile that was shown keeps drawing with the
+        // paint zoom it last had fully resident (drawPaint) while uploads continue; a never-shown tile still waits.
+        float paintAt = styleZoom(s);
+        if (uploadPaint(item, g, paintAt)) item.paintZoom = paintAt;
+        else {
+            deferredThisFrame++;
+            if (Float.isNaN(item.paintZoom)) return false;
+            perfPaintStale++;   // gl3d paintStale: tile drawn with its previous paint zoom this frame
+        }
         // 3D layers only in 3D mode (Claude 2026-12-07): before, every mode uploaded them and a Map tile waited for 3D
         // meshes it never draws (~18 MB GPU/tile, phone log). In 3D the tile still appears together with its buildings.
         if (s.mode == NativeMapView.MODE_3D && !upload3d(item, g)) {
@@ -942,6 +956,8 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
      * Verification: real-tile host GLES/PNG; UI comparison is separate. */
     private void drawPaint(Scene s, Tile tile, Cached item, float zoom, float tx, float ty, float unit) {
         if (item.paintIds == null) return;
+        // prepare() keeps the last fully resident paint zoom while newly visible glyphs upload (US8937627 claims 9-10).
+        if (!Float.isNaN(item.paintZoom)) zoom = item.paintZoom;
         for (int i=0;i<tile.geometry.paint.length;i++) {
             GroundPaint p=tile.geometry.paint[i];
             TreeAssets.PaintMaterial material=TreeAssets.INSTANCE.peekPaint(p.material);
@@ -1600,10 +1616,11 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             // Separate line (the gl line above is cut at DiagLog MAX_LINE 600 characters).
             DiagLog.log(String.format(java.util.Locale.US,
                     "gl3d farFlat=%d farTreeSkip=%d tallTiles=%d tinyTiles=%d sectionTiles=%d keptBuildingDraws=%d keptBuildingTiles=%d"
-                    + " triFull/f=%d triDrawn/f=%d lodPaths/f=%d lodUploads=%d lodBuiltKB=%d",
+                    + " triFull/f=%d triDrawn/f=%d lodPaths/f=%d lodUploads=%d lodBuiltKB=%d paintStale=%d",
                     perfFarFlat, perfFarTreeSkip, perfTallTiles, perfTinyTiles, perfSectionTiles, perfKeptBuildingDraws, keptBuildings.size(),
-                    perfTriFull / perfFrames, perfTriDrawn / perfFrames, perfLodPaths / perfFrames, perfLodUploads, TilePath.LOD_BYTES.get() >> 10));
-            perfKeptBuildingDraws = 0;
+                    perfTriFull / perfFrames, perfTriDrawn / perfFrames, perfLodPaths / perfFrames, perfLodUploads, TilePath.LOD_BYTES.get() >> 10,
+                    perfPaintStale));
+            perfKeptBuildingDraws = 0; perfPaintStale = 0;
             perfFarFlat = perfFarTreeSkip = perfTallTiles = perfTinyTiles = perfSectionTiles = 0;
             perfTriFull = perfTriDrawn = perfLodPaths = perfLodUploads = 0;
             perfMaterialWait = 0; perfHoldMixed = 0; perfCoverFades = perfEmptyFrames = perfEmptyScene = perfEmptyNoFade = 0;
