@@ -1634,9 +1634,18 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         }
         if (best == null && overCap != null) { best = overCap; samples = overSamples; }   // only >4x offered: smallest of those
         DiagLog.log("egl msaa chosen=" + samples + " maxAvailable=" + maxAvailable);
+        // Test-only fallback (Claude 2026-12-09): the GitHub emulator's ANGLE/SwiftShader GPU offers no config with
+        // samples > 0 (run 48214631942: "egl msaa chosen=0 maxAvailable=0" -> crash). Only when MapActivity got the
+        // launch extra allowNoMsaa=true is a no-antialiasing config accepted; phones keep the explicit failure.
+        if (best == null && allowNoMsaa && count[0] > 0) {
+            best = configs[0];
+            DiagLog.log("egl msaa fallback samples=0 (allowNoMsaa test extra)");
+        }
         if (best == null) throw new IllegalStateException("Multisampled map surface unavailable");
         return best;
     }
+    /** Set by MapActivity from the test launch extra "allowNoMsaa" (tile-compare emulator workflow only). */
+    static volatile boolean allowNoMsaa;
 
     private static native long create();
     private static native void destroy(long owner, boolean current);

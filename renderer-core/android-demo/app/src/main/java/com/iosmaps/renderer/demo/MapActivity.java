@@ -38,6 +38,8 @@ public final class MapActivity extends Activity {
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
         DiagLog.init(this);   // DEBUG perf trace upload (Claude 2026-12-01)
+        // Test extra (tile-compare emulator workflow): accept a GPU with no antialiased surface. Set before the GL surface exists.
+        NativeGpuRenderer.allowNoMsaa = getIntent() != null && getIntent().getBooleanExtra("allowNoMsaa", false);
         // Purpose/Visual: full-screen map under transparent bars, with contrasting system icons.
         // Invocation: activity creation. Contract: native window APIs only; API guards preserve 26-29;
         // UI insets belong to the separate layer below. Verification: javac/source; device UI unexercised.
