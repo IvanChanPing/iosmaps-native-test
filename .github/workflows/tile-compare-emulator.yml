@@ -130,7 +130,13 @@ jobs:
             adb push .github/perfetto/map-trace.pbtxt /data/local/tmp/map-trace.pbtxt
             adb shell "cat /data/local/tmp/map-trace.pbtxt | perfetto --txt -c - --background -o /data/misc/perfetto-traces/map.pftrace" > capture/perfetto-start.txt 2>&1 || true
             adb shell am start -W -n com.iosmaps.renderer.demo/.MapActivity --ef camLat "$CAM_LAT" --ef camLng "$CAM_LNG" --ef camZoom "$CAM_ZOOM" --ez allowNoMsaa true > capture/am-start.txt
-            for t in 30 60 90 120 150; do sleep 30; adb shell am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS > /dev/null; adb exec-out screencap -p > capture/tile-${t}s.png; done
+            for t in 30 60 90; do sleep 30; adb shell am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS > /dev/null; adb exec-out screencap -p > capture/tile-${t}s.png; done
+            # Zoom 17->18->17->18 by real taps on the app's own "+" / "-" buttons (Claude 2026-12-09): checks the map
+            # re-loads and re-uses tiles after a zoom, and that the GL thread wakes up again after going idle.
+            # Button centres from run 48315221132's 1440x3120 screenshot: "+" (143,2928), "-" (431,2928).
+            # Each tap is marked in logcat (tag DBG/ci) so app timings line up with it. Kept on ONE line: the runner
+            # executes this script line by line, so a multi-line loop would break.
+            step=0; for b in plus minus plus; do step=$((step+1)); if [ "$b" = plus ]; then x=143; else x=431; fi; adb shell log -t DBG/ci "tap $b step $step"; adb shell input tap $x 2928; sleep 10; adb exec-out screencap -p > capture/zoom${step}-${b}-10s.png; sleep 20; adb exec-out screencap -p > capture/zoom${step}-${b}-30s.png; done
             adb logcat -d > capture/logcat.txt
             adb shell ls -l /data/misc/perfetto-traces/ > capture/perfetto-files.txt 2>&1 || true
             adb pull /data/misc/perfetto-traces/map.pftrace capture/map.pftrace >> capture/perfetto-files.txt 2>&1 || true

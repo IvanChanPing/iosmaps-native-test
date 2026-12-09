@@ -6,7 +6,7 @@
 # Recipe: perfetto.dev/docs/case-studies/scheduling-blockages + getting-started/cpu-profiling (Android 15+,
 # app must be debuggable/profileable: the debug APK is). Started by tile-compare-emulator.yml, pulled to capture/.
 buffers { size_kb: 98304 fill_policy: RING_BUFFER }
-duration_ms: 100000
+duration_ms: 200000
 data_sources {
   config {
     name: "linux.ftrace"
