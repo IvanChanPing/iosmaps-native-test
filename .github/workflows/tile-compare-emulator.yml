@@ -122,9 +122,13 @@ jobs:
             adb shell settings put global hide_error_dialogs 1
             adb shell dumpsys SurfaceFlinger | grep -iE 'GLES|renderer|vulkan' > capture/gl-renderer.txt || true
             adb logcat -c
+            adb push .github/perfetto/map-trace.pbtxt /data/local/tmp/map-trace.pbtxt
+            adb shell "cat /data/local/tmp/map-trace.pbtxt | perfetto --txt -c - --background -o /data/misc/perfetto-traces/map.pftrace" > capture/perfetto-start.txt 2>&1 || true
             adb shell am start -W -n com.iosmaps.renderer.demo/.MapActivity --ef camLat "$CAM_LAT" --ef camLng "$CAM_LNG" --ef camZoom "$CAM_ZOOM" --ez allowNoMsaa true > capture/am-start.txt
             for t in 30 60 90 120 150; do sleep 30; adb shell am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS > /dev/null; adb exec-out screencap -p > capture/tile-${t}s.png; done
             adb logcat -d > capture/logcat.txt
+            adb shell ls -l /data/misc/perfetto-traces/ > capture/perfetto-files.txt 2>&1 || true
+            adb pull /data/misc/perfetto-traces/map.pftrace capture/map.pftrace >> capture/perfetto-files.txt 2>&1 || true
 
       - name: Keep the screenshots
         if: always()

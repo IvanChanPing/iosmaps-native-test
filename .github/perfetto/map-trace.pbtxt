@@ -1,0 +1,39 @@
+# Perfetto system trace for the emulator tile-compare run (Claude 2026-12-09).
+# Why: hand-written app logs only answer questions we already thought of; the blank-map stall (one ~40 ms GPU
+# upload per frame) was misdiagnosed once. This records every thread's scheduling state (running / waiting
+# for CPU / blocked, and who woke it), atrace sections from the framework and the app, and samples the app's
+# callstacks 100x/s, so the trace shows where the time goes without guessing.
+# Recipe: perfetto.dev/docs/case-studies/scheduling-blockages + getting-started/cpu-profiling (Android 15+,
+# app must be debuggable/profileable: the debug APK is). Started by tile-compare-emulator.yml, pulled to capture/.
+buffers { size_kb: 98304 fill_policy: RING_BUFFER }
+duration_ms: 100000
+data_sources {
+  config {
+    name: "linux.ftrace"
+    ftrace_config {
+      ftrace_events: "sched/sched_switch"
+      ftrace_events: "sched/sched_waking"
+      ftrace_events: "power/cpu_frequency"
+      atrace_categories: "gfx"
+      atrace_categories: "view"
+      atrace_categories: "dalvik"
+      atrace_categories: "sched"
+      atrace_apps: "com.iosmaps.renderer.demo"
+    }
+  }
+}
+data_sources {
+  config {
+    name: "linux.process_stats"
+    process_stats_config { scan_all_processes_on_start: true }
+  }
+}
+data_sources {
+  config {
+    name: "linux.perf"
+    perf_event_config {
+      timebase { counter: SW_CPU_CLOCK frequency: 100 timestamp_clock: PERF_CLOCK_MONOTONIC }
+      callstack_sampling { scope { target_cmdline: "com.iosmaps.renderer.demo" } kernel_frames: true }
+    }
+  }
+}
