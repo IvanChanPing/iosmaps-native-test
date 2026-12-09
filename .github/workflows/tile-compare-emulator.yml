@@ -39,8 +39,12 @@ jobs:
     # OUR app's bug. Diagnostics are now on so DiagLog uploads the app's own trace to the box (imelog) for that run.
     strategy:
       fail-fast: false
+      # Two software GPU modes side by side (Claude 2026-12-09, runs 48323525237 + 48326627564): with swiftshader_indirect the
+      # emulator's own RenderThread segfaulted ~14 s after the zoom-in tap both times (same code bytes). Google: that mode is
+      # "Deprecated in version 36.4.9" (developer.android.com/studio/run/emulator-acceleration); "-gpu software" picks the
+      # current software backend. Same app build in both legs: one crashing, one not = the deprecated renderer; both = our GL.
       matrix:
-        gpu: [swiftshader_indirect]
+        gpu: [swiftshader_indirect, software]
     timeout-minutes: 45
     env:
       NATIVE_TEST_DIAGNOSTIC_URL: ${{ secrets.NATIVE_TEST_DIAGNOSTIC_URL }}
@@ -112,7 +116,9 @@ jobs:
       - name: Start host monitor
         run: |
           mkdir -p capture
-          nohup bash -c 'while :; do echo "== $(date -u +%T)"; free -m | sed -n 2,3p; ps -eo pid,rss,vsz,pcpu,etimes,comm --sort=-rss | head -6; sleep 2; done' > capture/host-mon.txt 2>&1 < /dev/null &
+          # Also keeps the emulator's memory map (latest copy, every 2 s) so a crash address in dmesg can be matched to a file
+          # or to anonymous (generated) code; the kernel's segfault line named no file in either crash.
+          nohup bash -c 'while :; do echo "== $(date -u +%T)"; free -m | sed -n 2,3p; ps -eo pid,rss,vsz,pcpu,etimes,comm --sort=-rss | head -6; q=$(pgrep -x qemu-system-x86 | head -1); [ -n "$q" ] && cp /proc/$q/maps capture/qemu-maps.txt 2>/dev/null; sleep 2; done' > capture/host-mon.txt 2>&1 < /dev/null &
           echo $! > "$RUNNER_TEMP/hostmon.pid"
 
       - name: Open the app at the spot and screenshot it
