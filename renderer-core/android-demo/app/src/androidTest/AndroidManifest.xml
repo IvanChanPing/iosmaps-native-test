@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Firebase Test Lab screenshot test (Claude 2026-12-09): screenshots from Screenshot.capture().process() are
+     routed to Test Lab results by FirebaseScreenCaptureProcessor (firebase.google.com/docs/test-lab/android/instrumentation-test). -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.INTERNET" />
+    <instrumentation android:name="androidx.test.runner.AndroidJUnitRunner"
+        android:targetPackage="com.iosmaps.renderer.demo">
+        <meta-data android:name="screenCaptureProcessors"
+            android:value="com.google.firebase.testlab.screenshot.FirebaseScreenCaptureProcessor" />
+    </instrumentation>
+</manifest>

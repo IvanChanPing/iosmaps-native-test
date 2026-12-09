@@ -21,6 +21,8 @@ android {
         buildConfigField("String", "DIAGNOSTIC_BUILD_ID", "\"$diagnosticBuildId\"")
         buildConfigField("String", "NAV_TTS_TOKEN", "\"$navTtsToken\"")
         externalNativeBuild { cmake { cppFlags += "-std=c++17" } }
+        // Firebase Test Lab tile screenshot (Claude 2026-12-09): src/androidTest TileScreenshotTest.
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
     buildFeatures { buildConfig = true }
     compileOptions {
@@ -41,4 +43,9 @@ dependencies {
     // Test probe (2026-12-05): asks whether the on-phone Gemini voice (ML Kit GenAI TTS, alpha) is available. Small library;
     // the voice model itself lives in Google's Speech Recognition & Synthesis app, not in this APK.
     implementation("com.google.mlkit:genai-text-to-speech:1.0.0-alpha1")
+    // Firebase Test Lab real-device screenshot test (Claude 2026-12-09, user chose Test Lab on a real Pixel).
+    androidTestImplementation("androidx.test:runner:1.6.2")
+    androidTestImplementation("androidx.test:core:1.6.1")
+    androidTestImplementation("androidx.test.ext:junit:1.2.1")
+    androidTestImplementation("com.google.firebase:testlab-instr-lib:0.2")
 }
