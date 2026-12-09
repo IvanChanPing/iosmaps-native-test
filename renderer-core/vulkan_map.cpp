@@ -44,6 +44,9 @@ VkResult VulkanMapPass::initialize(VkInstance instance, VkPhysicalDevice value, 
     // means dedicated buffers per path, visible as pages=0 in the vk.queue record.
     (void) storage.usePages(4ull << 20);
     physical = value; device = logical; volkLoadDeviceTable(&api, device);
+    // Satellite mode's sampler/descriptor objects (RGBA8 sampling + blits are mandatory formats; failure = out of memory).
+    result = satellite.initialize(value, logical, storage);
+    if (result != VK_SUCCESS) { storage.shutdown(); physical = VK_NULL_HANDLE; device = VK_NULL_HANDLE; return result; }
     queue = std::make_unique<VulkanResourceQueue>(storage, generation, limits);
     return VK_SUCCESS;
 }
@@ -68,11 +71,15 @@ VkResult VulkanMapPass::target(VkRenderPass renderPass, uint32_t width, uint32_t
     if (result != VK_SUCCESS) { destroyImage(); return result; }
     result = path.initialize(physical, device, renderPass, VK_SAMPLE_COUNT_1_BIT, stencil, storage);
     if (result != VK_SUCCESS) { destroyImage(); return result; }
+    result = satellite.target(renderPass);
+    if (result != VK_SUCCESS) { satellite.releaseTarget(); path.shutdown(); destroyImage(); return result; }
     // Step 6b: the fade layer (GLES layerFbo_: screen-sized colour + depth/stencil) and path pipelines for its own pass
     // (a differently-bound pass is not render-pass compatible, so the map pipelines cannot be reused there).
     result = fade.initialize(physical, device, renderPass, width, height, stencil, storage);
     if (result == VK_SUCCESS) result = layerPath.initialize(physical, device, fade.pass(), VK_SAMPLE_COUNT_1_BIT, stencil, storage);
-    if (result != VK_SUCCESS) { layerPath.shutdown(); fade.shutdown(UINT64_MAX); path.shutdown(); destroyImage(); return result; }
+    if (result != VK_SUCCESS) {
+        layerPath.shutdown(); fade.shutdown(UINT64_MAX); satellite.releaseTarget(); path.shutdown(); destroyImage(); return result;
+    }
     pipelines = true;
     return VK_SUCCESS;
 }
@@ -84,7 +91,7 @@ void VulkanMapPass::destroyImage() {
 // Callers (target, retireSwapchain, shutdown) run after every reader's fence was observed or the device was lost, so the
 // fade layer's last use has completed: it is destroyed without a serial gate (UINT64_MAX).
 void VulkanMapPass::releaseTarget() {
-    if (pipelines) { path.shutdown(); layerPath.shutdown(); fade.shutdown(UINT64_MAX); }
+    if (pipelines) { path.shutdown(); layerPath.shutdown(); fade.shutdown(UINT64_MAX); satellite.releaseTarget(); }
     pipelines = false;
     if (device) destroyImage();
 }
@@ -216,6 +223,7 @@ int VulkanMapPass::pending() {
 void VulkanMapPass::frame(float p, float b, uint32_t clear, std::vector<VulkanMapDraw> list, uint64_t budgetNs) {
     pitch = p; bearing = b; background = clear; draws = std::move(list); uploadBudgetNs = budgetNs;
     layerKind = VulkanMapLayerNone; layerDraws.clear(); composites.clear();
+    satellite.frame({});   // Satellite quads are per frame too (satFrame after this call)
 }
 void VulkanMapPass::fades(int kind, std::vector<VulkanMapDraw> layer, std::vector<VulkanMapComposite> blends) {
     if (kind < VulkanMapLayerNone || kind > VulkanMapLayerOutgoing) throw std::invalid_argument("map_fade_layer_kind");
@@ -225,6 +233,7 @@ void VulkanMapPass::fades(int kind, std::vector<VulkanMapDraw> layer, std::vecto
 // Invocation: start of every render-owner draw, after the current frame slot's fence was observed.
 void VulkanMapPass::pump() {
     if (!queue) return;
+    satellite.collect(completedSerial);   // free removed textures / used staging whose last submit finished
     queue->pump(completedSerial, uploadBudgetNs);
     for (size_t i = 0; i < watching.size();) {
         auto state = queue->state(watching[i]);
@@ -246,6 +255,8 @@ void VulkanMapPass::encode(VkCommandBuffer command, uint32_t width, uint32_t hei
     layerRecorded = false;
     if (!queue || !pipelines) return;
     ++frames;
+    // Satellite mode: the raster quads (GLES SatelliteTiles.draw, opaque, before anything else; Map mode sends none).
+    satellite.draw(command, width, height, logicalWidth, logicalHeight, transform, pitch, bearing);
     recordDraws(command, draws, path, width, height, logicalWidth, logicalHeight, transform);
 }
 // One ordered list into the given pass. Id 0 = a tile's ground cover (GLES groundTile); other ids need a Published binding.
@@ -342,6 +353,7 @@ bool VulkanMapPass::fadeScissor(const VulkanMapComposite& c, uint32_t width, uin
     return true;
 }
 void VulkanMapPass::submitted(uint64_t serial) {
+    satellite.submitted(serial);   // this submission's uploads (staging readers) and drawn textures
     if (!queue) return;
     for (uint64_t id : used) queue->submitted(id, serial);
     if (fadeUsed) { fade.submitted(serial); fadeUsed = false; }   // the layer's last reader, for its destruction gate
@@ -355,6 +367,7 @@ bool VulkanMapPass::shutdown(bool deviceLost) {
         queue.reset();
     }
     releaseTarget();
+    satellite.shutdown();   // its images/staging come from `storage`: before the allocator goes
     if (device) storage.shutdown();
     device = VK_NULL_HANDLE; watching.clear(); draws.clear(); used.clear();
     tiles.clear(); pathTile.clear(); residentBytes = 0;

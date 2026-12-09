@@ -176,6 +176,12 @@ uint64_t VulkanSatellitePass::upload(uint64_t id, uint32_t width, uint32_t heigh
 // (Vulkan-Tutorial generateMipmaps barrier sequence; the last level is still TRANSFER_DST there).
 // Invocation: render owner, before the swapchain render pass of the submission that first draws them.
 void VulkanSatellitePass::encodeUploads(VkCommandBuffer command) {
+    // A recording never followed by submitted() belonged to an abandoned command buffer: its commands never ran, the image is
+    // still undefined and its staging range still holds the pixels, so record it again.
+    for (uint64_t id : recordedNow) {
+        auto found = textures.find(id);
+        if (found != textures.end()) { found->second.recorded = false; pending.push_back(id); }
+    }
     recordedNow.clear();
     for (uint64_t id : pending) {
         auto found = textures.find(id);

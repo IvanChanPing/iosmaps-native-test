@@ -115,6 +115,23 @@ std::vector<int64_t> VulkanClearRenderer::mapEvents() {
     if (!map) throw std::logic_error("map_not_configured");
     return map->takeEvents();
 }
+// Satellite textures/quads share the dispatch mutex with draw: upload reserves VMA memory, draw records/collects the same set.
+uint64_t VulkanClearRenderer::satUpload(uint64_t id, uint32_t width, uint32_t height, const uint8_t* rgb5551, size_t rgbBytes,
+        const uint8_t* rgba8, size_t rgbaBytes) {
+    std::lock_guard<std::mutex> lock(vulkan_dispatch_mutex());
+    if (!map) throw std::logic_error("map_not_configured");
+    return map->satUpload(id, width, height, rgb5551, rgbBytes, rgba8, rgbaBytes);
+}
+void VulkanClearRenderer::satDelete(uint64_t id) {
+    std::lock_guard<std::mutex> lock(vulkan_dispatch_mutex());
+    if (!map) throw std::logic_error("map_not_configured");
+    map->satRemove(id);
+}
+void VulkanClearRenderer::satFrame(std::vector<VulkanSatelliteDraw> quads) {
+    std::lock_guard<std::mutex> lock(vulkan_dispatch_mutex());
+    if (!map) throw std::logic_error("map_not_configured");
+    map->satFrame(std::move(quads));
+}
 void VulkanClearRenderer::setFlatView(VulkanFlatView camera) {
     if (!flat) throw std::logic_error("flat_camera_without_geometry");
     flatView = camera;
@@ -552,6 +569,8 @@ WsiResult VulkanClearRenderer::draw(uint32_t width, uint32_t height) {
     VkRenderPassBeginInfo render{}; render.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
     render.renderPass = renderPass; render.framebuffer = image.framebuffer; render.renderArea.extent = extent;
     render.clearValueCount = map ? 2 : 1; render.pClearValues = clears;
+    // Step 9: new Satellite textures (copy + mip blits) are recorded first, outside any render pass.
+    if (map) map->encodeUploads(frame.command);
     // Step 6b fades: the layer pass (GLES beginLayer..endLayer) is recorded before the swapchain pass.
     if (map) map->encodeLayer(frame.command, extent.width, extent.height, logicalExtent.width, logicalExtent.height, preTransform);
     api.vkCmdBeginRenderPass(frame.command, &render, VK_SUBPASS_CONTENTS_INLINE);
@@ -584,7 +603,7 @@ WsiResult VulkanClearRenderer::draw(uint32_t width, uint32_t height) {
     if (!lastSubmitReport || now - lastSubmitReport >= 1'000'000'000) {
         record("vk.submit serial=" + std::to_string(submitSerial) + " frame_slot=" + std::to_string(currentFrame) +
             " image_slot=" + std::to_string(index) + " geometry_draws=" + std::to_string(flat ? 1 : 0) + " result=0");
-        if (map) record(map->stats());
+        if (map) { record(map->stats()); record(map->satelliteStats()); }
         lastSubmitReport = now;
     }
     VkSwapchainPresentFenceInfoEXT presentFence{}; presentFence.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_EXT;

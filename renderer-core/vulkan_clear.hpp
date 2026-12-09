@@ -14,6 +14,7 @@ class VulkanFlatPass;
 class VulkanMapPass;
 struct VulkanMapDraw;
 struct VulkanMapComposite;
+struct VulkanSatelliteDraw;
 
 // Purpose: development Vulkan WSI with an optional immutable opaque path, independent of JNI.
 // Invocation: VulkanMapSurface's serial render owner supplies a surface factory retaining its
@@ -67,6 +68,11 @@ public:
     // Step 6b: the frame's fade layer + blends (after mapFrame, which clears them). See VulkanMapPass::fades.
     void mapFades(int layerKind, std::vector<VulkanMapDraw> layerDraws, std::vector<VulkanMapComposite> composites);
     std::vector<int64_t> mapEvents();
+    // Step 9 Satellite mode (2026-12-10): VulkanSatelliteGpu's texture/quad calls (see VulkanMapPass::satUpload).
+    uint64_t satUpload(uint64_t id, uint32_t width, uint32_t height, const uint8_t* rgb5551, size_t rgbBytes,
+                       const uint8_t* rgba8, size_t rgbaBytes);
+    void satDelete(uint64_t id);
+    void satFrame(std::vector<VulkanSatelliteDraw> quads);
     // Purpose: nonblocking callback observation while draw holds the dispatch mutex.
     // Contract: caller pins this owner; never synchronizes or cancels presentation.
     bool presentInFlight() const { return presenting.load(); }

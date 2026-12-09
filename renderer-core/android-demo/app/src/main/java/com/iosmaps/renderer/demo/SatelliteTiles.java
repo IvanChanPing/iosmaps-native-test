@@ -379,8 +379,8 @@ final class SatelliteTiles {
         gpu.clear();
         long epoch;
         synchronized (lock) { if (!active) return; epoch = generation; }
-        if (owner != gpu) { release(false); owner = gpu; }
-        if (glGeneration != epoch) { release(true); glGeneration = epoch; }
+        if (owner != gpu) { if (owner != null) release(owner, false); owner = gpu; }
+        if (glGeneration != epoch) { release(gpu, true); glGeneration = epoch; }
         long cap = (long) tune("TESTAPP_SAT_GPU_MB", 96, 1, 512) << 20;
         if (cap != lastBudget) { synchronized (lock) { budgetHeld.clear(); } lastBudget = cap; }
         trim(cap, 0);
@@ -549,15 +549,19 @@ final class SatelliteTiles {
     /** Purpose/Invocation: compact noncredential tile identity in automatic diagnostics. */
     private static String label(TileKey key) { return key.z + "/" + key.x + "/" + key.y; }
 
-    /** Purpose: drop every satellite GL object on mode exit or confirmed context loss.
+    /** Purpose: drop every satellite GL object on mode exit or confirmed context loss (GLES entry).
      * Invocation: GL queue/draw with current=true, or renderer abandon after context destruction.
      * Contract: false makes no GL calls; CPU decoded buffers may be reused after context recreation. */
-    void release(boolean current) {
-        Gpu gpu = owner;
-        if (gpu != null) {
-            if (current) for (Texture texture : textures.values()) gpu.delete(texture);
-            gpu.dispose(current);
-        }
+    void release(boolean current) { release(gles, current); }
+
+    /** Purpose: free (current=true) or forget (false) the textures of `caller`'s backend (Step 9 split, 2026-12-10).
+     * Invocation: that backend's render thread (GLES: GL thread; Vulkan: VulkanMapPlanner on the render worker).
+     * Contract: only the backend that owns `textures` acts; any other caller changes nothing, so the GL thread never
+     * touches Vulkan-owned textures (or the reverse). */
+    void release(Gpu caller, boolean current) {
+        if (owner != caller) return;
+        if (current) for (Texture texture : textures.values()) caller.delete(texture);
+        caller.dispose(current);
         textures.clear(); gpuBytes = 0; glGeneration = -1;
         synchronized (lock) { resident.clear(); budgetHeld.clear(); uploading.clear(); }
     }

@@ -25,6 +25,11 @@ final class VulkanMapSurface extends SurfaceView implements MapGpuBackend, Surfa
     private final android.os.Handler ui = new android.os.Handler(android.os.Looper.getMainLooper());
     private final GlPerfHint hint;
     private volatile MapScene.Scene scene;
+    // Step 9 Satellite mode (2026-12-10): NativeMapView's raster loader, and a pending "leaving Satellite mode" release that
+    // the render worker performs (Vulkan textures are only touched on that thread).
+    private volatile SatelliteTiles satellite;
+    private final java.util.concurrent.atomic.AtomicReference<SatelliteTiles> satelliteRelease =
+            new java.util.concurrent.atomic.AtomicReference<>();
 
     VulkanMapSurface(Context context, long generation, boolean validation, boolean forceFailure, VulkanFlatScene flat,
                      Consumer<String> failure) {
@@ -48,7 +53,7 @@ final class VulkanMapSurface extends SurfaceView implements MapGpuBackend, Surfa
         owner = new VulkanSurfaceOwner<>((surface, epoch) -> {
             VulkanClearSession session = new VulkanClearSession(surface, validation, generation);
             active = session;
-            VulkanMapPlanner planner = mapMode ? new VulkanMapPlanner(again) : null;
+            VulkanMapPlanner planner = mapMode ? new VulkanMapPlanner(again, new VulkanSatelliteGpu(session)) : null;
             activePlanner = planner;
             return new VulkanSurfaceOwner.Session() {
                 @Override public int start(int w, int h) {
@@ -60,7 +65,11 @@ final class VulkanMapSurface extends SurfaceView implements MapGpuBackend, Surfa
                     long started = System.nanoTime();
                     try {
                         if (flat != null) flat.camera(session,scene);
-                        if (planner != null) planner.plan(session, scene, w, h);
+                        if (planner != null) {
+                            SatelliteTiles leaving = satelliteRelease.getAndSet(null);
+                            if (leaving != null) planner.releaseSatellite(leaving);
+                            planner.plan(session, scene, w, h, satellite);
+                        }
                         int action = session.render(w, h);
                         // Publication happens in the native draw (pump): read it now, and keep frames coming while
                         // native uploads are pending, something was just published, or a tile deferred (requests coalesce).
@@ -102,8 +111,11 @@ final class VulkanMapSurface extends SurfaceView implements MapGpuBackend, Surfa
     @Override public void submit(MapScene.Scene scene) { this.scene = scene; owner.request(); }
     @Override public void submitNavigation(NavGlLayer.DrawList list) {}
     @Override public void setGlassRegions(float[] regions) {}
-    @Override public void setSatellite(SatelliteTiles satellite) {}
-    @Override public void releaseSatellite(SatelliteTiles satellite) { satellite.deactivate(); }
+    @Override public void setSatellite(SatelliteTiles satellite) { this.satellite = satellite; }
+    // As GlesMapSurface (deactivate now, free the textures on the render thread), via the worker's next frame.
+    @Override public void releaseSatellite(SatelliteTiles satellite) {
+        satellite.deactivate(); satelliteRelease.set(satellite); owner.request();
+    }
     @Override public void setLive(LiveFlyover live) {}
     @Override public void trimMemory() {
         VulkanMapPlanner planner = activePlanner;

@@ -1,5 +1,6 @@
 #include "verify_vulkan_path_common.hpp"
 #include "vulkan_satellite.hpp"
+#include "vulkan_map.hpp"
 #include <cstdlib>
 
 // Purpose: host GPU check of Build 2 Step 9 VulkanSatellitePass (Satellite mode on the Vulkan map, 2026-12-10).
@@ -15,7 +16,9 @@
 // 217896, R. Scheidegger), and the Khronos GLES3 texture-filtering conformance test accepts linear results within
 // colorBits-2 bits (es3fTextureFilteringTests.cpp, computeFixedPointThreshold ~2^-6 = ~4/255 for RGBA8). 1/255 is my
 // choice, tighter than that bound. Also: a missing id is skipped, a removed texture survives until its last submit is
-// reported complete. Not covered: Vulkan RGBA8 (device lacks R5G5B5A1) vs GLES RGB5_A1 (driver accepted it) differs by
+// reported complete, uploads recorded into a never-submitted command buffer are recorded again. VulkanMapPass wiring
+// (2026-12-10): satUpload -> encodeUploads before the pass -> encode draws the quads with the map's pitch/bearing (vs GLES),
+// frame() clears the quad list, satRemove frees after the fence. Not covered: Vulkan RGBA8 (device lacks R5G5B5A1) vs GLES RGB5_A1 (driver accepted it) differs by
 // up to 7/255 in minified tiles (measured), because GLES rounds each mip level to 5 bits.
 // Verification: this file IS the check; Android/WSI behaviour is the CI/phone gate.
 namespace {
@@ -109,6 +112,13 @@ int main(int argc, char** argv) {
             try { sat.upload(1, tex, tex, pixels.rgb5551.data(), pixels.rgb5551.size(), pixels.rgba8.data(), pixels.rgba8.size()); }
             catch (const std::invalid_argument&) { duplicateThrown = true; }
             require(duplicateThrown, "duplicate id accepted");
+            // Abandoned recording: record the upload into a command buffer that is never submitted; the first real frame
+            // must record it again (otherwise it would sample a never-written image and fail the comparison below).
+            check(target.api.vkResetCommandPool(target.device, target.pool, 0), "abandoned_reset");
+            VkCommandBufferBeginInfo abandoned{}; abandoned.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+            check(target.api.vkBeginCommandBuffer(target.command, &abandoned), "abandoned_begin");
+            sat.encodeUploads(target.command);
+            check(target.api.vkEndCommandBuffer(target.command), "abandoned_end");
             GlSat glsat(pixels, !packed);   // the GLES branch that uploads the same bytes
             const int tolerance = 1;
             uint64_t lastSatUse = 0;
@@ -157,10 +167,56 @@ int main(int argc, char** argv) {
             sat.shutdown();
         }
         require(formats >= 1, "no satellite format exercised");
+        // VulkanMapPass wiring: the same pass owned by the map, on the map's allocator and the map's frame camera.
+        int mapCases = 0;
+        {
+            VulkanMapPass map(7, 64ull << 20);
+            struct Scope {
+                Target& target; VulkanMapPass& map;
+                ~Scope() {
+                    target.api.vkDeviceWaitIdle(target.device);
+                    if (target.pool) target.api.vkResetCommandPool(target.device, target.pool, 0);
+                    map.completed(target.submittedSerial);
+                    if (!map.shutdown(false)) std::cerr << "MAP_SHUTDOWN_DEFERRED\n";
+                }
+            } scope{target, map};
+            check(map.initialize(target.instance, target.physical, target.device), "map_initialize");
+            require(map.stencilFormat() == VK_FORMAT_D24_UNORM_S8_UINT, "host stencil choice differs from the target pass");
+            check(map.target(target.renderPass, size, size), "map_target");
+            map.satUpload(5, tex, tex, pixels.rgb5551.data(), pixels.rgb5551.size(), pixels.rgba8.data(), pixels.rgba8.size());
+            GlSat glsat(pixels, map.satelliteStats().find("format=rgba8") != std::string::npos);
+            const float full[4]{0, 0, 1, 1};
+            auto before = [&](VkCommandBuffer command) { map.encodeUploads(command); };
+            auto record = [&](VkCommandBuffer command) { map.encode(command, size, size, size, size, VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR); };
+            auto submitted = [&](uint64_t serial) { map.submitted(serial); };
+            auto frame = [&](float pitch, float bearing, bool quad, const VulkanSatelliteDraw& shape) {
+                map.frame(pitch, bearing, 0xff515151, {});
+                if (quad) map.satFrame({shape});
+                auto raw = target.draw(make_flat_push(size, size, pitch, bearing, 0, size, size, full, 0, 0xff276fc0), record, before, submitted);
+                map.completed(target.completedSerial); map.pump();
+                return raw;
+            };
+            for (auto angle : {std::array<float, 2>{0, 0}, std::array<float, 2>{0.6f, 0.45f}, std::array<float, 2>{0.9f, -1.2f}}) {
+                VulkanSatelliteDraw shape{5, -200, 200, 400, 0, 0, 1, 1};
+                auto actual = frame(angle[0], angle[1], true, shape);
+                auto expected = gles.draw(angle[0], angle[1], 0, full, 0, [&](TileGpuRenderer& renderer, uint64_t) { glsat.quad(renderer, shape); });
+                Diff d = compare(actual, expected, 1);
+                if (d.over) { ++failed; std::cout << "MAP_SAT_DIFFERENCE camera=" << angle[0] << ',' << angle[1] << " over=" << d.over << " max=" << d.max << '\n'; }
+                // The next frame without satFrame draws no quad (frame() cleared the list): plain background.
+                auto cleared = frame(angle[0], angle[1], false, shape);
+                require(cleared == gles.draw(angle[0], angle[1], 0, full, 0, [](TileGpuRenderer&, uint64_t) {}), "map kept last frame's satellite quads");
+                ++mapCases;
+            }
+            require(failed == 0, "map satellite comparison failed; differences printed above");
+            map.satRemove(5);
+            frame(0, 0, false, VulkanSatelliteDraw{});   // pump() after this frame's fence collects the removed texture
+            require(map.satelliteStats().find("textures=0 retired=0") != std::string::npos, "map did not free the removed satellite texture");
+            std::cout << map.satelliteStats() << '\n';
+        }
         require(failed == 0, "satellite image comparison failed; differences printed above");
         require(uncaught == 0, "dropped satellite quad not detected");
         std::cout << "VULKAN_SATELLITE_PASS cases=" << cases << " formats=" << formatNames
-                  << "tolerance=1/255(own_choice,CTS_bound~4/255) cameras=3 orientations=8 shapes=exact,ancestor_crop,minified negative=dropped_quad missing_skip fence_retire\n";
+                  << "tolerance=1/255(own_choice,CTS_bound~4/255) cameras=3 orientations=8 shapes=exact,ancestor_crop,minified negative=dropped_quad missing_skip fence_retire abandoned_rerecord map_cases=" << mapCases << " map_clears_quads map_frees\n";
         return 0;
     } catch (const std::exception& error) { std::cerr << "FAIL " << error.what() << '\n'; return 1; }
 }

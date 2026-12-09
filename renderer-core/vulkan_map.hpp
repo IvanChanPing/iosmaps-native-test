@@ -2,6 +2,7 @@
 #include "vulkan_resource_queue.hpp"
 #include "vulkan_path.hpp"
 #include "vulkan_fade.hpp"
+#include "vulkan_satellite.hpp"
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -107,6 +108,17 @@ public:
                      uint32_t logicalHeight, VkSurfaceTransformFlagBitsKHR transform);
     void composite(VkCommandBuffer command, VkFramebuffer destination, uint32_t width, uint32_t height, uint32_t logicalWidth,
                    uint32_t logicalHeight, VkSurfaceTransformFlagBitsKHR transform);
+    // Step 9 Satellite mode (2026-12-10): the GLES SatelliteTiles textures and this frame's quads (VulkanSatellitePass, same
+    // allocator). satFrame must follow frame(), which clears the previous frame's quads (a Map-mode frame draws none).
+    // encodeUploads records new textures BEFORE the swapchain render pass and the fade layer; encode draws the quads first.
+    uint64_t satUpload(uint64_t id, uint32_t width, uint32_t height, const uint8_t* rgb5551, size_t rgbBytes,
+                       const uint8_t* rgba8, size_t rgbaBytes) {
+        return satellite.upload(id, width, height, rgb5551, rgbBytes, rgba8, rgbaBytes);
+    }
+    void satRemove(uint64_t id) { satellite.remove(id); }
+    void satFrame(std::vector<VulkanSatelliteDraw> list) { satellite.frame(std::move(list)); }
+    void encodeUploads(VkCommandBuffer command) { satellite.encodeUploads(command); }
+    std::string satelliteStats() const { return satellite.stats(); }
     void submitted(uint64_t serial);
     void completed(uint64_t serial) { completedSerial = std::max(completedSerial, serial); }
     // +id = published (drawable), -id = failed/cancelled before publication.
@@ -140,6 +152,7 @@ private:
     // Step 6b: one fade layer (GLES layerFbo_) + path pipelines for its render pass; created per swapchain target.
     VulkanFadeLayer fade;
     VulkanPathPass layerPath;
+    VulkanSatellitePass satellite;   // Step 9: Satellite-mode raster (initialized with the allocator, pipeline per target)
     int layerKind = VulkanMapLayerNone;
     std::vector<VulkanMapDraw> layerDraws;
     std::vector<VulkanMapComposite> composites;

@@ -24,7 +24,9 @@ import java.util.LinkedHashMap;
  * (0 = off), FADE_EASE curve and TESTAPP_FADE_FROM_DRAWN key: per-tile fade-ins (classifyFades: the new tile and its own
  * ground on a transparent layer, blended over its predecessors inside the tile's projected bounds) and the whole-scene
  * cross-fade (holdOrSwitch's transitionFrom on an opaque layer, blended over everything). Native: VulkanFadeLayer.
- * Not yet: 3D ground/detail/buildings/trees, labels, navigation, glass, satellite. A not-ready tile shows last frame's
+ * Step 9 (2026-12-10): Satellite mode = the GLES pure-raster branch (NativeGpuRenderer: no vector/label/tree/fade path):
+ * SatelliteTiles.draw through VulkanSatelliteGpu after mapFrame, on the grey clear, camera = the scene's pitch/bearing.
+ * Not yet: 3D ground/detail/buildings/trees, labels, navigation, glass, Flyover. A not-ready tile shows last frame's
  * drawn tiles clipped to its area (the GLES held-tile path).
  * LOD copies are offered on first use; until one is published the full path draws (the copies differ by at
  * most TESTAPP_LOD_PX device px, so this is invisible). Residency is NATIVE (VulkanMapPass, 2026-12-09, user: "move more
@@ -41,6 +43,7 @@ import java.util.LinkedHashMap;
  */
 final class VulkanMapPlanner extends MapRenderCoordinator {
     static final int BACKGROUND = 0xfff9f5ed;   // GLES begin() clear / groundTile land colour
+    static final int SATELLITE_GREY = 0xff515151;   // SatelliteTiles GLES clear glClearColor(0.3176) = 81/255 between photos
     private static final long NONE = 0, QUEUED = 1, PUBLISHED = 2, FAILED = 3;
     private static final int MAX_TILES = 256;   // initial capacity only: the tile cap/eviction is native (VulkanMapPass)
 
@@ -94,7 +97,12 @@ final class VulkanMapPlanner extends MapRenderCoordinator {
     private int compositeCount;
     private boolean animating;          // a fade is still running: draw another frame
 
-    VulkanMapPlanner(Runnable again) { this.again = again; }
+    private final VulkanSatelliteGpu satGpu;   // this session's Satellite-mode texture/quad sink
+
+    VulkanMapPlanner(Runnable again, VulkanSatelliteGpu satellite) { this.again = again; this.satGpu = satellite; }
+
+    /** Leaving Satellite mode (VulkanMapSurface.releaseSatellite): free this session's satellite textures, on the worker. */
+    void releaseSatellite(SatelliteTiles raster) { raster.release(satGpu, true); }
 
     /** Native publication results: +id published, -id failed (id = gpuId + 1). Unknown ids were evicted. */
     void events(long[] events) {
@@ -134,7 +142,7 @@ final class VulkanMapPlanner extends MapRenderCoordinator {
     void trimMemory() { trimRequested = true; }
 
     /** One frame: hold/switch, prepare + ordered draw list, eviction, then hand everything to the session. */
-    void plan(VulkanClearSession value, Scene scene, int w, int h) {
+    void plan(VulkanClearSession value, Scene scene, int w, int h, SatelliteTiles raster) {
         long started = System.nanoTime();
         session = value; width = w; height = h;
         deferredThisFrame = 0; offerNanosFrame = 0; offersFrame = 0; busyFrame = false;
@@ -147,6 +155,8 @@ final class VulkanMapPlanner extends MapRenderCoordinator {
             DiagLog.log("memTrim v=1 vk evictedTiles=" + trimmed + " tiles=" + cache.size());
         }
         float pitch = 0f, bearing = 0f;
+        int background = BACKGROUND;
+        boolean satelliteFrame = false;
         main.count = 0; layer.count = 0; compositeCount = 0; layerKind = LAYER_NONE; animating = false; toLayer = false;
         if (scene != null && scene.mode != NativeMapView.MODE_SATELLITE) {
             frame++; terrain = false;
@@ -239,11 +249,19 @@ final class VulkanMapPlanner extends MapRenderCoordinator {
             animating = animate;
             lastDrawn = drawn;
             sweep();
+        } else if (scene != null) {
+            // Satellite mode, as GLES NativeGpuRenderer: the shared hold restarts on the mode change, the camera takes the
+            // scene's pitch/bearing, and SatelliteTiles draws on its grey clear. With no loader yet GLES shows the begin()
+            // cream, so the clear only turns grey when a loader exists.
+            if (holdMode != scene.mode) { resetSceneHold(); holdMode = scene.mode; }
+            pitch = scene.pitch; bearing = scene.bearing;
+            if (raster != null) { background = SATELLITE_GREY; satelliteFrame = true; }
         }
-        session.mapFrame(pitch, bearing, BACKGROUND, Arrays.copyOf(main.ids, main.count), Arrays.copyOf(main.values, main.count * 12),
+        session.mapFrame(pitch, bearing, background, Arrays.copyOf(main.ids, main.count), Arrays.copyOf(main.values, main.count * 12),
                 Arrays.copyOf(main.colours, main.count), layerKind, Arrays.copyOf(layer.ids, layer.count),
                 Arrays.copyOf(layer.values, layer.count * 12), Arrays.copyOf(layer.colours, layer.count),
                 Arrays.copyOf(composites, compositeCount * 9), Math.max(0L, uploadBudgetNs - offerNanosFrame));
+        if (satelliteFrame) raster.draw(scene, satGpu);   // uploads + this frame's quads (satFrame after mapFrame)
         perf(System.nanoTime() - started);
     }
 

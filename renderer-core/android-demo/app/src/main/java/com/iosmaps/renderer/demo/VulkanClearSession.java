@@ -69,6 +69,17 @@ final class VulkanClearSession {
                  composites, uploadBudgetNs);
     }
     void mapRetire(long[] ids) { mapRetire(handle, ids); }
+    /** Purpose: Step 9 Satellite mode on the Vulkan map (2026-12-10) — VulkanSatelliteGpu's texture/quad calls.
+     * Invocation: render owner, inside VulkanMapPlanner.plan after mapFrame (SatelliteTiles.draw).
+     * Contract: satUpload takes the worker's DIRECT buffers (RGB5551 native-order shorts + RGBA8), returns the image's full
+     * mip-chain bytes, throws IllegalStateException on bad input / Vulkan failure (SatelliteTiles retries the tile). Ids are
+     * the caller's (> 0, unique). satFrame = 7 floats per quad (x, y, span, u, v, du, dv); mapFrame clears the previous list.
+     * Verification: native verify_vulkan_satellite (pass + map wiring); Android via CI/phone. */
+    long satUpload(long id, int width, int height, java.nio.ByteBuffer rgb5551, java.nio.ByteBuffer rgba8) {
+        return satUpload(handle, id, width, height, rgb5551, rgba8);
+    }
+    void satDelete(long id) { satDelete(handle, id); }
+    void satFrame(long[] ids, float[] values) { satFrame(handle, ids, values); }
     long[] mapEvents() { return mapEvents(handle); }
     boolean close() {
         if (handle == 0) return true;
@@ -115,4 +126,7 @@ final class VulkanClearSession {
                                         long uploadBudgetNs);
     private static native void mapRetire(long handle, long[] ids);
     private static native long[] mapEvents(long handle);
+    private static native long satUpload(long handle, long id, int width, int height, java.nio.ByteBuffer rgb5551, java.nio.ByteBuffer rgba8);
+    private static native void satDelete(long handle, long id);
+    private static native void satFrame(long handle, long[] ids, float[] values);
 }

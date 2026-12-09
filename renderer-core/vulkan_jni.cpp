@@ -297,6 +297,58 @@ Java_com_iosmaps_renderer_demo_VulkanClearSession_mapTrim(JNIEnv* env, jclass, j
     try { return static_cast<jint>(session(handle).renderer.mapTrim()); }
     catch (const std::exception& error) { throwJni(env, error.what()); return 0; }
 }
+// Purpose: Step 9 Satellite mode on the Vulkan map (2026-12-10) — VulkanSatelliteGpu through VulkanClearSession, render owner.
+// Contract: satUpload reads the worker-packed DIRECT buffers in place (RGB5551 native-order shorts, RGBA8 bytes; capacity =
+// width*height*bpp, position 0) and returns the image's full mip-chain bytes; bad input or a Vulkan failure is an
+// IllegalStateException, which SatelliteTiles logs and retries like a GLES upload failure. satFrame: 7 floats per quad
+// (x, y, span, u, v, du, dv) after mapFrame. No Java reference is retained.
+// Verification: host strict syntax; verify_vulkan_satellite (pass + map wiring) on llvmpipe; Android via CI/phone.
+extern "C" JNIEXPORT jlong JNICALL
+Java_com_iosmaps_renderer_demo_VulkanClearSession_satUpload(JNIEnv* env, jclass, jlong handle, jlong id, jint width, jint height,
+        jobject rgb5551, jobject rgba8) {
+    try {
+        if (id <= 0 || width <= 0 || height <= 0) throw std::invalid_argument("sat_upload_arguments");
+        auto direct = [&](jobject buffer, const uint8_t*& data, size_t& size) {
+            data = nullptr; size = 0;
+            if (!buffer) return;
+            data = static_cast<const uint8_t*>(env->GetDirectBufferAddress(buffer));
+            jlong capacity = env->GetDirectBufferCapacity(buffer);
+            if (!data || capacity < 0) throw std::invalid_argument("sat_upload_not_direct");
+            size = static_cast<size_t>(capacity);
+        };
+        const uint8_t* rgb = nullptr; const uint8_t* rgba = nullptr; size_t rgbBytes = 0, rgbaBytes = 0;
+        direct(rgb5551, rgb, rgbBytes); direct(rgba8, rgba, rgbaBytes);
+        return static_cast<jlong>(session(handle).renderer.satUpload(static_cast<uint64_t>(id), static_cast<uint32_t>(width),
+            static_cast<uint32_t>(height), rgb, rgbBytes, rgba, rgbaBytes));
+    } catch (const std::exception& error) { throwJni(env, error.what()); return 0; }
+}
+extern "C" JNIEXPORT void JNICALL
+Java_com_iosmaps_renderer_demo_VulkanClearSession_satDelete(JNIEnv* env, jclass, jlong handle, jlong id) {
+    try { if (id > 0) session(handle).renderer.satDelete(static_cast<uint64_t>(id)); }
+    catch (const std::exception& error) { throwJni(env, error.what()); }
+}
+extern "C" JNIEXPORT void JNICALL
+Java_com_iosmaps_renderer_demo_VulkanClearSession_satFrame(JNIEnv* env, jclass, jlong handle, jlongArray ids, jfloatArray values) {
+    try {
+        if (!ids || !values) throw std::invalid_argument("sat_frame_arrays");
+        jsize n = env->GetArrayLength(ids);
+        if (n < 0 || n > 65536 || env->GetArrayLength(values) != n * 7) throw std::invalid_argument("sat_frame_counts");
+        std::vector<jlong> id(n); std::vector<jfloat> value(static_cast<size_t>(n) * 7);
+        if (n) {
+            env->GetLongArrayRegion(ids, 0, n, id.data());
+            env->GetFloatArrayRegion(values, 0, n * 7, value.data());
+            if (env->ExceptionCheck()) return;
+        }
+        std::vector<iosmaps::VulkanSatelliteDraw> quads(n);
+        for (jsize i = 0; i < n; ++i) {
+            const jfloat* v = value.data() + static_cast<size_t>(i) * 7;
+            auto& q = quads[i];
+            q.texture = id[i] > 0 ? static_cast<uint64_t>(id[i]) : 0;   // 0 never names a texture: skipped and counted
+            q.x = v[0]; q.y = v[1]; q.span = v[2]; q.u = v[3]; q.v = v[4]; q.du = v[5]; q.dv = v[6];
+        }
+        session(handle).renderer.satFrame(std::move(quads));
+    } catch (const std::exception& error) { throwJni(env, error.what()); }
+}
 // Returns +id (published, drawable) / -id (failed before publication), each reported once.
 extern "C" JNIEXPORT jlongArray JNICALL
 Java_com_iosmaps_renderer_demo_VulkanClearSession_mapEvents(JNIEnv* env, jclass, jlong handle) {
