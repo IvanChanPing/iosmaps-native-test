@@ -111,7 +111,12 @@ jobs:
         with:
           api-level: 35
           arch: x86_64
-          target: google_apis
+          # aosp_atd (Claude 2026-12-09): Automated Test Device image without Google Play services / Google apps.
+          # Run 48307855006 (google_apis) trace: gms processes waited ~1000 CPU-s for the 2 emulator cores, our app
+          # threads waited 408 s and the style loader ran only 4.4 of its 20 s. ATD = "optimized to reduce CPU and
+          # memory resources" (developer.android.com/studio/test/gradle-managed-devices). sdkmanager lists
+          # system-images;android-35;aosp_atd;x86_64. The app's ML Kit TTS probe catches the missing-GMS failure.
+          target: aosp_atd
           profile: pixel_7_pro
           ram-size: 3072M
           disable-animations: true
