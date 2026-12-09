@@ -1,5 +1,6 @@
 # Changelog
 
+- 2026-12-09: README intro reworded so it reads clearly.
 - 2026-12-07: The street map no longer goes blank on some phone networks: map tile requests are now sent the same way iPhones send them, so Apple's servers stop refusing them.
 - 2026-12-05: 3D ground, roads and the bridge frame are no longer washed out and too bright; they now show their real colours like on iPhone.
 - 2026-12-05: When Apple's server refuses one map layer, the other layers keep loading, so the map no longer goes half blank.
