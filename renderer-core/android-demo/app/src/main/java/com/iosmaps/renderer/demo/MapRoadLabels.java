@@ -121,12 +121,27 @@ final class MapRoadLabels {
     // come from the same rendered frame. Word quads preserve native whole-label visibility semantics.
     // Visual: names and halos ease in/out together; ordinary redraws preserve opacity.
     // Verification: parser/order/projection checks; GL output and phone gestures await authorized build.
+    // DBG/labels (Claude 2026-12-09, debugging-mode, REMOVE after the fix): emulator run 48228954518 drew streets but no
+    // names, and roadLabelDiag never logged, so draw() always left early. Once a second this says which early exit was
+    // taken and whether the drawn tiles carry any road/place names at all, and how many label stagings finished.
+    private long dbgLabelsAt;
+    private void dbgLabelsEmpty(String why, List<NativeGpuRenderer.Tile> tiles, LabelStager.Staged staged, float zoom) {
+        long now = System.nanoTime();
+        if (now - dbgLabelsAt < 1_000_000_000L) return;
+        dbgLabelsAt = now;
+        int roads = 0, places = 0;
+        for (NativeGpuRenderer.Tile tile : tiles) { roads += tile.geometry.labels.length; places += tile.geometry.places.length; }
+        DiagLog.log("DBG/labels empty why=" + why + " tiles=" + tiles.size() + " roadLabels=" + roads + " places=" + places
+                + " staged=" + (staged == null ? "null" : String.valueOf(staged.entries.size()))
+                + " stages=" + stager.diagStages + " zoom=" + zoom);
+    }
+
     boolean draw(NativeGpuRenderer.Scene snapshot, List<NativeGpuRenderer.Tile> tiles, int width, int height, float zoom,
                  float[] camera, long depthVersion) {
         if (width <= 0 || height <= 0) return false;
         this.width = width; this.height = height;
         IosRoadStyles sheet = IosRoadStyles.loaded();
-        if (sheet == null) return false;
+        if (sheet == null) { dbgLabelsEmpty("noSheet", tiles, null, zoom); return false; }
         IosLabelAppearance appearance = sheet.labelAppearance;
         double fadeMillis = com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_LABEL_FADE_MS", 300d);
         // TESTAPP_LABEL_TEXT_SP controls displayed road-name size (native10 fallback); rasters stay 13sp.
@@ -152,7 +167,7 @@ final class MapRoadLabels {
         if (staged != null) wanted.addAll(staged.wanted);
         rasters.retain(wanted);
         if ((staged == null || staged.entries.isEmpty()) && fades.isEmpty() && placeFades.isEmpty()
-                && occlusion.isEmpty() && hiddenEntries.isEmpty()) { trim(); return stagingDue; }
+                && occlusion.isEmpty() && hiddenEntries.isEmpty()) { dbgLabelsEmpty("noStaged", tiles, staged, zoom); trim(); return stagingDue; }
         initialize();
         gl.begin(snapshot, width, height);
         occlusion.beginFrame(snapshot, camera, depthVersion, width, height);
