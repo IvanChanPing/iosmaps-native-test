@@ -35,15 +35,15 @@ concurrency:
 jobs:
   capture:
     runs-on: ubuntu-24.04
-    # Run 48213514457 (swiftshader_indirect): map area showed only the land colour and a Pixel Launcher ANR dialog
-    # covered it. Google calls swiftshader_indirect deprecated; '-gpu software' picks the best software backend. Try both.
+    # Runs 48213514457..48216904015 showed one flat land colour. User 2026-12-09: the emulator is fine, the flat map is
+    # OUR app's bug. Diagnostics are now on so DiagLog uploads the app's own trace to the box (imelog) for that run.
     strategy:
       fail-fast: false
       matrix:
-        gpu: [swiftshader_indirect, software]
+        gpu: [swiftshader_indirect]
     timeout-minutes: 45
     env:
-      NATIVE_TEST_DIAGNOSTIC_URL: ''
+      NATIVE_TEST_DIAGNOSTIC_URL: ${{ secrets.NATIVE_TEST_DIAGNOSTIC_URL }}
       NAV_TTS_TOKEN: ''
       CAM_LAT: ${{ inputs.lat || '40.739974' }}
       CAM_LNG: ${{ inputs.lng || '-73.991547' }}
