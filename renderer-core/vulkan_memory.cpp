@@ -4,6 +4,7 @@
 // Verification: strict host compilation and actual mapped-memory tests.
 #define VMA_IMPLEMENTATION
 #include "vulkan_memory.hpp"
+#include <algorithm>
 #include <array>
 #include <cstring>
 #include <chrono>
@@ -21,6 +22,10 @@ VkResult VulkanMemory::initialize(VkInstance instance, VkPhysicalDevice physical
     vkGetPhysicalDeviceMemoryProperties(physical, &properties);
     if (!properties.memoryHeapCount || properties.memoryHeapCount > VK_MAX_MEMORY_HEAPS)
         return VK_ERROR_FEATURE_NOT_PRESENT;
+    VkPhysicalDeviceProperties device_properties{};
+    vkGetPhysicalDeviceProperties(physical, &device_properties);
+    // Paged ranges start on this boundary so a non-coherent flush never reaches a neighbour (VMA asserts pow2).
+    atom = std::max<VkDeviceSize>(16, device_properties.limits.nonCoherentAtomSize);
     std::array<VkDeviceSize, VK_MAX_MEMORY_HEAPS> limits{};
     // Purpose: enforce one combined committed-block ceiling before any driver allocation.
     // Invocation: every allocator, including map mode's legacy split=false call.
@@ -74,21 +79,25 @@ VkResult VulkanMemory::upload(const std::vector<uint8_t>& bytes, VkBufferUsageFl
 }
 VkResult VulkanMemory::reserveUpload(size_t bytes, VkBufferUsageFlags usage, Buffer& out) {
     if (!bytes || bytes > 8 * 1024 * 1024) return VK_ERROR_INITIALIZATION_FAILED;
+    if (pageBytes && !out.buffer && !((usage | VK_BUFFER_USAGE_TRANSFER_SRC_BIT) & ~pageUsage) &&
+            bytes + 32 <= pageBytes && reservePaged(bytes, out) == VK_SUCCESS)
+        return VK_SUCCESS;
     VkResult result = allocate(bytes + 32, usage | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, false, out);
     if (result != VK_SUCCESS) return result;
     out.offset = 16;
     return VK_SUCCESS;
 }
 VkResult VulkanMemory::fillUpload(const std::vector<uint8_t>& bytes, Buffer& out) {
-    if (!out.buffer || !out.mapped || out.size != bytes.size()+32 || out.offset != 16)
+    if (!out.buffer || !out.mapped || out.size != bytes.size()+32 || out.offset != out.rangeOffset+16)
         return VK_ERROR_INITIALIZATION_FAILED;
-    auto* mapped = static_cast<uint8_t*>(out.mapped);
+    auto* mapped = static_cast<uint8_t*>(out.mapped) + out.rangeOffset;
     uint64_t started = clockNs();
     std::memset(mapped, 0xa5, 16);
     std::memcpy(mapped + 16, bytes.data(), bytes.size());
     std::memset(mapped + 16 + bytes.size(), 0xa5, 16);
     out.fillNs = clockNs() - started; started = clockNs();
-    VkResult result = vmaFlushAllocation(allocator, out.allocation, 0, out.size);
+    // Offset is relative to the allocation (the page for paged ranges); VMA rounds to the atom inside it.
+    VkResult result = vmaFlushAllocation(allocator, out.allocation, out.rangeOffset, out.size);
     out.flushNs = clockNs() - started;
     return result;
 }
@@ -99,8 +108,70 @@ VkResult VulkanMemory::invalidate(const Buffer& buffer) {
     return vmaInvalidateAllocation(allocator, buffer.allocation, 0, buffer.size);
 }
 void VulkanMemory::destroy(Buffer& buffer) {
+    if (buffer.page) {
+        auto* page = static_cast<Page*>(buffer.page);
+        vmaVirtualFree(page->block, buffer.range);
+        --page->live; --ranges;
+        buffer = {};
+        if (!page->live) dropPage(page);
+        return;
+    }
     if (buffer.buffer) vmaDestroyBuffer(allocator, buffer.buffer, buffer.allocation);
     buffer = {};
+}
+VkResult VulkanMemory::usePages(VkDeviceSize bytes) {
+    if (!allocator || pageBytes || !pages.empty() || bytes < 64 * 1024 || bytes > 8 * 1024 * 1024 || (atom & (atom - 1)))
+        return VK_ERROR_INITIALIZATION_FAILED;
+    pageBytes = bytes;
+    return VK_SUCCESS;
+}
+// Purpose: one upload reservation as a range of a shared page (first page with room, else a new page).
+// Invocation: reserveUpload on the render owner only. Contract: failure leaves `out` empty and no new
+// page (the caller then tries a dedicated buffer); allocationNs covers search + any page creation.
+VkResult VulkanMemory::reservePaged(size_t bytes, Buffer& out) {
+    uint64_t started = clockNs();
+    VmaVirtualAllocationCreateInfo info{};
+    info.size = (static_cast<VkDeviceSize>(bytes) + 32 + atom - 1) & ~(atom - 1);
+    info.alignment = atom;
+    if (info.size > pageBytes) return VK_ERROR_INITIALIZATION_FAILED;
+    Page* chosen = nullptr; VmaVirtualAllocation range = VK_NULL_HANDLE; VkDeviceSize at = 0;
+    for (auto& page : pages)
+        if (vmaVirtualAllocate(page->block, &info, &range, &at) == VK_SUCCESS) { chosen = page.get(); break; }
+    if (!chosen) {
+        std::unique_ptr<Page> page;
+        try { page = std::make_unique<Page>(); } catch (const std::bad_alloc&) { return VK_ERROR_OUT_OF_HOST_MEMORY; }
+        VkResult result = allocate(pageBytes, pageUsage, false, page->storage);
+        if (result != VK_SUCCESS) return result;
+        VmaVirtualBlockCreateInfo block{}; block.size = pageBytes;
+        result = vmaCreateVirtualBlock(&block, &page->block);
+        if (result == VK_SUCCESS) result = vmaVirtualAllocate(page->block, &info, &range, &at);
+        if (result == VK_SUCCESS) {
+            try { pages.push_back(std::move(page)); chosen = pages.back().get(); }
+            catch (const std::bad_alloc&) { vmaVirtualFree(page->block, range); result = VK_ERROR_OUT_OF_HOST_MEMORY; }
+        }
+        if (result != VK_SUCCESS) {
+            if (page->block) vmaDestroyVirtualBlock(page->block);
+            destroy(page->storage);
+            return result;
+        }
+    }
+    out = {};
+    out.buffer = chosen->storage.buffer; out.allocation = chosen->storage.allocation; out.mapped = chosen->storage.mapped;
+    out.flags = chosen->storage.flags; out.size = bytes + 32; out.rangeOffset = at; out.offset = at + 16;
+    out.page = chosen; out.range = range; ++chosen->live; ++ranges;
+    out.allocationNs = clockNs() - started;
+    return VK_SUCCESS;
+}
+// Purpose: return an empty page's memory unless it is the only empty one (kept to avoid churn).
+// Invocation: destroy() after a page's last range was freed. Contract: no reader/writer holds a
+// range of an empty page; erase only moves owning pointers, so live Buffers keep valid page pointers.
+void VulkanMemory::dropPage(Page* page) {
+    for (auto& other : pages) if (other.get() != page && !other->live) {
+        vmaDestroyVirtualBlock(page->block); page->block = VK_NULL_HANDLE;
+        destroy(page->storage);
+        for (auto it = pages.begin(); it != pages.end(); ++it) if (it->get() == page) { pages.erase(it); break; }
+        return;
+    }
 }
 VkDeviceSize VulkanMemory::committed() const {
     if (!allocator) return 0;
@@ -108,6 +179,9 @@ VkDeviceSize VulkanMemory::committed() const {
     return stats.total.statistics.blockBytes;
 }
 void VulkanMemory::shutdown() {
+    // Callers retire every range first (queue shutdown, cover release); pages go before the allocator.
+    for (auto& page : pages) { if (page->block) vmaDestroyVirtualBlock(page->block); destroy(page->storage); }
+    pages.clear(); ranges = 0; pageBytes = 0;
     if (allocator) vmaDestroyAllocator(allocator);
     allocator = VK_NULL_HANDLE;
 }

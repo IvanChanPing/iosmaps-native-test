@@ -36,10 +36,12 @@ int main(int argc, char** argv) {
         VkPhysicalDeviceMemoryProperties actual{};
         vkGetPhysicalDeviceMemoryProperties(target.physical, &actual);
         constexpr VkDeviceSize limit = 2ull << 20;
-        size_t refusals = 0, uploads = 0;
-        for (bool legacySplit : {false, true}) {
+        size_t refusals = 0, uploads = 0, pagedUploads = 0;
+        for (int mode = 0; mode < 4; ++mode) {
+            bool legacySplit = mode & 1, paged = mode & 2;   // paged: map mode's shared-page ranges
             BudgetScope scope;
             check(scope.memory.initialize(target.instance, target.physical, target.device, limit, legacySplit), "budget_init");
+            if (paged) check(scope.memory.usePages(128 * 1024), "budget_pages");
             const VkPhysicalDeviceMemoryProperties* reported = nullptr;
             vmaGetMemoryProperties(scope.memory.handle(), &reported);
             require(reported->memoryHeapCount == actual.memoryHeapCount, "heap_count_changed");
@@ -71,14 +73,16 @@ int main(int argc, char** argv) {
                     require(!buffer.buffer && !buffer.allocation, "failed_allocation_retained_handle");
                     refused = true; ++refusals; break;
                 }
+                if (buffer.page) ++pagedUploads;
                 scope.buffers.push_back(buffer); ++uploads;
             }
             require(refused && !scope.buffers.empty(), "pressure_boundary_not_exercised");
+            require(!paged || pagedUploads > 0, "paged_mode_used_no_pages");
             for (auto& buffer : scope.buffers) {
                 const auto* data = static_cast<const uint8_t*>(buffer.mapped);
                 require(std::memcmp(data + buffer.offset, geometry.vertices.data(), geometry.vertices.size()) == 0, "retained_payload_changed");
                 for (size_t i = 0; i < 16; ++i)
-                    require(data[i] == 0xa5 && data[buffer.offset + geometry.vertices.size() + i] == 0xa5, "retained_guard_changed");
+                    require(data[buffer.rangeOffset + i] == 0xa5 && data[buffer.offset + geometry.vertices.size() + i] == 0xa5, "retained_guard_changed");
                 scope.memory.destroy(buffer);
             }
             scope.buffers.clear();
@@ -87,7 +91,7 @@ int main(int argc, char** argv) {
             scope.buffers.push_back(recovered);
             require(scope.memory.committed() <= limit, "recovery_exceeds_total");
         }
-        std::cout << "VULKAN_MEMORY_BUDGET_PASS heaps=" << actual.memoryHeapCount << " modes=2 refusals=" << refusals
+        std::cout << "VULKAN_MEMORY_BUDGET_PASS heaps=" << actual.memoryHeapCount << " modes=4 paged_uploads=" << pagedUploads << " refusals=" << refusals
                   << " real_uploads=" << uploads << " image_and_buffers quotas guards recovery\n";
         return 0;
     } catch (const std::exception& error) {

@@ -14,12 +14,16 @@ namespace iosmaps {
 // limits to stress back-pressure. Contract: these are not whole-app allowances; VMA blocks,
 // textures/targets and source copies remain separately observable. One fill worker only.
 // Verification: invalid limits reject and pending/live/retired bytes stay charged together.
+// jobs = pending (queued + filling) paths; fillBytes = source bytes one fill batch may carry (a batch
+// always takes at least one path). Claude 2026-12-10: jobs 8 -> 1024 (cap 64 -> 8192) and fillBytes
+// added, because one path per frame filled the screen in minutes (emulator run 48353755384).
 struct VulkanQueueLimits {
-    size_t pendingBytes = 16*1024*1024, logicalBytes = 192*1024*1024;
-    size_t jobs = 8, entries = 8192, retirePerPump = 32;
+    size_t pendingBytes = 16*1024*1024, logicalBytes = 192*1024*1024, fillBytes = 2*1024*1024;
+    size_t jobs = 1024, entries = 8192, retirePerPump = 32;
     void validate() const {
         if (!pendingBytes || pendingBytes>256*1024*1024 || logicalBytes<pendingBytes || logicalBytes>1024*1024*1024 ||
-                !jobs || jobs>64 || entries<jobs || entries>65536 || !retirePerPump || retirePerPump>1024)
+                !fillBytes || fillBytes>pendingBytes || fillBytes>VulkanFlatGeometry::maxBytes ||
+                !jobs || jobs>8192 || entries<jobs || entries>65536 || !retirePerPump || retirePerPump>1024)
             throw std::invalid_argument("queue_limits");
     }
 };
@@ -27,7 +31,8 @@ struct VulkanQueueLimits {
 // Invocation: render owner offers immutable worker-prepared paths, pumps once per frame, then
 // binds only Published resources. Contract: stable path IDs within one backend generation;
 // request epochs cancel pending work without evicting current coverage. Exactly one asynchronous
-// mapped fill, bounded job/byte/entry queues. Reservations are measured render-owner work;
+// mapped fill job at a time; each job fills a batch of queued paths (up to fillBytes) in order,
+// bounded job/byte/entry queues. The batch vector is not changed while its job runs. Reservations are measured render-owner work;
 // fill/flush is worker work. Future completion publishes bytes before any consuming submit.
 // Caller marks actual successful submission serials, explicitly retires unreferenced paths,
 // and supplies observed completion serials. Retired bytes remain charged until fence-safe free.
@@ -65,11 +70,10 @@ private:
         VulkanFlatGeometry source;
         size_t bytes, copied = 0;
         uint32_t count;
-        bool wide,stroke,direct,obsolete = false,pendingCharge = true;
+        bool wide,stroke,direct,obsolete = false,pendingCharge = true,writing = false;
         State state = State::Queued;
         VulkanMemory::Buffer vertices,indices;
         std::chrono::steady_clock::time_point queuedAt = std::chrono::steady_clock::now();
-        VulkanMappedPreparation preparation; // Destroyed first; normal owner explicitly acknowledges it.
     };
     VulkanMemory& storage;
     const uint64_t generation;
@@ -78,7 +82,8 @@ private:
     std::deque<std::shared_ptr<Entry>> queued;
     std::vector<std::shared_ptr<Entry>> garbage;
     size_t retireCursor = 0;
-    std::shared_ptr<Entry> active;
+    std::vector<std::shared_ptr<Entry>> active;          // current fill batch (capacity jobs, never reallocates)
+    std::unique_ptr<VulkanMappedPreparation> job;        // declared after active: destroyed (joined) first
     uint64_t epoch = 0,allocationNs = 0,fillNs = 0,flushNs = 0,copied = 0;
     size_t logical = 0,pending = 0,retired = 0,pendingJobs = 0;
     bool closing = false;

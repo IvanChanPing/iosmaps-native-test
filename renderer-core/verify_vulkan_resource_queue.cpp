@@ -48,21 +48,24 @@ int main(int argc,char** argv) {
     if(argc!=2)return 2;
     try {
         int faults=0,fenceGuards=0,invalidLimits=0;
-        for(bool wide : {false,true}) {
+        for(int mode=0;mode<4;++mode) {
+            bool wide=mode&1,paged=mode&2;   // paged: map mode's shared-page ranges (VulkanMemory::usePages)
             std::string prefix=std::string(argv[1])+"/stroke";
             VulkanFlatGeometry geometry{read(prefix+".vertices"),read(prefix+(wide ? ".indices32" : ".indices16")),wide,true};
             size_t bytes=geometry.vertices.size()+geometry.indices.size();
             Target target;target.initialize(geometry,true);GlesTarget gles(geometry);
+            if(paged)check(target.pass->memory().usePages(256*1024),"queue_pages");
             PathTarget pathTarget{target,{}};auto& paths=pathTarget.pass;
             check(paths.initialize(target.physical,target.device,target.renderPass,VK_SAMPLE_COUNT_1_BIT,VK_FORMAT_D24_UNORM_S8_UINT,target.pass->memory()),"queue_path_pipelines");
-            VulkanQueueLimits limits;limits.pendingBytes=bytes*2;limits.logicalBytes=bytes*3;limits.jobs=2;limits.entries=3;
-            for(int invalid=0;invalid<9;++invalid) {
+            VulkanQueueLimits limits;limits.pendingBytes=bytes*2;limits.logicalBytes=bytes*3;limits.jobs=2;limits.entries=3;limits.fillBytes=bytes*2;
+            for(int invalid=0;invalid<11;++invalid) {
                 auto bad=limits;
                 switch(invalid) {
                     case 0:bad.pendingBytes=0;break;case 1:bad.pendingBytes=256*1024*1024+1;break;
                     case 2:bad.logicalBytes=bad.pendingBytes-1;break;case 3:bad.jobs=0;break;
-                    case 4:bad.jobs=65;break;case 5:bad.entries=bad.jobs-1;break;
+                    case 4:bad.jobs=8193;break;case 5:bad.entries=bad.jobs-1;break;
                     case 6:bad.entries=65537;break;case 7:bad.retirePerPump=0;break;case 8:bad.retirePerPump=1025;break;
+                    case 9:bad.fillBytes=0;break;case 10:bad.fillBytes=bad.pendingBytes+1;break;
                 }
                 bool rejected=false;try{VulkanResourceQueue unused(target.pass->memory(),19,bad);}catch(const std::invalid_argument&){rejected=true;}
                 require(rejected,"invalid queue limit accepted");++invalidLimits;
@@ -99,13 +102,39 @@ int main(int argc,char** argv) {
                 }
                 require(probe.queue.shutdown(0),"growth metadata cannot shut down");
             }
+            // Purpose: a fill batch stops at fillBytes (always >=1 path) and the next pump starts the rest.
+            {
+                auto single=limits;single.fillBytes=bytes;QueueTarget split(target,single);
+                require(split.queue.offer(1,geometry,false) && split.queue.offer(2,geometry,false),"split offers rejected");
+                split.queue.pump(0);
+                require(split.queue.state(1)==VulkanResourceQueue::State::Filling && split.queue.state(2)==VulkanResourceQueue::State::Queued,"fill budget did not split the batch");
+                split.queue.awaitPreparation(5'000'000'000);split.queue.pump(0);
+                require(split.queue.binding(1) && split.queue.state(2)==VulkanResourceQueue::State::Filling,"second batch did not start");
+                split.queue.awaitPreparation(5'000'000'000);split.queue.pump(0);
+                require(split.queue.binding(2).has_value() && split.queue.failure()==VK_SUCCESS,"second batch not published");
+            }
+            // Purpose: retiring one member of a running batch drops only that path; its batch-mate publishes.
+            {
+                QueueTarget mates(target,limits);
+                require(mates.queue.offer(1,geometry,false) && mates.queue.offer(2,geometry,false),"batch offers rejected");
+                mates.queue.pump(0);mates.queue.retire(1);
+                mates.queue.awaitPreparation(5'000'000'000);mates.queue.pump(0);
+                require(mates.queue.state(1)==VulkanResourceQueue::State::Missing && mates.queue.binding(2) &&
+                        mates.queue.failure()==VK_SUCCESS,"retiring one batch member changed its mate");
+            }
             QueueTarget scope(target,limits);auto& queue=scope.queue;
             require(queue.offer(1,geometry,false) && queue.offer(2,geometry,false),"bounded offers rejected");
             require(!queue.offer(3,geometry,false),"pending job/byte cap exceeded");
             require(!queue.binding(1) && queue.pendingBytes()==2*bytes && queue.logicalBytes()==2*bytes,"queued ticket promoted");
             queue.pump(0);require(!queue.binding(1),"filling ticket promoted");
+            require(queue.state(1)==VulkanResourceQueue::State::Filling && queue.state(2)==VulkanResourceQueue::State::Filling,"one fill batch did not take both paths");
             for(int job=0;job<2;++job) { queue.awaitPreparation(5'000'000'000);queue.pump(0); }
             require(queue.failure()==VK_SUCCESS && queue.binding(1) && queue.binding(2) && queue.pendingBytes()==0,"host publication missing");
+            if(paged) {
+                auto first=*queue.binding(1),second=*queue.binding(2);
+                require(first.vertices==second.vertices && first.vertexOffset!=second.vertexOffset && target.pass->memory().pageCount()==1 &&
+                        target.pass->memory().rangeCount()==5,"paged paths are not ranges of one shared page");
+            }
             require(queue.offer(3,geometry,false) && !queue.offer(4,geometry,false),"total logical/entry cap exceeded");
             queue.retire(3);require(queue.logicalBytes()==2*bytes,"queued cancellation not released");
             require(queue.offer(3,geometry,false),"cancelled admission not reusable");queue.pump(0);queue.advanceEpoch(2);
@@ -143,7 +172,7 @@ int main(int argc,char** argv) {
         }
         require(faults>=6,"metadata fault controls did not reach actual allocations");
         std::cout << "VULKAN_RESOURCE_QUEUE_PASS index16_32 metadata_faults=" << faults << " fence_guards=" << fenceGuards
-            << " invalid_limits=" << invalidLimits << " bounds publication epoch retained_coverage pixels bytes guards shutdown\n";
+            << " invalid_limits=" << invalidLimits << " bounds batches split_budget batch_retire paged publication epoch retained_coverage pixels bytes guards shutdown\n";
         return 0;
     }catch(const std::exception& error){metadataFailAfter=-1;std::cerr << "FAIL " << error.what() << '\n';return 1;}
 }

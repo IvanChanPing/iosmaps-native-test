@@ -49,8 +49,8 @@ final class VulkanClearSession {
      * mapBegin per planned frame, mapTouch per tile the frame may use, mapEvicted = tile keys native dropped (LRU over
      * cacheMb/maxPaths, stale incomplete, mapTrim), mapPending bit0 = published since last call, bit1 = uploads pending.
      * Verification: JNI strict syntax (host); Android behaviour via the emulator CI gate (pending). */
-    void mapCreate(long mapGeneration, int physicalMb, int logicalMb, int entries, int cacheMb, int maxPaths) {
-        mapCreate(handle, mapGeneration, physicalMb, logicalMb, entries, cacheMb, maxPaths);
+    void mapCreate(long mapGeneration, int physicalMb, int logicalMb, int entries, int cacheMb, int maxPaths, int fillMb) {
+        mapCreate(handle, mapGeneration, physicalMb, logicalMb, entries, cacheMb, maxPaths, fillMb);
     }
     int mapOffer(long tile, long id, TilePath path) {
         return mapOffer(handle, tile, id, path.vertexBytes(), path.indexBytes(), path.wideIndices(), path.isStroke(), path.isTriangles());
@@ -98,7 +98,8 @@ final class VulkanClearSession {
     private static native boolean presenting(long handle);
     private static native void flatGeometry(long handle, byte[] vertices, byte[] indices, boolean wide, boolean stroke);
     private static native void flatCamera(long handle, float pitch, float bearing, double x, double y, float unit, float[] clip, float radius, int colour);
-    private static native void mapCreate(long handle, long generation, int physicalMb, int logicalMb, int entries, int cacheMb, int maxPaths);
+    private static native void mapCreate(long handle, long generation, int physicalMb, int logicalMb, int entries, int cacheMb, int maxPaths,
+                                         int fillMb);
     private static native int mapOffer(long handle, long tile, long id, byte[] vertices, byte[] indices, boolean wide, boolean stroke, boolean triangles);
     private static native void mapBegin(long handle);
     private static native void mapTouch(long handle, long tile);

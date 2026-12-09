@@ -39,6 +39,9 @@ VkResult VulkanMapPass::initialize(VkInstance instance, VkPhysicalDevice value, 
     // per-heap share (limit/heapCount) would silently shrink the budget on multi-heap devices.
     VkResult result = storage.initialize(instance, value, logical, physicalLimit, false);
     if (result != VK_SUCCESS) return result;
+    // Paths are ranges of shared 4MiB pages (VulkanMemory::usePages): no driver buffer per path. Refusal only
+    // means dedicated buffers per path, visible as pages=0 in the vk.queue record.
+    (void) storage.usePages(4ull << 20);
     physical = value; device = logical; volkLoadDeviceTable(&api, device);
     queue = std::make_unique<VulkanResourceQueue>(storage, generation, limits);
     return VK_SUCCESS;
@@ -205,7 +208,7 @@ int VulkanMapPass::pending() {
 void VulkanMapPass::frame(float p, float b, uint32_t clear, std::vector<VulkanMapDraw> list) {
     pitch = p; bearing = b; background = clear; draws = std::move(list);
 }
-// Purpose: adopt completed fills, start at most one new fill, and report each watched id once.
+// Purpose: adopt completed fills, start one new fill batch (up to fillBytes), and report each watched id once.
 // Invocation: start of every render-owner draw, after the current frame slot's fence was observed.
 void VulkanMapPass::pump() {
     if (!queue) return;
