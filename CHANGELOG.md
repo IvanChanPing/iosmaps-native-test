@@ -1,5 +1,6 @@
 # Changelog
 
+- 2026-12-09: README source line now says iOS map servers.
 - 2026-12-09: README intro now lists what the app is built from and what it can do.
 - 2026-12-09: README intro now says in plain words what the app does.
 - 2026-12-09: README intro reworded so it reads clearly.

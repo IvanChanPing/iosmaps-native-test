@@ -3,7 +3,7 @@
 A standalone Android test app (`com.iosmaps.renderer.demo`) that recreates iOS Maps on Android.
 
 **Sources**
-- Apple's map servers: the same map tiles iOS Maps downloads
+- iOS map servers: the same map tiles iOS Maps downloads
 - Decompiled iOS Maps (reference build 24B156), from [IvanChanPing/ios-maps-research](https://github.com/IvanChanPing/ios-maps-research)
 
 **Features**
