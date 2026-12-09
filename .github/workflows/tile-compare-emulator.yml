@@ -126,9 +126,10 @@ jobs:
           profile: pixel_7_pro
           ram-size: 3072M
           disable-animations: true
-          # -show-kernel / -logcat *:w (developer.android.com/studio/run/emulator-commandline): the emulator itself prints
-          # guest kernel messages and warning+ logcat into this job log, so they survive if the guest disappears.
-          emulator-options: -no-window -gpu ${{ matrix.gpu }} -no-snapshot -noaudio -no-boot-anim -show-kernel -logcat *:w
+          # NOT -show-kernel / -logcat (Claude 2026-12-09): with both, emulator 37.3.10 exited 1 s after launch, run
+          # 48319775890: "qemu-system-x86_64-headless: -serial stdio: cannot use stdio by multiple character devices".
+          # Guest logs reach the host through the live adb logcat stream in the script instead.
+          emulator-options: -no-window -gpu ${{ matrix.gpu }} -no-snapshot -noaudio -no-boot-anim
           script: |
             adb install -r iosmaps-native-test-debug.apk
             setsid nohup adb logcat -v threadtime > capture/logcat-live.txt 2>&1 < /dev/null &
@@ -162,6 +163,8 @@ jobs:
         run: |
           kill "$(cat "$RUNNER_TEMP/hostmon.pid")" 2>/dev/null || true
           { echo "== dmesg"; sudo dmesg -T | tail -200; echo "== free"; free -m; echo "== crash files"; find "$HOME/.android" /tmp -maxdepth 4 \( -iname '*crash*' -o -iname '*.dmp' \) -ls 2>/dev/null | head -50; } > capture/host-after.txt 2>&1 || true
+          # Keep the emulator's own crash database bytes, not just the listing (its log names /tmp/android-runner/emu-crash-*.db).
+          mkdir -p capture/emu-crash && cp -r /tmp/android-runner/emu-crash-*.db capture/emu-crash/ 2>/dev/null; ls -laR capture/emu-crash > capture/emu-crash-list.txt 2>&1 || true
 
       - name: Keep the screenshots
         if: always()
