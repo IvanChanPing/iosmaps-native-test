@@ -88,6 +88,9 @@ final class NavVoice {
         //noinspection ResultOfMethodCallIgnored
         dir.mkdirs();
         tts = new TextToSpeech(this.ctx, status -> {
+            // Released before the engine finished starting (activity relaunched; emulator run 48215793320 crashed here
+            // with an NPE on tts.setLanguage). AOSP documents onInit may arrive when the field is not set. Main thread only.
+            if (tts == null) { DiagLog.log("iosnav voice init after release ignored status=" + status); return; }
             ttsReady = status == TextToSpeech.SUCCESS;
             if (ttsReady) {
                 tts.setLanguage(Locale.US);

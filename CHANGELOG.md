@@ -1,5 +1,6 @@
 # Changelog
 
+- 2026-12-10: Fixed a crash when the app is restarted quickly (for example after a screen change) while the voice was still starting up.
 - 2026-12-08 20:44: Developer tests can now draw real map shapes and roads with Vulkan; extra graphics checks are optional so normal downloads stay small.
 - 2026-12-08: Developer test builds can now draw a plain test screen with Vulkan and switch back to OpenGL ES. The normal map still uses OpenGL ES.
 - 2026-12-08: Added a saved "Force OpenGL ES" switch and a background check of whether the phone can run the future Vulkan drawing engine. The map still uses OpenGL ES for now.
