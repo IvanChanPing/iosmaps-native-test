@@ -47,9 +47,10 @@ jobs:
       # Two software GPU modes side by side (Claude 2026-12-09, runs 48323525237 + 48326627564): with swiftshader_indirect the
       # emulator's own RenderThread segfaulted ~14 s after the zoom-in tap both times (same code bytes). Google: that mode is
       # "Deprecated in version 36.4.9" (developer.android.com/studio/run/emulator-acceleration); "-gpu software" picks the
-      # current software backend. Same app build in both legs: one crashing, one not = the deprecated renderer; both = our GL.
+      # current software backend. Result run 48329073898 (same app, both modes): swiftshader_indirect crashed again, -gpu
+      # software passed the whole 17->18->17->18 test (6/6 screenshots, no crash). So only -gpu software is used now.
       matrix:
-        gpu: [swiftshader_indirect, software]
+        gpu: [software]
     timeout-minutes: 45
     env:
       NATIVE_TEST_DIAGNOSTIC_URL: ${{ secrets.NATIVE_TEST_DIAGNOSTIC_URL }}
