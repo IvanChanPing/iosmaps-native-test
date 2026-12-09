@@ -67,27 +67,29 @@ public:
     // Purpose: prepare a missing GPU resource or transfer only the dirty range.
     // Invocation: before drawing on the resource's current owning GLES context.
     // Contract: returns bytes transferred; clean reuse performs no GLES calls.
-    // GL errors are not polled here (see below); the frame-start check reports them. The caller handles/report errors;
+    // Errors throw without clearing dirtiness. The caller handles/report errors;
     // this class never substitutes an empty success or silently retries.
     // Verification: readback after initial/range/resize/context-recreation uploads.
-    // No glGetError here (Claude 2026-12-09): each one waits for the GPU to finish all queued work. Emulator run
-    // 48222009349 measured ~40 ms per path upload (6 checks per path) against 0.3-1 ms for a plain 256 KB glBufferData
-    // (gpubench), so only one path went up per frame and the view stayed blank for minutes. GL errors from these calls
-    // stay recorded and are thrown by TileGpuRenderer::begin's once-per-frame check, as draw errors already are.
     std::size_t upload() {
         if (bytes_.empty()) return 0;
         if (allocated_ && dirtyBegin_ == dirtyEnd_) return 0;
-        if (name_ == 0) glGenBuffers(1, &name_);
+        if (name_ == 0) {
+            glGenBuffers(1, &name_);
+            check("glGenBuffers");
+        }
         glBindBuffer(target_, name_);
+        check("glBindBuffer");
         std::size_t transferred;
         if (!allocated_) {
             glBufferData(target_, static_cast<GLsizeiptr>(bytes_.size()), bytes_.data(), GL_STATIC_DRAW);
+            check("glBufferData");
             allocated_ = true;
             transferred = bytes_.size();
         } else {
             transferred = dirtyEnd_ - dirtyBegin_;
             glBufferSubData(target_, static_cast<GLintptr>(dirtyBegin_),
                             static_cast<GLsizeiptr>(transferred), bytes_.data() + dirtyBegin_);
+            check("glBufferSubData");
         }
         dirtyBegin_ = dirtyEnd_ = 0;
         return transferred;

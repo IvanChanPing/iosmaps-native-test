@@ -1,6 +1,5 @@
 # Changelog
 
-- 2026-12-09: The map could stay blank for minutes after opening, because each piece of the map waited for the graphics chip to finish all its other work before the next piece could be sent. Pieces are now sent without that wait (errors are still caught once per frame). Seen on the test emulator; not yet checked on the phone.
 - 2026-12-09: Test-only: a real-phone screenshot test (Firebase Test Lab) that opens the map at one spot and saves pictures; phones using the app are unchanged.
 - 2026-12-09: Fixed a crash when the app is restarted quickly (for example after a screen change) while the voice was still starting up.
 - 2026-12-09: Test-only: the emulator comparison test can now start the map on a computer graphics chip without smooth edges (phones are unchanged).
