@@ -5,6 +5,7 @@
 #include "flyover_scene.hpp"
 #include "live_flyover.hpp"
 #include "davinci_lighting.hpp"
+#include "detailed_geometry.hpp"
 #include "tmesh.hpp"
 #include "native_tile.hpp"
 #include <array>
@@ -333,24 +334,7 @@ void main() {
     std::uint64_t addDetailed(std::vector<std::uint8_t> vertices) {
         if (vertices.size() % 72 != 0) throw std::invalid_argument("Detailed triangle stride");
         ensureSurfaceProgram();
-        std::vector<std::uint8_t> packed(vertices.size() / 24 * 36);
-        for (std::size_t t = 0; t < vertices.size() / 72; ++t) {
-            float v[3][6]; std::memcpy(v, vertices.data() + t * 72, sizeof(v));
-            for (const auto& p : v) for (float f : p)
-                if (!std::isfinite(f)) throw std::invalid_argument("Nonfinite detailed vertex");
-            float a[3], b[3];
-            for (int k = 0; k < 3; ++k) {
-                a[k] = v[1][k] - v[0][k]; b[k] = v[2][k] - v[0][k];
-                if (k < 2) { a[k] += v[1][k + 3] - v[0][k + 3]; b[k] += v[2][k + 3] - v[0][k + 3]; }
-            }
-            float n[3] = {a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]};
-            const float length = std::sqrt(n[0]*n[0]+n[1]*n[1]+n[2]*n[2]);
-            if (length > 0) for (float& f : n) f /= length;
-            for (int k = 0; k < 3; ++k) {
-                auto* dst = packed.data() + (t * 3 + k) * 36;
-                std::memcpy(dst, v[k], 24); std::memcpy(dst + 24, n, 12);
-            }
-        }
+        auto packed = pack_detailed_geometry(vertices);
         auto item = std::make_unique<Item>(false);
         item->surface = true; item->count = static_cast<GLsizei>(packed.size() / 36);
         item->buffer.replace(std::move(packed));
