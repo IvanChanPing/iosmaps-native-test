@@ -1,8 +1,10 @@
 #include "vulkan_clear.hpp"
+#include "vulkan_flat.hpp"
 #include <algorithm>
 #include <cstring>
 #include <sstream>
 #include <stdexcept>
+#include <chrono>
 
 namespace iosmaps {
 namespace {
@@ -43,6 +45,14 @@ VulkanClearRenderer::~VulkanClearRenderer() {
     // failures also use shutdown, so a partially created owner cannot leak device children.
     // Do not turn a finite retirement timeout into an unlimited destructor wait.
 }
+void VulkanClearRenderer::setFlat(VulkanFlatGeometry geometry) {
+    if (instance || flat) throw std::logic_error("flat_configure_after_start");
+    flat = std::make_unique<VulkanFlatPass>(std::move(geometry));
+}
+void VulkanClearRenderer::setFlatView(VulkanFlatView camera) {
+    if (!flat) throw std::logic_error("flat_camera_without_geometry");
+    flatView = camera;
+}
 void VulkanClearRenderer::record(std::string text) {
     std::lock_guard<std::mutex> lock(recordsMutex);
     if (records.size() == 32) records.pop_front();
@@ -80,7 +90,7 @@ WsiResult VulkanClearRenderer::failure(const char* operation, VkResult result) {
     WsiResult out{action, result, operation}; record("vk.result " + out.record()); return out;
 }
 
-// Purpose: construct only the loader/instance/surface/device and clear resources.
+// Purpose: construct the loader/instance/surface/device and optional diagnostic path.
 // Invocation: serial render thread after the preliminary probe; forceFailure is diagnostic-only.
 // Contract: no UI/GL work; exact failed operation survives. Initialization does not select Vulkan
 // globally. Partial objects are retained until shutdown; missing validation rejects a validation test.
@@ -199,6 +209,11 @@ WsiResult VulkanClearRenderer::initializeLocked(uint32_t width, uint32_t height,
     result = vkCreateDevice(physical, &deviceInfo, nullptr, &device);
     if (result != VK_SUCCESS) return failure("create_device", result);
     volkLoadDeviceTable(&api, device); api.vkGetDeviceQueue(device, queueFamily, 0, &queue);
+    if (flat) {
+        result = flat->initialize(instance, physical, device);
+        if (result != VK_SUCCESS) return failure("flat_allocate", result);
+        record(flat->record());
+    }
     for (auto& frame : frames) {
         VkCommandPoolCreateInfo pool{}; pool.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO; pool.queueFamilyIndex = queueFamily;
         result = api.vkCreateCommandPool(device, &pool, nullptr, &frame.pool);
@@ -247,8 +262,8 @@ WsiResult VulkanClearRenderer::restoreSurface(uint32_t width, uint32_t height) {
 
 // Purpose: query every WSI choice and rebuild only after the previous generation retires.
 // Invocation: initialize/resize/OUT_OF_DATE/SUBOPTIMAL on render owner. Contract: zero extent
-// suspends; FIFO and UNORM avoid accidental gamma conversion. This clear-only render pass
-// deliberately has one sample/no depth; geometry/depth/MSAA/composition belong to later gates.
+// suspends; FIFO and UNORM avoid accidental gamma conversion. This diagnostic render pass
+// has one sample/no depth; full stencil/depth/MSAA/composition belong to later gates.
 // Verification: host extent/image-count/alpha/transform and partial-allocation failure checks.
 WsiResult VulkanClearRenderer::makeSwapchain(uint32_t width, uint32_t height) {
     if (!width || !height) return {WsiAction::Deferred, VK_SUCCESS, "zero_extent"};
@@ -264,6 +279,18 @@ WsiResult VulkanClearRenderer::makeSwapchain(uint32_t width, uint32_t height) {
         extent.height = std::clamp(height, caps.minImageExtent.height, caps.maxImageExtent.height);
     }
     if (!extent.width || !extent.height) return {WsiAction::Deferred, VK_SUCCESS, "zero_surface_extent"};
+    // Purpose: match Android's pre-rotation tag with both target axes and clip geometry.
+    // Invocation: every swapchain recreation. Contract: capabilities describe logical window
+    // size; quarter-turn image dimensions use natural orientation. Reject unspecified tags.
+    // Verification: Android CTS sizing contract, eight-way WSI and projection tests.
+    preTransform = caps.currentTransform;
+    if (!known_surface_transform(preTransform) || !(caps.supportedTransforms & preTransform))
+        return failure("surface_transform", VK_ERROR_FEATURE_NOT_PRESENT);
+    logicalExtent = extent;
+    if (surface_swaps_axes(preTransform)) std::swap(extent.width,extent.height);
+    if (extent.width < caps.minImageExtent.width || extent.height < caps.minImageExtent.height ||
+            extent.width > caps.maxImageExtent.width || extent.height > caps.maxImageExtent.height)
+        return failure("surface_transform_extent", VK_ERROR_FORMAT_NOT_SUPPORTED);
     std::vector<VkSurfaceFormatKHR> formats;
     result = list(formats, [&](uint32_t* n, VkSurfaceFormatKHR* p) { return vkGetPhysicalDeviceSurfaceFormatsKHR(physical, surface, n, p); });
     if (result != VK_SUCCESS) return failure("surface_formats", result);
@@ -293,7 +320,7 @@ WsiResult VulkanClearRenderer::makeSwapchain(uint32_t width, uint32_t height) {
     VkSwapchainCreateInfoKHR info{}; info.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR;
     info.surface = surface; info.minImageCount = count; info.imageFormat = format; info.imageColorSpace = selected.colorSpace;
     info.imageExtent = extent; info.imageArrayLayers = 1; info.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-    info.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE; info.preTransform = caps.currentTransform;
+    info.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE; info.preTransform = preTransform;
     info.compositeAlpha = alpha; info.presentMode = VK_PRESENT_MODE_FIFO_KHR; info.clipped = VK_TRUE;
     result = api.vkCreateSwapchainKHR(device, &info, nullptr, &swapchain);
     if (result != VK_SUCCESS) return failure("create_swapchain", result);
@@ -337,11 +364,17 @@ WsiResult VulkanClearRenderer::makeSwapchain(uint32_t width, uint32_t height) {
             if (result != VK_SUCCESS) return failure("create_present_fence", result);
         }
     }
+    if (flat) {
+        result = flat->target(renderPass, VK_SAMPLE_COUNT_1_BIT);
+        if (result != VK_SUCCESS) return failure("flat_pipeline", result);
+    }
     recreate = false;
     requestedWidth = width; requestedHeight = height;
     record("vk.swapchain width=" + std::to_string(extent.width) + " height=" + std::to_string(extent.height) +
         " format=" + std::to_string(format) + " colorspace=" + std::to_string(selected.colorSpace) +
-        " images=" + std::to_string(images.size()) + " samples=1 clear_only=1 transform=" + std::to_string(caps.currentTransform));
+        " images=" + std::to_string(images.size()) + " samples=1 clear_only=" + std::to_string(flat ? 0 : 1) +
+        " logical_w=" + std::to_string(logicalExtent.width) + " logical_h=" + std::to_string(logicalExtent.height) +
+        " transform=" + std::to_string(preTransform));
     return {WsiAction::Presented, VK_SUCCESS, "swapchain_ready"};
 }
 
@@ -397,10 +430,12 @@ WsiResult VulkanClearRenderer::draw(uint32_t width, uint32_t height) {
     if (result != VK_SUCCESS) return failure("begin_commands", result);
     VkClearValue clear{}; clear.color.float32[0] = 0.08f; clear.color.float32[1] = 0.22f;
     clear.color.float32[2] = 0.34f; clear.color.float32[3] = 1.f;
+    if (flat) { clear.color.float32[0] = 249.f/255; clear.color.float32[1] = 245.f/255; clear.color.float32[2] = 237.f/255; }
     VkRenderPassBeginInfo render{}; render.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
     render.renderPass = renderPass; render.framebuffer = image.framebuffer; render.renderArea.extent = extent;
     render.clearValueCount = 1; render.pClearValues = &clear;
     api.vkCmdBeginRenderPass(frame.command, &render, VK_SUBPASS_CONTENTS_INLINE);
+    if (flat) flat->draw(frame.command, extent.width, extent.height, flatView.push(logicalExtent.width,logicalExtent.height,preTransform));
     api.vkCmdEndRenderPass(frame.command);
     result = api.vkEndCommandBuffer(frame.command);
     if (result != VK_SUCCESS) return failure("end_commands", result);
@@ -414,6 +449,17 @@ WsiResult VulkanClearRenderer::draw(uint32_t width, uint32_t height) {
     result = api.vkQueueSubmit(queue, 1, &submit, frame.submitted);
     if (result != VK_SUCCESS) return failure("submit", result);
     frame.submitPending = true; frame.acquirePending = false;
+    // Purpose: correlate actual submissions with protected frame/image slots, without
+    // per-draw upload logging. Invocation: successful submit, first and once per second.
+    // Contract: serial increments only after queue success; this is not display completion.
+    // Verification: injected submit failures and real flat draw/readback checks.
+    ++submitSerial;
+    uint64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    if (!lastSubmitReport || now - lastSubmitReport >= 1'000'000'000) {
+        record("vk.submit serial=" + std::to_string(submitSerial) + " frame_slot=" + std::to_string(currentFrame) +
+            " image_slot=" + std::to_string(index) + " geometry_draws=" + std::to_string(flat ? 1 : 0) + " result=0");
+        lastSubmitReport = now;
+    }
     VkSwapchainPresentFenceInfoEXT presentFence{}; presentFence.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_EXT;
     presentFence.swapchainCount = 1; presentFence.pFences = &image.presented;
     if (maintenance) {
@@ -476,11 +522,17 @@ WsiResult VulkanClearRenderer::retireSwapchain() {
             if (result != VK_SUCCESS) return failure("retire_present", result);
         }
         if (!deviceLost && !maintenance && swapchain) {
-            VkResult result = api.vkDeviceWaitIdle(device);
+            VkResult result = api.vkQueueWaitIdle(queue);
             if (result == VK_ERROR_DEVICE_LOST) deviceLost = true;
             else if (result != VK_SUCCESS) return failure("retire_idle", result);
         }
     }
+    // Purpose: identify immutable geometry's last submission only after retirement gates.
+    // Invocation: successful retirement, before destroying readers. Contract: device loss
+    // is distinguished from completed fences; this never claims displayed pixels.
+    // Verification: WSI wait/destroy-order matrix and real flat byte/guard tests.
+    if (swapchain) record("vk.retire last_use_serial=" + std::to_string(submitSerial) +
+        " completion=" + (deviceLost ? "device_lost" : "fences_complete"));
     for (auto& image : images) {
         if (image.framebuffer) api.vkDestroyFramebuffer(device, image.framebuffer, nullptr);
         if (image.view) api.vkDestroyImageView(device, image.view, nullptr);
@@ -488,6 +540,7 @@ WsiResult VulkanClearRenderer::retireSwapchain() {
         if (image.presented) api.vkDestroyFence(device, image.presented, nullptr);
     }
     images.clear();
+    if (flat) flat->releaseTarget();
     if (renderPass) api.vkDestroyRenderPass(device, renderPass, nullptr);
     renderPass = VK_NULL_HANDLE;
     if (swapchain) api.vkDestroySwapchainKHR(device, swapchain, nullptr);
@@ -498,6 +551,7 @@ WsiResult VulkanClearRenderer::shutdownLocked() {
     if (instance) volkLoadInstanceOnly(instance);
     WsiResult retired = retireSwapchain();
     if (retired.action != WsiAction::Presented) return retired;
+    if (flat) flat->shutdown();
     if (device) {
         for (auto& frame : frames) {
             if (frame.pool) api.vkDestroyCommandPool(device, frame.pool, nullptr);

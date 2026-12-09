@@ -7,14 +7,14 @@ import android.view.SurfaceView;
 import android.view.View;
 import java.util.function.Consumer;
 
-/** Purpose: explicit developer clear-screen surface, leaving normal Auto gated to GLES.
+/** Purpose: explicit developer clear/fill/stroke surface, leaving normal Auto gated to GLES.
  * Invocation: NativeMapView's diagnostic test after API29/probe acceptance.
  * Contract: VulkanSurfaceOwner serializes JNI, lifecycle and acknowledgement. Retire completion
  * is asynchronous; unsolicited destruction waits for actual retirement. The existing bounded
  * DiagLog uploads one wait-duration/present-in-flight-at-entry record per destruction. The
  * existing GlPerfHint follows this render worker and closes on native session retirement. Latest map inputs
  * stay in NativeMapView for GLES replay; this milestone claims no geometry readiness.
- * Visual: opaque dark blue rectangle filling the map, beneath the existing sibling controls.
+ * Visual: dark blue clear, or one blue polygon/road on pale land, beneath sibling controls.
  * Verification: host owner and native WSI tests; visible Android clear/lifecycle deferred to CI.
  */
 final class VulkanMapSurface extends SurfaceView implements MapGpuBackend, SurfaceHolder.Callback2 {
@@ -23,8 +23,9 @@ final class VulkanMapSurface extends SurfaceView implements MapGpuBackend, Surfa
     private volatile VulkanClearSession active;
     private final android.os.Handler ui = new android.os.Handler(android.os.Looper.getMainLooper());
     private final GlPerfHint hint;
+    private volatile MapScene.Scene scene;
 
-    VulkanMapSurface(Context context, long generation, boolean validation, boolean forceFailure,
+    VulkanMapSurface(Context context, long generation, boolean validation, boolean forceFailure, VulkanFlatScene flat,
                      Consumer<String> failure) {
         super(context);
         this.generation = generation;
@@ -33,10 +34,13 @@ final class VulkanMapSurface extends SurfaceView implements MapGpuBackend, Surfa
             VulkanClearSession session = new VulkanClearSession(surface, validation, generation);
             active = session;
             return new VulkanSurfaceOwner.Session() {
-                @Override public int start(int w, int h) { return session.start(w, h, forceFailure); }
+                @Override public int start(int w, int h) {
+                    if (flat != null) { session.geometry(flat); flat.camera(session,scene); }
+                    return session.start(w,h,forceFailure);
+                }
                 @Override public int draw(int w, int h) {
                     long started = System.nanoTime();
-                    try { return session.render(w, h); }
+                    try { if (flat != null) flat.camera(session,scene); return session.render(w, h); }
                     finally { hint.report(System.nanoTime() - started); }
                 }
                 @Override public boolean close() {
@@ -45,7 +49,8 @@ final class VulkanMapSurface extends SurfaceView implements MapGpuBackend, Surfa
                 }
             };
         }, message -> ui.post(() -> failure.accept(message)), () ->
-                DiagLog.log("backend.first active=vulkan generation=" + generation + " phase=present_request clear_only=1"));
+                DiagLog.log("backend.first active=vulkan generation=" + generation + " phase=present_request milestone=" +
+                        (flat == null ? "clear" : flat.stroke ? "stroke" : "fill")));
         setClickable(false); setFocusable(false);
         setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
         getHolder().addCallback(this);
@@ -68,7 +73,7 @@ final class VulkanMapSurface extends SurfaceView implements MapGpuBackend, Surfa
     @Override public void requestRender() { owner.request(); }
     @Override public void onPause() { owner.pause(true); }
     @Override public void onResume() { owner.pause(false); }
-    @Override public void submit(MapScene.Scene scene) { owner.request(); }
+    @Override public void submit(MapScene.Scene scene) { this.scene = scene; owner.request(); }
     @Override public void submitNavigation(NavGlLayer.DrawList list) {}
     @Override public void setGlassRegions(float[] regions) {}
     @Override public void setSatellite(SatelliteTiles satellite) {}

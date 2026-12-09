@@ -1,20 +1,23 @@
 #pragma once
 
 #include "vulkan_probe.hpp"
+#include "vulkan_flat_data.hpp"
 #include <array>
 #include <atomic>
 #include <deque>
 #include <functional>
+#include <memory>
 #include <vector>
 
 namespace iosmaps {
+class VulkanFlatPass;
 
-// Purpose: the development-only Vulkan clear-screen milestone, independent of Android JNI.
+// Purpose: development Vulkan WSI with an optional immutable opaque path, independent of JNI.
 // Invocation: VulkanMapSurface's serial render owner supplies a surface factory retaining its
 // ANativeWindow. Host tests use that same entry with injected Vulkan dispatch functions.
 // Contract: one owner thread; all Vulkan work shares the probe's dispatch mutex. Two frame
 // slots protect command/acquire resources; present semaphores/fences belong to swapchain images.
-// No geometry readiness or map parity is implied. No EGL object or GLES name enters this owner.
+// A diagnostic path implies no map-mode parity. No EGL object or GLES name enters this owner.
 // Verification: injected WSI result/retirement matrix; real Android presentation is a CI gate.
 enum class WsiAction { Presented, Deferred, Recreate, SurfaceLost, Fatal };
 struct WsiResult {
@@ -35,6 +38,12 @@ public:
     WsiResult draw(uint32_t width, uint32_t height);
     WsiResult shutdown();
     std::vector<std::string> takeRecords();
+    // Purpose: attach one immutable diagnostic path before initialization, then publish
+    // only its camera. Invocation: render-thread JNI. Contract: no late payload replacement;
+    // native resource lifetime uses this owner's existing retirement gates.
+    // Verification: real flat GPU tests and WSI lifecycle matrix.
+    void setFlat(VulkanFlatGeometry geometry);
+    void setFlatView(VulkanFlatView camera);
     // Purpose: nonblocking callback observation while draw holds the dispatch mutex.
     // Contract: caller pins this owner; never synchronizes or cancels presentation.
     bool presentInFlight() const { return presenting.load(); }
@@ -69,6 +78,8 @@ private:
     VkSwapchainKHR swapchain = VK_NULL_HANDLE;
     VkRenderPass renderPass = VK_NULL_HANDLE;
     VkExtent2D extent{};
+    VkExtent2D logicalExtent{};
+    VkSurfaceTransformFlagBitsKHR preTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
     uint32_t requestedWidth = 0, requestedHeight = 0;
     VkFormat format = VK_FORMAT_UNDEFINED;
     std::array<Frame, 2> frames{};
@@ -77,6 +88,9 @@ private:
     std::deque<std::string> records;
     unsigned validationCount = 0;
     std::atomic<bool> presenting{false};
+    std::unique_ptr<VulkanFlatPass> flat;
+    VulkanFlatView flatView;
+    uint64_t submitSerial = 0, lastSubmitReport = 0;
 
     void record(std::string text);
     WsiResult failure(const char* operation, VkResult result);

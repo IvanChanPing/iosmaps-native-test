@@ -26,6 +26,10 @@ on:
         description: Enable private diagnostic delivery
         type: boolean
         default: false
+      vk_validation:
+        description: Include the pinned arm64 Vulkan validation layer
+        type: boolean
+        default: false
 
 permissions:
   contents: write   # write is only used by the main-latest release step (push to main)
@@ -61,6 +65,23 @@ jobs:
             "platforms;android-37.1" "build-tools;36.0.0" \
             "cmake;3.22.1" "ndk;28.2.13676358"
 
+      # Purpose: validation is an explicit manual-build artifact, never a repository blob.
+      # Invocation: vk_validation=true. Contract: pinned archive+arm64 hashes before packaging;
+      # only arm64-v8a enters debug jniLibs. Verification: post-build APK member check below.
+      - name: Prepare optional Vulkan validation
+        if: github.event_name == 'workflow_dispatch' && inputs.vk_validation
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/vulkan-validation.zip"
+          curl --fail --location --retry 3 \
+            https://github.com/KhronosGroup/Vulkan-ValidationLayers/releases/download/vulkan-sdk-1.4.304.1/android-binaries-1.4.304.1.zip \
+            --output "$archive"
+          echo "f7b3688442437bc278f81cbbe1d78a701c32e9cdbaabcf136028d6097602fac6  $archive" | sha256sum --check -
+          layer=renderer-core/android-demo/app/src/debug/jniLibs/arm64-v8a/libVkLayer_khronos_validation.so
+          mkdir -p "$(dirname "$layer")"
+          unzip -p "$archive" android-binaries-1.4.304.1/arm64-v8a/libVkLayer_khronos_validation.so > "$layer"
+          echo "cabc42c8859c7f235bd78d8af1866bfc5fa428dfcba2caaab75c475df27c1cb5  $layer" | sha256sum --check -
+
       - name: Prepare test signing identity
         env:
           KEYSTORE_BASE64: ${{ secrets.NATIVE_TEST_DEBUG_KEYSTORE_BASE64 }}
@@ -80,6 +101,7 @@ jobs:
         env:
           NATIVE_TEST_DIAGNOSTIC_URL: ${{ inputs.diagnostics && secrets.NATIVE_TEST_DIAGNOSTIC_URL || '' }}
           DIAGNOSTICS_REQUESTED: ${{ inputs.diagnostics || false }}
+          NATIVE_TEST_VK_VALIDATION: ${{ github.event_name == 'workflow_dispatch' && inputs.vk_validation || false }}
           NAV_TTS_TOKEN: ${{ secrets.NAV_TTS_TOKEN }}
         run: |
           if [ "$DIAGNOSTICS_REQUESTED" = true ]; then test -n "$NATIVE_TEST_DIAGNOSTIC_URL"; fi
@@ -89,6 +111,8 @@ jobs:
             -p renderer-core/android-demo :app:assembleDebug
 
       - name: Verify and stage native test APK
+        env:
+          VK_VALIDATION_REQUESTED: ${{ github.event_name == 'workflow_dispatch' && inputs.vk_validation || false }}
         run: |
           set -euo pipefail
           cp renderer-core/android-demo/app/build/outputs/apk/debug/app-debug.apk iosmaps-native-test-debug.apk
@@ -97,6 +121,14 @@ jobs:
           "$ANDROID_HOME/build-tools/36.0.0/aapt" dump badging iosmaps-native-test-debug.apk > "$RUNNER_TEMP/native-test-badging.txt"
           grep "package: name='com.iosmaps.renderer.demo'" "$RUNNER_TEMP/native-test-badging.txt"
           unzip -tq iosmaps-native-test-debug.apk
+          python3 - <<'PY'
+          import os, zipfile
+          with zipfile.ZipFile('iosmaps-native-test-debug.apk') as apk:
+              actual = sorted(name for name in apk.namelist() if name.endswith('/libVkLayer_khronos_validation.so'))
+          expected = ['lib/arm64-v8a/libVkLayer_khronos_validation.so'] if os.environ['VK_VALIDATION_REQUESTED'] == 'true' else []
+          assert actual == expected, (actual, expected)
+          print('Vulkan validation APK members:', actual)
+          PY
           sha256sum iosmaps-native-test-debug.apk > iosmaps-native-test-debug.apk.sha256
           echo "Native test app compiled from $GITHUB_SHA. Device UI testing is separate." >> "$GITHUB_STEP_SUMMARY"
 

@@ -182,6 +182,22 @@ public final class MapActivity extends Activity {
                 diagnosticRow.addView(diagnosticButton, new LinearLayout.LayoutParams(0, -2, 1f));
             }
             controls.addView(diagnosticRow, new LinearLayout.LayoutParams(-1, -2));
+            // Purpose: real opaque geometry milestone using current decoded map bytes.
+            // Invocation: rectangular blue-path test buttons below clear/fallback controls.
+            // Contract: metadata preconditions checked before handoff; no UI JNI allocation.
+            // Visual: Vulkan fill test / Vulkan stroke test; map camera remains live.
+            // Verification: actual host GPU payload/pixel checks; Android taps via later CI.
+            LinearLayout geometryRow = new LinearLayout(this);
+            for (int i = 0; i < 2; i++) {
+                final boolean stroke = i == 1;
+                Button geometryButton = new Button(this); geometryButton.setText(stroke ? "Vulkan stroke test" : "Vulkan fill test");
+                geometryButton.setOnClickListener(view -> {
+                    if (!map.testVulkanGeometry(stroke)) android.widget.Toast.makeText(this,
+                            "Select Auto and wait for map data and the Vulkan check.",android.widget.Toast.LENGTH_LONG).show();
+                });
+                geometryRow.addView(geometryButton,new LinearLayout.LayoutParams(0,-2,1f));
+            }
+            controls.addView(geometryRow,new LinearLayout.LayoutParams(-1,-2));
         }
         controls.addView(modeRow, new LinearLayout.LayoutParams(-1, -2));
         controls.addView(zoomRow, new LinearLayout.LayoutParams(-1, -2));

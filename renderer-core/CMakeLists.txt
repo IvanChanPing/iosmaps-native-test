@@ -11,15 +11,37 @@ target_compile_features(iosmaps_renderer PRIVATE cxx_std_17)
 target_compile_options(iosmaps_renderer PRIVATE -O2)
 target_link_libraries(iosmaps_renderer PRIVATE z GLESv3)
 
-# Purpose: optional capability probe and development clear-screen WSI, isolated from GLES startup.
+# Purpose: optional probe, development WSI and opaque pass, isolated from GLES startup.
 # Invocation: VulkanProbe or diagnostic VulkanClearSession loads this library on API29+.
 # Contract: volk owns runtime resolution; never add a Vulkan link dependency to either
 # target. The preliminary probe creates no surface; only the explicit diagnostic session
-# owns clear-screen resources. Validation/fault injection are restricted to Debug builds.
+# owns WSI and optional path resources. Validation/fault injection are restricted to Debug builds.
 # Verification: host probe matrix, JNI syntax and ELF dependency checks; Android build via CI.
-add_library(iosmaps_vulkan SHARED vulkan_probe.cpp vulkan_clear.cpp vulkan_jni.cpp third_party/volk/volk.c)
+add_library(iosmaps_vulkan SHARED vulkan_probe.cpp vulkan_clear.cpp vulkan_flat.cpp vulkan_memory.cpp vulkan_jni.cpp third_party/volk/volk.c)
 target_compile_features(iosmaps_vulkan PRIVATE cxx_std_17)
 target_compile_options(iosmaps_vulkan PRIVATE -O2)
 target_compile_definitions(iosmaps_vulkan PRIVATE VK_NO_PROTOTYPES VK_USE_PLATFORM_ANDROID_KHR)
 target_compile_definitions(iosmaps_vulkan PRIVATE $<$<CONFIG:Debug>:IOSMAPS_VULKAN_DEBUG>)
 target_link_libraries(iosmaps_vulkan PRIVATE android log dl)
+
+# Purpose: compile Vulkan GLSL offline with the NDK's existing host shader compiler.
+# Invocation: optional Vulkan target build; Contract: Vulkan1.1, explicit stage/binding
+# source, generated C words only in the build tree. No runtime GLSL parser or Vulkan link.
+# Verification: host shader target, spirv-val and real-data GPU verifier; Android via CI.
+find_program(IOSMAPS_GLSLC NAMES glslc HINTS "${CMAKE_ANDROID_NDK}/shader-tools/linux-x86_64" REQUIRED)
+set(IOSMAPS_VK_SHADER_DIR "${CMAKE_CURRENT_SOURCE_DIR}/android-demo/app/src/main/shaders")
+set(IOSMAPS_VK_GENERATED "${CMAKE_CURRENT_BINARY_DIR}/vulkan-shaders")
+foreach(stage vert frag)
+    set(output "${IOSMAPS_VK_GENERATED}/flat.${stage}.inc")
+    add_custom_command(OUTPUT "${output}"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${IOSMAPS_VK_GENERATED}"
+        COMMAND "${IOSMAPS_GLSLC}" --target-env=vulkan1.1 -Werror -O -mfmt=c
+            "${IOSMAPS_VK_SHADER_DIR}/flat.${stage}" -o "${output}"
+        DEPENDS "${IOSMAPS_VK_SHADER_DIR}/flat.${stage}" "${IOSMAPS_VK_SHADER_DIR}/flat_push.glsl"
+        VERBATIM)
+    list(APPEND IOSMAPS_VK_SHADER_OUTPUTS "${output}")
+endforeach()
+add_custom_target(iosmaps_vk_shaders DEPENDS ${IOSMAPS_VK_SHADER_OUTPUTS})
+add_dependencies(iosmaps_vulkan iosmaps_vk_shaders)
+target_include_directories(iosmaps_vulkan PRIVATE "${IOSMAPS_VK_GENERATED}")
+target_include_directories(iosmaps_vulkan SYSTEM PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/third_party/vma")

@@ -17,7 +17,7 @@ import java.util.List;
  * Invocation: host supplies TileStore; camera/size changes publish visible XYZ keys.
  * Contract: this stable FrameLayout owns input/camera/coverage; one noninteractive
  * rendering child owns its surface/thread through MapGpuBackend. Normal Auto uses GLES;
- * explicit Debug tests can replace it with a clear-only Vulkan surface. GL owns retained drawing resources, and the
+ * explicit Debug tests can replace it with a diagnostic Vulkan surface. GL owns retained drawing resources, and the
  * existing tile worker prepares immutable paths. Camera uses z12 world tile units.
  * Latest-only snapshots drive on-demand frames, with no animation timer. Resize preserves
  * center and zoom; host saves/restores through Bundle. Limits are demo policy,
@@ -34,6 +34,7 @@ public final class NativeMapView extends FrameLayout {
     private boolean backendAttached, backendPaused, backendSwitching, replaceRetiredBackend;
     private NavGlLayer.DrawList latestNavigation;
     private float[] latestGlass = new float[0];
+    private volatile MapScene.Scene latestScene;
     private Consumer<String> renderErrorListener;
     private String renderFailure;
     private final GestureDetector gestures;
@@ -622,7 +623,7 @@ public final class NativeMapView extends FrameLayout {
             long diagnostic = backendController.diagnosticId();
             MapGpuBackend next;
             if (diagnostic != 0) {
-                next = new VulkanMapSurface(getContext(), generation, true, backendController.forceFailure(),
+                next = new VulkanMapSurface(getContext(), generation, BuildConfig.VULKAN_VALIDATION, backendController.forceFailure(), backendController.flat(),
                         reason -> {
                             if (generation == backendGeneration && backendAttached && !backendSwitching)
                                 backendController.vulkanFailure(reason, generation);
@@ -635,7 +636,8 @@ public final class NativeMapView extends FrameLayout {
             if (backendPaused) next.onPause();
             addView(next.view(), 0, new FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
             backendSwitching = false; replaceRetiredBackend = false;
-            backendController.active(diagnostic == 0 ? "gles" : "vulkan", diagnostic == 0 ? "handoff" : "diagnostic_clear", generation);
+            backendController.active(diagnostic == 0 ? "gles" : "vulkan", diagnostic == 0 ? "handoff" :
+                    backendController.flat() == null ? "diagnostic_clear" : backendController.flat().stroke ? "diagnostic_stroke" : "diagnostic_fill", generation);
             reconcileBackend();
         };
         if (previous instanceof VulkanMapSurface) ((VulkanMapSurface) previous).retire(install);
@@ -653,6 +655,15 @@ public final class NativeMapView extends FrameLayout {
         }));
     }
     boolean testVulkanClear(boolean forceFailure) { return backendController.diagnostic(forceFailure); }
+    /** Purpose: select one real worker-prepared path without blocking UI on JNI/packing.
+     * Invocation: Debug fill/stroke buttons. Contract: absent map data is pending, not fatal;
+     * metadata selection precedes retirement and immutable bytes stay retained until switch.
+     * Visual: one opaque blue source path. Verification: shared-data/native GPU tests; UI via CI. */
+    boolean testVulkanGeometry(boolean stroke) {
+        VulkanFlatScene source = VulkanFlatScene.pick(latestScene,stroke);
+        if (source == null) { DiagLog.log("backend diagnostic deferred reason=map_data_pending"); return false; }
+        return backendController.diagnostic(source);
+    }
     void endVulkanTest() { backendController.gles(); }
 
     /** Purpose: expose the live numeric selector without changing camera or tile state.
@@ -799,6 +810,7 @@ public final class NativeMapView extends FrameLayout {
         }
         MapScene.Scene snapshot = new MapScene.Scene(sceneTiles, centerX, centerY, unit(),
                 getResources().getDisplayMetrics().density, pitch, mode, bearing, appleColors, satelliteScene);
+        latestScene = snapshot;
         gpu.submit(snapshot);
         if (planFlyover && mode == MODE_FLYOVER && live != null)   // palette taps do not replan Flyover tiles
             live.plan(new LiveFlyover.Cam(centerX, centerY, unit(), pitch, bearing, getWidth(), getHeight()));

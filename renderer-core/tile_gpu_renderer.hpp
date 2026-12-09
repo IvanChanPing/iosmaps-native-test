@@ -1,6 +1,7 @@
 #pragma once
 
 #include "retained_gpu_buffer.hpp"
+#include "map_camera.hpp"
 #include "flyover_scene.hpp"
 #include "live_flyover.hpp"
 #include "davinci_lighting.hpp"
@@ -531,7 +532,7 @@ void main() {
     // Camera = perspective(FOV) * translate(0,0,-distance) * rotateX(-pitch) about the screen-centre ground point, in
     // "flat pixel" world space: origin screen centre, x right, y up, z towards the viewer, 1 unit = 1 flat screen px.
     // distance = (height/2)/tan(FOV/2) - the same camera NativeGpuRenderer.BUILDING_FOV_DEG uses for building lift.
-    static constexpr float kFovDeg = 30.f;
+    static constexpr float kFovDeg = kMapFovDeg;
     void setPitch(float radians) { pitch_ = std::isfinite(radians) ? std::max(0.f, std::min(1.2f, radians)) : 0.f; }
     // Camera bearing (Claude 5zer 2026-12-02; user: "the ability to spin the camera with fingers"). Radians; the map
     // turns about the screen-centre ground point: view = translate(0,0,-D) * rotateX(-pitch) * rotateZ(bearing).
@@ -715,25 +716,13 @@ private:
     GLint mvpLoc_ = -1;
     // Builds mvp_ (flat px -> clip) and mvpNdc_ = mvp_ * scale(w/2, h/2, 1) (flat NDC + px height -> clip).
     void buildCamera(int width, int height) {
-        const float half = 0.5f * kFovDeg * 3.14159265f / 180.f, t = 1.f / std::tan(half);
-        distance_ = (height * 0.5f) / std::tan(half);
-        const float aspect = static_cast<float>(width) / height, n = distance_ * 0.02f, f = distance_ * 12.f;
-        float P[16] = {}; P[0] = t / aspect; P[5] = t; P[10] = (f + n) / (n - f); P[11] = -1.f; P[14] = 2.f * f * n / (n - f);
-        const float c = std::cos(pitch_), s = std::sin(pitch_);
-        // view = translate(0,0,-D) * rotateX(-pitch): y' = y c + z s, z' = -y s + z c - D
-        float T[16] = {1,0,0,0, 0,c,-s,0, 0,s,c,0, 0,0,-distance_,1};
-        const float cb = std::cos(bearing_), sb = std::sin(bearing_);
-        const float Rz[16] = {cb,sb,0,0, -sb,cb,0,0, 0,0,1,0, 0,0,0,1};   // rotateZ(bearing), column-major
-        float V[16]; multiply(T, Rz, V);
-        multiply(P, V, mvp_);
-        float S[16] = {width * 0.5f,0,0,0, 0,height * 0.5f,0,0, 0,0,1,0, 0,0,0,1};
-        multiply(mvp_, S, mvpNdc_);
-    }
-    static void multiply(const float* a, const float* b, float* o) {   // column-major o = a * b
-        for (int col = 0; col < 4; ++col) for (int row = 0; row < 4; ++row) {
-            float sum = 0; for (int k = 0; k < 4; ++k) sum += a[k * 4 + row] * b[col * 4 + k];
-            o[col * 4 + row] = sum;
-        }
+        // Purpose: share the original camera operation order with Vulkan, without GPU
+        // ownership. Invocation: begin. Contract: GL clip convention remains unchanged.
+        // Verification: byte-identical old/new matrices and real GLES/Vulkan pixel checks.
+        auto camera = build_map_camera(width, height, pitch_, bearing_);
+        distance_ = camera.distance;
+        std::memcpy(mvp_, camera.pixels.data(), sizeof(mvp_));
+        std::memcpy(mvpNdc_, camera.ndc.data(), sizeof(mvpNdc_));
     }
     // Screen-space (bottom-left origin) bounds of a tile clip rectangle under the pitched camera; false if any corner
     // is at/behind the camera plane.

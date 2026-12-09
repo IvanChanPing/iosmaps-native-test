@@ -5,3 +5,7 @@
 *.apk
 *.aab
 __pycache__/
+# Purpose: keep opt-in upstream validation binaries out of repository history/snapshots.
+# Invocation: manual CI vk_validation input; Contract: debug arm64 layer only, never main/release.
+# Verification: git check-ignore covers every supplied ABI while preserving the license.
+/renderer-core/android-demo/app/src/debug/jniLibs/*/libVkLayer_khronos_validation.so

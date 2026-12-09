@@ -7,6 +7,12 @@ val diagnosticBuildId = providers.environmentVariable("GITHUB_SHA").orElse("loca
 // Nav voice relay token (GitHub secret NAV_TTS_TOKEN); empty = Google voice only. The Gemini key itself stays on the box.
 val navTtsToken = providers.environmentVariable("NAV_TTS_TOKEN").orElse("").get()
 require(navTtsToken.matches(Regex("[0-9a-f]*")))
+// Purpose: pair optional validation enablement with the manual CI artifact input.
+// Invocation: NATIVE_TEST_VK_VALIDATION=true only in the opt-in workflow. Contract:
+// false by default; exact booleans only. Debug UI/native gates still exclude release use.
+// Verification: workflow/env/static checks; final APK checks run in the existing CI stage.
+val vkValidation = providers.environmentVariable("NATIVE_TEST_VK_VALIDATION").orElse("false").get()
+require(vkValidation == "true" || vkValidation == "false")
 
 android {
     namespace = "com.iosmaps.renderer.demo"
@@ -20,6 +26,7 @@ android {
         buildConfigField("String", "DIAGNOSTIC_URL", "\"$diagnosticUrl\"")
         buildConfigField("String", "DIAGNOSTIC_BUILD_ID", "\"$diagnosticBuildId\"")
         buildConfigField("String", "NAV_TTS_TOKEN", "\"$navTtsToken\"")
+        buildConfigField("boolean", "VULKAN_VALIDATION", vkValidation)
         externalNativeBuild { cmake { cppFlags += "-std=c++17" } }
     }
     buildFeatures { buildConfig = true }

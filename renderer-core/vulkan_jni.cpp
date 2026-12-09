@@ -120,3 +120,38 @@ Java_com_iosmaps_renderer_demo_VulkanClearSession_presenting(JNIEnv* env, jclass
     try { return session(handle).renderer.presentInFlight() ? JNI_TRUE : JNI_FALSE; }
     catch (const std::exception& error) { throwJni(env, error.what()); return JNI_FALSE; }
 }
+// Purpose: copy one existing immutable TilePath payload into the diagnostic session.
+// Invocation: its adopted render-owner start, before initialize. Contract: bounded arrays,
+// checked compact/index ABI; no pinned Java critical region spans allocation/driver calls.
+// Verification: same native geometry validator and real-data index16/32 GPU readbacks.
+extern "C" JNIEXPORT void JNICALL
+Java_com_iosmaps_renderer_demo_VulkanClearSession_flatGeometry(JNIEnv* env, jclass, jlong handle,
+        jbyteArray vertexBytes, jbyteArray indexBytes, jboolean wide, jboolean stroke) {
+    try {
+        if (!vertexBytes) throw std::invalid_argument("flat_vertices_missing");
+        jsize vertices = env->GetArrayLength(vertexBytes), indices = indexBytes ? env->GetArrayLength(indexBytes) : 0;
+        if (vertices <= 0 || static_cast<uint64_t>(vertices) + static_cast<uint64_t>(indices) > iosmaps::VulkanFlatGeometry::maxBytes)
+            throw std::invalid_argument("flat_payload_ceiling");
+        iosmaps::VulkanFlatGeometry geometry;
+        geometry.vertices.resize(vertices); geometry.indices.resize(indices); geometry.wide = wide; geometry.stroke = stroke;
+        env->GetByteArrayRegion(vertexBytes, 0, vertices, reinterpret_cast<jbyte*>(geometry.vertices.data()));
+        if (env->ExceptionCheck()) return;
+        if (indices) env->GetByteArrayRegion(indexBytes, 0, indices, reinterpret_cast<jbyte*>(geometry.indices.data()));
+        if (env->ExceptionCheck()) return;
+        // VulkanFlatPass is the canonical validator; setFlat constructs it before GPU initialization.
+        session(handle).renderer.setFlat(std::move(geometry));
+    } catch (const std::exception& error) { throwJni(env, error.what()); }
+}
+extern "C" JNIEXPORT void JNICALL
+Java_com_iosmaps_renderer_demo_VulkanClearSession_flatCamera(JNIEnv* env, jclass, jlong handle,
+        jfloat pitch, jfloat bearing, jdouble x, jdouble y, jfloat unit, jfloatArray clip, jfloat radius, jint colour) {
+    try {
+        if (!clip || env->GetArrayLength(clip) != 4) throw std::invalid_argument("flat_clip_count");
+        iosmaps::VulkanFlatView camera;
+        camera.pitch = pitch; camera.bearing = bearing; camera.relativeX = x; camera.relativeY = y;
+        camera.unit = unit; camera.radius = radius; camera.colour = static_cast<uint32_t>(colour);
+        env->GetFloatArrayRegion(clip, 0, 4, camera.clip.data());
+        if (env->ExceptionCheck()) return;
+        session(handle).renderer.setFlatView(camera);
+    } catch (const std::exception& error) { throwJni(env, error.what()); }
+}
