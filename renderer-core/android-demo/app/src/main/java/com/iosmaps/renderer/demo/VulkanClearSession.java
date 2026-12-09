@@ -19,7 +19,7 @@ final class VulkanClearSession {
     VulkanClearSession(Surface surface, boolean validation, long generation) {
         this.generation = generation;
         VulkanProbe.load();
-        handle = create(surface, validation);
+        handle = create(surface, validation, VulkanProbe.allowCpu());
         if (handle == 0) throw new IllegalStateException("Vulkan native owner unavailable");
     }
     int start(int width, int height, boolean forceFailure) {
@@ -41,6 +41,30 @@ final class VulkanClearSession {
     void camera(float pitch, float bearing, double x, double y, float unit, float[] clip, float radius, int colour) {
         flatCamera(handle,pitch,bearing,x,y,unit,clip,radius,colour);
     }
+    /** Purpose: Step 6a map mode — the full ordered flat map (native VulkanMapPass) on this session.
+     * Invocation: VulkanMapPlanner on the render owner; mapCreate once before start(), the rest per frame.
+     * Contract: ids are TilePath.gpuId + 1, tile keys NativeMapGeometry.gpuId + 1 (native rejects 0). mapOffer: 1
+     * queued/published, 0 busy (retry next frame), -1 rejected geometry. mapEvents: +id published / -id failed, each once.
+     * mapFrame values = 12 floats per draw (tx, ty, unit, radius, clip[4], stripe[4]). Residency is native (2026-12-09):
+     * mapBegin per planned frame, mapTouch per tile the frame may use, mapEvicted = tile keys native dropped (LRU over
+     * cacheMb/maxPaths, stale incomplete, mapTrim), mapPending bit0 = published since last call, bit1 = uploads pending.
+     * Verification: JNI strict syntax (host); Android behaviour via the emulator CI gate (pending). */
+    void mapCreate(long mapGeneration, int physicalMb, int logicalMb, int entries, int cacheMb, int maxPaths) {
+        mapCreate(handle, mapGeneration, physicalMb, logicalMb, entries, cacheMb, maxPaths);
+    }
+    int mapOffer(long tile, long id, TilePath path) {
+        return mapOffer(handle, tile, id, path.vertexBytes(), path.indexBytes(), path.wideIndices(), path.isStroke(), path.isTriangles());
+    }
+    void mapBegin() { mapBegin(handle); }
+    void mapTouch(long tile) { mapTouch(handle, tile); }
+    long[] mapEvicted() { return mapEvicted(handle); }
+    int mapPending() { return mapPending(handle); }
+    int mapTrim() { return mapTrim(handle); }
+    void mapFrame(float pitch, float bearing, int background, long[] ids, float[] values, int[] colours) {
+        mapFrame(handle, pitch, bearing, background, ids, values, colours);
+    }
+    void mapRetire(long[] ids) { mapRetire(handle, ids); }
+    long[] mapEvents() { return mapEvents(handle); }
     boolean close() {
         if (handle == 0) return true;
         drain();
@@ -65,7 +89,7 @@ final class VulkanClearSession {
         if (text == null) return;
         for (String line : text.split("\n")) if (!line.isEmpty()) DiagLog.log(line + " generation=" + generation);
     }
-    private static native long create(Surface surface, boolean validation);
+    private static native long create(Surface surface, boolean validation, boolean allowCpu);
     private static native int initialize(long handle, int width, int height, boolean forceFailure);
     private static native int draw(long handle, int width, int height);
     private static native String records(long handle);
@@ -74,4 +98,14 @@ final class VulkanClearSession {
     private static native boolean presenting(long handle);
     private static native void flatGeometry(long handle, byte[] vertices, byte[] indices, boolean wide, boolean stroke);
     private static native void flatCamera(long handle, float pitch, float bearing, double x, double y, float unit, float[] clip, float radius, int colour);
+    private static native void mapCreate(long handle, long generation, int physicalMb, int logicalMb, int entries, int cacheMb, int maxPaths);
+    private static native int mapOffer(long handle, long tile, long id, byte[] vertices, byte[] indices, boolean wide, boolean stroke, boolean triangles);
+    private static native void mapBegin(long handle);
+    private static native void mapTouch(long handle, long tile);
+    private static native long[] mapEvicted(long handle);
+    private static native int mapPending(long handle);
+    private static native int mapTrim(long handle);
+    private static native void mapFrame(long handle, float pitch, float bearing, int background, long[] ids, float[] values, int[] colours);
+    private static native void mapRetire(long handle, long[] ids);
+    private static native long[] mapEvents(long handle);
 }

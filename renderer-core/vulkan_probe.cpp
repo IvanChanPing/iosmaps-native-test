@@ -42,7 +42,7 @@ struct Instance {
 // image-usage queries, stencil/MSAA intersection, shader ASTC feature and basic limits.
 // No mapped-memory assumption or optional Vulkan1.3 feature is imposed.
 // Verification: host matrix removes individual formats, features and queue capabilities.
-bool inspect_device(VkPhysicalDevice device, VulkanProbeResult& out) {
+bool inspect_device(VkPhysicalDevice device, VulkanProbeResult& out, bool allowCpu) {
     VkPhysicalDeviceProperties properties{};
     vkGetPhysicalDeviceProperties(device, &properties);
     out.deviceVersion = properties.apiVersion; out.driverVersion = properties.driverVersion;
@@ -50,7 +50,8 @@ bool inspect_device(VkPhysicalDevice device, VulkanProbeResult& out) {
     out.stage = "device_api";
     if (properties.apiVersion < VK_API_VERSION_1_1) return false;
     out.stage = "hardware";
-    if (properties.deviceType != VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU &&
+    out.cpuDevice = allowCpu && properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU;
+    if (!out.cpuDevice && properties.deviceType != VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU &&
         properties.deviceType != VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) return false;
     out.stage = "device_extensions";
     std::vector<VkExtensionProperties> extensions;
@@ -121,7 +122,7 @@ bool inspect_device(VkPhysicalDevice device, VulkanProbeResult& out) {
 }
 }
 
-VulkanProbeResult inspect_vulkan_loader() {
+VulkanProbeResult inspect_vulkan_loader(bool allowCpu) {
     VulkanProbeResult out;
     if (!vkCreateInstance || !vkEnumerateInstanceExtensionProperties) {
         out.result = VK_ERROR_INITIALIZATION_FAILED; return out;
@@ -159,7 +160,7 @@ VulkanProbeResult inspect_vulkan_loader() {
     if (out.result != VK_SUCCESS || devices.empty()) return out;
     for (auto device : devices) {
         VulkanProbeResult candidate; candidate.loaderVersion = out.loaderVersion;
-        if (inspect_device(device, candidate)) return candidate;
+        if (inspect_device(device, candidate, allowCpu)) return candidate;
         out = std::move(candidate);
     }
     return out;
@@ -170,11 +171,11 @@ std::mutex& vulkan_dispatch_mutex() {
     return mutex;
 }
 
-VulkanProbeResult probe_vulkan() {
+VulkanProbeResult probe_vulkan(bool allowCpu) {
     std::lock_guard<std::mutex> lock(vulkan_dispatch_mutex());
     static const VkResult initialized = volkInitialize();
     if (initialized != VK_SUCCESS) { VulkanProbeResult out; out.result = initialized; return out; }
-    return inspect_vulkan_loader();
+    return inspect_vulkan_loader(allowCpu);
 }
 
 std::string VulkanProbeResult::record() const {
@@ -185,6 +186,7 @@ std::string VulkanProbeResult::record() const {
          << " loader=" << loaderVersion << " deviceApi=" << deviceVersion
          << " driver=" << driverVersion << " device=" << safe
          << " depth=" << depthFormat << " samples=" << samples;
+    if (cpuDevice) text << " cpu=1";
     return text.str();
 }
 }

@@ -15,9 +15,15 @@ final class VulkanProbe {
     static synchronized void load() {
         if (!loaded) { System.loadLibrary("iosmaps_vulkan"); loaded = true; }
     }
+    /** N2 (debug builds only): live key TESTAPP_VK_ALLOW_CPU=1 lets the probe and the diagnostic session accept a CPU
+     *  (software) Vulkan device, e.g. the emulator's lavapipe, so the developer Vulkan-vs-GLES comparison can run there.
+     *  Release builds always reject CPU devices; Auto never selects Vulkan either way. */
+    static boolean allowCpu() {
+        return BuildConfig.DEBUG && com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_VK_ALLOW_CPU", 0d) > 0d;
+    }
     static synchronized String inspect() {
         load();
-        return probe();
+        return probe(allowCpu());
     }
-    private static native String probe();
+    private static native String probe(boolean allowCpu);
 }

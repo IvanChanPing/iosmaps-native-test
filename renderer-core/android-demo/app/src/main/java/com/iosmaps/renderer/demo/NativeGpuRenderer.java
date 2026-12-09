@@ -26,7 +26,7 @@ final class NativeGpuRenderer extends MapRenderCoordinator implements GLSurfaceV
     // Invocation: coordinator cohort and preload checks, on the GL owner only.
     // Contract: inherited policy never sees native ids; every upload, release and reload
     // remains in this GLES owner. Verification: shared-policy/source and host checks.
-    private static final class Cached {
+    private static final class Cached extends MapLayerOrder {
         // GPU IDs have no strong references to decoded tile/path arrays after TileStore releases them.
         final LongLongMap paths = new LongLongMap();   // TilePath.gpuId -> GPU id, no boxing per draw
         long frame;
@@ -57,25 +57,6 @@ final class NativeGpuRenderer extends MapRenderCoordinator implements GLSurfaceV
         BuildingFootprints footprints;   // flat-map fill/outline taken from the geometry once built (Java arrays freed after upload)
         boolean footprintsUploaded;
         boolean drawFootprints;   // set by prepare(): this frame's draw includes the building fill/outline
-        IosRoadStyles orderStyles;
-        float orderZoom = Float.NaN;
-        Object orderDetailed;
-        int[] polygons, roads, surfaces, detailed;
-
-        // Purpose: reuse style-sorted index arrays across camera-only redraws.
-        // Invocation: resident Apple-color tile before draw; exact zoom/style identity invalidates.
-        // Contract: stable original tie order, primitive indices only; never retain tile/path arrays.
-        // Visual: identical draw order and zoom-dependent styles. Verification: host stable-sort check.
-        void prepareOrder(NativeMapGeometry g, IosRoadStyles styles, float z) {
-            if (orderStyles == styles && Float.floatToIntBits(orderZoom) == Float.floatToIntBits(z) && orderDetailed == g.detailed) return;
-            orderDetailed = g.detailed;   // a tile's 3D copy (same gpuId) brings a different detailed array
-            polygons = TileDrawOrder.sorted(g.polygons.length, i -> styles.appleOrder(g.polygons[i].style, g.polygons[i].variant, z));
-            roads = TileDrawOrder.sorted(g.roads.length, i -> styles.appleOrder(g.roads[i].style, g.roads[i].variant, z));
-            surfaces = TileDrawOrder.sorted(g.surfaces.length, i -> styles.appleOrder(g.surfaces[i].style, g.surfaces[i].variant, z));
-            detailed = TileDrawOrder.sorted(g.detailed.length, i -> g.detailed[i].style < 0 ? -1
-                    : styles.appleOrder(g.detailed[i].style, g.detailed[i].variant, z));
-            orderStyles = styles; orderZoom = z;
-        }
     }
     // Upload budget (Claude 2026-12-01 perf): phone trace showed 40-144 ms frames exactly when several new tiles
     // (avg 1.3 MB, up to 5.4 MB of vertices) were first drawn in one frame. A frame now uploads new tiles only
@@ -108,6 +89,11 @@ final class NativeGpuRenderer extends MapRenderCoordinator implements GLSurfaceV
     // Verification: DropBox proved 256 MiB Java-heap OOM; Java parse/source checks only until an APK test is allowed.
     private final LinkedHashMap<Long, Cached> cache = new LinkedHashMap<>(GPU_TILES, 0.75f, true);
     private final float[] widths = new float[2];
+    // Purpose: reuse the existing path owner without allocating a sink for each tile.
+    // Invocation: shared ordered2D traversal. Contract: synchronous GL-owner only; all
+    // LOD, resource IDs, upload accounting and stencil selection stay in path().
+    // Verification: source-move audit and unchanged-symbol Java comparison.
+    private final MapFlatLayers.PathSink<Cached> flatPaths = this::path;
     private long owner, frame;
     private boolean failed;
     // Purpose: one live terrain choice for the whole GL frame, including flat-copy
@@ -550,105 +536,7 @@ final class NativeGpuRenderer extends MapRenderCoordinator implements GLSurfaceV
         if (far) perfFarFlat++;
         // && detailedReady: a horizon section (prepare) may draw before its 3D layers are up; it then uses the flat layers.
         boolean detailed3d = terrain && g.detailed.length > 0 && !far && detailedReady(item, g);
-        // Purpose: draw matched Apple landcover from full feature attrs before higher-order water.
-        // Invocation: one resident tile in Apple-colors mode; current-colors mode omits these new fills.
-        // Contract: reuse stable PID104 index order; paths and tile geometry remain immutable.
-        // Visual: parks, sand and other native polygon colors use conditional PID92.
-        // Verification: real-tile/STYL host comparison; Android pixels pending.
-        // Flat ground first (Claude 2026-12-07, user: Map mode cemetery beige when zoomed in): the style-58 ground surface
-        // (100=3 PINETerrain, style 7263) covers the whole tile and is #e7e1dc from z16; drawn after the land fills it
-        // painted over every park/cemetery green (host: s58 14/4828/6161 -> SURF 7263 z14 f9f5ed, z16 e7e1dc). Like 3D,
-        // the ground goes under the land fills; the surfaces loop below skips it.
-        if (!detailed3d && !groundUnder && styles != null) {
-            for (int i = 0; i < g.surfaces.length; i++) {
-                NativeMapGeometry.SurfaceGroup surface = g.surfaces[s.appleColors ? item.surfaces[i] : i];
-                if (!Integer.valueOf(3).equals(surface.attrs.get(100))) continue;
-                int color = s.appleColors ? styles.appleFill(surface.style, surface.variant, z) : styles.fill(surface.style, z);
-                if ((color >>> 24) != 0) path(item, surface.path, tile, tx, ty, unit, 0, color, 0, 0, 0, 0);
-            }
-        }
-        // Close-up 3D outlines (Claude 2026-12-07, user: park edges by the sidewalk jagged/wavy when zoomed in). Apple ships
-        // the ground raster (~1-2 m squares) only at z14/z15; a closer tile borrows its ancestor's (span > 1), so a straight
-        // park edge becomes a magnified staircase (host: s58 14/4828/6161 raster vs our 4-tap blend, /tmp/cem/park-cmp.png).
-        // iOS has no raster there and draws exact shapes. So over a borrowed raster, draw the land fills from their real
-        // outlines (the Map-mode set, mapVariant) on top of the ground; water, roads and paths still draw after them.
-        // Gate on the view zoom, not only span (95ad6d4 phone test still wavy): base style-1 tiles stop at z14 (manifest
-        // zoom ranges ... 12, 14), so close up the app draws z14 tiles with their OWN raster (log: every upload cell=1/0/0)
-        // magnified 32-64x. iOS stops using the raster from z16 (ch155 only at z14/z15), so switch to outlines there.
-        boolean outlinesOverGround = groundUnder && (g.ground.span > 1 || z >= 16f);
-        if (s.appleColors && styles != null && g.polygons.length > 0 && (!groundUnder || outlinesOverGround)) {
-            for (int index : item.polygons) {
-                NativeMapGeometry.PolygonGroup polygon = g.polygons[index];
-                // GROUND-RASTER REWORK (user 2026-12-07): mapVariant keeps Kittyhawk parks/cemeteries green in Map mode only
-                // by UN-HIDING the fills iOS hides, until Map mode draws the iOS ground raster; then undo the un-hide:
-                // go back to polygon.variant here (see PolygonGroup). The close-up 3D outlines use it too.
-                boolean unhide = s.mode == NativeMapView.MODE_MAP || outlinesOverGround;
-                int color = styles.appleFill(polygon.style, unhide ? polygon.mapVariant : polygon.variant, z);
-                if ((color >>> 24) != 0) path(item, polygon.path, tile, tx, ty, unit, 0, color, 0, 0, 0, 0);
-            }
-        }
-        // Purpose: sample Apple's WaterPolygon PID92 at the existing map zoom; off restores the exact old fill.
-        // Invocation: each GL tile draw from the palette-bearing immutable Scene.
-        // Contract: reuse the loaded style asset; before it loads, retain the previous water color.
-        // Visual: Apple blue varies with zoom; Current colors keeps #A2DAF2.
-        // Verification: real-tile/STYL host values; on-device frame remains UNVERIFIED.
-        int waterColor = s.appleColors && styles != null ? styles.waterFill(z) : 0xffa2daf2;
-        path(item, g.water, tile, tx, ty, unit, 0, waterColor, 0, 0, 0, 0);
-        // Purpose: draw worker-packed iOS footprints through the retained TilePath engine.
-        // Invocation: regular Map mode, after water and before roads; existing 3D/Flyover passes stay intact.
-        // Contract: immutable palette and geometry only; no decoding or allocation on the GL thread.
-        // Visual: pale building roof fills with a thin zoom-scaled outline. Device pixels pending.
-        IosBuildingAppearance buildings = IosBuildingAppearance.loaded();
-        // Footprints were made ready above (the tile is not drawn without them in Map mode + iOS look).
-        if (footprints != null && buildings != null) {
-            path(item, footprints.fill, tile, tx, ty, unit, 0, buildings.fill(z), 0, 0, 0, 0);
-            path(item, footprints.outline, tile, tx, ty, unit,
-                    buildings.width(z) * s.density / (2 * unit), buildings.outline(z), 0, 0, 0, 0);
-        }
-        if (styles != null) {
-            // Apple mode uses native conditional color/order for each full road attribute set.
-            // Current mode retains feature-group order and the prior base IRS2 color sampler.
-            for (int pass = 0; pass < 2; pass++) for (int i = 0; i < g.roads.length; i++) {
-                NativeMapGeometry.RoadGroup road = g.roads[s.appleColors ? item.roads[i] : i];
-                // Purpose: use the existing group's worker-resolved widths in Apple appearance mode.
-                // Invocation: both road casing/fill passes; other engines and lane units are unchanged.
-                // Contract: no GL-thread matching/IO/allocation; Current colors keeps its prior base widths.
-                // Verification: source/data checks; Actions compilation and real-screen checks are separate.
-                if (!(s.appleColors ? styles.widths(road.style, road.variant, z, widths)
-                        : styles.widths(road.style, z, widths))) continue;
-                float w = pass == 0 ? widths[1] : widths[0];
-                int color = s.appleColors
-                        ? (pass == 0 ? styles.appleCasing(road.style, road.variant, z)
-                                : styles.appleFill(road.style, road.variant, z))
-                        : (pass == 0 ? styles.casing(road.style, z) : styles.fill(road.style, z));
-                if (w > 0 && (color >>> 24) != 0) path(item, road.path, tile, tx, ty, unit,
-                        w * s.density / (2 * unit), color, 0, 0, 0, 0);
-            }
-            for (int i = 0; i < g.surfaces.length; i++) {
-                NativeMapGeometry.SurfaceGroup surface = g.surfaces[s.appleColors ? item.surfaces[i] : i];
-                if (detailed3d || Integer.valueOf(3).equals(surface.attrs.get(100))) continue;   // ground: drawn first above
-                int color = s.appleColors ? styles.appleFill(surface.style, surface.variant, z)
-                        : styles.fill(surface.style, z);
-                if ((color >>> 24) != 0) path(item, surface.path, tile, tx, ty, unit, 0, color, 0, 0, 0, 0);
-            }
-            double yc = tile.y + tile.span / 2;
-            double lat = Math.atan(Math.sinh(Math.PI * (1 - 2 * yc / 4096.0)));
-            double metres = tile.span * 40075016.686 / 4096.0 * Math.cos(lat);
-            for (NativeMapGeometry.LaneGroup lane : g.lanes) {
-                if (detailed3d) continue;
-                if (styles.widths(lane.style, z, widths)) path(item, lane.path, tile, tx, ty, unit,
-                        (float) (widths[0] / (2 * metres)), lane.color, 0, 0, 0, 0);
-            }
-        }
-        for (NativeMapGeometry.Crosswalk crosswalk : g.crosswalks) {
-            if (detailed3d) continue;
-            float len = crosswalk.dirX * crosswalk.dirX + crosswalk.dirY * crosswalk.dirY;
-            boolean stripe = crosswalk.mapped && len > 0;
-            float a = stripe ? crosswalk.dirX / len : 0, b = stripe ? crosswalk.dirY / len : 0;
-            path(item, crosswalk.path, tile, tx, ty, unit, 0, 0xffffffff, a, b,
-                    -(a * crosswalk.originX + b * crosswalk.originY), stripe ? 1 : 0);
-        }
-        path(item, g.pointPath, tile, tx, ty, unit, 3f / unit, 0xff276fc0, 0, 0, 0, 0);
+        MapFlatLayers.draw(tile,s,styles,z,g,item,footprints,tx,ty,unit,groundUnder,detailed3d,widths,flatPaths);
     }
     private boolean uploadSome(Cached item, NativeMapGeometry g) {
         boolean done = upload(item, g.water) && upload(item, g.pointPath);

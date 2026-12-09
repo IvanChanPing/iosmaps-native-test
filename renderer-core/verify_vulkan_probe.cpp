@@ -97,10 +97,14 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL entry(VkInstance, const char* name) {
     return nullptr;
 }
 int cases = 0;
-void check(const char* stage, bool ok = false) {
+void check(const char* stage, bool ok = false, bool allowCpu = false) {
     volkInitializeCustom(entry);
-    auto result = iosmaps::inspect_vulkan_loader();
+    auto result = iosmaps::inspect_vulkan_loader(allowCpu);
     require(result.ok == ok && result.stage == stage, result.record().c_str());
+    // N2: only an allowed CPU device is accepted and marked cpu=1 (debug-only TESTAPP_VK_ALLOW_CPU; never Auto).
+    bool cpuChosen = allowCpu && scenario.cpu && ok;
+    require(result.cpuDevice == cpuChosen && (result.record().find(" cpu=1") != std::string::npos) == cpuChosen,
+            "CPU device marking wrong");
     require(scenario.created == scenario.destroyed, "Leaked instance");
     require(result.record().size() < 500 && result.record().find('\n') == std::string::npos, "Unbounded diagnostic");
     cases++;
@@ -118,6 +122,7 @@ int main() {
         scenario = {}; scenario.noDevices = true; check("physical_devices");
         scenario = {}; scenario.enumeration = VK_ERROR_OUT_OF_HOST_MEMORY; check("physical_devices");
         scenario = {}; scenario.cpu = true; check("hardware");
+        scenario = {}; scenario.cpu = true; check("preliminary_ok", true, true);   // N2: same CPU device, allowed
         scenario = {}; scenario.cpu = true; scenario.secondHardware = true; check("preliminary_ok", true);
         scenario = {}; scenario.deviceVersion = VK_API_VERSION_1_0; check("device_api");
         scenario = {}; scenario.deviceExtension = false; check("device_extensions");

@@ -142,7 +142,9 @@ ImageComparison compareImages(const std::vector<uint8_t>& actual, const std::vec
 
 // Purpose: real windowless Vulkan test target, allowing a CPU ICD only in this verifier.
 // Invocation: verify_vulkan_flat fixture-directory. Contract: production pass/VMA/shaders,
-// positive-size RGBA8 single-sample target. One queue/command/fence, finite fence waits;
+// positive-size RGBA8 single-sample target, optionally with queried D24S8 for path-family
+// checks. Optional recording callback reuses this target/readback, never a second test driver.
+// One queue/command/fence, finite fence waits;
 // all readbacks invalidate cache after a transfer-to-host dependency. Cleanup waits only
 // in this isolated test process, then releases every child before its device/instance.
 // Verification: complete colour image comparison with matching GLES, plus byte/guard copies.
@@ -154,10 +156,15 @@ struct Target {
     VkQueue queue = VK_NULL_HANDLE;
     uint32_t family = 0;
     uint32_t subpixelBits = 0;
+    uint64_t submittedSerial = 0, completedSerial = 0;
     std::unique_ptr<VulkanFlatPass> pass;
     VkImage image = VK_NULL_HANDLE;
     VmaAllocation imageAllocation = VK_NULL_HANDLE;
     VkImageView view = VK_NULL_HANDLE;
+    VkImage stencil = VK_NULL_HANDLE;
+    VmaAllocation stencilAllocation = VK_NULL_HANDLE;
+    VkImageView stencilView = VK_NULL_HANDLE;
+    bool withStencil = false;
     VkRenderPass renderPass = VK_NULL_HANDLE;
     VkFramebuffer framebuffer = VK_NULL_HANDLE;
     VkCommandPool pool = VK_NULL_HANDLE;
@@ -165,7 +172,8 @@ struct Target {
     VkFence fence = VK_NULL_HANDLE;
     VulkanMemory::Buffer pixels, vertexCopy, indexCopy;
 
-    void initialize(const VulkanFlatGeometry& geometry) {
+    void initialize(const VulkanFlatGeometry& geometry, bool stencilTarget = false) {
+        withStencil = stencilTarget;
         check(volkInitialize(), "loader");
         VkApplicationInfo application{}; application.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
         application.apiVersion = VK_API_VERSION_1_1;
@@ -195,6 +203,7 @@ struct Target {
         volkLoadDeviceTable(&api, device); api.vkGetDeviceQueue(device, family, 0, &queue);
         pass = std::make_unique<VulkanFlatPass>(geometry);
         check(pass->initialize(instance, physical, device), "flat_initialize");
+        check(pass->ready(5'000'000'000), "flat_host_publication");
         VkImageCreateInfo imageInfo{}; imageInfo.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
         imageInfo.imageType = VK_IMAGE_TYPE_2D; imageInfo.format = VK_FORMAT_R8G8B8A8_UNORM;
         imageInfo.extent = {size, size, 1}; imageInfo.mipLevels = imageInfo.arrayLayers = 1;
@@ -207,12 +216,30 @@ struct Target {
         viewInfo.image = image; viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D; viewInfo.format = imageInfo.format;
         viewInfo.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         check(api.vkCreateImageView(device, &viewInfo, nullptr, &view), "view");
+        if (withStencil) {
+            VkFormatProperties supported{}; vkGetPhysicalDeviceFormatProperties(physical,VK_FORMAT_D24_UNORM_S8_UINT,&supported);
+            require(supported.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT,"host stencil format unavailable");
+            auto depthInfo = imageInfo; depthInfo.format = VK_FORMAT_D24_UNORM_S8_UINT;
+            depthInfo.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+            check(vmaCreateImage(pass->memory().handle(),&depthInfo,&allocation,&stencil,&stencilAllocation,nullptr),"stencil_image");
+            auto depthView = viewInfo; depthView.image = stencil; depthView.format = depthInfo.format;
+            depthView.subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT|VK_IMAGE_ASPECT_STENCIL_BIT;
+            check(api.vkCreateImageView(device,&depthView,nullptr,&stencilView),"stencil_view");
+        }
         VkAttachmentDescription attachment{}; attachment.format = imageInfo.format; attachment.samples = VK_SAMPLE_COUNT_1_BIT;
         attachment.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
         attachment.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED; attachment.finalLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        VkAttachmentDescription attachments[2]{attachment,{}};
+        attachments[1].format = VK_FORMAT_D24_UNORM_S8_UINT; attachments[1].samples = VK_SAMPLE_COUNT_1_BIT;
+        attachments[1].loadOp = attachments[1].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        attachments[1].storeOp = attachments[1].stencilStoreOp = VK_ATTACHMENT_STORE_OP_STORE;
+        attachments[1].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        attachments[1].finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
         VkAttachmentReference colour{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+        VkAttachmentReference depthStencil{1,VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
         VkSubpassDescription subpass{}; subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
         subpass.colorAttachmentCount = 1; subpass.pColorAttachments = &colour;
+        if (withStencil) subpass.pDepthStencilAttachment = &depthStencil;
         VkSubpassDependency dependencies[2]{};
         dependencies[0].srcSubpass = VK_SUBPASS_EXTERNAL; dependencies[0].dstSubpass = 0;
         dependencies[0].srcStageMask = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
@@ -223,14 +250,21 @@ struct Target {
         dependencies[1].dstStageMask = VK_PIPELINE_STAGE_TRANSFER_BIT;
         dependencies[1].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
         dependencies[1].dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        if (withStencil) {
+            dependencies[0].dstStageMask |= VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT|VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+            dependencies[0].dstAccessMask |= VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT|VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+            dependencies[1].srcStageMask |= VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+            dependencies[1].srcAccessMask |= VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+        }
         VkRenderPassCreateInfo renderInfo{}; renderInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
-        renderInfo.attachmentCount = 1; renderInfo.pAttachments = &attachment;
+        renderInfo.attachmentCount = withStencil ? 2 : 1; renderInfo.pAttachments = attachments;
         renderInfo.subpassCount = 1; renderInfo.pSubpasses = &subpass;
         renderInfo.dependencyCount = 2; renderInfo.pDependencies = dependencies;
         check(api.vkCreateRenderPass(device, &renderInfo, nullptr, &renderPass), "render_pass");
         check(pass->target(renderPass, VK_SAMPLE_COUNT_1_BIT), "pipeline");
         VkFramebufferCreateInfo frameInfo{}; frameInfo.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
-        frameInfo.renderPass = renderPass; frameInfo.attachmentCount = 1; frameInfo.pAttachments = &view;
+        VkImageView views[]{view,stencilView};
+        frameInfo.renderPass = renderPass; frameInfo.attachmentCount = withStencil ? 2 : 1; frameInfo.pAttachments = views;
         frameInfo.width = frameInfo.height = size; frameInfo.layers = 1;
         check(api.vkCreateFramebuffer(device, &frameInfo, nullptr, &framebuffer), "framebuffer");
         VkCommandPoolCreateInfo poolInfo{}; poolInfo.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO; poolInfo.queueFamilyIndex = family;
@@ -244,18 +278,22 @@ struct Target {
         check(pass->memory().readback(pass->vertexBuffer().size, vertexCopy), "vertex_readback");
         if (pass->indexBuffer().buffer) check(pass->memory().readback(pass->indexBuffer().size, indexCopy), "index_readback");
     }
-    std::vector<uint8_t> draw(const VulkanFlatPush& push) {
+    std::vector<uint8_t> draw(const VulkanFlatPush& push, const std::function<void(VkCommandBuffer)>& record = {},
+            const std::function<void(VkCommandBuffer)>& before = {}, const std::function<void(uint64_t)>& submitted = {}) {
         check(api.vkResetCommandPool(device, pool, 0), "reset_pool");
         check(api.vkResetFences(device, 1, &fence), "reset_fence");
         VkCommandBufferBeginInfo begin{}; begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
         begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         check(api.vkBeginCommandBuffer(command, &begin), "begin");
+        if (before) before(command);
         VkClearValue clear{}; clear.color = {{249.f/255, 245.f/255, 237.f/255, 1}};
+        VkClearValue clears[2]{clear,{}}; clears[1].depthStencil = {1,0};
         VkRenderPassBeginInfo render{}; render.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
         render.renderPass = renderPass; render.framebuffer = framebuffer; render.renderArea.extent = {size, size};
-        render.clearValueCount = 1; render.pClearValues = &clear;
+        render.clearValueCount = withStencil ? 2 : 1; render.pClearValues = clears;
         api.vkCmdBeginRenderPass(command, &render, VK_SUBPASS_CONTENTS_INLINE);
-        pass->draw(command, size, size, push); api.vkCmdEndRenderPass(command);
+        if (record) record(command); else pass->draw(command, size, size, push);
+        api.vkCmdEndRenderPass(command);
         VkBufferImageCopy copy{}; copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}; copy.imageExtent = {size, size, 1};
         api.vkCmdCopyImageToBuffer(command, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, pixels.buffer, 1, &copy);
         auto copyBuffer = [&](const VulkanMemory::Buffer& source, const VulkanMemory::Buffer& destination) {
@@ -269,7 +307,9 @@ struct Target {
         check(api.vkEndCommandBuffer(command), "end");
         VkSubmitInfo submit{}; submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO; submit.commandBufferCount = 1; submit.pCommandBuffers = &command;
         check(api.vkQueueSubmit(queue, 1, &submit, fence), "submit");
+        ++submittedSerial; if (submitted) submitted(submittedSerial);
         check(api.vkWaitForFences(device, 1, &fence, VK_TRUE, 5'000'000'000), "completion");
+        completedSerial = submittedSerial;
         check(pass->memory().invalidate(pixels), "invalidate_pixels");
         check(pass->memory().invalidate(vertexCopy), "invalidate_vertices");
         if (indexCopy.buffer) check(pass->memory().invalidate(indexCopy), "invalidate_indices");
@@ -289,7 +329,9 @@ struct Target {
             if (pool) api.vkDestroyCommandPool(device, pool, nullptr);
             if (framebuffer) api.vkDestroyFramebuffer(device, framebuffer, nullptr);
             if (view) api.vkDestroyImageView(device, view, nullptr);
+            if (stencilView) api.vkDestroyImageView(device,stencilView,nullptr);
             if (pass) {
+                if (stencil) vmaDestroyImage(pass->memory().handle(),stencil,stencilAllocation);
                 if (image) vmaDestroyImage(pass->memory().handle(), image, imageAllocation);
                 pass->memory().destroy(indexCopy); pass->memory().destroy(vertexCopy); pass->memory().destroy(pixels);
                 pass->releaseTarget();
@@ -325,11 +367,13 @@ struct GlesTarget {
         renderer = std::make_unique<TileGpuRenderer>();
         id = renderer->add(geometry.vertices, geometry.indices, geometry.wide, geometry.stroke);
     }
-    std::vector<uint8_t> draw(float pitch, float bearing, float tx, const float* clip, float radius) {
+    std::vector<uint8_t> draw(float pitch, float bearing, float tx, const float* clip, float radius,
+            const std::function<void(TileGpuRenderer&,uint64_t)>& record = {}) {
         renderer->setPitch(pitch); renderer->setBearing(bearing); renderer->begin(size, size);
         auto camera = build_map_camera(size, size, pitch, bearing);
         require(std::memcmp(renderer->cameraPx(), camera.pixels.data(), 64) == 0, "shared camera differs from unchanged GLES");
-        const float stripe[4]{}; renderer->draw(id, tx, size, size, clip, radius, 0xff276fc0, stripe, true);
+        const float stripe[4]{};
+        if (record) record(*renderer,id); else renderer->draw(id, tx, size, size, clip, radius, 0xff276fc0, stripe, true);
         std::vector<uint8_t> raw(size * size * 4), flipped(raw.size());
         glReadPixels(0, 0, size, size, GL_RGBA, GL_UNSIGNED_BYTE, raw.data());
         require(glGetError() == GL_NO_ERROR, "GLES explicit-FBO readback failed");
@@ -421,5 +465,6 @@ int main(int argc, char** argv) {
         require(failedCases == 0, "Vulkan/GLES definite pixel differs; complete matrix evidence retained");
         std::cout << "VULKAN_FLAT_PASS cases=" << cases << " camera=exact interior=exact partial_samples=" << partialSamples
             << " negative_controls=" << negativeControls << " repeat=exact guards=PASS index16_32=PASS resident_uploads=0\n";
+        return 0;
     } catch (const std::exception& error) { std::cerr << "FAIL " << error.what() << '\n'; return 1; }
 }

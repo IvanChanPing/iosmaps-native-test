@@ -11,6 +11,8 @@
 
 namespace iosmaps {
 class VulkanFlatPass;
+class VulkanMapPass;
+struct VulkanMapDraw;
 
 // Purpose: development Vulkan WSI with an optional immutable opaque path, independent of JNI.
 // Invocation: VulkanMapSurface's serial render owner supplies a surface factory retaining its
@@ -30,7 +32,8 @@ struct WsiResult {
 class VulkanClearRenderer {
 public:
     using SurfaceFactory = std::function<VkResult(VkInstance, VkSurfaceKHR*)>;
-    VulkanClearRenderer(SurfaceFactory factory, bool validation);
+    // allowCpu: N2 debug-only diagnostic route (see probe_vulkan); default rejects CPU devices.
+    VulkanClearRenderer(SurfaceFactory factory, bool validation, bool allowCpu = false);
     ~VulkanClearRenderer();
     VulkanClearRenderer(const VulkanClearRenderer&) = delete;
     VulkanClearRenderer& operator=(const VulkanClearRenderer&) = delete;
@@ -44,6 +47,23 @@ public:
     // Verification: real flat GPU tests and WSI lifecycle matrix.
     void setFlat(VulkanFlatGeometry geometry);
     void setFlatView(VulkanFlatView camera);
+    // Purpose: Step 6a full ordered flat map mode (VulkanMapPass) instead of the diagnostic path.
+    // Invocation: setMap once before initialize (exclusive with setFlat); the map* calls come from
+    // the render-thread JNI (VulkanClearSession.map*), each under the shared dispatch mutex.
+    // Contract: offer returns false on back-pressure or before initialization (Java retries);
+    // events are +id published / -id failed. Draw adds a colour+stencil render pass, reports
+    // observed frame-slot fence serials and marks used ids with the real submit serial.
+    // Verification: host strict compile; Android pixels/parity via the emulator CI gate (pending).
+    void setMap(std::unique_ptr<VulkanMapPass> pass);
+    int mapOffer(uint64_t tile, uint64_t id, VulkanFlatGeometry geometry, bool triangles);
+    void mapBegin();
+    void mapTouch(uint64_t tile);
+    std::vector<int64_t> mapEvicted();
+    int mapPending();
+    size_t mapTrim();
+    void mapRetire(const std::vector<uint64_t>& ids);
+    void mapFrame(float pitch, float bearing, uint32_t background, std::vector<VulkanMapDraw> draws);
+    std::vector<int64_t> mapEvents();
     // Purpose: nonblocking callback observation while draw holds the dispatch mutex.
     // Contract: caller pins this owner; never synchronizes or cancels presentation.
     bool presentInFlight() const { return presenting.load(); }
@@ -56,6 +76,7 @@ private:
         VkFence submitted = VK_NULL_HANDLE;
         bool submitPending = false, acquirePending = false, suboptimal = false;
         uint32_t acquiredIndex = 0;
+        uint64_t serial = 0; // last successful submit serial using this slot (map retirement)
     };
     struct Image {
         VkImage image = VK_NULL_HANDLE;
@@ -67,6 +88,7 @@ private:
     };
     SurfaceFactory surfaceFactory;
     bool validation, maintenance = false, deviceLost = false, surfaceLost = false, recreate = false;
+    bool allowCpuDevice = false;
     VkInstance instance = VK_NULL_HANDLE;
     VkDebugUtilsMessengerEXT messenger = VK_NULL_HANDLE;
     VkPhysicalDevice physical = VK_NULL_HANDLE;
@@ -90,6 +112,7 @@ private:
     std::atomic<bool> presenting{false};
     std::unique_ptr<VulkanFlatPass> flat;
     VulkanFlatView flatView;
+    std::unique_ptr<VulkanMapPass> map;
     uint64_t submitSerial = 0, lastSubmitReport = 0;
 
     void record(std::string text);

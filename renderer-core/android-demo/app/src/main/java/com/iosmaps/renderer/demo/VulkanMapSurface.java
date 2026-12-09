@@ -21,6 +21,7 @@ final class VulkanMapSurface extends SurfaceView implements MapGpuBackend, Surfa
     private final VulkanSurfaceOwner<Surface> owner;
     private final long generation;
     private volatile VulkanClearSession active;
+    private volatile VulkanMapPlanner activePlanner;
     private final android.os.Handler ui = new android.os.Handler(android.os.Looper.getMainLooper());
     private final GlPerfHint hint;
     private volatile MapScene.Scene scene;
@@ -30,27 +31,51 @@ final class VulkanMapSurface extends SurfaceView implements MapGpuBackend, Surfa
         super(context);
         this.generation = generation;
         hint = new GlPerfHint(context);
+        // "Vulkan map" (Build 2 Step 6a): live key TESTAPP_VK_MAP=1 turns the Debug Vulkan clear test into the full
+        // ordered flat map planned by VulkanMapPlanner (same policy/layers as GLES, no fades yet). Native limits are
+        // live keys too: TESTAPP_VK_GPU_MB (per-heap VMA limit, 256), TESTAPP_VK_LOGICAL_MB (queue admission, 192),
+        // TESTAPP_VK_ENTRIES (queue ids, 65536), and the NATIVE tile cache (since 2026-12-09) TESTAPP_VK_CACHE_MB (160, kept
+        // below LOGICAL_MB) and TESTAPP_VK_MAX_PATHS (40000, kept below ENTRIES). All are read once per session creation.
+        com.iosmaps.rea.flyover.FlyoverRules rules = com.iosmaps.rea.flyover.FlyoverRules.INSTANCE;
+        boolean mapMode = flat == null && rules.dbl("TESTAPP_VK_MAP", 0d) > 0d;
+        int gpuMb = (int) Math.max(8, Math.min(512, rules.dbl("TESTAPP_VK_GPU_MB", 256d)));
+        int logicalMb = (int) Math.max(16, Math.min(1024, rules.dbl("TESTAPP_VK_LOGICAL_MB", 192d)));
+        int entries = (int) Math.max(64, Math.min(65536, rules.dbl("TESTAPP_VK_ENTRIES", 65536d)));
+        int cacheMb = (int) Math.max(1, Math.min(logicalMb - 1, rules.dbl("TESTAPP_VK_CACHE_MB", 160d)));
+        int maxPaths = (int) Math.max(1, Math.min(entries - 1, rules.dbl("TESTAPP_VK_MAX_PATHS", 40000d)));
+        Runnable again = this::requestRender;
         owner = new VulkanSurfaceOwner<>((surface, epoch) -> {
             VulkanClearSession session = new VulkanClearSession(surface, validation, generation);
             active = session;
+            VulkanMapPlanner planner = mapMode ? new VulkanMapPlanner(again) : null;
+            activePlanner = planner;
             return new VulkanSurfaceOwner.Session() {
                 @Override public int start(int w, int h) {
                     if (flat != null) { session.geometry(flat); flat.camera(session,scene); }
+                    if (planner != null) session.mapCreate(generation, gpuMb, logicalMb, entries, cacheMb, maxPaths);
                     return session.start(w,h,forceFailure);
                 }
                 @Override public int draw(int w, int h) {
                     long started = System.nanoTime();
-                    try { if (flat != null) flat.camera(session,scene); return session.render(w, h); }
+                    try {
+                        if (flat != null) flat.camera(session,scene);
+                        if (planner != null) planner.plan(session, scene, w, h);
+                        int action = session.render(w, h);
+                        // Publication happens in the native draw (pump): read it now, and keep frames coming while
+                        // native uploads are pending, something was just published, or a tile deferred (requests coalesce).
+                        if (planner != null && planner.afterRender(session)) again.run();
+                        return action;
+                    }
                     finally { hint.report(System.nanoTime() - started); }
                 }
                 @Override public boolean close() {
                     if (!session.close()) return false;
-                    hint.close(); active = null; return true;
+                    hint.close(); active = null; activePlanner = null; return true;
                 }
             };
         }, message -> ui.post(() -> failure.accept(message)), () ->
                 DiagLog.log("backend.first active=vulkan generation=" + generation + " phase=present_request milestone=" +
-                        (flat == null ? "clear" : flat.stroke ? "stroke" : "fill")));
+                        (flat == null ? (mapMode ? "map" : "clear") : flat.stroke ? "stroke" : "fill")));
         setClickable(false); setFocusable(false);
         setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
         getHolder().addCallback(this);
@@ -79,7 +104,10 @@ final class VulkanMapSurface extends SurfaceView implements MapGpuBackend, Surfa
     @Override public void setSatellite(SatelliteTiles satellite) {}
     @Override public void releaseSatellite(SatelliteTiles satellite) { satellite.deactivate(); }
     @Override public void setLive(LiveFlyover live) {}
-    @Override public void trimMemory() {}
+    @Override public void trimMemory() {
+        VulkanMapPlanner planner = activePlanner;
+        if (planner != null) { planner.trimMemory(); owner.request(); }
+    }
     @Override public int pending3d() { return 1; }
     @Override public long frames3d() { return 0; }
 }

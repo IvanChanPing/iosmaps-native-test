@@ -18,9 +18,12 @@ struct VulkanProbeResult {
     VkFormat depthFormat = VK_FORMAT_UNDEFINED;
     VkSampleCountFlags samples = 0;
     std::string device;
+    bool cpuDevice = false;   // N2: a CPU (software) device was accepted (debug diagnostic route only)
     std::string record() const;
 };
-VulkanProbeResult probe_vulkan();
+// allowCpu (N2, debug-only live key TESTAPP_VK_ALLOW_CPU): also accept VK_PHYSICAL_DEVICE_TYPE_CPU (the emulator's
+// lavapipe) for the developer Vulkan-vs-GLES comparison. Auto never selects Vulkan; release builds never pass true.
+VulkanProbeResult probe_vulkan(bool allowCpu = false);
 // Purpose: serialize volk's process-global instance dispatch across probe and WSI owners.
 // Invocation: every native Vulkan entry, before loading an instance or using its functions.
 // Contract: device tables remain per owner; no UI thread takes this driver-facing mutex.
@@ -28,5 +31,5 @@ VulkanProbeResult probe_vulkan();
 std::mutex& vulkan_dispatch_mutex();
 // Caller serializes access to volk's global instance dispatch. Test entry after
 // volkInitializeCustom; production calls this only under probe_vulkan's mutex.
-VulkanProbeResult inspect_vulkan_loader();
+VulkanProbeResult inspect_vulkan_loader(bool allowCpu = false);
 }

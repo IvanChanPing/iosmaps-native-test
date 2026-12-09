@@ -1,5 +1,6 @@
 #include "vulkan_probe.hpp"
 #include "vulkan_clear.hpp"
+#include "vulkan_map.hpp"
 #include <jni.h>
 #include <exception>
 #include <android/native_window_jni.h>
@@ -11,8 +12,8 @@
 // exception crosses JNI; Java routes failures through the existing bounded uploader.
 // Verification: host JNI syntax, exported symbol and no-libvulkan ELF checks.
 extern "C" JNIEXPORT jstring JNICALL
-Java_com_iosmaps_renderer_demo_VulkanProbe_probe(JNIEnv* env, jclass) {
-    try { return env->NewStringUTF(iosmaps::probe_vulkan().record().c_str()); }
+Java_com_iosmaps_renderer_demo_VulkanProbe_probe(JNIEnv* env, jclass, jboolean allowCpu) {
+    try { return env->NewStringUTF(iosmaps::probe_vulkan(allowCpu).record().c_str()); }
     catch (const std::exception& error) {
         auto type = env->FindClass("java/lang/IllegalStateException");
         if (type) env->ThrowNew(type, error.what());
@@ -31,12 +32,12 @@ struct ClearSession {
     ANativeWindow* window;
     iosmaps::VulkanClearRenderer renderer;
     std::string last;
-    ClearSession(ANativeWindow* value, bool validation) : window(value), renderer(
+    ClearSession(ANativeWindow* value, bool validation, bool allowCpu) : window(value), renderer(
         [this](VkInstance instance, VkSurfaceKHR* out) {
             VkAndroidSurfaceCreateInfoKHR info{}; info.sType = VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR;
             info.window = window;
             return vkCreateAndroidSurfaceKHR(instance, &info, nullptr, out);
-        }, validation) {}
+        }, validation, allowCpu) {}
     ~ClearSession() { ANativeWindow_release(window); }
     jint accept(iosmaps::WsiResult result) {
         last = "vk.frame " + result.record(); return static_cast<jint>(result.action);
@@ -53,7 +54,8 @@ ClearSession& session(jlong handle) {
 }
 
 extern "C" JNIEXPORT jlong JNICALL
-Java_com_iosmaps_renderer_demo_VulkanClearSession_create(JNIEnv* env, jclass, jobject surface, jboolean validation) {
+Java_com_iosmaps_renderer_demo_VulkanClearSession_create(JNIEnv* env, jclass, jobject surface, jboolean validation,
+        jboolean allowCpu) {
     ANativeWindow* window = nullptr;
     try {
 #ifndef IOSMAPS_VULKAN_DEBUG
@@ -62,7 +64,7 @@ Java_com_iosmaps_renderer_demo_VulkanClearSession_create(JNIEnv* env, jclass, jo
         if (!surface) throw std::invalid_argument("Missing Vulkan surface");
         window = ANativeWindow_fromSurface(env, surface);
         if (!window) throw std::invalid_argument("Native window unavailable");
-        auto* value = new ClearSession(window, validation);
+        auto* value = new ClearSession(window, validation, allowCpu);
         return reinterpret_cast<jlong>(value);
     } catch (const std::exception& error) {
         if (window) ANativeWindow_release(window);
@@ -154,4 +156,131 @@ Java_com_iosmaps_renderer_demo_VulkanClearSession_flatCamera(JNIEnv* env, jclass
         if (env->ExceptionCheck()) return;
         session(handle).renderer.setFlatView(camera);
     } catch (const std::exception& error) { throwJni(env, error.what()); }
+}
+
+// Purpose: Step 6a map mode (VulkanMapPass) — the full ordered flat map instead of one diagnostic path.
+// Invocation: VulkanMapPlanner through VulkanClearSession on its render owner: mapCreate once before
+// initialize, then per frame mapOffer/mapRetire/mapFrame and mapEvents after draw.
+// Contract: no Java reference retained natively; bounded array copies outside critical regions.
+// Bad/oversize geometry is NOT a Java exception: it reaches the queue validator and mapOffer returns -1
+// so the planner marks that path failed (never retried). Back-pressure = 0, accepted = 1.
+// Verification: host strict syntax (clang + NDK headers); Android behaviour via the emulator CI gate.
+extern "C" JNIEXPORT void JNICALL
+Java_com_iosmaps_renderer_demo_VulkanClearSession_mapCreate(JNIEnv* env, jclass, jlong handle, jlong generation, jint physicalMb,
+        jint logicalMb, jint entries, jint cacheMb, jint maxPaths) {
+    try {
+        if (generation <= 0 || physicalMb < 8 || physicalMb > 512 || logicalMb < 16 || logicalMb > 1024 || entries < 8 ||
+                cacheMb < 1 || maxPaths < 1)
+            throw std::invalid_argument("map_create_arguments");
+        iosmaps::VulkanQueueLimits limits;   // VulkanMapPass validates the whole set (entries <= 65536, cache inside queue)
+        limits.logicalBytes = static_cast<size_t>(logicalMb) << 20; limits.entries = static_cast<size_t>(entries);
+        iosmaps::VulkanMapBudget budget;
+        budget.cacheBytes = static_cast<size_t>(cacheMb) << 20; budget.maxPaths = static_cast<size_t>(maxPaths);
+        session(handle).renderer.setMap(std::make_unique<iosmaps::VulkanMapPass>(static_cast<uint64_t>(generation),
+            static_cast<VkDeviceSize>(physicalMb) << 20, limits, budget));
+    } catch (const std::exception& error) { throwJni(env, error.what()); }
+}
+extern "C" JNIEXPORT jint JNICALL
+Java_com_iosmaps_renderer_demo_VulkanClearSession_mapOffer(JNIEnv* env, jclass, jlong handle, jlong tile, jlong id,
+        jbyteArray vertexBytes, jbyteArray indexBytes, jboolean wide, jboolean stroke, jboolean triangles) {
+    try {
+        if (id <= 0 || tile <= 0) throw std::invalid_argument("map_offer_id");
+        jsize vertices = vertexBytes ? env->GetArrayLength(vertexBytes) : 0, indices = indexBytes ? env->GetArrayLength(indexBytes) : 0;
+        iosmaps::VulkanFlatGeometry geometry; geometry.wide = wide; geometry.stroke = stroke;
+        // Over the ceiling: offer empty geometry so the canonical validator reports -id (no huge copy).
+        if (vertices > 0 && static_cast<uint64_t>(vertices) + static_cast<uint64_t>(indices) <= iosmaps::VulkanFlatGeometry::maxBytes) {
+            geometry.vertices.resize(vertices); geometry.indices.resize(indices);
+            env->GetByteArrayRegion(vertexBytes, 0, vertices, reinterpret_cast<jbyte*>(geometry.vertices.data()));
+            if (env->ExceptionCheck()) return 0;
+            if (indices) env->GetByteArrayRegion(indexBytes, 0, indices, reinterpret_cast<jbyte*>(geometry.indices.data()));
+            if (env->ExceptionCheck()) return 0;
+        }
+        return session(handle).renderer.mapOffer(static_cast<uint64_t>(tile), static_cast<uint64_t>(id), std::move(geometry), triangles);
+    } catch (const std::exception& error) { throwJni(env, error.what()); return 0; }
+}
+// values: 12 floats per draw (tx, ty, unit, radius, clip[4], stripe[4]); colours: straight ARGB per draw.
+extern "C" JNIEXPORT void JNICALL
+Java_com_iosmaps_renderer_demo_VulkanClearSession_mapFrame(JNIEnv* env, jclass, jlong handle, jfloat pitch,
+        jfloat bearing, jint background, jlongArray ids, jfloatArray values, jintArray colours) {
+    try {
+        if (!ids || !values || !colours) throw std::invalid_argument("map_frame_arrays");
+        jsize n = env->GetArrayLength(ids);
+        if (n < 0 || n > 65536 || env->GetArrayLength(values) != n * 12 || env->GetArrayLength(colours) != n)
+            throw std::invalid_argument("map_frame_counts");
+        std::vector<jlong> id(n); std::vector<jfloat> value(static_cast<size_t>(n) * 12); std::vector<jint> colour(n);
+        if (n) {
+            env->GetLongArrayRegion(ids, 0, n, id.data());
+            env->GetFloatArrayRegion(values, 0, n * 12, value.data());
+            env->GetIntArrayRegion(colours, 0, n, colour.data());
+            if (env->ExceptionCheck()) return;
+        }
+        std::vector<iosmaps::VulkanMapDraw> draws(n);
+        for (jsize i = 0; i < n; ++i) {
+            const jfloat* v = value.data() + static_cast<size_t>(i) * 12;
+            auto& d = draws[i];
+            d.id = id[i] > 0 ? static_cast<uint64_t>(id[i]) : 0;
+            d.tx = v[0]; d.ty = v[1]; d.unit = v[2]; d.radius = v[3];
+            for (int k = 0; k < 4; ++k) { d.clip[k] = v[4 + k]; d.stripe[k] = v[8 + k]; }
+            d.colour = static_cast<uint32_t>(colour[i]);
+        }
+        session(handle).renderer.mapFrame(pitch, bearing, static_cast<uint32_t>(background), std::move(draws));
+    } catch (const std::exception& error) { throwJni(env, error.what()); }
+}
+extern "C" JNIEXPORT void JNICALL
+Java_com_iosmaps_renderer_demo_VulkanClearSession_mapRetire(JNIEnv* env, jclass, jlong handle, jlongArray ids) {
+    try {
+        if (!ids) return;
+        jsize n = env->GetArrayLength(ids);
+        if (n <= 0) return;
+        if (n > 65536) throw std::invalid_argument("map_retire_count");
+        std::vector<jlong> raw(n); env->GetLongArrayRegion(ids, 0, n, raw.data());
+        if (env->ExceptionCheck()) return;
+        std::vector<uint64_t> out; out.reserve(n);
+        for (jlong value : raw) if (value > 0) out.push_back(static_cast<uint64_t>(value));
+        session(handle).renderer.mapRetire(out);
+    } catch (const std::exception& error) { throwJni(env, error.what()); }
+}
+// Native residency (since 2026-12-09, Codex F2-F4): mapBegin at the start of each planned frame, mapTouch(tile) for every tile
+// the planner prepares, mapEvicted = tile keys the native cache dropped (Java forgets them), mapPending bits
+// (1 = something published since last call, 2 = uploads still queued/filling) decide whether another frame is needed.
+extern "C" JNIEXPORT void JNICALL
+Java_com_iosmaps_renderer_demo_VulkanClearSession_mapBegin(JNIEnv* env, jclass, jlong handle) {
+    try { session(handle).renderer.mapBegin(); } catch (const std::exception& error) { throwJni(env, error.what()); }
+}
+extern "C" JNIEXPORT void JNICALL
+Java_com_iosmaps_renderer_demo_VulkanClearSession_mapTouch(JNIEnv* env, jclass, jlong handle, jlong tile) {
+    try { if (tile > 0) session(handle).renderer.mapTouch(static_cast<uint64_t>(tile)); }
+    catch (const std::exception& error) { throwJni(env, error.what()); }
+}
+extern "C" JNIEXPORT jlongArray JNICALL
+Java_com_iosmaps_renderer_demo_VulkanClearSession_mapEvicted(JNIEnv* env, jclass, jlong handle) {
+    try {
+        auto keys = session(handle).renderer.mapEvicted();
+        jlongArray out = env->NewLongArray(static_cast<jsize>(keys.size()));
+        if (!out) return nullptr;
+        if (!keys.empty()) env->SetLongArrayRegion(out, 0, static_cast<jsize>(keys.size()), reinterpret_cast<const jlong*>(keys.data()));
+        return out;
+    } catch (const std::exception& error) { throwJni(env, error.what()); return nullptr; }
+}
+extern "C" JNIEXPORT jint JNICALL
+Java_com_iosmaps_renderer_demo_VulkanClearSession_mapPending(JNIEnv* env, jclass, jlong handle) {
+    try { return session(handle).renderer.mapPending(); } catch (const std::exception& error) { throwJni(env, error.what()); return 0; }
+}
+// onTrimMemory: native evicts every tile not used this frame or the previous one (keys follow through mapEvicted).
+extern "C" JNIEXPORT jint JNICALL
+Java_com_iosmaps_renderer_demo_VulkanClearSession_mapTrim(JNIEnv* env, jclass, jlong handle) {
+    try { return static_cast<jint>(session(handle).renderer.mapTrim()); }
+    catch (const std::exception& error) { throwJni(env, error.what()); return 0; }
+}
+// Returns +id (published, drawable) / -id (failed before publication), each reported once.
+extern "C" JNIEXPORT jlongArray JNICALL
+Java_com_iosmaps_renderer_demo_VulkanClearSession_mapEvents(JNIEnv* env, jclass, jlong handle) {
+    try {
+        auto events = session(handle).renderer.mapEvents();
+        jlongArray out = env->NewLongArray(static_cast<jsize>(events.size()));
+        if (!out) return nullptr;
+        if (!events.empty()) env->SetLongArrayRegion(out, 0, static_cast<jsize>(events.size()),
+            reinterpret_cast<const jlong*>(events.data()));
+        return out;
+    } catch (const std::exception& error) { throwJni(env, error.what()); return nullptr; }
 }

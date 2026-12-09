@@ -1,0 +1,128 @@
+#pragma once
+#include "vulkan_resource_queue.hpp"
+#include "vulkan_path.hpp"
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace iosmaps {
+// Purpose: one ordered flat-map draw, already placed by the shared Java layer stack.
+// Invocation: VulkanMapPlanner records one per MapFlatLayers sink call. Contract: tx/ty/unit and
+// clip are the exact GLES drawPrepared/path() arguments (clip = left,1-bottom,right,1-top);
+// stripe = (a,b,c,on) exactly as the GLES draw call; colour is straight ARGB.
+// Verification: same make_path_push owner as the host path/GLES image matrix.
+struct VulkanMapDraw {
+    uint64_t id = 0;
+    float tx = 0, ty = 0, unit = 1, radius = 0;
+    float clip[4]{0,0,1,1};
+    float stripe[4]{0,0,0,0};
+    uint32_t colour = 0;
+};
+
+// Purpose: native tile residency budget (moved from Java, user 2026-12-09 "move more of what Java did into the C++").
+// Contract (MapLibre Native TilePyramid model: a retain set is never evicted, the rest is an LRU TileCache):
+// cacheBytes / maxPaths must stay strictly below the queue's logicalBytes / entries (constructor rejects otherwise) so
+// eviction normally starts before the queue refuses. The gap is headroom for retired paths still waiting for their fence,
+// NOT a guarantee: when every tile is needed now, or retired bytes fill the gap, the queue still refuses and offer
+// answers 0 (caller retries next frame). Tiles touched this frame or the previous one are protected.
+// Defaults pair with VulkanQueueLimits{} (static_assert in vulkan_map.cpp); the app passes its own live-key values.
+struct VulkanMapBudget {
+    size_t cacheBytes = 160ull << 20;
+    size_t maxPaths = 6144;
+};
+
+// Purpose: Step 6a full ordered 2D map on Vulkan — admission, publication, ordered stencil/direct
+// drawing and fence-safe retirement for every flat map path the shared planner records.
+// Invocation: VulkanClearRenderer map mode on its render owner, under the probe dispatch mutex.
+// Contract: one VMA allocator (physical byte limit chosen by the caller), one bounded
+// VulkanResourceQueue, one VulkanPathPass per render pass, one stencil image per swapchain extent.
+// Only Published bindings are recorded; ids used by a frame are marked with the real submit serial;
+// the caller reports observed fence serials. Java receives publication/failure events once.
+// Residency is native (tile LRU + stale-incomplete drop + trim, reported as evicted tile keys); Java may still retire ids
+// explicitly (mapRetire), the 6a planner leaves residency to this owner. Fades (Step 6b), paint and 3D are not part of it.
+// Verification: host offscreen map-frame test with real fixture paths; Android pixels via CI.
+class VulkanMapPass {
+public:
+    VulkanMapPass(uint64_t generation, VkDeviceSize physicalBytes, VulkanQueueLimits limits = {}, VulkanMapBudget budget = {});
+    ~VulkanMapPass();
+    VulkanMapPass(const VulkanMapPass&) = delete;
+    VulkanMapPass& operator=(const VulkanMapPass&) = delete;
+    VkResult initialize(VkInstance instance, VkPhysicalDevice physical, VkDevice device);
+    // Purpose: choose the first stencil format the device supports as an optimal-tiling attachment.
+    // Contract: D24S8, then D32S8, then S8 (all accepted by VulkanPathPass); UNDEFINED if none.
+    static VkFormat chooseStencil(VkPhysicalDevice physical);
+    VkFormat stencilFormat() const { return stencil; }
+    VkImageAspectFlags stencilAspect() const;
+    // Per swapchain generation: stencil image + path pipelines for this render pass.
+    VkResult target(VkRenderPass renderPass, uint32_t width, uint32_t height);
+    VkImageView stencilView() const { return depth.view; }
+    void releaseTarget();
+    // 1 = queued/filling/published (+id event when published), 0 = back-pressure (retry next frame),
+    // -1 = rejected by the canonical geometry validator (never admitted; caller marks the path failed).
+    int offer(uint64_t tile, uint64_t id, VulkanFlatGeometry geometry, bool triangles);
+    void retire(const std::vector<uint64_t>& ids);
+    // Residency (native since 2026-12-09): beginFrame starts a planning frame and drops stale INCOMPLETE tiles (not touched
+    // this frame or the previous one: their queued work is obsolete, Codex F4); touch marks a tile needed in this frame.
+    // A full budget evicts least-recently-touched unprotected whole tiles (F2). Evicted tile keys are reported once.
+    void beginFrame();
+    void touch(uint64_t tile);
+    // onTrimMemory (MapLibre TilePyramid::reduceMemoryUse = cache.clear(): only non-retained tiles): evict every unprotected
+    // tile now through the same LRU path (keys reported by takeEvicted). Returns the number of tiles evicted.
+    size_t trim();
+    std::vector<int64_t> takeEvicted();
+    // bit0: something published since the last call (a redraw can adopt it, F3); bit1: uploads still queued/filling.
+    int pending();
+    // background = straight ARGB clear colour the GLES map clears with (planner supplies it per frame).
+    void frame(float pitch, float bearing, uint32_t background, std::vector<VulkanMapDraw> draws);
+    uint32_t clearColour() const { return background; }
+    void pump();
+    // Finite host-verifier wait for the active fill (same hook as VulkanResourceQueue); the app only uses pump().
+    void awaitPreparation(uint64_t waitNs) { if (queue) queue->awaitPreparation(waitNs); }
+    void encode(VkCommandBuffer command, uint32_t width, uint32_t height, uint32_t logicalWidth,
+                uint32_t logicalHeight, VkSurfaceTransformFlagBitsKHR transform);
+    void submitted(uint64_t serial);
+    void completed(uint64_t serial) { completedSerial = std::max(completedSerial, serial); }
+    // +id = published (drawable), -id = failed/cancelled before publication.
+    std::vector<int64_t> takeEvents();
+    VkResult failure() const { return queue ? queue->failure() : VK_SUCCESS; }
+    bool shutdown(bool deviceLost);
+    std::string stats() const;
+private:
+    struct Image { VkImage image = VK_NULL_HANDLE; VmaAllocation allocation = VK_NULL_HANDLE; VkImageView view = VK_NULL_HANDLE; };
+    // touched = planning frame (protection); order = per-touch sequence number, unique, so LRU never ties.
+    struct TileEntry { std::vector<uint64_t> paths; uint64_t touched = 0, order = 0; };
+    const uint64_t generation;
+    const VkDeviceSize physicalLimit;
+    VulkanQueueLimits limits;
+    VulkanMapBudget budget;
+    std::unordered_map<uint64_t, TileEntry> tiles;
+    std::unordered_map<uint64_t, std::pair<uint64_t, size_t>> pathTile;   // path id -> (tile key, bytes)
+    std::vector<int64_t> evicted;
+    uint64_t frameNo = 1, touchSeq = 0;
+    size_t residentBytes = 0;
+    bool publishedSince = false;
+    uint64_t evictedTiles = 0, staleTiles = 0, overBudget = 0;
+    bool protectedTile(const TileEntry& t) const { return t.touched + 1 >= frameNo; }
+    void stamp(TileEntry& t) { t.touched = frameNo; t.order = ++touchSeq; }
+    bool evictOne();
+    void dropTile(uint64_t key);
+    void dropPath(uint64_t id) noexcept;
+    VulkanMemory storage;
+    std::unique_ptr<VulkanResourceQueue> queue;
+    VulkanPathPass path;
+    VkPhysicalDevice physical = VK_NULL_HANDLE;
+    VkDevice device = VK_NULL_HANDLE;
+    VolkDeviceTable api{};
+    VkFormat stencil = VK_FORMAT_UNDEFINED;
+    Image depth;
+    bool pipelines = false;
+    float pitch = 0, bearing = 0;
+    uint32_t background = 0xFFF9F5EDu;
+    std::vector<VulkanMapDraw> draws;
+    std::vector<uint64_t> used, watching;
+    std::vector<int64_t> events;
+    uint64_t completedSerial = 0, frames = 0, drawn = 0, missing = 0, invalid = 0, offered = 0, refused = 0, rejected = 0;
+    void destroyImage();
+};
+}

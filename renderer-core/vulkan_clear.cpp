@@ -1,5 +1,6 @@
 #include "vulkan_clear.hpp"
 #include "vulkan_flat.hpp"
+#include "vulkan_map.hpp"
 #include <algorithm>
 #include <cstring>
 #include <sstream>
@@ -38,16 +39,68 @@ std::string WsiResult::record() const {
     return "action=" + std::to_string(static_cast<int>(action)) + " op=" + operation +
         " result=" + std::to_string(result);
 }
-VulkanClearRenderer::VulkanClearRenderer(SurfaceFactory factory, bool enableValidation)
-    : surfaceFactory(std::move(factory)), validation(enableValidation) {}
+VulkanClearRenderer::VulkanClearRenderer(SurfaceFactory factory, bool enableValidation, bool allowCpu)
+    : surfaceFactory(std::move(factory)), validation(enableValidation), allowCpuDevice(allowCpu) {}
 VulkanClearRenderer::~VulkanClearRenderer() {
     // The JNI owner deletes only after shutdown acknowledges quiescence. Initialization
     // failures also use shutdown, so a partially created owner cannot leak device children.
     // Do not turn a finite retirement timeout into an unlimited destructor wait.
 }
 void VulkanClearRenderer::setFlat(VulkanFlatGeometry geometry) {
-    if (instance || flat) throw std::logic_error("flat_configure_after_start");
+    if (instance || flat || map) throw std::logic_error("flat_configure_after_start");
     flat = std::make_unique<VulkanFlatPass>(std::move(geometry));
+}
+void VulkanClearRenderer::setMap(std::unique_ptr<VulkanMapPass> pass) {
+    if (instance || flat || map || !pass) throw std::logic_error("map_configure_after_start");
+    map = std::move(pass);
+}
+// Map calls share the dispatch mutex with draw: offer reserves VMA memory and pump/encode read the
+// same queue. VMA owns its own device table, so no volk global reload is needed per offer.
+int VulkanClearRenderer::mapOffer(uint64_t tile, uint64_t id, VulkanFlatGeometry geometry, bool triangles) {
+    std::lock_guard<std::mutex> lock(vulkan_dispatch_mutex());
+    if (!map) throw std::logic_error("map_not_configured");
+    return map->offer(tile, id, std::move(geometry), triangles);
+}
+// Native residency (VulkanMapPass): frame start (drops stale incomplete tiles), per-tile touch, evicted keys, pending bits.
+void VulkanClearRenderer::mapBegin() {
+    std::lock_guard<std::mutex> lock(vulkan_dispatch_mutex());
+    if (!map) throw std::logic_error("map_not_configured");
+    map->beginFrame();
+}
+void VulkanClearRenderer::mapTouch(uint64_t tile) {
+    std::lock_guard<std::mutex> lock(vulkan_dispatch_mutex());
+    if (!map) throw std::logic_error("map_not_configured");
+    map->touch(tile);
+}
+std::vector<int64_t> VulkanClearRenderer::mapEvicted() {
+    std::lock_guard<std::mutex> lock(vulkan_dispatch_mutex());
+    if (!map) throw std::logic_error("map_not_configured");
+    return map->takeEvicted();
+}
+int VulkanClearRenderer::mapPending() {
+    std::lock_guard<std::mutex> lock(vulkan_dispatch_mutex());
+    if (!map) throw std::logic_error("map_not_configured");
+    return map->pending();
+}
+size_t VulkanClearRenderer::mapTrim() {
+    std::lock_guard<std::mutex> lock(vulkan_dispatch_mutex());
+    if (!map) throw std::logic_error("map_not_configured");
+    return map->trim();
+}
+void VulkanClearRenderer::mapRetire(const std::vector<uint64_t>& ids) {
+    std::lock_guard<std::mutex> lock(vulkan_dispatch_mutex());
+    if (!map) throw std::logic_error("map_not_configured");
+    map->retire(ids);
+}
+void VulkanClearRenderer::mapFrame(float pitch, float bearing, uint32_t background, std::vector<VulkanMapDraw> draws) {
+    std::lock_guard<std::mutex> lock(vulkan_dispatch_mutex());
+    if (!map) throw std::logic_error("map_not_configured");
+    map->frame(pitch, bearing, background, std::move(draws));
+}
+std::vector<int64_t> VulkanClearRenderer::mapEvents() {
+    std::lock_guard<std::mutex> lock(vulkan_dispatch_mutex());
+    if (!map) throw std::logic_error("map_not_configured");
+    return map->takeEvents();
 }
 void VulkanClearRenderer::setFlatView(VulkanFlatView camera) {
     if (!flat) throw std::logic_error("flat_camera_without_geometry");
@@ -162,9 +215,10 @@ WsiResult VulkanClearRenderer::initializeLocked(uint32_t width, uint32_t height,
     if (result != VK_SUCCESS) return failure("physical_devices", result);
     for (VkPhysicalDevice candidate : devices) {
         VkPhysicalDeviceProperties properties{}; vkGetPhysicalDeviceProperties(candidate, &properties);
-        if (properties.apiVersion < VK_API_VERSION_1_1 ||
-                (properties.deviceType != VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU &&
-                 properties.deviceType != VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)) continue;
+        bool cpu = allowCpuDevice && properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU;   // N2 debug route only
+        if (properties.apiVersion < VK_API_VERSION_1_1 || (!cpu &&
+                properties.deviceType != VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU &&
+                properties.deviceType != VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)) continue;
         std::vector<VkExtensionProperties> deviceExtensions;
         result = list(deviceExtensions, [&](uint32_t* n, VkExtensionProperties* p) {
             return vkEnumerateDeviceExtensionProperties(candidate, nullptr, n, p);
@@ -190,7 +244,7 @@ WsiResult VulkanClearRenderer::initializeLocked(uint32_t width, uint32_t height,
             }
             record("vk.device api=" + std::to_string(properties.apiVersion) + " driver=" +
                 std::to_string(properties.driverVersion) + " queue=" + std::to_string(i) +
-                " presentFence=" + std::to_string(maintenance));
+                " presentFence=" + std::to_string(maintenance) + (cpu ? " cpu=1" : ""));
             break;
         }
         if (physical) break;
@@ -212,7 +266,12 @@ WsiResult VulkanClearRenderer::initializeLocked(uint32_t width, uint32_t height,
     if (flat) {
         result = flat->initialize(instance, physical, device);
         if (result != VK_SUCCESS) return failure("flat_allocate", result);
-        record(flat->record());
+        record("vk.prepare phase=reserved jobs=1 result=0");
+    }
+    if (map) {
+        result = map->initialize(instance, physical, device);
+        if (result != VK_SUCCESS) return failure("map_allocate", result);
+        record("vk.map phase=initialized stencil_format=" + std::to_string(map->stencilFormat()));
     }
     for (auto& frame : frames) {
         VkCommandPoolCreateInfo pool{}; pool.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO; pool.queueFamilyIndex = queueFamily;
@@ -338,11 +397,35 @@ WsiResult VulkanClearRenderer::makeSwapchain(uint32_t width, uint32_t height) {
     VkSubpassDependency dependency{}; dependency.srcSubpass = VK_SUBPASS_EXTERNAL; dependency.dstSubpass = 0;
     dependency.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
     dependency.dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT; dependency.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    // Map mode: one stencil image per swapchain extent, shared by both frame slots. Its load-op clear
+    // and the path pipelines' stencil writes must wait for the previous submission's stencil writes
+    // (Khronos synchronization example "swapchain image with depth attachment"): external->0 over the
+    // early+late fragment-test stages. The stencil is never stored or sampled after the pass.
+    VkAttachmentDescription attachments[2]{color, {}};
+    VkAttachmentReference stencilReference{1, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
+    VkSubpassDependency dependencies[2]{dependency, {}};
+    if (map) {
+        attachments[1].format = map->stencilFormat(); attachments[1].samples = VK_SAMPLE_COUNT_1_BIT;
+        attachments[1].loadOp = attachments[1].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        attachments[1].storeOp = attachments[1].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        attachments[1].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        attachments[1].finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        subpass.pDepthStencilAttachment = &stencilReference;
+        dependencies[1].srcSubpass = VK_SUBPASS_EXTERNAL; dependencies[1].dstSubpass = 0;
+        dependencies[1].srcStageMask = dependencies[1].dstStageMask =
+            VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+        dependencies[1].srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+        dependencies[1].dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    }
     VkRenderPassCreateInfo pass{}; pass.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
-    pass.attachmentCount = 1; pass.pAttachments = &color; pass.subpassCount = 1; pass.pSubpasses = &subpass;
-    pass.dependencyCount = 1; pass.pDependencies = &dependency;
+    pass.attachmentCount = map ? 2 : 1; pass.pAttachments = attachments; pass.subpassCount = 1; pass.pSubpasses = &subpass;
+    pass.dependencyCount = map ? 2 : 1; pass.pDependencies = dependencies;
     result = api.vkCreateRenderPass(device, &pass, nullptr, &renderPass);
     if (result != VK_SUCCESS) return failure("create_render_pass", result);
+    if (map) {
+        result = map->target(renderPass, extent.width, extent.height);
+        if (result != VK_SUCCESS) return failure("map_target", result);
+    }
     for (size_t i = 0; i < handles.size(); ++i) {
         Image& image = images[i]; image.image = handles[i];
         VkImageViewCreateInfo view{}; view.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
@@ -351,7 +434,8 @@ WsiResult VulkanClearRenderer::makeSwapchain(uint32_t width, uint32_t height) {
         result = api.vkCreateImageView(device, &view, nullptr, &image.view);
         if (result != VK_SUCCESS) return failure("create_image_view", result);
         VkFramebufferCreateInfo framebuffer{}; framebuffer.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
-        framebuffer.renderPass = renderPass; framebuffer.attachmentCount = 1; framebuffer.pAttachments = &image.view;
+        VkImageView views[2]{image.view, map ? map->stencilView() : VK_NULL_HANDLE};
+        framebuffer.renderPass = renderPass; framebuffer.attachmentCount = map ? 2 : 1; framebuffer.pAttachments = views;
         framebuffer.width = extent.width; framebuffer.height = extent.height; framebuffer.layers = 1;
         result = api.vkCreateFramebuffer(device, &framebuffer, nullptr, &image.framebuffer);
         if (result != VK_SUCCESS) return failure("create_framebuffer", result);
@@ -372,7 +456,8 @@ WsiResult VulkanClearRenderer::makeSwapchain(uint32_t width, uint32_t height) {
     requestedWidth = width; requestedHeight = height;
     record("vk.swapchain width=" + std::to_string(extent.width) + " height=" + std::to_string(extent.height) +
         " format=" + std::to_string(format) + " colorspace=" + std::to_string(selected.colorSpace) +
-        " images=" + std::to_string(images.size()) + " samples=1 clear_only=" + std::to_string(flat ? 0 : 1) +
+        " images=" + std::to_string(images.size()) + " samples=1 clear_only=" + std::to_string(flat || map ? 0 : 1) +
+        " map=" + std::to_string(map ? 1 : 0) +
         " logical_w=" + std::to_string(logicalExtent.width) + " logical_h=" + std::to_string(logicalExtent.height) +
         " transform=" + std::to_string(preTransform));
     return {WsiAction::Presented, VK_SUCCESS, "swapchain_ready"};
@@ -392,6 +477,12 @@ WsiResult VulkanClearRenderer::draw(uint32_t width, uint32_t height) {
         if (restored.action != WsiAction::Presented) return restored;
     }
     if (!device || !surface) return {WsiAction::Deferred, VK_SUCCESS, "suspended"};
+    if (flat) {
+        VkResult prepared = flat->ready();
+        if (prepared == VK_NOT_READY) return {WsiAction::Deferred, prepared, "flat_prepare"};
+        if (prepared != VK_SUCCESS) return failure("flat_prepare", prepared);
+        if (!submitSerial) record(flat->record());
+    }
     if (!swapchain || recreate || width != requestedWidth || height != requestedHeight) {
         WsiResult made = makeSwapchain(width, height);
         if (made.action != WsiAction::Presented) return made;
@@ -403,6 +494,13 @@ WsiResult VulkanClearRenderer::draw(uint32_t width, uint32_t height) {
         if (result == VK_TIMEOUT) return {WsiAction::Deferred, result, "submit_fence"};
         if (result != VK_SUCCESS) return failure("submit_fence", result);
         frame.submitPending = false;
+    }
+    // Map mode: this slot's fence is observed, so every submit up to its serial finished (one queue,
+    // in-order). Publish finished fills, start the next one, free fence-retired paths.
+    if (map) {
+        map->completed(frame.serial);
+        map->pump();
+        if (map->failure() != VK_SUCCESS) return failure("map_prepare", map->failure());
     }
     if (!frame.acquirePending) {
         result = api.vkAcquireNextImageKHR(device, swapchain, kWaitNs, frame.acquired, VK_NULL_HANDLE, &frame.acquiredIndex);
@@ -431,11 +529,19 @@ WsiResult VulkanClearRenderer::draw(uint32_t width, uint32_t height) {
     VkClearValue clear{}; clear.color.float32[0] = 0.08f; clear.color.float32[1] = 0.22f;
     clear.color.float32[2] = 0.34f; clear.color.float32[3] = 1.f;
     if (flat) { clear.color.float32[0] = 249.f/255; clear.color.float32[1] = 245.f/255; clear.color.float32[2] = 237.f/255; }
+    if (map) {
+        uint32_t c = map->clearColour();
+        clear.color.float32[0] = ((c >> 16) & 255) / 255.f; clear.color.float32[1] = ((c >> 8) & 255) / 255.f;
+        clear.color.float32[2] = (c & 255) / 255.f;
+    }
+    VkClearValue clears[2]{clear, {}};
+    clears[1].depthStencil = {1.f, 0};
     VkRenderPassBeginInfo render{}; render.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
     render.renderPass = renderPass; render.framebuffer = image.framebuffer; render.renderArea.extent = extent;
-    render.clearValueCount = 1; render.pClearValues = &clear;
+    render.clearValueCount = map ? 2 : 1; render.pClearValues = clears;
     api.vkCmdBeginRenderPass(frame.command, &render, VK_SUBPASS_CONTENTS_INLINE);
     if (flat) flat->draw(frame.command, extent.width, extent.height, flatView.push(logicalExtent.width,logicalExtent.height,preTransform));
+    if (map) map->encode(frame.command, extent.width, extent.height, logicalExtent.width, logicalExtent.height, preTransform);
     api.vkCmdEndRenderPass(frame.command);
     result = api.vkEndCommandBuffer(frame.command);
     if (result != VK_SUCCESS) return failure("end_commands", result);
@@ -454,10 +560,13 @@ WsiResult VulkanClearRenderer::draw(uint32_t width, uint32_t height) {
     // Contract: serial increments only after queue success; this is not display completion.
     // Verification: injected submit failures and real flat draw/readback checks.
     ++submitSerial;
+    frame.serial = submitSerial;
+    if (map) map->submitted(submitSerial);
     uint64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
     if (!lastSubmitReport || now - lastSubmitReport >= 1'000'000'000) {
         record("vk.submit serial=" + std::to_string(submitSerial) + " frame_slot=" + std::to_string(currentFrame) +
             " image_slot=" + std::to_string(index) + " geometry_draws=" + std::to_string(flat ? 1 : 0) + " result=0");
+        if (map) record(map->stats());
         lastSubmitReport = now;
     }
     VkSwapchainPresentFenceInfoEXT presentFence{}; presentFence.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_EXT;
@@ -526,6 +635,8 @@ WsiResult VulkanClearRenderer::retireSwapchain() {
             if (result == VK_ERROR_DEVICE_LOST) deviceLost = true;
             else if (result != VK_SUCCESS) return failure("retire_idle", result);
         }
+        // Every frame-slot submit fence above was observed, so every map submission has finished.
+        if (map && !deviceLost) map->completed(submitSerial);
     }
     // Purpose: identify immutable geometry's last submission only after retirement gates.
     // Invocation: successful retirement, before destroying readers. Contract: device loss
@@ -541,6 +652,7 @@ WsiResult VulkanClearRenderer::retireSwapchain() {
     }
     images.clear();
     if (flat) flat->releaseTarget();
+    if (map) map->releaseTarget();
     if (renderPass) api.vkDestroyRenderPass(device, renderPass, nullptr);
     renderPass = VK_NULL_HANDLE;
     if (swapchain) api.vkDestroySwapchainKHR(device, swapchain, nullptr);
@@ -548,9 +660,12 @@ WsiResult VulkanClearRenderer::retireSwapchain() {
     return {WsiAction::Presented, VK_SUCCESS, "retired"};
 }
 WsiResult VulkanClearRenderer::shutdownLocked() {
+    if (flat && !flat->cancelPreparation()) return {WsiAction::Deferred, VK_NOT_READY, "retire_mapped_writer"};
     if (instance) volkLoadInstanceOnly(instance);
     WsiResult retired = retireSwapchain();
     if (retired.action != WsiAction::Presented) return retired;
+    // Map queue keeps an active fill writer / unfinished readers alive; retry close on a later call.
+    if (map && !map->shutdown(deviceLost)) return {WsiAction::Deferred, VK_NOT_READY, "retire_map_writer"};
     if (flat) flat->shutdown();
     if (device) {
         for (auto& frame : frames) {

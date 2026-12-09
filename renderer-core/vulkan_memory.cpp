@@ -14,16 +14,26 @@ uint64_t clockNs() {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 }
-VkResult VulkanMemory::initialize(VkInstance instance, VkPhysicalDevice physical, VkDevice device) {
-    if (allocator) return VK_ERROR_INITIALIZATION_FAILED;
+VkResult VulkanMemory::initialize(VkInstance instance, VkPhysicalDevice physical, VkDevice device, VkDeviceSize total,
+        bool /* split */) {
+    if (allocator || !total) return VK_ERROR_INITIALIZATION_FAILED;
     VkPhysicalDeviceMemoryProperties properties{};
     vkGetPhysicalDeviceMemoryProperties(physical, &properties);
     if (!properties.memoryHeapCount || properties.memoryHeapCount > VK_MAX_MEMORY_HEAPS)
         return VK_ERROR_FEATURE_NOT_PRESENT;
     std::array<VkDeviceSize, VK_MAX_MEMORY_HEAPS> limits{};
-    for (uint32_t i = 0; i < properties.memoryHeapCount; ++i) limits[i] = ceiling / properties.memoryHeapCount;
+    // Purpose: enforce one combined committed-block ceiling before any driver allocation.
+    // Invocation: every allocator, including map mode's legacy split=false call.
+    // Contract: VMA atomically reserves actual block bytes against each heap quota; their
+    // sum is exactly total. Buffers and images using handle() share these same quotas.
+    // Quotas are fixed: unused capacity on another heap is not borrowed. This bounds VMA
+    // device-memory blocks, not swapchain/driver allocations outside this allocator.
+    // Verification: verify_vulkan_memory_budget exercises real allocation failure/recovery
+    // and checks the reported heap quotas, committed bytes and retained geometry guards.
+    for (uint32_t i = 0; i < properties.memoryHeapCount; ++i)
+        limits[i] = total / properties.memoryHeapCount + (i < total % properties.memoryHeapCount ? 1 : 0);
     VmaAllocatorCreateInfo info{};
-    info.flags = VMA_ALLOCATOR_CREATE_EXTERNALLY_SYNCHRONIZED_BIT;
+    info.flags = 0; // Default VMA synchronization permits disjoint worker/render allocations.
     info.instance = instance; info.physicalDevice = physical; info.device = device;
     info.vulkanApiVersion = VK_API_VERSION_1_1;
     info.preferredLargeHeapBlockSize = 4 * 1024 * 1024;
@@ -56,19 +66,30 @@ VkResult VulkanMemory::allocate(VkDeviceSize bytes, VkBufferUsageFlags usage, bo
     return VK_SUCCESS;
 }
 VkResult VulkanMemory::upload(const std::vector<uint8_t>& bytes, VkBufferUsageFlags usage, Buffer& out) {
-    if (bytes.empty() || bytes.size() > 8 * 1024 * 1024) return VK_ERROR_INITIALIZATION_FAILED;
-    VkResult result = allocate(bytes.size() + 32, usage | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, false, out);
+    VkResult result = reserveUpload(bytes.size(), usage, out);
+    if (result != VK_SUCCESS) return result;
+    result = fillUpload(bytes, out);
+    if (result != VK_SUCCESS) destroy(out);
+    return result;
+}
+VkResult VulkanMemory::reserveUpload(size_t bytes, VkBufferUsageFlags usage, Buffer& out) {
+    if (!bytes || bytes > 8 * 1024 * 1024) return VK_ERROR_INITIALIZATION_FAILED;
+    VkResult result = allocate(bytes + 32, usage | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, false, out);
     if (result != VK_SUCCESS) return result;
     out.offset = 16;
+    return VK_SUCCESS;
+}
+VkResult VulkanMemory::fillUpload(const std::vector<uint8_t>& bytes, Buffer& out) {
+    if (!out.buffer || !out.mapped || out.size != bytes.size()+32 || out.offset != 16)
+        return VK_ERROR_INITIALIZATION_FAILED;
     auto* mapped = static_cast<uint8_t*>(out.mapped);
     uint64_t started = clockNs();
     std::memset(mapped, 0xa5, 16);
     std::memcpy(mapped + 16, bytes.data(), bytes.size());
     std::memset(mapped + 16 + bytes.size(), 0xa5, 16);
     out.fillNs = clockNs() - started; started = clockNs();
-    result = vmaFlushAllocation(allocator, out.allocation, 0, out.size);
+    VkResult result = vmaFlushAllocation(allocator, out.allocation, 0, out.size);
     out.flushNs = clockNs() - started;
-    if (result != VK_SUCCESS) destroy(out);
     return result;
 }
 VkResult VulkanMemory::readback(VkDeviceSize bytes, Buffer& out) {

@@ -1,6 +1,7 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #include "flat_push.glsl"
+#include "map_position.glsl"
 // Purpose: port the exact TileGpuRenderer flat geometry transform to Vulkan.
 // Invocation: opaque triangle fill/indexed stroke pipeline. Contract: one Y flip and
 // GL -1..1 depth to Vulkan 0..1 conversion, preserving local XY/offset interpolation.
@@ -15,6 +16,5 @@ void main() {
     tile = position + offset * push.parameters.x;
     expansion = offset;
     analyticDisk = disk;
-    vec4 clipPosition = push.camera * vec4(tile * push.transform.xy + push.transform.zw, 0.0, 1.0);
-    gl_Position = vec4(clipPosition.x, -clipPosition.y, (clipPosition.z + clipPosition.w) * 0.5, clipPosition.w);
+    gl_Position = mapPosition(tile,push.camera,push.transform);
 }
