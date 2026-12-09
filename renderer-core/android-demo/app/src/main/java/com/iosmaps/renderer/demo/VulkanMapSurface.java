@@ -44,8 +44,6 @@ final class VulkanMapSurface extends SurfaceView implements MapGpuBackend, Surfa
         int entries = (int) Math.max(64, Math.min(65536, rules.dbl("TESTAPP_VK_ENTRIES", 65536d)));
         int cacheMb = (int) Math.max(1, Math.min(logicalMb - 1, rules.dbl("TESTAPP_VK_CACHE_MB", 160d)));
         int maxPaths = (int) Math.max(1, Math.min(entries - 1, rules.dbl("TESTAPP_VK_MAX_PATHS", 40000d)));
-        // Native fill batch per frame = the planner's per-frame offer budget, whole MiB 1..8 (read once per session).
-        int fillMb = (int) Math.max(1, Math.min(8, Math.round(rules.dbl("TESTAPP_VK_OFFER_MB", 2d))));
         Runnable again = this::requestRender;
         owner = new VulkanSurfaceOwner<>((surface, epoch) -> {
             VulkanClearSession session = new VulkanClearSession(surface, validation, generation);
@@ -55,7 +53,7 @@ final class VulkanMapSurface extends SurfaceView implements MapGpuBackend, Surfa
             return new VulkanSurfaceOwner.Session() {
                 @Override public int start(int w, int h) {
                     if (flat != null) { session.geometry(flat); flat.camera(session,scene); }
-                    if (planner != null) session.mapCreate(generation, gpuMb, logicalMb, entries, cacheMb, maxPaths, fillMb);
+                    if (planner != null) session.mapCreate(generation, gpuMb, logicalMb, entries, cacheMb, maxPaths);
                     return session.start(w,h,forceFailure);
                 }
                 @Override public int draw(int w, int h) {

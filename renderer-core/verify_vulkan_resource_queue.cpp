@@ -63,7 +63,7 @@ int main(int argc,char** argv) {
                 switch(invalid) {
                     case 0:bad.pendingBytes=0;break;case 1:bad.pendingBytes=256*1024*1024+1;break;
                     case 2:bad.logicalBytes=bad.pendingBytes-1;break;case 3:bad.jobs=0;break;
-                    case 4:bad.jobs=8193;break;case 5:bad.entries=bad.jobs-1;break;
+                    case 4:bad.jobs=65537;break;case 5:bad.entries=bad.jobs-1;break;
                     case 6:bad.entries=65537;break;case 7:bad.retirePerPump=0;break;case 8:bad.retirePerPump=1025;break;
                     case 9:bad.fillBytes=0;break;case 10:bad.fillBytes=bad.pendingBytes+1;break;
                 }

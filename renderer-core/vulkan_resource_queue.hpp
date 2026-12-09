@@ -15,15 +15,18 @@ namespace iosmaps {
 // textures/targets and source copies remain separately observable. One fill worker only.
 // Verification: invalid limits reject and pending/live/retired bytes stay charged together.
 // jobs = pending (queued + filling) paths; fillBytes = source bytes one fill batch may carry (a batch
-// always takes at least one path). Claude 2026-12-10: jobs 8 -> 1024 (cap 64 -> 8192) and fillBytes
-// added, because one path per frame filled the screen in minutes (emulator run 48353755384).
+// always takes at least one path). 2026-12-10 (emulator run 48353755384 filled one path per frame): iOS
+// VectorKit 24B156 (REA: ggl::MetalRenderItemEncoder::doEncode -> MetalResourceManager::upload) copies every
+// dirty buffer a frame draws, with no per-frame upload cap, so a batch takes everything queued up to the
+// existing one-job limit (VulkanFlatGeometry::maxBytes); jobs defaults to the entry table size (no separate
+// count cap) and pendingBytes stays the back-pressure. Host tests lower fillBytes to exercise splitting.
 struct VulkanQueueLimits {
-    size_t pendingBytes = 16*1024*1024, logicalBytes = 192*1024*1024, fillBytes = 2*1024*1024;
-    size_t jobs = 1024, entries = 8192, retirePerPump = 32;
+    size_t pendingBytes = 16*1024*1024, logicalBytes = 192*1024*1024, fillBytes = VulkanFlatGeometry::maxBytes;
+    size_t jobs = 8192, entries = 8192, retirePerPump = 32;
     void validate() const {
         if (!pendingBytes || pendingBytes>256*1024*1024 || logicalBytes<pendingBytes || logicalBytes>1024*1024*1024 ||
                 !fillBytes || fillBytes>pendingBytes || fillBytes>VulkanFlatGeometry::maxBytes ||
-                !jobs || jobs>8192 || entries<jobs || entries>65536 || !retirePerPump || retirePerPump>1024)
+                !jobs || jobs>65536 || entries<jobs || entries>65536 || !retirePerPump || retirePerPump>1024)
             throw std::invalid_argument("queue_limits");
     }
 };

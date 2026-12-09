@@ -167,15 +167,14 @@ Java_com_iosmaps_renderer_demo_VulkanClearSession_flatCamera(JNIEnv* env, jclass
 // Verification: host strict syntax (clang + NDK headers); Android behaviour via the emulator CI gate.
 extern "C" JNIEXPORT void JNICALL
 Java_com_iosmaps_renderer_demo_VulkanClearSession_mapCreate(JNIEnv* env, jclass, jlong handle, jlong generation, jint physicalMb,
-        jint logicalMb, jint entries, jint cacheMb, jint maxPaths, jint fillMb) {
+        jint logicalMb, jint entries, jint cacheMb, jint maxPaths) {
     try {
         if (generation <= 0 || physicalMb < 8 || physicalMb > 512 || logicalMb < 16 || logicalMb > 1024 || entries < 8 ||
-                cacheMb < 1 || maxPaths < 1 || fillMb < 1 || fillMb > 8)
+                cacheMb < 1 || maxPaths < 1)
             throw std::invalid_argument("map_create_arguments");
         iosmaps::VulkanQueueLimits limits;   // VulkanMapPass validates the whole set (entries <= 65536, cache inside queue)
         limits.logicalBytes = static_cast<size_t>(logicalMb) << 20; limits.entries = static_cast<size_t>(entries);
-        // One fill batch per frame carries up to the planner's per-frame offer budget (TESTAPP_VK_OFFER_MB).
-        limits.fillBytes = static_cast<size_t>(fillMb) << 20; limits.jobs = std::min(limits.jobs, limits.entries);
+        limits.jobs = std::min(limits.jobs, limits.entries);   // no count cap beyond the entry table (live key may lower it)
         iosmaps::VulkanMapBudget budget;
         budget.cacheBytes = static_cast<size_t>(cacheMb) << 20; budget.maxPaths = static_cast<size_t>(maxPaths);
         session(handle).renderer.setMap(std::make_unique<iosmaps::VulkanMapPass>(static_cast<uint64_t>(generation),
