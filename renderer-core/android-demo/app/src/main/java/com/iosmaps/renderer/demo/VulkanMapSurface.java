@@ -31,13 +31,14 @@ final class VulkanMapSurface extends SurfaceView implements MapGpuBackend, Surfa
         super(context);
         this.generation = generation;
         hint = new GlPerfHint(context);
-        // "Vulkan map" (Build 2 Step 6a): live key TESTAPP_VK_MAP=1 turns the Debug Vulkan clear test into the full
+        // "Vulkan map" (Build 2 Step 6a): live key TESTAPP_VK_MAP (default 1 since 2026-12-10 so a phone build shows the map;
+        // 0 = the old clear-only test) turns the Debug Vulkan clear test into the full
         // ordered flat map planned by VulkanMapPlanner (same policy/layers as GLES, no fades yet). Native limits are
         // live keys too: TESTAPP_VK_GPU_MB (per-heap VMA limit, 256), TESTAPP_VK_LOGICAL_MB (queue admission, 192),
         // TESTAPP_VK_ENTRIES (queue ids, 65536), and the NATIVE tile cache (since 2026-12-09) TESTAPP_VK_CACHE_MB (160, kept
         // below LOGICAL_MB) and TESTAPP_VK_MAX_PATHS (40000, kept below ENTRIES). All are read once per session creation.
         com.iosmaps.rea.flyover.FlyoverRules rules = com.iosmaps.rea.flyover.FlyoverRules.INSTANCE;
-        boolean mapMode = flat == null && rules.dbl("TESTAPP_VK_MAP", 0d) > 0d;
+        boolean mapMode = flat == null && rules.dbl("TESTAPP_VK_MAP", 1d) > 0d;
         int gpuMb = (int) Math.max(8, Math.min(512, rules.dbl("TESTAPP_VK_GPU_MB", 256d)));
         int logicalMb = (int) Math.max(16, Math.min(1024, rules.dbl("TESTAPP_VK_LOGICAL_MB", 192d)));
         int entries = (int) Math.max(64, Math.min(65536, rules.dbl("TESTAPP_VK_ENTRIES", 65536d)));
