@@ -61,3 +61,5 @@
 
 - 3D mode uses much less memory: once a tile's 3D buildings and streets are on the GPU, the app drops its own copy and reloads it from the saved copy only if needed again.
 - Adds decode_material_raster for the iOS ground material raster (chapter 155) so 3D ground can take per-pixel material colours; it matches the python reference on host checks but has not been tested on a device.
+
+- 2026-12-09 00:17 Add isolated emulator capture scaffold using real app zoom/pan controls, retaining Perfetto/video/bounded logs and failure artifacts; existing app unchanged. Syntax/action-pin/physical-device guard checks passed; Android compile and remote execution pending; acceptance_proven=false.

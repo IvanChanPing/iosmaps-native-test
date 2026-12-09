@@ -1,0 +1,92 @@
+# Purpose: run the existing full app without making its owner install test APKs.
+# Invocation: manual dispatch on the isolated diagnostic branch only.
+# Contract: no production release, secrets or product changes; KVM is required.
+# SwiftShader graphics are recorded as such, never compared to phone GPU timings.
+# Verification: local YAML/shell checks; run artifacts establish actual execution.
+name: Capture native map on emulator
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-map-emulator-capture
+  cancel-in-progress: false
+
+jobs:
+  capture:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      NATIVE_TEST_DIAGNOSTIC_URL: ''
+      NAV_TTS_TOKEN: ''
+    steps:
+      - name: Check out the selected diagnostic revision
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+
+      - name: Set up Java
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@0b6dd653ba04f4f93bf581ec31e66cbd7dcb644d
+
+      - name: Install the existing app toolchain
+        run: |
+          set -euo pipefail
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-37.1" "build-tools;36.0.0" \
+            "cmake;3.22.1" "ndk;28.2.13676358"
+
+      - name: Build unchanged app for the isolated emulator
+        run: |
+          set -euo pipefail
+          bash ./gradlew --no-daemon --max-workers=2 \
+            -Dorg.gradle.jvmargs=-Xmx4g \
+            -Pkotlin.compiler.execution.strategy=in-process \
+            -p renderer-core/android-demo :app:assembleDebug
+          cp renderer-core/android-demo/app/build/outputs/apk/debug/app-debug.apk iosmaps-native-test-debug.apk
+          unzip -Z1 iosmaps-native-test-debug.apk | grep '^lib/x86_64/libiosmaps_renderer.so$'
+          mkdir -p capture-metadata
+          sha256sum iosmaps-native-test-debug.apk > capture-metadata/apk.sha256
+          git rev-parse HEAD > capture-metadata/source-commit.txt
+
+      - name: Require hardware virtualization
+        run: |
+          set -euo pipefail
+          test -e /dev/kvm
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          test -r /dev/kvm
+          test -w /dev/kvm
+
+      - name: Drive the map and retain diagnostic evidence
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
+        with:
+          api-level: 35
+          arch: x86_64
+          target: google_apis
+          profile: pixel_7_pro
+          ram-size: 3072M
+          disable-animations: false
+          disable-linux-hw-accel: false
+          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim
+          script: |
+            adb -s "$ANDROID_SERIAL" install iosmaps-native-test-debug.apk
+            python3 renderer-core/tools/diagnostics/capture_emulator.py --out capture
+
+      - name: Preserve captures even when the scenario fails
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: native-map-capture-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            capture/
+            capture-metadata/
+          if-no-files-found: warn
+          retention-days: 7
