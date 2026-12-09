@@ -79,11 +79,23 @@ VkResult VulkanMemory::upload(const std::vector<uint8_t>& bytes, VkBufferUsageFl
 }
 VkResult VulkanMemory::reserveUpload(size_t bytes, VkBufferUsageFlags usage, Buffer& out) {
     if (!bytes || bytes > 8 * 1024 * 1024) return VK_ERROR_INITIALIZATION_FAILED;
+    // Purpose: preserve fatal page-allocation results instead of replacing them with a retry.
+    // Invocation: queue/flat upload reservation on the render owner. Contract: only host/device
+    // memory pressure permits a smaller dedicated allocation. An atom-rounded range too large
+    // for a page goes directly to dedicated storage; it is not an allocation failure. If both
+    // attempts fail from pressure, preserve the first result; a later fatal error takes priority.
+    // Verification: injected dispatch-result regression plus real paged/dedicated budget checks.
+    auto pressure = [](VkResult result) {
+        return result == VK_ERROR_OUT_OF_DEVICE_MEMORY || result == VK_ERROR_OUT_OF_HOST_MEMORY;
+    };
+    VkResult pageResult = VK_SUCCESS;
     if (pageBytes && !out.buffer && !((usage | VK_BUFFER_USAGE_TRANSFER_SRC_BIT) & ~pageUsage) &&
-            bytes + 32 <= pageBytes && reservePaged(bytes, out) == VK_SUCCESS)
-        return VK_SUCCESS;
+            ((static_cast<VkDeviceSize>(bytes) + 32 + atom - 1) & ~(atom - 1)) <= pageBytes) {
+        pageResult = reservePaged(bytes, out);
+        if (pageResult == VK_SUCCESS || !pressure(pageResult)) return pageResult;
+    }
     VkResult result = allocate(bytes + 32, usage | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, false, out);
-    if (result != VK_SUCCESS) return result;
+    if (result != VK_SUCCESS) return pageResult != VK_SUCCESS && pressure(result) ? pageResult : result;
     out.offset = 16;
     return VK_SUCCESS;
 }
@@ -127,7 +139,7 @@ VkResult VulkanMemory::usePages(VkDeviceSize bytes) {
 }
 // Purpose: one upload reservation as a range of a shared page (first page with room, else a new page).
 // Invocation: reserveUpload on the render owner only. Contract: failure leaves `out` empty and no new
-// page (the caller then tries a dedicated buffer); allocationNs covers search + any page creation.
+// page. Only pressure results permit the caller's dedicated fallback; allocationNs covers search + page creation.
 VkResult VulkanMemory::reservePaged(size_t bytes, Buffer& out) {
     uint64_t started = clockNs();
     VmaVirtualAllocationCreateInfo info{};

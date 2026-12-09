@@ -1,5 +1,6 @@
 # Changelog
 
+- 2026-12-10: The Vulkan test map no longer retries and hides a serious graphics error when it runs out of room in its shared memory blocks; only a real "memory full" falls back to a separate block.
 - 2026-12-10: If the Vulkan test map cannot load a tile's building outlines, it now switches back to the normal map instead of quietly leaving those buildings out.
 - 2026-12-10: The Vulkan test map no longer gives up on a frame while waiting for the screen to free a picture. It used to stop waiting after 16 ms, just short of one 60 Hz screen refresh, so about 30 frames per pan were thrown away and redone. It now waits up to one second, like the iPhone does.
 - 2026-12-10: The Vulkan test map now loads new map shapes only while a frame has time left (4 ms of loading work per frame, the same limit the normal map uses), so loading a lot at once no longer makes the map stutter.

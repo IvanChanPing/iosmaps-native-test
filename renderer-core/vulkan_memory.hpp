@@ -64,8 +64,9 @@ public:
     VkDeviceSize committed() const;
     // Purpose: switch later upload reservations to shared pages of `bytes` (64KiB..8MiB).
     // Invocation: once after initialize, before any reservation (VulkanMapPass::initialize).
-    // Contract: larger requests, other usages and a page that cannot be created fall back to a
-    // dedicated buffer. Verification: paged queue/budget host checks (bytes, guards, fences).
+    // Contract: larger atom-rounded requests, other usages and host/device allocation pressure
+    // fall back to a dedicated buffer. Other page failures propagate unchanged without retry.
+    // Verification: paged queue/budget checks plus injected error-result propagation cases.
     VkResult usePages(VkDeviceSize bytes);
     size_t pageCount() const { return pages.size(); }
     size_t rangeCount() const { return ranges; }

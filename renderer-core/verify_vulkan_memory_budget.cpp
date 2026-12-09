@@ -5,8 +5,8 @@
 
 namespace {
 // Purpose: retain the real device until every test allocation is released, including failures.
-// Invocation: each budget case below. Contract: isolated host test only; no application waits
-// or fake allocation results. Verification: scope exit destroys buffers/image before allocator.
+// Invocation: real-pressure and injected-result cases below. Contract: isolated host test only;
+// no application waits. Verification: scope exit destroys buffers/image before allocator.
 struct BudgetScope {
     VulkanMemory memory;
     std::vector<VulkanMemory::Buffer> buffers;
@@ -18,6 +18,78 @@ struct BudgetScope {
         memory.shutdown();
     }
 };
+
+// Purpose: exercise the production VMA/page route without losing the real host GPU.
+// Invocation: scoped volk table import below, only in this isolated single-threaded verifier.
+// Contract: replace only vkCreateBuffer's first two results; all other dispatch and successful
+// fallback allocations use the real driver and captured geometry. Restore the global resolver
+// immediately after VMA captures its table. These are injected-result tests, not device-loss tests.
+PFN_vkGetDeviceProcAddr originalResolver = nullptr;
+PFN_vkCreateBuffer originalCreateBuffer = nullptr;
+VkResult firstCreateResult = VK_SUCCESS;
+VkResult secondCreateResult = VK_SUCCESS;
+unsigned createCalls = 0;
+VKAPI_ATTR VkResult VKAPI_CALL checkedCreateBuffer(VkDevice device, const VkBufferCreateInfo* info,
+        const VkAllocationCallbacks* allocator, VkBuffer* buffer) {
+    ++createCalls;
+    VkResult injected = createCalls == 1 ? firstCreateResult : createCalls == 2 ? secondCreateResult : VK_SUCCESS;
+    if (injected != VK_SUCCESS) {
+        *buffer = VK_NULL_HANDLE;
+        return injected;
+    }
+    return originalCreateBuffer(device, info, allocator, buffer);
+}
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL checkedResolver(VkDevice device, const char* name) {
+    if (std::strcmp(name, "vkCreateBuffer") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(checkedCreateBuffer);
+    return originalResolver(device, name);
+}
+struct ResolverScope {
+    PFN_vkGetDeviceProcAddr saved = vkGetDeviceProcAddr;
+    explicit ResolverScope(VkDevice device) {
+        originalResolver = saved;
+        originalCreateBuffer = reinterpret_cast<PFN_vkCreateBuffer>(saved(device, "vkCreateBuffer"));
+        vkGetDeviceProcAddr = checkedResolver;
+    }
+    ~ResolverScope() { vkGetDeviceProcAddr = saved; }
+};
+
+void verifyPageErrors(Target& target, const VulkanFlatGeometry& geometry) {
+    unsigned cases = 0;
+    struct Fault { VkResult first, second, expected; unsigned calls; };
+    const Fault faults[]{
+        {VK_ERROR_DEVICE_LOST, VK_SUCCESS, VK_ERROR_DEVICE_LOST, 1},
+        {VK_ERROR_MEMORY_MAP_FAILED, VK_SUCCESS, VK_ERROR_MEMORY_MAP_FAILED, 1},
+        {VK_ERROR_INITIALIZATION_FAILED, VK_SUCCESS, VK_ERROR_INITIALIZATION_FAILED, 1},
+        {VK_ERROR_UNKNOWN, VK_SUCCESS, VK_ERROR_UNKNOWN, 1},
+        {VK_ERROR_OUT_OF_HOST_MEMORY, VK_SUCCESS, VK_SUCCESS, 2},
+        {VK_ERROR_OUT_OF_DEVICE_MEMORY, VK_SUCCESS, VK_SUCCESS, 2},
+        {VK_ERROR_OUT_OF_HOST_MEMORY, VK_ERROR_OUT_OF_DEVICE_MEMORY, VK_ERROR_OUT_OF_HOST_MEMORY, 2},
+        {VK_ERROR_OUT_OF_DEVICE_MEMORY, VK_ERROR_OUT_OF_HOST_MEMORY, VK_ERROR_OUT_OF_DEVICE_MEMORY, 2},
+        {VK_ERROR_OUT_OF_HOST_MEMORY, VK_ERROR_DEVICE_LOST, VK_ERROR_DEVICE_LOST, 2}
+    };
+    for (const auto& fault : faults) {
+        BudgetScope scope;
+        {
+            ResolverScope resolver(target.device);
+            check(scope.memory.initialize(target.instance, target.physical, target.device), "error_case_init");
+        }
+        check(scope.memory.usePages(128 * 1024), "error_case_pages");
+        firstCreateResult = fault.first; secondCreateResult = fault.second; createCalls = 0;
+        VulkanMemory::Buffer buffer;
+        VkResult result = scope.memory.upload(geometry.vertices, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, buffer);
+        // Own any successful fallback before asserting, so a failing regression still cleans up.
+        if (buffer.buffer) scope.buffers.push_back(buffer);
+        require(result == fault.expected, "paged_error_result_replaced");
+        require(createCalls == fault.calls, "paged_error_retry_count");
+        require(scope.memory.pageCount() == 0 && scope.memory.rangeCount() == 0, "failed_page_leaked");
+        if (result == VK_SUCCESS) require(!buffer.page, "pressure_did_not_use_dedicated_fallback");
+        else require(!buffer.buffer && !buffer.allocation, "fatal_page_retained_output");
+        ++cases;
+    }
+    firstCreateResult = secondCreateResult = VK_SUCCESS;
+    std::cout << "VULKAN_PAGED_ERROR_PASS injected_cases=" << cases << " fatal_no_retry pressure_real_fallback first_pressure later_fatal\n";
+}
 }
 
 // Purpose: verify the combined VMA ceiling with actual driver allocations and captured map bytes.
@@ -33,6 +105,7 @@ int main(int argc, char** argv) {
         std::string prefix = std::string(argv[1]) + "/stroke";
         VulkanFlatGeometry geometry{read(prefix + ".vertices"), read(prefix + ".indices16"), false, true};
         Target target; target.initialize(geometry);
+        verifyPageErrors(target, geometry);
         VkPhysicalDeviceMemoryProperties actual{};
         vkGetPhysicalDeviceMemoryProperties(target.physical, &actual);
         constexpr VkDeviceSize limit = 2ull << 20;
