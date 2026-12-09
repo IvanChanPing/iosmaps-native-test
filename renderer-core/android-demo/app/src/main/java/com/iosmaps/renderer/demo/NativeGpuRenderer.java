@@ -238,9 +238,14 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         NavGlLayer.DrawList navigation = nav.snapshot();
         drawMapFrame(gl, s);
         if (failed || owner == 0 || width <= 0 || height <= 0) return;
+        // Trace sections map.* (Claude 2026-12-09): Perfetto run 48224945775 put 21k glGetError round trips (38 s) all
+        // directly under onDrawFrame; these name each stage so the next trace attributes every sync to its pass.
+        android.os.Trace.beginSection("map.nav");
         try { nav.draw(s, navigation, width, height, labelCamera); }   // same camera that produced this frame's building depth
         catch (RuntimeException error) { DiagLog.log("iosnav gl-layer failed: " + error); fail(error); return; }
-        glass.draw(width, height, s == null ? 3f : s.density);
+        finally { android.os.Trace.endSection(); }
+        android.os.Trace.beginSection("map.glass");
+        try { glass.draw(width, height, s == null ? 3f : s.density); } finally { android.os.Trace.endSection(); }
     }
 
     private void drawMapFrame(GL10 gl, Scene value) {
@@ -250,7 +255,8 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             liveDepthDrawn = false;
             setPitch(owner, value == null ? 0f : value.pitch);   // camera pitch for this frame (begin builds the camera)
             setBearing(owner, value == null ? 0f : value.bearing);
-            begin(owner, width, height);
+            android.os.Trace.beginSection("map.begin");
+            try { begin(owner, width, height); } finally { android.os.Trace.endSection(); }
             if (value == null) return;
             // Purpose: pure satellite bypasses every vector, label, tree and fade path (iOS mode 3).
             // Invocation: GL frame. Contract: reuse native camera; Activity overlays remain above GL.
@@ -291,7 +297,8 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             if (TileStore.pressureLevel() >= 2 && (complete != null || transitionFrom != null || prevTiles != null || !fades.isEmpty())) {
                 resetSceneHold(); perfPressureResets++;
             }
-            value = holdOrSwitch(value);
+            android.os.Trace.beginSection("map.hold");
+            try { value = holdOrSwitch(value); } finally { android.os.Trace.endSection(); }
             long now = System.nanoTime(); // sample after holdOrSwitch can commit the shared transition start
             // Flyover photo ground (NativeMapView.flyoverSatelliteGround): the raster replaces the vector ground, so
             // vector tile fades are off (their layer would blend the standard map over the photos).
@@ -318,6 +325,8 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
                 begin(owner, width, height);
             }
             java.util.ArrayList<Tile> drawn = new java.util.ArrayList<>(value.tiles.length);
+            android.os.Trace.beginSection("map.tiles");
+            try {
             for (Tile tile : value.tiles) {
                 Fade fade = fading.isEmpty() ? null : fades.get(tile.geometry);
                 if (fade != null) {
@@ -341,6 +350,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
                     if (render(held, value, styles, z)) drawn.add(held);
                 }
             }
+            } finally { android.os.Trace.endSection(); }
             // Empty-frame trace (Claude 2026-12-08, video 07:38 ~0:03: one frame of street labels on bare cream during a
             // zoom-out). Counts frames whose map pass drew no tile at all, split by whether the scene even had tiles,
             // and whether an outgoing fade picture was under it. gl line: emptyFrames / emptyScene / emptyNoFade.
@@ -1478,7 +1488,9 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         // frame spent 25 ms in this per-piece path. Budget by measured TIME instead (>=1 piece per frame still progresses).
         if (uploadPiecesFrame > 0 && uploadNanosFrame >= UPLOAD_TIME_BUDGET_NS) return false;
         long t = System.nanoTime();
-        item.paths.put(path.gpuId, add(owner, path.vertexBytes(), path.indexBytes(), path.wideIndices(), path.isStroke()));
+        android.os.Trace.beginSection("map.upload");
+        try { item.paths.put(path.gpuId, add(owner, path.vertexBytes(), path.indexBytes(), path.wideIndices(), path.isStroke())); }
+        finally { android.os.Trace.endSection(); }
         item.bytes += path.byteSize(); gpuBytes += path.byteSize();
         uploadNanosFrame += System.nanoTime() - t;
         uploadedThisFrame += path.byteSize(); uploadPiecesFrame++;
