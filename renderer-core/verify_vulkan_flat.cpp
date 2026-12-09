@@ -2,6 +2,7 @@
 #include "tile_gpu_renderer.hpp"
 #include "host_egl_context.hpp"
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <iterator>
 #include <memory>
@@ -172,7 +173,10 @@ struct Target {
     VkFence fence = VK_NULL_HANDLE;
     VulkanMemory::Buffer pixels, vertexCopy, indexCopy;
 
-    void initialize(const VulkanFlatGeometry& geometry, bool stencilTarget = false) {
+    // Optional host-test capability setup; existing callers retain the original device contract.
+    // The callback appends queried features/extensions and keeps their storage alive through creation.
+    void initialize(const VulkanFlatGeometry& geometry, bool stencilTarget = false,
+            const std::function<void(VkPhysicalDevice, VkDeviceCreateInfo&)>& configureDevice = {}) {
         withStencil = stencilTarget;
         check(volkInitialize(), "loader");
         VkApplicationInfo application{}; application.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
@@ -199,6 +203,7 @@ struct Target {
         queues.queueFamilyIndex = family; queues.queueCount = 1; queues.pQueuePriorities = &priority;
         VkDeviceCreateInfo deviceInfo{}; deviceInfo.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
         deviceInfo.queueCreateInfoCount = 1; deviceInfo.pQueueCreateInfos = &queues;
+        if (configureDevice) configureDevice(physical, deviceInfo);
         check(vkCreateDevice(physical, &deviceInfo, nullptr, &device), "device");
         volkLoadDeviceTable(&api, device); api.vkGetDeviceQueue(device, family, 0, &queue);
         pass = std::make_unique<VulkanFlatPass>(geometry);
