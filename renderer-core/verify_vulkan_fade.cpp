@@ -76,7 +76,7 @@ int main(int argc,char** argv) {
                     std::memcpy(backgroundPixel.data(),expected.data()+i,4);foundBackground=true;break;
                 }
                 require(foundBackground,"fade reference has no unpainted background");
-                auto comparison=comparePath(actual,expected,geometry,flat,target.subpixelBits,gles.subpixelBits,backgroundPixel);partial+=comparison.partial;
+                auto comparison=comparePath(actual,expected,geometry,flat,target.subpixelBits,gles.subpixelBits);partial+=comparison.partial;
                 if(comparison.hard) {
                     ++failures;std::cout << "FADE_DIFFERENCE kind=" << name << " wide=" << wide << " camera=" << angle[0] << ',' << angle[1]
                         << " tx=" << tx << " clip=" << clip[0] << " orientation=" << orientation << " alpha=" << alpha << " opaque=" << opaque
@@ -99,7 +99,7 @@ int main(int argc,char** argv) {
                         double distance=0;if(!geometry.stroke)boundaryEvidence(geometry,flat,x+0.5,y+0.5,target.subpixelBits,gles.subpixelBits,false,&distance);
                         if(!geometry.stroke && distance<=1)continue;
                         auto damaged=actual;std::memcpy(damaged.data()+i,backgroundPixel.data(),4);
-                        require(comparePath(damaged,expected,geometry,flat,target.subpixelBits,gles.subpixelBits,backgroundPixel).hard>0,"fade missing-interior control accepted");
+                        require(comparePath(damaged,expected,geometry,flat,target.subpixelBits,gles.subpixelBits).hard>0,"fade missing-interior control accepted");
                         found=true;++negatives;
                     }
                     require(found,"fade negative control has no real interior");

@@ -381,7 +381,7 @@ std::string VulkanMapPass::stats() const {
         " tiles=" + std::to_string(tiles.size()) + " paths=" + std::to_string(pathTile.size()) + " resident_kb=" + std::to_string(residentBytes >> 10) +
         " evicted=" + std::to_string(evictedTiles) + " stale=" + std::to_string(staleTiles) + " over=" + std::to_string(overBudget) +
         " fade_layers=" + std::to_string(fadeLayers) + " fades=" + std::to_string(fadeComposites) + " fade_skipped=" + std::to_string(fadeSkipped) +
-        " completed=" + std::to_string(completedSerial) + " physical_limit_mb=" + std::to_string(physicalLimit >> 20) +
-        (queue ? " " + queue->record() : std::string());
+        " completed=" + std::to_string(completedSerial) + " physical_limit_mb=" + std::to_string(physicalLimit >> 20);
 }
+std::string VulkanMapPass::queueStats() const { return queue ? queue->record() : std::string(); }
 }

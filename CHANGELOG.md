@@ -1,5 +1,6 @@
 # Changelog
 
+- 2026-12-10: The Vulkan test map's diagnostics now report the map's counters and its loading queue's counters on two separate lines, so the end of the line is no longer cut off in the uploaded logs.
 - 2026-12-10: The Vulkan test map can now show Satellite mode: the satellite photos are drawn with Vulkan the same way the normal map draws them (grey between photos while they load). Checked on the server only so far, not yet on a phone.
 - 2026-12-10: The Vulkan test map now fades new map tiles in, and fades the old view out on big jumps, the same way the normal map does (300 ms by default).
 - 2026-12-10: Behind the scenes, the satellite photo layer now has a Vulkan version, checked on the server against the normal OpenGL drawing (same picture, at most one shade step apart). It is not switched on yet, so Satellite mode looks and works the same.

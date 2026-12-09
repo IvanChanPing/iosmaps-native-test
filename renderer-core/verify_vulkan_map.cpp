@@ -23,7 +23,8 @@ void operator delete[](void* pointer, std::size_t) noexcept { std::free(pointer)
 // both drawing the SAME ordered list (fill via stencil winding, translucent stroke, opaque striped wide-index
 // stroke). Checks: offer answers (queued / busy at the entry cap / rejected malformed), nothing recorded before
 // publication, one +id event per published path, exact ordered pixels vs GLES across cameras/clips/offsets
-// (only the existing source-proven fill-boundary rounding allowance of comparePath), a dropped draw is detected,
+// (only comparePath's source-proven edge-rounding allowance: fill and stroke external edges, colour from the
+// GLES side of that edge within one pixel), a dropped draw is detected,
 // a retired path stays allocated until its last submit serial is reported complete, finite shutdown.
 // Verification: this file IS the check; it says nothing about Android/WSI (that is the emulator CI gate).
 namespace {
@@ -66,6 +67,8 @@ int main(int argc, char** argv) {
         { VulkanMapPass defaults(7, 64ull << 20); }   // Codex review 2: public default budget + default queue limits are a valid pair
         VulkanMapPass map(7, 64ull << 20, limits, budget);
         MapScope scope{target, map};
+        // Field lookups span both DiagLog records (map counters + its queue's record).
+        auto allStats = [&map] { return map.stats() + " " + map.queueStats(); };
         check(map.initialize(target.instance, target.physical, target.device), "map_initialize");
         require(map.stencilFormat() == VK_FORMAT_D24_UNORM_S8_UINT, "host stencil choice differs from the target pass");
         check(map.target(target.renderPass, size, size), "map_target");
@@ -75,13 +78,15 @@ int main(int argc, char** argv) {
         require(map.offer(10, 1, fill, false) == 1, "queued duplicate not answered");
         // Tile 10 is needed this frame: a full cache must NOT evict it; the 4th job is answered "busy" instead.
         require(map.offer(20, 4, stroke16, false) == 0, "pending-job cap not answered as busy");
-        require(map.takeEvicted().empty() && field(map.stats(), "over") >= 1, "protected tile evicted under pressure");
+        require(map.takeEvicted().empty() && field(allStats(), "over") >= 1, "protected tile evicted under pressure");
         VulkanFlatGeometry bad{{1, 2, 3}, {}, false, false};
         require(map.offer(20, 5, bad, false) == -1, "malformed geometry not rejected");
 
         const Item items[]{{1, gles.id, false, 0xff276fc0, 0, {0, 0, 0, 0}},
                            {2, glStroke16, true, 0x80ff0000, 1.5f / size, {0, 0, 0, 0}},
                            {3, glStroke32, true, 0xffffffff, 0.75f / size, {8.f, 0, 0, 1.f}}};
+        // Both strokes are drawn in every compared frame (ordered and fade); their external edges may prove ties.
+        const std::vector<EdgeStroke> edges{{&stroke16, items[1].radius}, {&stroke32, items[2].radius}};
         auto list = [&](const float* clip, float tx, size_t n) {
             std::vector<VulkanMapDraw> draws;
             for (size_t i = 0; i < n; ++i) {
@@ -111,7 +116,7 @@ int main(int argc, char** argv) {
         map.frame(0, 0, 0xfff9f5ed, list(full, 0, 3));
         auto blank = target.draw(flat0, record, {}, submitted);
         map.completed(target.completedSerial);
-        require(field(map.stats(), "drawn") == 0 && field(map.stats(), "missing") == 3, "unpublished path recorded");
+        require(field(allStats(), "drawn") == 0 && field(allStats(), "missing") == 3, "unpublished path recorded");
         require(blank == gles.draw(0, 0, 0, full, 0, [](TileGpuRenderer&, uint64_t) {}), "unpublished frame not background");
 
         std::vector<int64_t> events;
@@ -130,12 +135,12 @@ int main(int argc, char** argv) {
         for (float tx : {0.f, 16.f}) {
             auto flat = make_flat_push(size, size, angle[0], angle[1], tx, size, size, clip.data(), 0, 0xff276fc0);
             map.frame(angle[0], angle[1], 0xfff9f5ed, list(clip.data(), tx, 3));
-            uint64_t before = field(map.stats(), "drawn");
+            uint64_t before = field(allStats(), "drawn");
             auto actual = target.draw(flat, record, {}, submitted);
             map.completed(target.completedSerial); map.pump();
-            require(field(map.stats(), "drawn") == before + 3, "published draws not recorded");
+            require(field(allStats(), "drawn") == before + 3, "published draws not recorded");
             auto expected = gles.draw(angle[0], angle[1], tx, clip.data(), 0, glList(clip.data(), tx, 3));
-            auto comparison = comparePath(actual, expected, fill, flat, target.subpixelBits, gles.subpixelBits);
+            auto comparison = comparePath(actual, expected, fill, flat, target.subpixelBits, gles.subpixelBits, edges);
             partial += comparison.partial;
             if (comparison.hard) {
                 ++failed;
@@ -154,7 +159,7 @@ int main(int argc, char** argv) {
             auto dropped = target.draw(flat, record, {}, submitted);
             map.completed(target.completedSerial);
             // This negative control needs existence, not a census of every deliberately damaged pixel.
-            if (clip[0] == 0) { ++fullCases; if (comparePath(dropped, expected, fill, flat, target.subpixelBits, gles.subpixelBits, {249,245,237,255}, true).hard > 0) ++negatives; }
+            if (clip[0] == 0) { ++fullCases; if (comparePath(dropped, expected, fill, flat, target.subpixelBits, gles.subpixelBits, edges, true).hard > 0) ++negatives; }
             ++cases;
         }
         require(failed == 0, "map ordered-frame comparison failed; differences printed above");
@@ -165,7 +170,7 @@ int main(int argc, char** argv) {
         // projected bounds; and the outgoing scene (opaque layer) blended over the whole screen. Every camera/clip, all 8
         // surface orientations, two alphas; the same frame without its blend must differ (negative control).
         int fadeCases = 0, fadeFailed = 0, fadeNegatives = 0, fadeFullCases = 0;
-        uint64_t fadesBefore = field(map.stats(), "fades");
+        uint64_t fadesBefore = field(allStats(), "fades");
         for (auto angle : {std::array<float, 2>{0, 0}, std::array<float, 2>{0.6f, 0.45f}, std::array<float, 2>{0.9f, -1.2f}})
         for (auto clip : {std::array<float, 4>{0, 0, 1, 1}, std::array<float, 4>{0.25f, 0.25f, 0.75f, 0.75f}})
         for (unsigned orientation = 0; orientation < 8; ++orientation)
@@ -211,7 +216,7 @@ int main(int argc, char** argv) {
                 } else renderer.composite(alpha, tx, size, size, clip.data());
             };
             auto expected = gles.draw(angle[0], angle[1], tx, clip.data(), 0, glRecord);
-            auto comparison = comparePath(actual, expected, fill, flat, target.subpixelBits, gles.subpixelBits);
+            auto comparison = comparePath(actual, expected, fill, flat, target.subpixelBits, gles.subpixelBits, edges);
             partial += comparison.partial;
             if (comparison.hard) {
                 ++fadeFailed;
@@ -226,13 +231,13 @@ int main(int argc, char** argv) {
             require(frameWith(true) == actual, "fade repeated frame differs");
             if (clip[0] == 0) {
                 ++fadeFullCases;
-                if (comparePath(frameWith(false), expected, fill, flat, target.subpixelBits, gles.subpixelBits, {249,245,237,255}, true).hard > 0) ++fadeNegatives;
+                if (comparePath(frameWith(false), expected, fill, flat, target.subpixelBits, gles.subpixelBits, edges, true).hard > 0) ++fadeNegatives;
             }
             ++fadeCases;
         }
         require(fadeFailed == 0, "fade frame comparison failed; differences printed above");
         require(fadeNegatives == fadeFullCases, "missing fade blend not detected");
-        require(field(map.stats(), "fades") >= fadesBefore + static_cast<uint64_t>(fadeCases), "fade blends not recorded");
+        require(field(allStats(), "fades") >= fadesBefore + static_cast<uint64_t>(fadeCases), "fade blends not recorded");
 
         // Fence-safe retirement: id 3 was used by the last frame (serial lastSerial); keep its bytes until reported.
         map.frame(0, 0, 0xfff9f5ed, list(full, 0, 3));
@@ -241,25 +246,25 @@ int main(int argc, char** argv) {
         size_t strokeBytes = stroke32.vertices.size() + stroke32.indices.size();
         map.retire({3});
         map.pump();
-        require(field(map.stats(), "retired_bytes") == strokeBytes, "pending GPU reader freed before its fence");
+        require(field(allStats(), "retired_bytes") == strokeBytes, "pending GPU reader freed before its fence");
         map.completed(used); map.pump();
-        require(field(map.stats(), "retired_bytes") == 0, "completed reader not collected");
+        require(field(allStats(), "retired_bytes") == 0, "completed reader not collected");
         // Native residency (Codex F2-F4): pending bits, stale incomplete tile cancelled, LRU complete tile evicted on pressure.
         require((map.pending() & 1) == 1 && map.pending() == 0, "publication pending bit not reported once");
         require(map.offer(30, 6, stroke16, false) == 1 && (map.pending() & 2) == 2, "queued work not reported");
         map.beginFrame(); map.beginFrame();
-        require(map.takeEvicted() == std::vector<int64_t>({30}) && field(map.stats(), "stale") == 1, "stale incomplete tile not dropped");
+        require(map.takeEvicted() == std::vector<int64_t>({30}) && field(allStats(), "stale") == 1, "stale incomplete tile not dropped");
         require(map.offer(40, 7, stroke16, false) == 1, "budget probe 7 not queued");
         require(map.takeEvicted().empty(), "evicted while still inside the budget");
         require(map.offer(40, 8, stroke32, false) == 1, "budget probe 8 not queued");
-        require(map.takeEvicted() == std::vector<int64_t>({10}) && field(map.stats(), "evicted") == 1, "least recently used tile not evicted");
-        require(field(map.stats(), "retired_bytes") > 0, "evicted published paths freed before their fence");
+        require(map.takeEvicted() == std::vector<int64_t>({10}) && field(allStats(), "evicted") == 1, "least recently used tile not evicted");
+        require(field(allStats(), "retired_bytes") > 0, "evicted published paths freed before their fence");
         map.completed(target.submittedSerial); map.pump();
-        require(field(map.stats(), "retired_bytes") == 0, "evicted paths not freed after their fence");
+        require(field(allStats(), "retired_bytes") == 0, "evicted paths not freed after their fence");
         // Codex review 1: an allocation failure at every point of one offer (map records + queue admission) leaves the same
         // records and charges as before (no half-tracked path, no counter drift); the unfaulted retry is then admitted.
         auto snapshot = [&] {
-            std::string s = map.stats();
+            std::string s = allStats();
             std::vector<uint64_t> v;
             for (const char* key : {"tiles", "paths", "watching", "offered", "refused", "rejected", "resident_kb", "queued",
                                     "logical_bytes", "pending_bytes"}) v.push_back(field(s, key));
@@ -282,23 +287,23 @@ int main(int argc, char** argv) {
         require(faulted(40, 9, stroke16) == 1, "existing-tile offer not admitted after its allocation faults");
         size_t existingFaults = faults;
         map.retire({9});
-        require(faulted(50, 11, stroke16) == 1 && field(map.stats(), "tiles") == 2, "new-tile offer not admitted after its allocation faults");
+        require(faulted(50, 11, stroke16) == 1 && field(allStats(), "tiles") == 2, "new-tile offer not admitted after its allocation faults");
         map.retire({11});
-        require(field(map.stats(), "tiles") == 1 && field(map.stats(), "paths") == 2, "emptied tile kept or path record left");
+        require(field(allStats(), "tiles") == 1 && field(allStats(), "paths") == 2, "emptied tile kept or path record left");
         require(existingFaults >= 2 && faults >= existingFaults + 3, "allocation-fault sweep covered too few points");
         // Trim (onTrimMemory = MapLibre TilePyramid::reduceMemoryUse, non-retained tiles only): a protected tile stays; once
         // tile 40 is published and two planning frames old, trim evicts it and reports its key.
-        for (int round = 0; round < 8 && field(map.stats(), "watching") > 0; ++round) { map.pump(); map.awaitPreparation(5'000'000'000); }
+        for (int round = 0; round < 8 && field(allStats(), "watching") > 0; ++round) { map.pump(); map.awaitPreparation(5'000'000'000); }
         map.takeEvents();
         require(map.trim() == 0 && map.takeEvicted().empty(), "trim evicted a protected tile");
         map.beginFrame(); map.beginFrame();
-        require(map.trim() == 1 && map.takeEvicted() == std::vector<int64_t>({40}) && field(map.stats(), "tiles") == 0 &&
-                field(map.stats(), "paths") == 0 && field(map.stats(), "resident_kb") == 0, "trim did not evict the unprotected tile");
+        require(map.trim() == 1 && map.takeEvicted() == std::vector<int64_t>({40}) && field(allStats(), "tiles") == 0 &&
+                field(allStats(), "paths") == 0 && field(allStats(), "resident_kb") == 0, "trim did not evict the unprotected tile");
         map.completed(target.submittedSerial); map.pump();
-        std::string stats = map.stats();
-        std::cout << stats << '\n';
-        require(stats.size() < 480, "map record longer than one DiagLog record");
-        require(field(stats, "committed_bytes") <= (64ull << 20), "map physical limit exceeded");
+        std::string stats = map.stats(), queueStats = map.queueStats();
+        std::cout << stats << '\n' << queueStats << '\n';
+        require(stats.size() < 480 && queueStats.size() < 480, "map/queue record longer than one DiagLog record");
+        require(field(queueStats, "committed_bytes") <= (64ull << 20), "map physical limit exceeded");
         std::cout << "VULKAN_MAP_PASS cases=" << cases << " partial_samples=" << partial << " negative_controls=" << negatives
                   << " offers=queued,busy,rejected events=3 unpublished_skip ordered_pixels repeat retire_fence residency=protect,stale,lru,pending,trim alloc_fault_points=" << faults
                   << " fade_cases=" << fadeCases << " fade_negatives=" << fadeNegatives << " fade=tile,outgoing,orientations8\n";

@@ -603,7 +603,11 @@ WsiResult VulkanClearRenderer::draw(uint32_t width, uint32_t height) {
     if (!lastSubmitReport || now - lastSubmitReport >= 1'000'000'000) {
         record("vk.submit serial=" + std::to_string(submitSerial) + " frame_slot=" + std::to_string(currentFrame) +
             " image_slot=" + std::to_string(index) + " geometry_draws=" + std::to_string(flat ? 1 : 0) + " result=0");
-        if (map) { record(map->stats()); record(map->satelliteStats()); }
+        if (map) {
+            record(map->stats());
+            if (auto queueRecord = map->queueStats(); !queueRecord.empty()) record(queueRecord);
+            record(map->satelliteStats());
+        }
         lastSubmitReport = now;
     }
     VkSwapchainPresentFenceInfoEXT presentFence{}; presentFence.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_EXT;

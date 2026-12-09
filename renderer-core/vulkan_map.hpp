@@ -125,7 +125,10 @@ public:
     std::vector<int64_t> takeEvents();
     VkResult failure() const { return queue ? queue->failure() : VK_SUCCESS; }
     bool shutdown(bool deviceLost);
+    // Two self-describing DiagLog records ("vk.map ..." and "vk.queue ..."), each below VulkanClearRenderer::record's
+    // 480-char cap (2026-12-10: the joined record reached 489 after the 6b fade counters and lost its tail on the phone).
     std::string stats() const;
+    std::string queueStats() const;
 private:
     struct Image { VkImage image = VK_NULL_HANDLE; VmaAllocation allocation = VK_NULL_HANDLE; VkImageView view = VK_NULL_HANDLE; };
     // touched = planning frame (protection); order = per-touch sequence number, unique, so LRU never ties.
