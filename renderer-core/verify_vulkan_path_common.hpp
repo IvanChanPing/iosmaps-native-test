@@ -44,31 +44,34 @@ std::vector<std::array<double,4>> strokeExternalEdges(const EdgeStroke& stroke, 
     const VulkanFlatGeometry& g = *stroke.geometry;
     require(g.stroke && !g.indices.empty(), "edge evidence needs an indexed stroke");
     const size_t indexSize = g.wide ? 4 : 2, count = g.indices.size() / indexSize;
-    auto expanded = [&](size_t n) {
+    auto expanded = [&](size_t n, bool& disk) {
         uint32_t index = 0; std::memcpy(&index, g.indices.data() + n * indexSize, indexSize);   // little-endian host
         require((size_t(index) + 1) * VulkanFlatGeometry::stride <= g.vertices.size(), "edge evidence index");
         const uint8_t* v = g.vertices.data() + size_t(index) * VulkanFlatGeometry::stride;
+        disk = disk || v[10] != 0; // interpolated disk flag: any marked vertex can cause discard
         float position[2]; std::memcpy(position, v, sizeof(position));
         std::array<float,2> tile;
         for (int k = 0; k < 2; ++k)
             tile[k] = position[k] + std::max(static_cast<int8_t>(v[8 + k]) / 127.f, -1.f) * stroke.radius;
         return tile;
     };
-    struct Edge { std::array<double,2> a, b; size_t count = 0; };
+    struct Edge { std::array<double,2> a, b; size_t count = 0; bool disk = false; };
     std::map<std::array<uint32_t,4>, Edge> edges;
     for (size_t t = 0; t + 2 < count; t += 3) {
         std::array<float,2> tiles[3]; std::array<uint32_t,2> keys[3];
-        for (int i = 0; i < 3; ++i) { tiles[i] = expanded(t + i); std::memcpy(keys[i].data(), tiles[i].data(), 8); }
+        bool disk = false;
+        for (int i = 0; i < 3; ++i) { tiles[i] = expanded(t + i, disk); std::memcpy(keys[i].data(), tiles[i].data(), 8); }
         for (int i = 0; i < 3; ++i) {
             int j = (i + 1) % 3, first = keys[i] < keys[j] ? i : j, second = first == i ? j : i;
             auto& edge = edges[{keys[first][0], keys[first][1], keys[second][0], keys[second][1]}];
             edge.a = projectEvidence(push, tiles[first][0], tiles[first][1]);
             edge.b = projectEvidence(push, tiles[second][0], tiles[second][1]);
-            edge.count++;
+            // Count every triangle so discarding cap evidence cannot expose a shared internal edge.
+            edge.count++; edge.disk = edge.disk || disk;
         }
     }
     std::vector<std::array<double,4>> out;
-    for (const auto& pair : edges) if (pair.second.count == 1)
+    for (const auto& pair : edges) if (pair.second.count == 1 && !pair.second.disk)
         out.push_back({pair.second.a[0], pair.second.a[1], pair.second.b[0], pair.second.b[1]});
     return out;
 }
