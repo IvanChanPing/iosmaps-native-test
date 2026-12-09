@@ -126,6 +126,9 @@ jobs:
             adb shell wm size > capture/wm-size.txt; adb shell wm density > capture/wm-density.txt
             adb shell settings put global hide_error_dialogs 1
             adb shell dumpsys SurfaceFlinger | grep -iE 'GLES|renderer|vulkan' > capture/gl-renderer.txt || true
+            # Vulkan inside the guest (Claude 2026-12-09, for Build 2): host log already shows vulkan_mode_selected:swiftshader;
+            # these record whether apps in the emulated phone can use Vulkan and which version. Read-only, failures ignored.
+            { adb shell pm list features | grep -i vulkan; adb shell getprop | grep -i vulkan; adb shell cmd gpu vkjson; } > capture/guest-vulkan.txt 2>&1 || true
             adb logcat -c
             adb push .github/perfetto/map-trace.pbtxt /data/local/tmp/map-trace.pbtxt
             adb shell "cat /data/local/tmp/map-trace.pbtxt | perfetto --txt -c - --background -o /data/misc/perfetto-traces/map.pftrace" > capture/perfetto-start.txt 2>&1 || true
