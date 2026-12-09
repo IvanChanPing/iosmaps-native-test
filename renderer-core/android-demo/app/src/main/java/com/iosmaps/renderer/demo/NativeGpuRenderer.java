@@ -276,7 +276,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             groundRelative = terrainKey < 1.5d;
             frame++;
             IosRoadStyles styles = IosRoadStyles.loaded();
-            float z = (float) (Math.log(16.0 * value.unit / value.density) / Math.log(2));
+            float z = styleZoom(value);
             uploadedThisFrame = 0; deferredThisFrame = 0; freshNanosFrame = residentNanosFrame = freshTilesFrame = 0;
             uploadNanosFrame = stencilNanosFrame = directNanosFrame = 0; uploadPiecesFrame = 0; treeNanosFrame = 0;
             // No-flash hand-over (Claude 2026-12-01, user: "noticeable flash when it switches from one tile to the next";
@@ -744,8 +744,13 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         return true;
     }
 
-    /** Uploads (within the frame budget) and readies buildings for one tile without drawing it. True = drawable now.
-     *  Used by render() and by the whole-view hold pre-pass (iOS PendingSceneLogic: prepare the new view off-screen). */
+    /** Purpose: prepare base paths, currently visible paint and buildings without drawing.
+     * Invocation: render(), whole-view hold and retained-building preparation.
+     * Contract: base residency is permanent until eviction; paint readiness is evaluated at the current
+     * style zoom on every call, including an already resident tile. Hidden glyphs never delay promotion,
+     * while newly visible glyphs retain the existing per-frame budget and coherent tile readiness.
+     * Visual: hidden road paint cannot hold back roads/names; zooming in prepares paint before the tile draws.
+     * Verification: real DvMt visibility fixtures and host scheduling regression; Android capture pending. */
     private boolean prepare(Tile tile, Scene s) {
         NativeMapGeometry g = tile.geometry;
         Cached item = cache.get(g.gpuId);
@@ -758,6 +763,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             if (!uploadSome(item, g)) { deferredThisFrame++; return false; }
             item.uploaded = true;
         }
+        if (!uploadPaint(item, g, styleZoom(s))) { deferredThisFrame++; return false; }
         // 3D layers only in 3D mode (Claude 2026-12-07): before, every mode uploaded them and a Map tile waited for 3D
         // meshes it never draws (~18 MB GPU/tile, phone log). In 3D the tile still appears together with its buildings.
         if (s.mode == NativeMapView.MODE_3D && !upload3d(item, g)) {
@@ -948,6 +954,13 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
                     s.mode == NativeMapView.MODE_3D ? 0 : -1,argb,0,0,0,0,0,0,0,0,null,1,0,0);
         }
     }
+    /** Purpose/Invocation: use the same display zoom for preparation and drawing.
+     * Contract: unchanged camera-unit/density conversion; source-tile zoom is not display zoom.
+     * Verification: both frame drawing and prepare() call this owner. */
+    private static float styleZoom(Scene s) {
+        return (float) (Math.log(16.0 * s.unit / s.density) / Math.log(2));
+    }
+    // Base paths only: zoom-dependent glyph readiness is owned by uploadPaint on every prepare call.
     private boolean uploadSome(Cached item, NativeMapGeometry g) {
         boolean done = upload(item, g.water) && upload(item, g.pointPath);
         for (NativeMapGeometry.PolygonGroup x : g.polygons) done = done && upload(item, x.path);
@@ -955,11 +968,21 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         for (NativeMapGeometry.SurfaceGroup x : g.surfaces) done = done && upload(item, x.path);
         for (NativeMapGeometry.LaneGroup x : g.lanes) done = done && upload(item, x.path);
         for (NativeMapGeometry.Crosswalk x : g.crosswalks) done = done && upload(item, x.path);
+        return done;
+    }
+    /** Purpose: spend the upload budget only on glyphs the draw pass can show at this display zoom.
+     * Invocation: prepare(), after base paths, including already resident tiles and zoom changes.
+     * Contract: reuse drawPaint's material visibility; retain uploaded IDs across zoom-out/revisit.
+     * Missing materials keep the existing absent-asset behavior and are reconsidered next prepare;
+     * visible available glyphs must finish uploading before this tile is drawable. No GL-thread I/O.
+     * Verification: real-material host cases cover hidden/visible transitions, exhausted budget and reuse. */
+    private boolean uploadPaint(Cached item, NativeMapGeometry g, float zoom) {
+        boolean done = true;
         if (item.paintIds == null) item.paintIds = new long[g.paint.length];
         for (int i=0;i<g.paint.length;i++) {
             GroundPaint p=g.paint[i]; if (p.vertices.length==0 || item.paintIds[i]!=0) continue;
             TreeAssets.PaintMaterial material=TreeAssets.INSTANCE.peekPaint(p.material);
-            if (material==null || material.rgba==null) continue;
+            if (material==null || material.rgba==null || !material.at(zoom).visible) continue;
             if (uploadPiecesFrame>0 && uploadNanosFrame>=UPLOAD_TIME_BUDGET_NS) { done=false; break; }
             long t=System.nanoTime();
             item.paintIds[i]=addPaint(owner,p.vertices,material.rgba,material.width,material.height);
