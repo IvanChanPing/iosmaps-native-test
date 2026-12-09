@@ -7,6 +7,11 @@
 # app must be debuggable/profileable: the debug APK is). Started by tile-compare-emulator.yml, pulled to capture/.
 buffers { size_kb: 98304 fill_policy: RING_BUFFER }
 duration_ms: 200000
+# Streaming (Claude 2026-12-09): run 48315221132 wrote 83.7 MB in 99 s, so a 200 s trace would wrap the 96 MiB ring
+# and lose its start. perfetto.dev/docs/concepts/config: "to capture a long trace just set write_into_file:true"; the
+# buffer then only has to hold one write period (2.5 s x ~0.85 MB/s). The workflow stops it with kill + inotifyd.
+write_into_file: true
+file_write_period_ms: 2500
 data_sources {
   config {
     name: "linux.ftrace"

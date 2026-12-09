@@ -106,6 +106,15 @@ jobs:
           sudo udevadm settle --timeout=30
           test -r /dev/kvm && test -w /dev/kvm
 
+      # Host monitor (Claude 2026-12-09): run 48317167144's emulator vanished ~1 min after the first zoom tap and printed
+      # nothing. This records host RAM and the biggest processes (the emulator's RSS) every 2 s so a host memory kill
+      # or runaway emulator memory shows up. Stopped by PID in the "Host diagnostics" step.
+      - name: Start host monitor
+        run: |
+          mkdir -p capture
+          nohup bash -c 'while :; do echo "== $(date -u +%T)"; free -m | sed -n 2,3p; ps -eo pid,rss,vsz,pcpu,etimes,comm --sort=-rss | head -6; sleep 2; done' > capture/host-mon.txt 2>&1 < /dev/null &
+          echo $! > "$RUNNER_TEMP/hostmon.pid"
+
       - name: Open the app at the spot and screenshot it
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
         with:
@@ -117,9 +126,12 @@ jobs:
           profile: pixel_7_pro
           ram-size: 3072M
           disable-animations: true
-          emulator-options: -no-window -gpu ${{ matrix.gpu }} -no-snapshot -noaudio -no-boot-anim
+          # -show-kernel / -logcat *:w (developer.android.com/studio/run/emulator-commandline): the emulator itself prints
+          # guest kernel messages and warning+ logcat into this job log, so they survive if the guest disappears.
+          emulator-options: -no-window -gpu ${{ matrix.gpu }} -no-snapshot -noaudio -no-boot-anim -show-kernel -logcat *:w
           script: |
             adb install -r iosmaps-native-test-debug.apk
+            setsid nohup adb logcat -v threadtime > capture/logcat-live.txt 2>&1 < /dev/null &
             adb shell wm size > capture/wm-size.txt; adb shell wm density > capture/wm-density.txt
             adb shell settings put global hide_error_dialogs 1
             adb shell dumpsys SurfaceFlinger | grep -iE 'GLES|renderer|vulkan' > capture/gl-renderer.txt || true
@@ -138,8 +150,18 @@ jobs:
             # executes this script line by line, so a multi-line loop would break.
             step=0; for b in plus minus plus; do step=$((step+1)); if [ "$b" = plus ]; then x=143; else x=431; fi; adb shell log -t DBG/ci "tap $b step $step"; adb shell input tap $x 2928; sleep 10; adb exec-out screencap -p > capture/zoom${step}-${b}-10s.png; sleep 20; adb exec-out screencap -p > capture/zoom${step}-${b}-30s.png; done
             adb logcat -d > capture/logcat.txt
+            # Stop the streamed trace and wait until the file is closed (perfetto.dev tracing-in-background: kill + inotifyd).
+            adb shell "kill $(cat capture/perfetto-start.txt) && timeout 60 inotifyd - /data/misc/perfetto-traces/map.pftrace:w | head -n0" > capture/perfetto-stop.txt 2>&1; echo "stop rc=$?" >> capture/perfetto-stop.txt
             adb shell ls -l /data/misc/perfetto-traces/ > capture/perfetto-files.txt 2>&1 || true
             adb pull /data/misc/perfetto-traces/map.pftrace capture/map.pftrace >> capture/perfetto-files.txt 2>&1 || true
+
+      # Host evidence after the emulator step, even when it failed (Claude 2026-12-09): kernel log (host OOM kills),
+      # memory, and any emulator crash files. Read-only; never fails the job.
+      - name: Host diagnostics
+        if: always()
+        run: |
+          kill "$(cat "$RUNNER_TEMP/hostmon.pid")" 2>/dev/null || true
+          { echo "== dmesg"; sudo dmesg -T | tail -200; echo "== free"; free -m; echo "== crash files"; find "$HOME/.android" /tmp -maxdepth 4 \( -iname '*crash*' -o -iname '*.dmp' \) -ls 2>/dev/null | head -50; } > capture/host-after.txt 2>&1 || true
 
       - name: Keep the screenshots
         if: always()
