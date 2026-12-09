@@ -7,6 +7,7 @@ Contract: refuses physical devices and existing output directories; operates onl
 through the app's accessibility-labelled controls and Android input commands.
 No cache clearing, settings edits, application changes or correctness verdict.
 Successful execution means capture completed, not that the map passed acceptance.
+This is a button-zoom/horizontal-pan stress capture, not pinch/tilt acceptance.
 Verification: syntax/CLI checks locally; actual UI capture requires the CI runner.
 """
 
@@ -32,9 +33,15 @@ def main():
     if not re.fullmatch(r"emulator-\d+", serial):
         parser.error("ANDROID_SERIAL must identify an emulator, never a phone")
     adb = ["adb", "-s", serial]
+    action_deadline = None
 
     def run(*command, timeout=30):
         """Run one bounded ADB operation; preserve its real failure status."""
+        if action_deadline is not None:
+            remaining = action_deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Scenario exceeded its recording-safe deadline")
+            timeout = min(timeout, remaining)
         return subprocess.run(adb + list(command), check=True, capture_output=True,
                               timeout=timeout).stdout
 
@@ -46,9 +53,13 @@ def main():
     handles = []
     reader = None
     recordings = []
+    frame_condition = threading.Condition()
+    frame_sequence = 0
     report = {"source_commit": os.environ.get("GITHUB_SHA", "unknown"),
               "serial": serial, "acceptance_proven": False, "events": events,
-              "capture_complete": False, "graphics_timing_is_phone_timing": False}
+              "capture_complete": False, "graphics_timing_is_phone_timing": False,
+              "scenario": "button-zoom-horizontal-pan-stress",
+              "recording_seconds": 180, "scenario_deadline_seconds": 150}
 
     def event(action, **fields):
         events.append({"host_monotonic_ns": time.monotonic_ns(),
@@ -64,8 +75,20 @@ def main():
         processes.append(process)
         return process
 
-    def snapshot(name):
-        """Capture actual displayed pixels; never classify blankness by colour."""
+    def snapshot(name, await_summary=False):
+        """Purpose: record baseline and post-action pixels with explicit timing.
+
+        Invocation: first observed render and after each stress phase. Contract:
+        optionally wait for the next GL summary, at most eight seconds and within
+        the scenario deadline. A summary is NOT proof all tiles finished loading;
+        timeout is recorded rather than hidden. Verification: source/AST checks.
+        """
+        if await_summary:
+            with frame_condition:
+                previous = frame_sequence
+                limit = min(8, max(0, action_deadline - time.monotonic()))
+                received = frame_condition.wait_for(lambda: frame_sequence > previous, timeout=limit)
+            event("snapshot_summary_wait", received=received, name=name)
         (args.out / (name + ".png")).write_bytes(run("exec-out", "screencap", "-p"))
         event("screenshot", name=name)
 
@@ -74,13 +97,20 @@ def main():
         report["abi"] = run("shell", "getprop", "ro.product.cpu.abi").decode().strip()
         (args.out / "package.txt").write_bytes(run("shell", "dumpsys", "package", PACKAGE))
         (args.out / "graphics.txt").write_bytes(run("shell", "dumpsys", "SurfaceFlinger"))
-        trace = start("perfetto", ["shell", "perfetto", "-t", "120s", "-b", "64mb",
+        report["recorders_launch_host_ns"] = time.monotonic_ns()
+        action_deadline = time.monotonic() + 150
+        trace = start("perfetto", ["shell", "perfetto", "-t", "180s", "-b", "64mb",
                      "-a", PACKAGE, "-o", "/data/misc/perfetto-traces/map.perfetto-trace",
                      "sched", "freq", "idle", "am", "wm", "gfx", "view", "dalvik", "binder_driver"])
-        video = start("screenrecord", ["shell", "screenrecord", "--time-limit", "120",
+        recordings.append((trace, "/data/misc/perfetto-traces/map.perfetto-trace", "map.perfetto-trace"))
+        report["video_launch_host_ns"] = time.monotonic_ns()
+        video = start("screenrecord", ["shell", "screenrecord", "--time-limit", "180",
                       "/sdcard/map-capture.mp4"])
-        recordings = [(trace, "/data/misc/perfetto-traces/map.perfetto-trace", "map.perfetto-trace"),
-                      (video, "/sdcard/map-capture.mp4", "map.mp4")]
+        recordings.append((video, "/sdcard/map-capture.mp4", "map.mp4"))
+        report["device_clock_anchor_host_before_ns"] = time.monotonic_ns()
+        report["device_uptime_seconds"] = run("shell", "cat", "/proc/uptime").decode().split()[0]
+        report["device_clock_anchor_host_after_ns"] = time.monotonic_ns()
+        report["video_time_origin"] = "host process launch estimate, not encoder first-frame timestamp"
         logerr = (args.out / "logcat.stderr").open("wb")
         handles.append(logerr)
         log = subprocess.Popen(adb + ["logcat", "-v", "monotonic", "-T", "1",
@@ -98,6 +128,7 @@ def main():
             join after logcat shutdown before hashing. Verification: source review;
             real log/trace timing remains an emulator-run check.
             """
+            nonlocal frame_sequence
             try:
                 retained = 0
                 with (args.out / "stream-logcat.txt").open("wb") as stream:
@@ -108,6 +139,10 @@ def main():
                             retained += len(line)
                         else:
                             report["stream_log_truncated"] = True
+                        if b"gl frames=" in line:
+                            with frame_condition:
+                                frame_sequence += 1
+                                frame_condition.notify_all()
                         if re.search(rb"gl frames=.*tiles/f=([1-9][0-9]*\.[0-9]+|0\.[1-9][0-9]*)", line):
                             ready.set()
             except Exception as error:
@@ -122,6 +157,7 @@ def main():
         if not ready.wait(60):
             raise RuntimeError("No nonempty map render summary within 60 seconds; inspect retained capture")
         event("first_nonempty_render_summary")
+        snapshot("baseline-first-render")
         run("shell", "uiautomator", "dump", "/sdcard/map-window.xml")
         xml = run("shell", "cat", "/sdcard/map-window.xml")
         (args.out / "window.xml").write_bytes(xml)
@@ -141,26 +177,27 @@ def main():
             event("tap_begin", control=description)
             run("shell", "input", "tap", *map(str, controls[description]))
             event("tap_end", control=description)
-        snapshot("after-zoom-return")
+        snapshot("after-zoom-return", await_summary=True)
         width, height = map(int, re.findall(r"(\d+)x(\d+)", run("shell", "wm", "size").decode())[-1])
         y = height // 2
         for start, end in [(3 * width // 4, width // 4), (width // 4, 3 * width // 4)] * 3:
             event("swipe_begin", start=start, end=end, y=y)
             run("shell", "input", "swipe", str(start), str(y), str(end), str(y), "700")
             event("swipe_end")
-        snapshot("after-pan-return")
+        snapshot("after-pan-return", await_summary=True)
         (args.out / "memory.txt").write_bytes(run("shell", "dumpsys", "meminfo", PACKAGE))
         (args.out / "gfxinfo.txt").write_bytes(run("shell", "dumpsys", "gfxinfo", PACKAGE, "framestats"))
         event("scenario_complete")
         report["scenario_complete"] = True
     finally:
+        action_deadline = None
         # Purpose: retain the original failure's video/trace as well as successful runs.
-        # Contract: recorder-owned 120s windows finish; each retrieval is independent,
+        # Contract: recorder-owned 180s windows finish; each retrieval is independent,
         # failures remain explicit, and no completion verdict hides missing evidence.
         capture_errors = []
         for process, remote, name in recordings:
             try:
-                if process.wait(timeout=130) != 0:
+                if process.wait(timeout=190) != 0:
                     capture_errors.append(name + ": recorder exited unsuccessfully")
                 run("pull", remote, str(args.out / name))
             except Exception as error:
