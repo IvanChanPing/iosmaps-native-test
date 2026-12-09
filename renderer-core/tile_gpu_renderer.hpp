@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstring>
 #include <memory>
+#include <string>
 #include <unordered_map>
 
 namespace iosmaps {
@@ -156,7 +157,7 @@ void main() {
         if (it->second->pooled) poolFree(*it->second);
         dropTreeTexture(*it->second);
         if (it->second->groundTex) glDeleteTextures(1, &it->second->groundTex);
-        if (it->second->paintTex) glDeleteTextures(1, &it->second->paintTex);
+        dropPaintTexture(*it->second);
         it->second->buffer.release(); it->second->indices.release(); items_.erase(it);
     }
 
@@ -314,12 +315,12 @@ void main() {
         glUniform1i(buildingAbsolute_, item.absolute ? 1 : 0);
         // Ground-relative 3D (Claude 2026-12-05): height above the building's own base, from the vertex's
         // decimetre field, so buildings stand on the flat map instead of floating at their sea-level height.
-        glUniform1i(glGetUniformLocation(buildingProgram_, "uGroundRelative"),
+        glUniform1i(uniform(buildingProgram_, "uGroundRelative"),
                     item.absolute && lighting_.groundRelative ? 1 : 0);
-        glUniform2f(glGetUniformLocation(buildingProgram_, "uRelLift"), lift / 10.f,
+        glUniform2f(uniform(buildingProgram_, "uRelLift"), lift / 10.f,
                     unit > 0 ? (lift / 10.f) / (unit / distance_) : 0.f);
         applyDaVinciLighting(buildingProgram_);
-        glUniform3f(glGetUniformLocation(buildingProgram_, "uFlatLook"), lighting_.flatLook ? 1.f : 0.f,
+        glUniform3f(uniform(buildingProgram_, "uFlatLook"), lighting_.flatLook ? 1.f : 0.f,
                     lighting_.flatAmbient, lighting_.flatSun);
         glUniform4f(buildingAlbedo_, 0, 0, 0, 0);
         if (item.absolute && !palette.empty()) {
@@ -362,7 +363,7 @@ void main() {
         }
         auto item = std::make_unique<Item>(false);
         item->surface = true; item->count = static_cast<GLsizei>(packed.size() / 36);
-        item->buffer.replace(std::move(packed));
+        item->pooled = true; item->pendingVertices = std::move(packed);   // shared surface pool (poolUpload)
         const auto id = ++next_; items_.emplace(id, std::move(item)); return id;
     }
 
@@ -408,13 +409,29 @@ void main() {
             throw std::invalid_argument("Paint texture dimensions");
         const auto id = addDetailed(std::move(vertices));
         Item& item = *items_.at(id);
+        // One texture per paint material (Claude 2026-12-09). TreeAssets.PaintMaterial holds ONE rgba glyph per material,
+        // but every paint piece used to make its own texture: glGenTextures waits for the host on the GitHub emulator
+        // (goldfish gl2_enc.cpp readback), so 284 paint pieces ate the 4 ms upload budget in run 48247460984 and the
+        // view's tiles never finished. Same reference-counted sharing as sharedTreeTextures_, keyed by FNV-1a of the
+        // bytes + size. Immutable storage (glTexStorage2D, ES 3.0 core) then glTexSubImage2D: Samsung's GL guide notes
+        // drivers can copy immutable textures to the GPU right away instead of at first draw. No per-upload glGetError:
+        // begin() checks once per frame (the error check is a host round trip too).
+        std::uint64_t key = 1469598103934665603ull;
+        for (auto b : rgba) key = (key ^ b) * 1099511628211ull;
+        key = ((key ^ std::uint64_t(w)) * 1099511628211ull ^ std::uint64_t(h)) * 1099511628211ull;
+        if (auto found = sharedPaintTextures_.find(key); found != sharedPaintTextures_.end()) {
+            item.paintTex = found->second.first; item.paintKey = key; ++found->second.second;
+            return id;
+        }
         glGenTextures(1, &item.paintTex); glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, item.paintTex);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
+        glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, w, h);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-        uploadedBytes += rgba.size(); check("Upload road paint"); return id;
+        item.paintKey = key; sharedPaintTextures_[key] = {item.paintTex, 1};
+        uploadedBytes += rgba.size(); return id;
     }
     void drawDetailed(std::uint64_t id, float tx, float ty, float unit, const float* clip,
                       float radius, std::uint32_t argb, const float* stripe, const float* steep,
@@ -430,23 +447,23 @@ void main() {
             if (groundCount < 1 || groundCount > kGroundColours || !groundColours) throw std::invalid_argument("Ground colour count");
             ground = g->second.get();
         }
-        uploadedBytes += item.buffer.upload();
+        uploadedBytes += item.pooled ? poolUpload(item) : item.buffer.upload();
         setStencil(false); setMask(true); glDisable(GL_SCISSOR_TEST); glDisable(GL_CULL_FACE);
         glEnable(GL_DEPTH_TEST); glDepthFunc(GL_LEQUAL); glDepthMask(GL_TRUE);
         glUseProgram(surfaceProgram_);
         // Paint uses source UVs and the same depth as its road. Bias toward the
         // viewer while retaining depth testing against buildings; no depth writes
         // from transparent glyph margins. Restore all modified depth state below.
-        glUniform1i(glGetUniformLocation(surfaceProgram_, "uPaint"), item.paintTex ? 1 : 0);
+        glUniform1i(uniform(surfaceProgram_, "uPaint"), item.paintTex ? 1 : 0);
         if (item.paintTex) {
             glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, item.paintTex);
-            glUniform1i(glGetUniformLocation(surfaceProgram_, "uPaintTexture"), 0);
+            glUniform1i(uniform(surfaceProgram_, "uPaintTexture"), 0);
             glEnable(GL_POLYGON_OFFSET_FILL); glPolygonOffset(-1.f, -1.f); glDepthMask(GL_FALSE);
         }
         applyDaVinciLighting(surfaceProgram_);
         // Same iPhone-measured flat look as buildings (davinci_lighting.hpp): the DaVinci sum lights flat ground x1.46,
         // which clipped the ground raster colours (cemetery green) to white on the phone (Claude 2026-12-07).
-        glUniform3f(glGetUniformLocation(surfaceProgram_, "uFlatLook"), lighting_.flatLook ? 1.f : 0.f,
+        glUniform3f(uniform(surfaceProgram_, "uFlatLook"), lighting_.flatLook ? 1.f : 0.f,
                     lighting_.flatAmbient, lighting_.flatSun);
         glUniformMatrix4fv(surfaceMVP_, 1, GL_FALSE, mvpNdc_);
         glUniform4f(surfaceTransform_, 2*unit/width_, 2*unit/height_, 2*tx/width_-1, 1-2*ty/height_);
@@ -465,7 +482,8 @@ void main() {
         geometry(item);
         if (item.paintTex) { glDisable(GL_POLYGON_OFFSET_FILL); glDepthMask(GL_TRUE); }
         glDisable(GL_DEPTH_TEST); glUseProgram(program_);
-        check("Draw detailed surfaces");
+        // No glGetError per detailed/paint draw (Claude 2026-12-09): a host round trip on the emulator for every paint
+        // piece. GL errors from these draws surface at the next begin() frame check.
     }
     void endBuildings() {
         if (!buildingsOn_) return;
@@ -523,7 +541,7 @@ void main() {
         }
         glUniform4f(treeTransform_, 2 * unit / width_, 2 * unit / height_, 2 * tx / width_ - 1, 1 - 2 * ty / height_);
         glUniform1f(treeLift_, lift);
-        glUniform2f(glGetUniformLocation(treeProgram_, "uModelLight"), ambient, sun);
+        glUniform2f(uniform(treeProgram_, "uModelLight"), ambient, sun);
         glUniform1i(treeTerrain_, terrain && ii.absolute ? (lighting_.groundRelative ? 1 : 2) : 0);
         const bool sample = textured && treeTexture(mi);
         glUniform1f(treeUseTex_, sample ? 1.f : 0.f);
@@ -677,10 +695,13 @@ void main() {
     // Contract: false makes no GL calls and must follow actual old-context destruction.
     // Verification: context recreation uses the previously host-tested buffer owner.
     void release(bool current) {
-        for (auto* pools : {&vertexPools_, &indexPools_}) {
+        for (auto* pools : {&vertexPools_, &indexPools_, &surfacePools_}) {
             if (current) for (auto& pool : *pools) if (pool.name) glDeleteBuffers(1, &pool.name);
             pools->clear();
         }
+        if (current) for (auto& entry : sharedPaintTextures_) glDeleteTextures(1, &entry.second.first);
+        sharedPaintTextures_.clear();
+        uniformCache_.clear();   // programs are deleted below; a new program may reuse a name with other locations
         if (current && coverVao_) glDeleteVertexArrays(1, &coverVao_);
         coverVao_ = coverVaoBuffer_ = 0;
         for (auto& pair : items_) {
@@ -689,8 +710,7 @@ void main() {
             pair.second->tex = 0;   // tree atlases are owned by sharedTreeTextures_ (deleted below)
             if (current && pair.second->groundTex) glDeleteTextures(1, &pair.second->groundTex);
             pair.second->groundTex = 0;
-            if (current && pair.second->paintTex) glDeleteTextures(1, &pair.second->paintTex);
-            pair.second->paintTex = 0;
+            pair.second->paintTex = 0;   // paint textures are owned by sharedPaintTextures_ (deleted below)
             if (current) { pair.second->buffer.release(); pair.second->indices.release(); }
             else { pair.second->buffer.contextLost(); pair.second->indices.contextLost(); }
         }
@@ -740,16 +760,16 @@ private:
         }
         const float az = lighting_.azimuth * 0.017453292519943295f;
         const float alt = lighting_.altitude * 0.017453292519943295f;
-        glUniform3f(glGetUniformLocation(program,"uLightDirection"), std::sin(az)*std::cos(alt),
+        glUniform3f(uniform(program, "uLightDirection"), std::sin(az)*std::cos(alt),
                     std::cos(az)*std::cos(alt), std::sin(alt));
-        glUniform3fv(glGetUniformLocation(program,"uLightColour"),1,lighting_.direct.data());
-        glUniform3fv(glGetUniformLocation(program,"uAmbientColour"),1,lighting_.ambient.data());
-        glUniform2f(glGetUniformLocation(program,"uSunRotation"),std::cos(az),std::sin(az));
-        glUniform2f(glGetUniformLocation(program,"uGroundAO"),lighting_.aoRadius,
+        glUniform3fv(uniform(program, "uLightColour"),1,lighting_.direct.data());
+        glUniform3fv(uniform(program, "uAmbientColour"),1,lighting_.ambient.data());
+        glUniform2f(uniform(program, "uSunRotation"),std::cos(az),std::sin(az));
+        glUniform2f(uniform(program, "uGroundAO"),lighting_.aoRadius,
                     lighting_.aoEnabled ? lighting_.aoIntensity : 0.f);
-        glUniform1i(glGetUniformLocation(program,"uLightingEnabled"),lighting_.enabled ? 1 : 0);
+        glUniform1i(uniform(program, "uLightingEnabled"),lighting_.enabled ? 1 : 0);
         glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_CUBE_MAP,ambientCube_);
-        glUniform1i(glGetUniformLocation(program,"uAmbientCube"),1);
+        glUniform1i(uniform(program, "uAmbientCube"),1);
         glActiveTexture(GL_TEXTURE0);
     }
     float pitch_ = 0.f, bearing_ = 0.f, distance_ = 1.f, mvp_[16] = {}, mvpNdc_[16] = {};
@@ -814,6 +834,7 @@ private:
         // Shared path buffers (poolUpload): 2D map paths live at an offset inside a big shared buffer instead of
         // owning two GL buffers each. Pending bytes are freed once copied; release() drops every item on context loss.
         bool pooled = false;
+        std::uint64_t paintKey = 0;   // key into sharedPaintTextures_ (paintTex is shared, reference-counted)
         std::vector<std::uint8_t> pendingVertices, pendingIndices;
         int vertexPool = -1, indexPool = -1;
         std::size_t vertexOffset = 0, indexOffset = 0;
@@ -831,12 +852,18 @@ private:
     // Verification: host A/B render of real captured meshes vs the per-path buffers; emulator Perfetto re-run pending.
     struct Pool { GLuint name = 0; std::size_t size = 0, used = 0; int live = 0; };
     static constexpr std::size_t kPoolBytes = std::size_t(4) << 20;
-    std::vector<Pool> vertexPools_, indexPools_;   // slots stay put (an item keeps its index); deleted = name 0
+    // vertexPools_: 12-byte map path vertices; surfacePools_: 36-byte detailed/paint vertices (one pool set per vertex
+    // layout, as Bevy's mesh allocator / the Khronos wiki advise); indexPools_: 16/32-bit indices.
+    std::vector<Pool> vertexPools_, indexPools_, surfacePools_;   // slots stay put (an item keeps its index); deleted = name 0
+    // align: vertex pieces start on a multiple of 4 vertices (4 * stride) and the gap is zero-filled. Arm forum reports
+    // (anecdotal, not Arm-official) of Mali vertex over-fetch past a draw's end into the next suballocation; 4-vertex
+    // alignment + clean padding was the community fix. Index pieces: 4 bytes.
     std::size_t poolPut(std::vector<Pool>& pools, GLenum target, const std::vector<std::uint8_t>& bytes,
-                        int& pool, std::size_t& offset) {
+                        int& pool, std::size_t& offset, std::size_t align) {
+        static const std::uint8_t zeros[256] = {};
         const std::size_t size = bytes.size();
         Pool* last = pools.empty() || pools.back().name == 0 ? nullptr : &pools.back();
-        std::size_t at = last ? (last->used + 3) & ~std::size_t(3) : 0;   // 4-byte aligned: floats and 16/32-bit indices
+        std::size_t at = last ? (last->used + align - 1) / align * align : 0;
         if (!last || at + size > last->size) {
             if (last && last->live == 0) poolDelete(*last);   // retired with nothing left in it
             Pool fresh; fresh.size = std::max(kPoolBytes, size);
@@ -844,7 +871,11 @@ private:
             glBufferData(target, static_cast<GLsizeiptr>(fresh.size), nullptr, GL_STATIC_DRAW);
             check("Tile path pool allocation");
             pools.push_back(fresh); last = &pools.back(); at = 0;
-        } else glBindBuffer(target, last->name);
+        } else {
+            glBindBuffer(target, last->name);
+            if (at > last->used) glBufferSubData(target, static_cast<GLintptr>(last->used),
+                                                 static_cast<GLsizeiptr>(at - last->used), zeros);
+        }
         if (size) glBufferSubData(target, static_cast<GLintptr>(at), static_cast<GLsizeiptr>(size), bytes.data());
         last->used = at + size; last->live++;
         pool = static_cast<int>(pools.size() - 1); offset = at;
@@ -855,8 +886,9 @@ private:
         if (item.vertexPool >= 0) return 0;
         // Index-buffer binds are vertex-array state: bind the renderer's own array first so no mesh VAO is changed.
         glBindVertexArray(vao_);
-        std::size_t sent = poolPut(vertexPools_, GL_ARRAY_BUFFER, item.pendingVertices, item.vertexPool, item.vertexOffset);
-        if (item.indexed) sent += poolPut(indexPools_, GL_ELEMENT_ARRAY_BUFFER, item.pendingIndices, item.indexPool, item.indexOffset);
+        std::size_t sent = poolPut(item.surface ? surfacePools_ : vertexPools_, GL_ARRAY_BUFFER, item.pendingVertices,
+                                   item.vertexPool, item.vertexOffset, item.surface ? 4 * 36 : 4 * kStride);
+        if (item.indexed) sent += poolPut(indexPools_, GL_ELEMENT_ARRAY_BUFFER, item.pendingIndices, item.indexPool, item.indexOffset, 4);
         std::vector<std::uint8_t>().swap(item.pendingVertices); std::vector<std::uint8_t>().swap(item.pendingIndices);
         return sent;
     }
@@ -866,7 +898,7 @@ private:
             Pool& pool = pools[static_cast<std::size_t>(index)];
             if (--pool.live == 0 && static_cast<std::size_t>(index) + 1 != pools.size()) poolDelete(pool);   // the newest stays open
         };
-        drop(vertexPools_, item.vertexPool); drop(indexPools_, item.indexPool);
+        drop(item.surface ? surfacePools_ : vertexPools_, item.vertexPool); drop(indexPools_, item.indexPool);
         item.vertexPool = item.indexPool = -1;
     }
     // Per-mesh VAO (Claude 2026-12-01, perf): the vertex layout (3 attribute enables + 3 attribute pointers + 2 buffer
@@ -874,13 +906,14 @@ private:
     // binds one VAO. Rebuilt if the retained buffer name changes (context recreation). Every raw bind() must run with
     // the VAO it is meant to modify bound, hence drawCover() for the shared quad.
     void geometry(Item& item, bool draw = true) {
-        const GLuint buffer = item.pooled ? vertexPools_[static_cast<std::size_t>(item.vertexPool)].name : item.buffer.name();
+        const GLuint buffer = item.pooled ? (item.surface ? surfacePools_ : vertexPools_)[static_cast<std::size_t>(item.vertexPool)].name
+                                          : item.buffer.name();
         const GLuint indices = !item.indexed ? 0
                 : item.pooled ? indexPools_[static_cast<std::size_t>(item.indexPool)].name : item.indices.name();
         if (item.vao == 0 || item.vaoBuffer != buffer || item.vaoIndices != indices) {
             if (item.vao == 0) glGenVertexArrays(1, &item.vao);
             glBindVertexArray(item.vao);
-            if (item.surface) bindSurface(buffer); else if (item.building) bindBuilding(buffer, item.absolute);
+            if (item.surface) bindSurface(buffer, item.pooled ? item.vertexOffset : 0); else if (item.building) bindBuilding(buffer, item.absolute);
             else bind(buffer, item.pooled ? item.vertexOffset : 0);
             if (item.indexed) glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, indices);
             item.vaoBuffer = buffer; item.vaoIndices = indices;
@@ -916,6 +949,27 @@ private:
     // One GL texture per distinct atlas (2026-12-04): the 3 LOD meshes of a model share the same atlas bytes, so they
     // share one upload (was up to 3 copies). Reference-counted; released with the last mesh or on context release.
     std::unordered_map<std::uint64_t, std::pair<GLuint, int>> sharedTreeTextures_;
+    // Paint glyph textures shared per material (addPaint); same reference counting as the tree atlases.
+    std::unordered_map<std::uint64_t, std::pair<GLuint, int>> sharedPaintTextures_;
+    void dropPaintTexture(Item& item) {
+        if (!item.paintTex) return;
+        auto it = sharedPaintTextures_.find(item.paintKey);
+        if (it != sharedPaintTextures_.end() && --it->second.second <= 0) { glDeleteTextures(1, &it->second.first); sharedPaintTextures_.erase(it); }
+        item.paintTex = 0; item.paintKey = 0;
+    }
+    // Uniform locations cached per program (Claude 2026-12-09). glGetUniformLocation is a host round trip on the
+    // GitHub emulator (goldfish GL2Encoder::s_glGetUniformLocation has no client cache) and ran ~11 times per
+    // detailed/paint draw. Explicit layout(location) for uniforms needs ES 3.1, so the lookup is cached here instead;
+    // locations are fixed after link (ES 3.0 spec 2.12.6). Cleared in release() with the programs.
+    std::unordered_map<std::string, GLint> uniformCache_;
+    GLint uniform(GLuint program, const char* name) {
+        std::string key = std::to_string(program); key += ':'; key += name;
+        auto it = uniformCache_.find(key);
+        if (it != uniformCache_.end()) return it->second;
+        const GLint location = glGetUniformLocation(program, name);
+        uniformCache_.emplace(std::move(key), location);
+        return location;
+    }
     void dropTreeTexture(Item& item) {
         if (!item.tex) return;
         auto it = sharedTreeTextures_.find(item.texKey);
@@ -1163,12 +1217,13 @@ void main() {
         glUseProgram(program_);
         if (surfaceGround_ < 0) throw std::runtime_error("Missing ground uniform");
     }
-    static void bindSurface(GLuint name) {
+    // base = byte offset of the piece inside a shared surface pool (ES 3.0 has no base-vertex draw).
+    static void bindSurface(GLuint name, std::size_t base = 0) {
         glBindBuffer(GL_ARRAY_BUFFER, name);
         glEnableVertexAttribArray(0); glEnableVertexAttribArray(1); glEnableVertexAttribArray(2);
-        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 36, nullptr);
-        glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, 36, reinterpret_cast<void*>(24));
-        glVertexAttribPointer(2, 3, GL_FLOAT, GL_FALSE, 36, reinterpret_cast<void*>(12));
+        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 36, reinterpret_cast<void*>(base));
+        glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, 36, reinterpret_cast<void*>(base + 24));
+        glVertexAttribPointer(2, 3, GL_FLOAT, GL_FALSE, 36, reinterpret_cast<void*>(base + 12));
     }
     void ensureBuildingProgram() {
         if (buildingProgram_) return;
