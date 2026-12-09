@@ -19,6 +19,7 @@
 #include "native_tile.hpp"
 #include "tmesh.hpp"
 #include "bldg142.hpp"
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <map>
@@ -158,6 +159,9 @@ std::vector<SurfaceMesh> read_surface_meshes(const std::uint8_t* data, std::size
     }
     if (r.get<std::uint16_t>() != 0) throw DecodeError("dv3d scenes not ported");
     std::vector<SurfaceMesh> out;
+    // Claude 2026-12-09 (dv3d-ordered copy): Apple appends lane-marking (type-3) meshes in polyline mesh-index
+    // order (km). Remember each emitted polyline mesh's slot and km; restore that order before returning.
+    std::vector<std::pair<std::size_t, std::size_t>> polyOrder;
     // Purpose: resolve native logical submesh IDs before assigning material colours.
     // Invocation: before the attributed-assets table below, after all list-B records.
     // Contract: retain each whole-blob slot and append its contiguous group ranges,
@@ -299,6 +303,7 @@ std::vector<SurfaceMesh> read_surface_meshes(const std::uint8_t* data, std::size
                         }
                         if (line.size() >= 4) { s.lines.push_back(std::move(line)); s.line_z.push_back(std::move(lineZ)); }
                     }
+                    polyOrder.emplace_back(out.size(), km);
                     out.push_back(std::move(s));
                     continue;
                 }
@@ -405,6 +410,12 @@ std::vector<SurfaceMesh> read_surface_meshes(const std::uint8_t* data, std::size
         } catch (const DecodeError& e) {
             trees->instances.clear(); trees->error = e.what();
         }
+    }
+    {   // reorder only the polyline slots, by km; every other mesh keeps its position
+        std::vector<std::size_t> slots; for (auto& pk : polyOrder) slots.push_back(pk.first);
+        auto byKm = polyOrder; std::stable_sort(byKm.begin(), byKm.end(), [](auto& a, auto& b) { return a.second < b.second; });
+        std::vector<SurfaceMesh> moved; for (auto& pk : byKm) moved.push_back(std::move(out[pk.first]));
+        for (std::size_t i = 0; i < slots.size(); ++i) out[slots[i]] = std::move(moved[i]);
     }
     return out;
 }
