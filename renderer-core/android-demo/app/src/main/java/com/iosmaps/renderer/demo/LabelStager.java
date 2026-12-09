@@ -82,6 +82,10 @@ final class LabelStager {
         final HashSet<String> wanted;
         final int culled, bent, offPath, numbersSeen, numbersShown;
         int numbersTooBig;   // building numbers held back because they do not fit their building yet
+        // DBG/labels (Claude 2026-12-09, debugging-mode, REMOVE after fix): run 48231715309 had 276 road names, culled=27,
+        // bent=0, offPath=0, entries=0, so 249 left stage() through uncounted exits. Order: zoom, tile, look, box, overlap, hidden.
+        int[] dbgRoadDrops = new int[6];
+        String dbgRoadSample = "";
         final long nanos;
         Staged(ArrayList<Entry> entries, HashSet<String> wanted, int culled, int bent, int offPath,
                int numbersSeen, int numbersShown, long nanos) {
@@ -192,6 +196,8 @@ final class LabelStager {
                     + " culled=" + (staged == null ? -1 : staged.culled) + " bent=" + (staged == null ? -1 : staged.bent)
                     + " offPath=" + (staged == null ? -1 : staged.offPath)
                     + " zoom=" + in.zoom + " size=" + in.width + "x" + in.height + " quietSince=" + stagesQuiet
+                    + (staged == null ? "" : " DBG/labels drops(zoom,tile,look,box,overlap,hidden)="
+                            + java.util.Arrays.toString(staged.dbgRoadDrops) + " sample[" + staged.dbgRoadSample + "]")
                     + (failure == null ? "" : " failed=" + failure));
             stagesQuiet = 0;
         } catch (RuntimeException logError) {
@@ -284,13 +290,18 @@ final class LabelStager {
             entries.add(new Entry(false, tile.geometry, null, place, key, text, look, labelScale, null));
         }
         int culled = 0, bent = 0, offPath = 0;
+        int[] dbgDrops = new int[6];   // DBG/labels
+        String dbgSample = "";         // DBG/labels
         for (NativeGpuRenderer.Tile tile : in.tiles) {
             for (NativeMapGeometry.RoadLabel label : tile.geometry.labels) {
-                if (!(label.minZoom <= labelZoom && labelZoom < label.maxZoom)) continue;
+                if (dbgSample.isEmpty()) dbgSample = "minZoom=" + label.minZoom + " maxZoom=" + label.maxZoom + " labelZoom=" + labelZoom
+                        + " x=" + label.x + " y=" + label.y + " tileLTRB=" + tile.left + "," + tile.top + "," + tile.right + "," + tile.bottom
+                        + " span=" + tile.span + " lookH=" + roadLook(appearance, label, zoom, iosAppearance).height;   // DBG/labels
+                if (!(label.minZoom <= labelZoom && labelZoom < label.maxZoom)) { dbgDrops[0]++; continue; }
                 float down = 1f - label.y; // coverage clips are Y-down; decoded road coordinates are Y-up
-                if (label.x < tile.left || label.x > tile.right || down < tile.top || down > tile.bottom) continue;
+                if (label.x < tile.left || label.x > tile.right || down < tile.top || down > tile.bottom) { dbgDrops[1]++; continue; }
                 IosLabelAppearance.Profile look = roadLook(appearance, label, zoom, iosAppearance);
-                if (look.height <= 0f) continue;
+                if (look.height <= 0f) { dbgDrops[2]++; continue; }
                 IosLabelAppearance.apply(fill, null, look);
                 String key = roadKey(look, label);
                 float labelScale = in.textScale * look.height / 10f;
@@ -321,9 +332,9 @@ final class LabelStager {
                     top = Math.min(top, layout.gy[i] - ey); bottom = Math.max(bottom, layout.gy[i] + ey);
                 }
                 float l = left - 3, t = top - 3, r = right + 3, b = bottom + 3;
-                if (r < 0 || l > in.width || b < 0 || t > in.height) continue;
-                if (occupied.intersects(l, t, r, b)) continue;
-                if (in.hidden.contains(key)) continue;
+                if (r < 0 || l > in.width || b < 0 || t > in.height) { dbgDrops[3]++; continue; }
+                if (occupied.intersects(l, t, r, b)) { dbgDrops[4]++; continue; }
+                if (in.hidden.contains(key)) { dbgDrops[5]++; continue; }
                 occupied.insert(l, t, r, b);
                 entries.add(new Entry(true, tile.geometry, label, null, key, label.text, look, labelScale, cut));
             }
@@ -331,6 +342,7 @@ final class LabelStager {
         Staged result = new Staged(entries, wanted, culled, bent, offPath, numbersSeen, visibleNumbers.size(),
                 System.nanoTime() - started);
         result.numbersTooBig = numbersTooBig;
+        result.dbgRoadDrops = dbgDrops; result.dbgRoadSample = dbgSample;   // DBG/labels
         return result;
     }
 
