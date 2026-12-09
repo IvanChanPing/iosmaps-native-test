@@ -227,8 +227,16 @@ final class VulkanMapPlanner extends MapRenderCoordinator {
             }
             if (footprints != null) {
                 long fill = stateOf(item, footprints.fill), outline = stateOf(item, footprints.outline);
-                if (fill == FAILED || outline == FAILED) footprints = null;   // F1: no half-drawn buildings; the tile itself draws
-                else if (fill != PUBLISHED || outline != PUBLISHED) {
+                // F1 (Codex review 2026-12-10): a rejected or failed footprint upload is terminal like every other tile path.
+                // GLES parity: NativeGpuRenderer.upload -> native add() throws on bad geometry -> fail(); here the throw reaches
+                // VulkanSurfaceOwner -> MapBackendController -> GLES (Unity: a vital resource that cannot be created is fatal;
+                // virglrenderer: a failed upload path falls back to GL). The old branch dropped the whole building layer and
+                // published the tile, hiding it. A producer that never built footprints (g.footprintsFailed) still draws the
+                // tile without them, as GLES does.
+                if (fill == FAILED || outline == FAILED) {
+                    DiagLog.log("vkmap fatal reason=failed_footprint tile=" + item.key + " fill=" + fill + " outline=" + outline);
+                    throw new IllegalStateException("vk_map_failed_path");
+                } else if (fill != PUBLISHED || outline != PUBLISHED) {
                     deferredThisFrame++;
                     if (mayWait) return false;
                     footprints = null;
