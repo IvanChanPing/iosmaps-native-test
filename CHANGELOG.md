@@ -1,5 +1,7 @@
 # Changelog
 
+- 2026-12-09 01:01 — Emulator capture waits for an observed requested-tile commit before starting its recording, then zooms away and back to that preloaded view. Perfetto streams to disk so the interaction is not silently replaced by the recording tail. This changes the diagnostic harness only; capture metadata keeps acceptance and trace-coverage verification false pending artifact analysis.
+
 - 2026-12-07: The street map no longer goes blank on some phone networks: map tile requests are now sent the same way iPhones send them, so Apple's servers stop refusing them.
 - 2026-12-05: 3D ground, roads and the bridge frame are no longer washed out and too bright; they now show their real colours like on iPhone.
 - 2026-12-05: When Apple's server refuses one map layer, the other layers keep loading, so the map no longer goes half blank.

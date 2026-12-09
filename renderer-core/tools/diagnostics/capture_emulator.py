@@ -7,7 +7,8 @@ Contract: refuses physical devices and existing output directories; operates onl
 through the app's accessibility-labelled controls and Android input commands.
 No cache clearing, settings edits, application changes or correctness verdict.
 Successful execution means capture completed, not that the map passed acceptance.
-This is a button-zoom/horizontal-pan stress capture, not pinch/tilt acceptance.
+This starts from an observed requested-tile commit, then captures button zoom
+away/return and horizontal pan. It is not pinch/tilt or visual acceptance.
 Verification: syntax/CLI checks locally; actual UI capture requires the CI runner.
 """
 
@@ -23,6 +24,61 @@ import time
 import xml.etree.ElementTree as ET
 
 PACKAGE = "com.iosmaps.renderer.demo"
+
+
+def requested_tiles_committed(line):
+    """Purpose: reject partial first-draw summaries as a warm baseline.
+
+    Invocation: the continuous logcat reader, before any scripted gestures.
+    Contract: NativeGpuRenderer increments holdSwitches only when required data
+    and draws pass prepare(); this is an observed commit, not a pixel verdict.
+    Verification: compare the retained first capture's partial and commit lines.
+    """
+    return (b"gl frames=" in line
+            and re.search(rb"\bholdSwitches=[1-9][0-9]*(?: |$)", line) is not None
+            and re.search(rb"\btiles/f=([1-9][0-9]*\.[0-9]+|0\.[1-9][0-9]*)", line) is not None)
+
+
+# Purpose: retain the interaction instead of overwriting it in a 64 MiB ring.
+# Invocation: adb shell perfetto --txt -c -; the retained config is its stdin.
+# Contract: Android 35 supported fields, 180 s bounded recording, 5 s disk drains;
+# streaming still requires post-capture data-loss/interval checks. Extra disk I/O
+# affects timings. Verification: official Perfetto config/Android tracing docs;
+# actual device parsing and data-loss counters are checked in the CI artifact.
+TRACE_CONFIG = """duration_ms: 180000
+write_into_file: true
+file_write_period_ms: 5000
+max_file_size_bytes: 536870912
+buffers { size_kb: 65536 fill_policy: RING_BUFFER }
+data_sources { config {
+  name: "linux.ftrace"
+  ftrace_config {
+    ftrace_events: "sched/sched_switch"
+    ftrace_events: "sched/sched_waking"
+    ftrace_events: "sched/sched_wakeup"
+    ftrace_events: "sched/sched_wakeup_new"
+    ftrace_events: "sched/sched_blocked_reason"
+    ftrace_events: "sched/sched_process_exit"
+    ftrace_events: "sched/sched_process_free"
+    ftrace_events: "power/cpu_frequency"
+    ftrace_events: "power/cpu_idle"
+    ftrace_events: "task/task_newtask"
+    ftrace_events: "task/task_rename"
+    ftrace_events: "ftrace/print"
+    atrace_categories: "am"
+    atrace_categories: "wm"
+    atrace_categories: "gfx"
+    atrace_categories: "view"
+    atrace_categories: "dalvik"
+    atrace_categories: "binder_driver"
+    atrace_apps: "com.iosmaps.renderer.demo"
+  }
+} }
+data_sources { config {
+  name: "linux.process_stats"
+  process_stats_config { scan_all_processes_on_start: true }
+} }
+"""
 
 
 def main():
@@ -58,27 +114,37 @@ def main():
     report = {"source_commit": os.environ.get("GITHUB_SHA", "unknown"),
               "serial": serial, "acceptance_proven": False, "events": events,
               "capture_complete": False, "graphics_timing_is_phone_timing": False,
-              "scenario": "button-zoom-horizontal-pan-stress",
-              "recording_seconds": 180, "scenario_deadline_seconds": 150}
+              "scenario": "warm-baseline-button-zoom-return-and-pan",
+              "recording_seconds": 180, "scenario_deadline_seconds": 150,
+              "warmup_deadline_seconds": 300, "trace_coverage_verified": False}
 
     def event(action, **fields):
         events.append({"host_monotonic_ns": time.monotonic_ns(),
                        "action": action, **fields})
         (args.out / "capture.json").write_text(json.dumps(report, indent=2) + "\n")
 
-    def start(name, command):
-        """Own bounded capture processes and their diagnostics until completion."""
+    def start(name, command, input_path=None):
+        """Purpose: own bounded recorders and their diagnostics.
+
+        Invocation: after baseline commit, before the scripted interaction.
+        Contract: optional retained config supplies finite stdin; all handles
+        remain owned until finally. Verification: source review and CI capture.
+        """
         stdout = (args.out / (name + ".stdout")).open("wb")
         stderr = (args.out / (name + ".stderr")).open("wb")
         handles.extend([stdout, stderr])
-        process = subprocess.Popen(adb + command, stdout=stdout, stderr=stderr)
+        source = subprocess.DEVNULL
+        if input_path is not None:
+            source = input_path.open("rb")
+            handles.append(source)
+        process = subprocess.Popen(adb + command, stdin=source, stdout=stdout, stderr=stderr)
         processes.append(process)
         return process
 
     def snapshot(name, await_summary=False):
         """Purpose: record baseline and post-action pixels with explicit timing.
 
-        Invocation: first observed render and after each stress phase. Contract:
+        Invocation: initial requested-tile commit and after each gesture phase. Contract:
         optionally wait for the next GL summary, at most eight seconds and within
         the scenario deadline. A summary is NOT proof all tiles finished loading;
         timeout is recorded rather than hidden. Verification: source/AST checks.
@@ -97,20 +163,6 @@ def main():
         report["abi"] = run("shell", "getprop", "ro.product.cpu.abi").decode().strip()
         (args.out / "package.txt").write_bytes(run("shell", "dumpsys", "package", PACKAGE))
         (args.out / "graphics.txt").write_bytes(run("shell", "dumpsys", "SurfaceFlinger"))
-        report["recorders_launch_host_ns"] = time.monotonic_ns()
-        action_deadline = time.monotonic() + 150
-        trace = start("perfetto", ["shell", "perfetto", "-t", "180s", "-b", "64mb",
-                     "-a", PACKAGE, "-o", "/data/misc/perfetto-traces/map.perfetto-trace",
-                     "sched", "freq", "idle", "am", "wm", "gfx", "view", "dalvik", "binder_driver"])
-        recordings.append((trace, "/data/misc/perfetto-traces/map.perfetto-trace", "map.perfetto-trace"))
-        report["video_launch_host_ns"] = time.monotonic_ns()
-        video = start("screenrecord", ["shell", "screenrecord", "--time-limit", "180",
-                      "/sdcard/map-capture.mp4"])
-        recordings.append((video, "/sdcard/map-capture.mp4", "map.mp4"))
-        report["device_clock_anchor_host_before_ns"] = time.monotonic_ns()
-        report["device_uptime_seconds"] = run("shell", "cat", "/proc/uptime").decode().split()[0]
-        report["device_clock_anchor_host_after_ns"] = time.monotonic_ns()
-        report["video_time_origin"] = "host process launch estimate, not encoder first-frame timestamp"
         logerr = (args.out / "logcat.stderr").open("wb")
         handles.append(logerr)
         log = subprocess.Popen(adb + ["logcat", "-v", "monotonic", "-T", "1",
@@ -124,7 +176,7 @@ def main():
             """Purpose: continuously drain logcat, including after first draw.
 
             Invocation: capture-owned thread before launch. Contract: bounded
-            64MiB retained log, continued draining after cap, one readiness signal;
+            64MiB retained log, continued draining after cap, one commit signal;
             join after logcat shutdown before hashing. Verification: source review;
             real log/trace timing remains an emulator-run check.
             """
@@ -143,7 +195,7 @@ def main():
                             with frame_condition:
                                 frame_sequence += 1
                                 frame_condition.notify_all()
-                        if re.search(rb"gl frames=.*tiles/f=([1-9][0-9]*\.[0-9]+|0\.[1-9][0-9]*)", line):
+                        if requested_tiles_committed(line):
                             ready.set()
             except Exception as error:
                 reader_errors.append(str(error))
@@ -153,11 +205,28 @@ def main():
         event("launch")
         (args.out / "launch.txt").write_bytes(run("shell", "am", "start", "-W", "-n",
                                                        PACKAGE + "/.MapActivity"))
-        # A nonempty rendered-tile summary is only a starting condition, not full coverage.
-        if not ready.wait(60):
-            raise RuntimeError("No nonempty map render summary within 60 seconds; inspect retained capture")
-        event("first_nonempty_render_summary")
-        snapshot("baseline-first-render")
+        # The first capture committed only after 159 s of app time. Keep that cold
+        # loading outside the 180 s recording; timeout preserves logs, not success.
+        if not ready.wait(report["warmup_deadline_seconds"]):
+            snapshot("warmup-timeout")
+            raise RuntimeError("No requested-tile commit within 300 seconds; warm revisit not started")
+        event("baseline_requested_tiles_committed")
+        snapshot("baseline-committed")
+        config_path = args.out / "trace-config.pbtx"
+        config_path.write_text(TRACE_CONFIG)
+        report["recorders_launch_host_ns"] = time.monotonic_ns()
+        action_deadline = time.monotonic() + report["scenario_deadline_seconds"]
+        trace = start("perfetto", ["shell", "perfetto", "--txt", "-c", "-",
+                     "-o", "/data/misc/perfetto-traces/map.perfetto-trace"], config_path)
+        recordings.append((trace, "/data/misc/perfetto-traces/map.perfetto-trace", "map.perfetto-trace"))
+        report["video_launch_host_ns"] = time.monotonic_ns()
+        video = start("screenrecord", ["shell", "screenrecord", "--time-limit", "180",
+                      "/sdcard/map-capture.mp4"])
+        recordings.append((video, "/sdcard/map-capture.mp4", "map.mp4"))
+        report["device_clock_anchor_host_before_ns"] = time.monotonic_ns()
+        report["device_uptime_seconds"] = run("shell", "cat", "/proc/uptime").decode().split()[0]
+        report["device_clock_anchor_host_after_ns"] = time.monotonic_ns()
+        report["video_time_origin"] = "host process launch estimate, not encoder first-frame timestamp"
         run("shell", "uiautomator", "dump", "/sdcard/map-window.xml")
         xml = run("shell", "cat", "/sdcard/map-window.xml")
         (args.out / "window.xml").write_bytes(xml)
@@ -172,12 +241,17 @@ def main():
         if set(controls) != {"Zoom in", "Zoom out", "Reset map"}:
             raise RuntimeError("Required map controls missing; refusing guessed coordinates")
         report["controls"] = controls
-        # Fresh CI emulator/app install supplies the cold cache. Reset preserves it.
-        for description in ["Reset map"] + ["Zoom in"] * 4 + ["Zoom out"] * 6 + ["Zoom in"] * 2:
-            event("tap_begin", control=description)
-            run("shell", "input", "tap", *map(str, controls[description]))
-            event("tap_end", control=description)
-        snapshot("after-zoom-return", await_summary=True)
+        # Purpose: revisit the preloaded baseline, not a new, colder wider view.
+        # Invocation: labelled zoom controls, two x2 taps then two x0.5 taps.
+        # Contract: one summary between away/return; detailed zoom may still load.
+        # Verification: MapActivity uses those exact factors; actual frames/logs
+        # decide whether baseline coverage survives. No acceptance inferred here.
+        for phase, description in [("zoomed-in", "Zoom in"), ("zoom-return", "Zoom out")]:
+            for _ in range(2):
+                event("tap_begin", control=description)
+                run("shell", "input", "tap", *map(str, controls[description]))
+                event("tap_end", control=description)
+            snapshot(phase, await_summary=True)
         width, height = map(int, re.findall(r"(\d+)x(\d+)", run("shell", "wm", "size").decode())[-1])
         y = height // 2
         for start, end in [(3 * width // 4, width // 4), (width // 4, 3 * width // 4)] * 3:
