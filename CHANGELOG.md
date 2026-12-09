@@ -1,5 +1,6 @@
 # Changelog
 
+- 2026-12-09: Map pieces now load onto the graphics chip in a few big batches instead of one tiny upload each, so a new area finishes loading much sooner (it never finished on the slow test emulator).
 - 2026-12-09: Test builds now record which check stops each street name from being shown, to find why names are missing.
 - 2026-12-09: Test builds now write one clear line whenever street names start or stop being drawn (with the reason), and one summary each time names are picked, instead of a once-a-second sample.
 - 2026-12-09: Test builds now record why street names are not drawn, so missing names can be tracked down; phones using the app are unchanged.

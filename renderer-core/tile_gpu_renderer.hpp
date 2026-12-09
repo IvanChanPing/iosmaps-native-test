@@ -121,11 +121,12 @@ void main() {
         if (count > static_cast<std::size_t>(std::numeric_limits<GLsizei>::max())) throw std::invalid_argument("Tile too large");
         auto item = std::make_unique<Item>(stroke);
         item->count = static_cast<GLsizei>(count);
-        item->buffer.replace(std::move(vertices));
+        item->pooled = true;   // shared path buffers (poolUpload): bytes wait here until the first upload
+        item->pendingVertices = std::move(vertices);
         if (!indices.empty()) {
             item->indexed = true;
             item->indexType = wideIndices ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT;
-            item->indices.replace(std::move(indices));
+            item->pendingIndices = std::move(indices);
         }
         const auto id = ++next_;
         items_.emplace(id, std::move(item)); return id;
@@ -140,14 +141,19 @@ void main() {
     std::size_t uploadNow(std::uint64_t id) {
         auto it = items_.find(id);
         if (it == items_.end()) throw std::invalid_argument("Missing retained tile resource");
-        std::size_t sent = it->second->buffer.upload();
-        if (it->second->indexed) sent += it->second->indices.upload();
+        std::size_t sent;
+        if (it->second->pooled) sent = poolUpload(*it->second);
+        else {
+            sent = it->second->buffer.upload();
+            if (it->second->indexed) sent += it->second->indices.upload();
+        }
         uploadedBytes += sent; return sent;
     }
     void remove(std::uint64_t id) {
         auto it = items_.find(id);
         if (it == items_.end()) throw std::invalid_argument("Unknown tile resource");
         if (it->second->vao) glDeleteVertexArrays(1, &it->second->vao);
+        if (it->second->pooled) poolFree(*it->second);
         dropTreeTexture(*it->second);
         if (it->second->groundTex) glDeleteTextures(1, &it->second->groundTex);
         if (it->second->paintTex) glDeleteTextures(1, &it->second->paintTex);
@@ -193,8 +199,11 @@ void main() {
         if (it == items_.end()) throw std::invalid_argument("Missing retained tile resource");
         Item& item = *it->second;
         if (item.count == 0 || (argb >> 24) == 0) return;
-        uploadedBytes += item.buffer.upload();
-        if (item.indexed) uploadedBytes += item.indices.upload();
+        if (item.pooled) uploadedBytes += poolUpload(item);
+        else {
+            uploadedBytes += item.buffer.upload();
+            if (item.indexed) uploadedBytes += item.indices.upload();
+        }
         glUniform4f(transform_, 2 * unit / width_, 2 * unit / height_, 2 * tx / width_ - 1, 1 - 2 * ty / height_);
         glUniform4fv(clip_, 1, clip); glUniform1f(radius_, radius);
         glUniform4f(colour_, ((argb >> 16) & 255) / 255.f, ((argb >> 8) & 255) / 255.f,
@@ -668,6 +677,10 @@ void main() {
     // Contract: false makes no GL calls and must follow actual old-context destruction.
     // Verification: context recreation uses the previously host-tested buffer owner.
     void release(bool current) {
+        for (auto* pools : {&vertexPools_, &indexPools_}) {
+            if (current) for (auto& pool : *pools) if (pool.name) glDeleteBuffers(1, &pool.name);
+            pools->clear();
+        }
         if (current && coverVao_) glDeleteVertexArrays(1, &coverVao_);
         coverVao_ = coverVaoBuffer_ = 0;
         for (auto& pair : items_) {
@@ -798,22 +811,83 @@ private:
         std::uint64_t texKey = 0;                          // FNV-1a of the atlas bytes: key into sharedTreeTextures_
         GLenum indexType = 0; GLsizei count = 0;
         GLuint vao = 0, vaoBuffer = 0, vaoIndices = 0;   // per-mesh vertex array (perf, 2026-12-01)
+        // Shared path buffers (poolUpload): 2D map paths live at an offset inside a big shared buffer instead of
+        // owning two GL buffers each. Pending bytes are freed once copied; release() drops every item on context loss.
+        bool pooled = false;
+        std::vector<std::uint8_t> pendingVertices, pendingIndices;
+        int vertexPool = -1, indexPool = -1;
+        std::size_t vertexOffset = 0, indexOffset = 0;
     };
+    // Shared path buffers (Claude 2026-12-09). Why: the GitHub emulator (goldfish GLES, swiftshader_indirect) answers
+    // glGenBuffers and glBufferData (glBufferDataSyncAEMU) with a host round trip each, but queues glBufferSubData
+    // without waiting (goldfish GL2Encoder.cpp s_glBufferData/s_glBufferSubData, gl2_enc.cpp readback). With two GL
+    // buffers per path (~279 paths per tile) one path took 42.6 ms, the 4 ms upload budget let one path through per frame
+    // and the view's tiles never finished (Perfetto run 48232838703). Khronos wiki: "putting smaller objects in one large
+    // buffer is a good idea"; Imagination: "Do not create a VBO for every mesh".
+    // How: paths are written with glBufferSubData into fresh, never-reused space of a kPoolBytes buffer (a bigger path
+    // gets its own). Space is never rewritten, so no write can touch data queued draws still read (implicit-sync stall,
+    // Mesa "Buffer mapping patterns"); a buffer is deleted when its last path is removed (GL keeps it alive for queued
+    // draws). Vertex attributes start at the path's offset, so indices stay path-local (ES 3.0 has no base-vertex draws).
+    // Verification: host A/B render of real captured meshes vs the per-path buffers; emulator Perfetto re-run pending.
+    struct Pool { GLuint name = 0; std::size_t size = 0, used = 0; int live = 0; };
+    static constexpr std::size_t kPoolBytes = std::size_t(4) << 20;
+    std::vector<Pool> vertexPools_, indexPools_;   // slots stay put (an item keeps its index); deleted = name 0
+    std::size_t poolPut(std::vector<Pool>& pools, GLenum target, const std::vector<std::uint8_t>& bytes,
+                        int& pool, std::size_t& offset) {
+        const std::size_t size = bytes.size();
+        Pool* last = pools.empty() || pools.back().name == 0 ? nullptr : &pools.back();
+        std::size_t at = last ? (last->used + 3) & ~std::size_t(3) : 0;   // 4-byte aligned: floats and 16/32-bit indices
+        if (!last || at + size > last->size) {
+            if (last && last->live == 0) poolDelete(*last);   // retired with nothing left in it
+            Pool fresh; fresh.size = std::max(kPoolBytes, size);
+            glGenBuffers(1, &fresh.name); glBindBuffer(target, fresh.name);
+            glBufferData(target, static_cast<GLsizeiptr>(fresh.size), nullptr, GL_STATIC_DRAW);
+            check("Tile path pool allocation");
+            pools.push_back(fresh); last = &pools.back(); at = 0;
+        } else glBindBuffer(target, last->name);
+        if (size) glBufferSubData(target, static_cast<GLintptr>(at), static_cast<GLsizeiptr>(size), bytes.data());
+        last->used = at + size; last->live++;
+        pool = static_cast<int>(pools.size() - 1); offset = at;
+        return size;
+    }
+    static void poolDelete(Pool& pool) { glDeleteBuffers(1, &pool.name); pool.name = 0; pool.size = pool.used = 0; }
+    std::size_t poolUpload(Item& item) {
+        if (item.vertexPool >= 0) return 0;
+        // Index-buffer binds are vertex-array state: bind the renderer's own array first so no mesh VAO is changed.
+        glBindVertexArray(vao_);
+        std::size_t sent = poolPut(vertexPools_, GL_ARRAY_BUFFER, item.pendingVertices, item.vertexPool, item.vertexOffset);
+        if (item.indexed) sent += poolPut(indexPools_, GL_ELEMENT_ARRAY_BUFFER, item.pendingIndices, item.indexPool, item.indexOffset);
+        std::vector<std::uint8_t>().swap(item.pendingVertices); std::vector<std::uint8_t>().swap(item.pendingIndices);
+        return sent;
+    }
+    void poolFree(Item& item) {
+        auto drop = [](std::vector<Pool>& pools, int index) {
+            if (index < 0) return;
+            Pool& pool = pools[static_cast<std::size_t>(index)];
+            if (--pool.live == 0 && static_cast<std::size_t>(index) + 1 != pools.size()) poolDelete(pool);   // the newest stays open
+        };
+        drop(vertexPools_, item.vertexPool); drop(indexPools_, item.indexPool);
+        item.vertexPool = item.indexPool = -1;
+    }
     // Per-mesh VAO (Claude 2026-12-01, perf): the vertex layout (3 attribute enables + 3 attribute pointers + 2 buffer
     // binds) used to be re-specified on EVERY draw (~170 draws/frame). Now it is recorded once per mesh and each draw
     // binds one VAO. Rebuilt if the retained buffer name changes (context recreation). Every raw bind() must run with
     // the VAO it is meant to modify bound, hence drawCover() for the shared quad.
     void geometry(Item& item, bool draw = true) {
-        const GLuint buffer = item.buffer.name(), indices = item.indexed ? item.indices.name() : 0;
+        const GLuint buffer = item.pooled ? vertexPools_[static_cast<std::size_t>(item.vertexPool)].name : item.buffer.name();
+        const GLuint indices = !item.indexed ? 0
+                : item.pooled ? indexPools_[static_cast<std::size_t>(item.indexPool)].name : item.indices.name();
         if (item.vao == 0 || item.vaoBuffer != buffer || item.vaoIndices != indices) {
             if (item.vao == 0) glGenVertexArrays(1, &item.vao);
             glBindVertexArray(item.vao);
-            if (item.surface) bindSurface(buffer); else if (item.building) bindBuilding(buffer, item.absolute); else bind(buffer);
+            if (item.surface) bindSurface(buffer); else if (item.building) bindBuilding(buffer, item.absolute);
+            else bind(buffer, item.pooled ? item.vertexOffset : 0);
             if (item.indexed) glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, indices);
             item.vaoBuffer = buffer; item.vaoIndices = indices;
         } else glBindVertexArray(item.vao);
         if (!draw) return;
-        if (item.indexed) glDrawElements(GL_TRIANGLES, item.count, item.indexType, nullptr);
+        if (item.indexed) glDrawElements(GL_TRIANGLES, item.count, item.indexType,
+                                         reinterpret_cast<const void*>(item.pooled ? item.indexOffset : 0));
         else glDrawArrays(GL_TRIANGLES, 0, item.count);
     }
     void drawCover() {
@@ -1269,12 +1343,12 @@ void main() { vec4 t = texture(uLayer, vUv); colour = vec4(t.rgb, t.a > 0.0 ? uA
     void setStencil(bool on) { if (on != stencilOn_) { if (on) glEnable(GL_STENCIL_TEST); else glDisable(GL_STENCIL_TEST); stencilOn_ = on; } }
     void setMask(bool on) { if (on != maskOn_) { const GLboolean v = on ? GL_TRUE : GL_FALSE; glColorMask(v, v, v, v); maskOn_ = on; } }
     void setCover(int mode) { if (mode != coverShadow_) { glUniform1i(coverMode_, mode); coverShadow_ = mode; } }
-    static void bind(GLuint name) {
+    static void bind(GLuint name, std::size_t base = 0) {   // base = byte offset of a pooled path's first vertex
         glBindBuffer(GL_ARRAY_BUFFER, name);
         glEnableVertexAttribArray(0); glEnableVertexAttribArray(1); glEnableVertexAttribArray(2);
-        glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, kStride, nullptr);
-        glVertexAttribPointer(1, 2, GL_BYTE, GL_TRUE, kStride, reinterpret_cast<void*>(8));
-        glVertexAttribPointer(2, 1, GL_UNSIGNED_BYTE, GL_FALSE, kStride, reinterpret_cast<void*>(10));
+        glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, kStride, reinterpret_cast<void*>(base));
+        glVertexAttribPointer(1, 2, GL_BYTE, GL_TRUE, kStride, reinterpret_cast<void*>(base + 8));
+        glVertexAttribPointer(2, 1, GL_UNSIGNED_BYTE, GL_FALSE, kStride, reinterpret_cast<void*>(base + 10));
     }
     GLuint program_ = 0, vao_ = 0;
     GLint transform_ = -1, radius_ = -1, clip_ = -1, colour_ = -1, stripe_ = -1, coverMode_ = -1;
