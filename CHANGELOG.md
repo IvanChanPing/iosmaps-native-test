@@ -1,5 +1,7 @@
 # Changelog
 
+- 2026-12-09 01:10 — Emulator runner setup waits for the triggered udev events before checking KVM permissions and retains command-level setup diagnostics plus the completed emulator APK. The preceding run built the app but stopped before starting the emulator; it produced no map-test result.
+
 - 2026-12-09 01:01 — Emulator capture waits for an observed requested-tile commit before starting its recording, then zooms away and back to that preloaded view. Perfetto streams to disk so the interaction is not silently replaced by the recording tail. This changes the diagnostic harness only; capture metadata keeps acceptance and trace-coverage verification false pending artifact analysis.
 
 - 2026-12-07: The street map no longer goes blank on some phone networks: map tile requests are now sent the same way iPhones send them, so Apple's servers stop refusing them.

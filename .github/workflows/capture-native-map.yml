@@ -80,12 +80,23 @@ jobs:
           git rev-parse HEAD > capture-metadata/source-commit.txt
 
       - name: Require hardware virtualization
+        # Purpose: finish udev permission updates before judging KVM access.
+        # Invocation: isolated runner setup after build, before emulator startup.
+        # Contract: bounded native queue wait, no software fallback; exact command
+        # and permissions are retained in the existing failure artifact.
+        # Verification: shell/YAML checks; runner outcome comes from the artifact.
         run: |
           set -euo pipefail
+          exec > >(tee capture-metadata/kvm.txt) 2>&1
+          set -x
+          id
           test -e /dev/kvm
+          stat -c '%A %a %U:%G %n' /dev/kvm
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
+          sudo udevadm settle --timeout=30
+          stat -c '%A %a %U:%G %n' /dev/kvm
           test -r /dev/kvm
           test -w /dev/kvm
 
@@ -104,6 +115,8 @@ jobs:
             adb -s "$ANDROID_SERIAL" install iosmaps-native-test-debug.apk
             python3 renderer-core/tools/diagnostics/capture_emulator.py --out capture
 
+      # Retain the completed emulator APK too: setup/capture failure must not
+      # discard that build. Its signer/source/hash are in capture-metadata.
       - name: Preserve captures even when the scenario fails
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -112,5 +125,6 @@ jobs:
           path: |
             capture/
             capture-metadata/
+            iosmaps-native-test-debug.apk
           if-no-files-found: warn
           retention-days: 7
