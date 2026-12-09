@@ -134,7 +134,11 @@ final class NavGlLayer {
         checkError("before navigation"); // retain attribution: an earlier pass error must not be silently consumed
         long start = System.nanoTime();
         vertices = lines = markers = 0;
-        State saved = new State();
+        // Idle skip (Claude 2026-12-09, Perfetto run 48227746966): with no route/markers and no textures to delete this
+        // pass touches no GL state, yet saving + restoring it cost 12 glGetIntegerv/2 glGetBooleanv/5 glIsEnabled per
+        // frame = 28 glGetError + 12 state round trips (48 s of 75 s on the emulator). Only save state when we draw.
+        boolean idle = (!list.enabled || list.items.isEmpty()) && textures.isEmpty();
+        State saved = idle ? null : new State();
         try {
             retireTextures(list);
             if (!list.enabled || list.items.isEmpty()) return;
@@ -202,7 +206,7 @@ final class NavGlLayer {
             }
             checkError("navigation draw");
         } finally {
-            saved.restore();
+            if (saved != null) saved.restore();
             long now = System.nanoTime();
             if (now - loggedAt >= 1_000_000_000L) {
                 loggedAt = now;

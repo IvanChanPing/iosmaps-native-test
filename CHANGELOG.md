@@ -1,5 +1,6 @@
 # Changelog
 
+- 2026-12-09: The map draws faster when no route is shown: the route layer no longer saves and restores graphics settings on frames where it has nothing to draw.
 - 2026-12-09: Test-only: a real-phone screenshot test (Firebase Test Lab) that opens the map at one spot and saves pictures; phones using the app are unchanged.
 - 2026-12-09: Fixed a crash when the app is restarted quickly (for example after a screen change) while the voice was still starting up.
 - 2026-12-09: Test-only: the emulator comparison test can now start the map on a computer graphics chip without smooth edges (phones are unchanged).
