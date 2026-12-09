@@ -97,6 +97,20 @@ final class VulkanClearSession {
     }
     /** Material ids of an offered terrain building mesh, in palette order (empty for an unknown id). */
     long[] mapBuildingMaterials(long id) { return mapBuildingMaterials(handle, id); }
+    /** Purpose: Step 7d 3D trees on the Vulkan map (2026-12-10) — the GLES addTreeMesh / addTreeInstances / drawTrees calls.
+     * Invocation: VulkanMapPlanner in MODE_3D on the render owner. mapOfferTreeMesh once per (model, material map, variant,
+     * colour zoom, LOD) mesh under the shared tree tile key (TreeAssets.mesh bytes + TreeAssets.atlas .astc file, null = no
+     * texture); mapOfferTreeInstances once per tile group (NativeMapGeometry.TreeInstances.groupBytes, 28-byte records);
+     * both answer as mapOffer and publish through mapEvents. mapTrees once per frame AFTER mapFrame: 6 floats per draw (tx,
+     * ty, unit, lift, ambient, sun), flags (bits 0-1 height mode = GLES uTerrain, bit 2 textured), before = index of the
+     * building draw it precedes (non-decreasing), for the main pass and the fade layer. Ids from the building id space.
+     * Verification: native verify_vulkan_map_buildings tree cases (host); Android via CI/phone. */
+    int mapOfferTreeMesh(long tile, long id, byte[] mesh, byte[] atlas) { return mapOfferTreeMesh(handle, tile, id, mesh, atlas); }
+    int mapOfferTreeInstances(long tile, long id, byte[] instances) { return mapOfferTreeInstances(handle, tile, id, instances); }
+    void mapTrees(long[] meshes, long[] instances, float[] values, int[] flags, int[] before, long[] layerMeshes,
+                  long[] layerInstances, float[] layerValues, int[] layerFlags, int[] layerBefore) {
+        mapTrees(handle, meshes, instances, values, flags, before, layerMeshes, layerInstances, layerValues, layerFlags, layerBefore);
+    }
     boolean close() {
         if (handle == 0) return true;
         drain();
@@ -150,4 +164,9 @@ final class VulkanClearSession {
     private static native void mapBuildings(long handle, float[] lighting, long[] ids, float[] values, int[] paletteCounts,
                                             int[] palette, long[] layerIds, float[] layerValues, int[] layerPaletteCounts,
                                             int[] layerPalette);
+    private static native int mapOfferTreeMesh(long handle, long tile, long id, byte[] mesh, byte[] atlas);
+    private static native int mapOfferTreeInstances(long handle, long tile, long id, byte[] instances);
+    private static native void mapTrees(long handle, long[] meshes, long[] instances, float[] values, int[] flags, int[] before,
+                                        long[] layerMeshes, long[] layerInstances, float[] layerValues, int[] layerFlags,
+                                        int[] layerBefore);
 }

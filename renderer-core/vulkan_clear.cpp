@@ -144,6 +144,21 @@ void VulkanClearRenderer::mapBuildings(std::vector<VulkanMapBuildingDraw> main, 
     if (!map) throw std::logic_error("map_not_configured");
     map->buildings(std::move(main), std::move(layer), light);
 }
+int VulkanClearRenderer::mapOfferTreeMesh(uint64_t tile, uint64_t id, std::vector<uint8_t> bytes, std::vector<uint8_t> atlas) {
+    std::lock_guard<std::mutex> lock(vulkan_dispatch_mutex());
+    if (!map) throw std::logic_error("map_not_configured");
+    return map->offerTreeMesh(tile, id, std::move(bytes), atlas);
+}
+int VulkanClearRenderer::mapOfferTreeInstances(uint64_t tile, uint64_t id, std::vector<uint8_t> bytes) {
+    std::lock_guard<std::mutex> lock(vulkan_dispatch_mutex());
+    if (!map) throw std::logic_error("map_not_configured");
+    return map->offerTreeInstances(tile, id, std::move(bytes));
+}
+void VulkanClearRenderer::mapTrees(std::vector<VulkanMapTreeDraw> main, std::vector<VulkanMapTreeDraw> layer) {
+    std::lock_guard<std::mutex> lock(vulkan_dispatch_mutex());
+    if (!map) throw std::logic_error("map_not_configured");
+    map->trees(std::move(main), std::move(layer));
+}
 std::vector<uint64_t> VulkanClearRenderer::mapBuildingMaterials(uint64_t id) {
     std::lock_guard<std::mutex> lock(vulkan_dispatch_mutex());
     if (!map) throw std::logic_error("map_not_configured");
@@ -307,8 +322,16 @@ WsiResult VulkanClearRenderer::initializeLocked(uint32_t width, uint32_t height,
     deviceInfo.queueCreateInfoCount = 1; deviceInfo.pQueueCreateInfos = &queueInfo;
     deviceInfo.enabledExtensionCount = maintenance ? 2 : 1; deviceInfo.ppEnabledExtensionNames = deviceExtensions;
     if (maintenance) deviceInfo.pNext = &feature;
+    // Step 7d: tree atlases are ASTC 8x8 files (TreeAssets.atlas). Enable the core feature when the device has it (Vulkan
+    // features.adoc: textureCompressionASTC_LDR guarantees ASTC SAMPLED/LINEAR optimal-tiling support); absent = untextured
+    // trees, the GLES treeTexture false branch. pEnabledFeatures is allowed here: the pNext chain holds no Features2.
+    VkPhysicalDeviceFeatures supportedFeatures{}; vkGetPhysicalDeviceFeatures(physical, &supportedFeatures);
+    VkPhysicalDeviceFeatures enabledFeatures{};
+    enabledFeatures.textureCompressionASTC_LDR = supportedFeatures.textureCompressionASTC_LDR;
+    deviceInfo.pEnabledFeatures = &enabledFeatures;
     result = vkCreateDevice(physical, &deviceInfo, nullptr, &device);
     if (result != VK_SUCCESS) return failure("create_device", result);
+    record("vk.features astc=" + std::to_string(enabledFeatures.textureCompressionASTC_LDR));
     volkLoadDeviceTable(&api, device); api.vkGetDeviceQueue(device, queueFamily, 0, &queue);
     if (flat) {
         result = flat->initialize(instance, physical, device);
@@ -316,7 +339,7 @@ WsiResult VulkanClearRenderer::initializeLocked(uint32_t width, uint32_t height,
         record("vk.prepare phase=reserved jobs=1 result=0");
     }
     if (map) {
-        result = map->initialize(instance, physical, device);
+        result = map->initialize(instance, physical, device, enabledFeatures.textureCompressionASTC_LDR == VK_TRUE);
         if (result != VK_SUCCESS) return failure("map_allocate", result);
         record("vk.map phase=initialized stencil_format=" + std::to_string(map->stencilFormat()));
     }

@@ -19,7 +19,7 @@ VulkanResourceQueue::VulkanResourceQueue(VulkanMemory& memory,uint64_t value,Vul
 bool VulkanResourceQueue::offer(uint64_t id,VulkanFlatGeometry geometry,bool triangles) {
     if (closing || failed!=VK_SUCCESS || !id) return false;
     if (entries.count(id)) {
-        if (entries.at(id)->building) throw std::invalid_argument("queue_id_kind_mismatch");   // Step 7b: kinds never mix
+        if (entries.at(id)->kind!=Kind::Path) throw std::invalid_argument("queue_id_kind_mismatch");   // Step 7b: kinds never mix
         return entries.at(id)->state!=State::Retired && !entries.at(id)->obsolete;
     }
     geometry.validate();size_t bytes=geometry.vertices.size()+geometry.indices.size();
@@ -38,7 +38,7 @@ bool VulkanResourceQueue::offerBuilding(uint64_t id,std::vector<uint8_t> bytes,b
     if (closing || failed!=VK_SUCCESS || !id) return false;
     if (entries.count(id)) {
         const auto& known=entries.at(id);
-        if (!known->building) throw std::invalid_argument("queue_id_kind_mismatch");
+        if (known->kind!=Kind::Building) throw std::invalid_argument("queue_id_kind_mismatch");
         return known->state!=State::Retired && !known->obsolete;
     }
     // GLES uploads a mesh only when it has bytes; one larger than the pending window could never be admitted.
@@ -48,6 +48,27 @@ bool VulkanResourceQueue::offerBuilding(uint64_t id,std::vector<uint8_t> bytes,b
     if (pendingJobs>=limits.jobs || entries.size()>=limits.entries || size>limits.pendingBytes-pending ||
             size>limits.logicalBytes-logical) return false;
     auto entry=std::make_shared<Entry>(id,std::move(bytes),std::move(mesh));
+    queued.push_back(entry);
+    try { entries.emplace(id,entry); } catch (...) { queued.pop_back();throw; }
+    logical+=size;pending+=size;++pendingJobs;
+    return true;
+}
+// Purpose: Step 7d tree mesh / instance admission (see header). Same two-container commit and ledger as offerBuilding().
+bool VulkanResourceQueue::offerTree(uint64_t id,std::vector<uint8_t> bytes,Kind kind) {
+    if (kind!=Kind::TreeMesh && kind!=Kind::TreeInstances) throw std::invalid_argument("tree_kind");
+    if (closing || failed!=VK_SUCCESS || !id) return false;
+    if (entries.count(id)) {
+        const auto& known=entries.at(id);
+        if (known->kind!=kind) throw std::invalid_argument("queue_id_kind_mismatch");
+        return known->state!=State::Retired && !known->obsolete;
+    }
+    // GLES addTreeMesh / addTreeInstances(elevated): non-empty, whole 28-byte records; the draw needs whole triangles.
+    const size_t record=kind==Kind::TreeMesh ? VulkanTreePass::meshStride*3 : VulkanTreePass::instanceStride;
+    if (bytes.empty() || bytes.size()%record || bytes.size()>limits.pendingBytes) throw std::invalid_argument("tree_bytes");
+    const size_t size=bytes.size();
+    if (pendingJobs>=limits.jobs || entries.size()>=limits.entries || size>limits.pendingBytes-pending ||
+            size>limits.logicalBytes-logical) return false;
+    auto entry=std::make_shared<Entry>(id,std::move(bytes),kind);
     queued.push_back(entry);
     try { entries.emplace(id,entry); } catch (...) { queued.pop_back();throw; }
     logical+=size;pending+=size;++pendingJobs;
@@ -176,28 +197,35 @@ void VulkanResourceQueue::awaitPreparation(uint64_t waitNs) { if (job) job->poll
 VulkanResourceQueue::State VulkanResourceQueue::state(uint64_t id) const {
     auto found=entries.find(id);return found==entries.end() ? State::Missing : found->second->state;
 }
-bool VulkanResourceQueue::sameKind(uint64_t id, bool building) const {
-    auto found=entries.find(id);return found==entries.end() || found->second->building==building;
+bool VulkanResourceQueue::sameKind(uint64_t id, Kind kind) const {
+    auto found=entries.find(id);return found==entries.end() || found->second->kind==kind;
 }
 // Purpose: expose only actual host-published GPU bindings to cohort/draw planning.
 // Invocation: render owner before recording. Contract: queued/filling/retired yields no
 // binding; caller retains selected resources until submission. Verification: no early promotion.
 std::optional<VulkanPathBinding> VulkanResourceQueue::binding(uint64_t id) const {
     auto found=entries.find(id);
-    if(found==entries.end() || found->second->building || found->second->state!=State::Published)return std::nullopt;
+    if(found==entries.end() || found->second->kind!=Kind::Path || found->second->state!=State::Published)return std::nullopt;
     const auto& e=*found->second;
     return VulkanPathBinding{e.vertices.buffer,e.indices.buffer,e.vertices.offset,e.indices.offset,e.count,e.wide,e.stroke,e.direct,true};
 }
 std::optional<VulkanResourceQueue::BuildingResource> VulkanResourceQueue::buildingBinding(uint64_t id) const {
     auto found=entries.find(id);
-    if(found==entries.end() || !found->second->building || found->second->state!=State::Published)return std::nullopt;
+    if(found==entries.end() || found->second->kind!=Kind::Building || found->second->state!=State::Published)return std::nullopt;
     const auto& e=*found->second;
     return BuildingResource{VulkanBuildingBinding{e.vertices.buffer,e.vertices.offset,e.bytes,true},&e.mesh};
 }
 std::vector<uint64_t> VulkanResourceQueue::buildingMaterials(uint64_t id) const {
     auto found=entries.find(id);
-    if(found==entries.end() || !found->second->building)return {};
+    if(found==entries.end() || found->second->kind!=Kind::Building)return {};
     return found->second->mesh.materials;
+}
+std::optional<VulkanTreeBinding> VulkanResourceQueue::treeBinding(uint64_t id,Kind kind) const {
+    auto found=entries.find(id);
+    if(found==entries.end() || found->second->kind!=kind || (kind!=Kind::TreeMesh && kind!=Kind::TreeInstances) ||
+            found->second->state!=State::Published)return std::nullopt;
+    const auto& e=*found->second;
+    return VulkanTreeBinding{e.vertices.buffer,e.vertices.offset,e.bytes};
 }
 // Purpose: tie resource retirement to successful submissions, not record/enqueue time.
 // Invocation: after actual queue success. Contract: published ID and nonzero serial required;

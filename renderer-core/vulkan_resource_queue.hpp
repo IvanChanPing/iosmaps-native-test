@@ -2,6 +2,7 @@
 #include "vulkan_mapped_preparation.hpp"
 #include "vulkan_path.hpp"
 #include "vulkan_building.hpp"
+#include "vulkan_tree.hpp"
 #include <algorithm>
 #include <chrono>
 #include <deque>
@@ -47,6 +48,8 @@ struct VulkanQueueLimits {
 class VulkanResourceQueue {
 public:
     enum class State { Missing, Queued, Filling, Published, Retired };
+    // Entry kinds never mix under one id (Step 7b buildings, Step 7d trees: mesh = 28-byte vertices, instances = 28-byte records).
+    enum class Kind : uint8_t { Path, Building, TreeMesh, TreeInstances };
     VulkanResourceQueue(VulkanMemory& memory,uint64_t generation,VulkanQueueLimits limits = {});
     VulkanResourceQueue(const VulkanResourceQueue&) = delete;
     VulkanResourceQueue& operator=(const VulkanResourceQueue&) = delete;
@@ -56,7 +59,8 @@ public:
     void awaitPreparation(uint64_t waitNs); // Finite host verifier wait; app uses pump's zero wait.
     State state(uint64_t id) const;
     // Step 7b: true when `id` is unknown or already held as the same kind (building mesh vs path); never throws.
-    bool sameKind(uint64_t id, bool building) const;
+    bool sameKind(uint64_t id, bool building) const { return sameKind(id, building ? Kind::Building : Kind::Path); }
+    bool sameKind(uint64_t id, Kind kind) const;
     std::optional<VulkanPathBinding> binding(uint64_t id) const;
     // Purpose (Step 7b, 2026-12-10): admit one tile's immutable building mesh — the exact building_mesh bytes GLES
     // addBuildings takes (legacy 12-byte or terrain 32-byte vertices) — as its own entry kind, never disguised as a path.
@@ -71,6 +75,13 @@ public:
     // Step 7b: the material ids of a building mesh this queue holds in any state (described at offer, kept after publication),
     // in palette order (VulkanBuildingMesh::describe); empty for an unknown id or a path.
     std::vector<uint64_t> buildingMaterials(uint64_t id) const;
+    // Purpose (Step 7d, 2026-12-10): admit one immutable tree resource — a TreeAssets.buildMesh mesh (kind TreeMesh: whole
+    // triangles of 28-byte vertices) or a tile group's instance list (kind TreeInstances: 28-byte records) — the exact bytes
+    // GLES addTreeMesh / addTreeInstances(elevated) take. Contract and answers as offerBuilding (stride = the GLES check);
+    // kind must be TreeMesh or TreeInstances (else std::invalid_argument).
+    bool offerTree(uint64_t id,std::vector<uint8_t> bytes,Kind kind);
+    // Published tree entries of exactly that kind only.
+    std::optional<VulkanTreeBinding> treeBinding(uint64_t id,Kind kind) const;
     void submitted(uint64_t id,uint64_t serial);
     void retire(uint64_t id);
     void advanceEpoch(uint64_t epoch);
@@ -88,7 +99,10 @@ private:
               stroke(source.stroke),direct(source.stroke||triangles) {}
         Entry(uint64_t value,std::vector<uint8_t> data,VulkanBuildingMesh described)
             : id(value),bytes(data.size()),count(described.count),wide(false),stroke(false),direct(false),
-              building(true),raw(std::move(data)),mesh(std::move(described)) {}
+              kind(Kind::Building),raw(std::move(data)),mesh(std::move(described)) {}
+        Entry(uint64_t value,std::vector<uint8_t> data,Kind treeKind)
+            : id(value),bytes(data.size()),count(static_cast<uint32_t>(data.size()/VulkanTreePass::meshStride)),wide(false),
+              stroke(false),direct(false),kind(treeKind),raw(std::move(data)) {}
         uint64_t id, lastUse = 0;
         VulkanFlatGeometry source;
         size_t bytes, copied = 0;
@@ -97,10 +111,10 @@ private:
         State state = State::Queued;
         VulkanMemory::Buffer vertices,indices;
         std::chrono::steady_clock::time_point queuedAt = std::chrono::steady_clock::now();
-        bool building = false;
-        std::vector<uint8_t> raw;          // building vertex bytes (Step 7b); paths keep theirs in source
+        Kind kind = Kind::Path;
+        std::vector<uint8_t> raw;          // building (7b) / tree (7d) vertex bytes; paths keep theirs in source
         VulkanBuildingMesh mesh;           // building layout/material runs, read by the draw while published
-        std::vector<uint8_t>& vertexBytes() { return building ? raw : source.vertices; }
+        std::vector<uint8_t>& vertexBytes() { return kind != Kind::Path ? raw : source.vertices; }
     };
     VulkanMemory& storage;
     const uint64_t generation;

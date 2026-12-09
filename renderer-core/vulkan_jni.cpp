@@ -444,6 +444,80 @@ Java_com_iosmaps_renderer_demo_VulkanClearSession_mapBuildingMaterials(JNIEnv* e
         return out;
     } catch (const std::exception& error) { throwJni(env, error.what()); return nullptr; }
 }
+// Step 7d trees (Claude 2026-12-10): GLES addTreeMesh(bytes, atlas) / addTreeInstances(bytes, elevated) / drawTrees for
+// VulkanMapPass, on the render owner. Contract: mesh / atlas / instances are copied; one over VulkanQueueLimits.pendingBytes is
+// passed empty (mesh/instances: the queue validator rejects it, -1; atlas: untextured). Draws: 6 floats each (tx, ty, unit,
+// lift, ambient, sun) + flags (bits 0-1 height mode 0..2 = GLES uTerrain, bit 2 textured) + before (index of the building
+// draw it precedes, non-decreasing). Verification: host strict JNI syntax; map host check verify_vulkan_map_buildings.
+namespace {
+std::vector<uint8_t> boundedBytes(JNIEnv* env, jbyteArray array) {
+    std::vector<uint8_t> bytes;
+    const jsize size = array ? env->GetArrayLength(array) : 0;
+    if (size > 0 && static_cast<size_t>(size) <= iosmaps::VulkanQueueLimits{}.pendingBytes) {
+        bytes.resize(static_cast<size_t>(size));
+        env->GetByteArrayRegion(array, 0, size, reinterpret_cast<jbyte*>(bytes.data()));
+    }
+    return bytes;
+}
+bool treeDraws(JNIEnv* env, jlongArray meshes, jlongArray instances, jfloatArray values, jintArray flags, jintArray before,
+               std::vector<iosmaps::VulkanMapTreeDraw>& out) {
+    if (!meshes || !instances || !values || !flags || !before) throw std::invalid_argument("map_trees_arrays");
+    const jsize n = env->GetArrayLength(meshes);
+    if (n < 0 || n > 65536 || env->GetArrayLength(instances) != n || env->GetArrayLength(values) != n * 6 ||
+            env->GetArrayLength(flags) != n || env->GetArrayLength(before) != n) throw std::invalid_argument("map_trees_counts");
+    std::vector<jlong> mesh(n), inst(n); std::vector<jfloat> value(static_cast<size_t>(n) * 6); std::vector<jint> flag(n), at(n);
+    if (n) {
+        env->GetLongArrayRegion(meshes, 0, n, mesh.data()); env->GetLongArrayRegion(instances, 0, n, inst.data());
+        env->GetFloatArrayRegion(values, 0, n * 6, value.data()); env->GetIntArrayRegion(flags, 0, n, flag.data());
+        env->GetIntArrayRegion(before, 0, n, at.data());
+    }
+    if (env->ExceptionCheck()) return false;
+    out.resize(static_cast<size_t>(n));
+    for (jsize i = 0; i < n; ++i) {
+        const int mode = flag[i] & 3;
+        if (mesh[i] <= 0 || inst[i] <= 0 || mode > 2 || (flag[i] & ~7) || at[i] < 0) throw std::invalid_argument("map_trees_draw");
+        const jfloat* v = value.data() + static_cast<size_t>(i) * 6;
+        auto& d = out[static_cast<size_t>(i)];
+        d.mesh = static_cast<uint64_t>(mesh[i]); d.instances = static_cast<uint64_t>(inst[i]);
+        d.tx = v[0]; d.ty = v[1]; d.unit = v[2]; d.lift = v[3]; d.ambient = v[4]; d.sun = v[5];
+        d.heightMode = mode; d.textured = (flag[i] & 4) != 0; d.before = static_cast<uint32_t>(at[i]);
+    }
+    return true;
+}
+}
+extern "C" JNIEXPORT jint JNICALL
+Java_com_iosmaps_renderer_demo_VulkanClearSession_mapOfferTreeMesh(JNIEnv* env, jclass, jlong handle, jlong tile, jlong id,
+        jbyteArray mesh, jbyteArray atlas) {
+    try {
+        if (id <= 0 || tile <= 0) throw std::invalid_argument("map_offer_tree_id");
+        auto bytes = boundedBytes(env, mesh);
+        auto astc = boundedBytes(env, atlas);
+        if (env->ExceptionCheck()) return 0;
+        return session(handle).renderer.mapOfferTreeMesh(static_cast<uint64_t>(tile), static_cast<uint64_t>(id),
+            std::move(bytes), std::move(astc));
+    } catch (const std::exception& error) { throwJni(env, error.what()); return 0; }
+}
+extern "C" JNIEXPORT jint JNICALL
+Java_com_iosmaps_renderer_demo_VulkanClearSession_mapOfferTreeInstances(JNIEnv* env, jclass, jlong handle, jlong tile, jlong id,
+        jbyteArray instances) {
+    try {
+        if (id <= 0 || tile <= 0) throw std::invalid_argument("map_offer_tree_id");
+        auto bytes = boundedBytes(env, instances);
+        if (env->ExceptionCheck()) return 0;
+        return session(handle).renderer.mapOfferTreeInstances(static_cast<uint64_t>(tile), static_cast<uint64_t>(id), std::move(bytes));
+    } catch (const std::exception& error) { throwJni(env, error.what()); return 0; }
+}
+extern "C" JNIEXPORT void JNICALL
+Java_com_iosmaps_renderer_demo_VulkanClearSession_mapTrees(JNIEnv* env, jclass, jlong handle, jlongArray meshes,
+        jlongArray instances, jfloatArray values, jintArray flags, jintArray before, jlongArray layerMeshes,
+        jlongArray layerInstances, jfloatArray layerValues, jintArray layerFlags, jintArray layerBefore) {
+    try {
+        std::vector<iosmaps::VulkanMapTreeDraw> main, layer;
+        if (!treeDraws(env, meshes, instances, values, flags, before, main) ||
+            !treeDraws(env, layerMeshes, layerInstances, layerValues, layerFlags, layerBefore, layer)) return;
+        session(handle).renderer.mapTrees(std::move(main), std::move(layer));
+    } catch (const std::exception& error) { throwJni(env, error.what()); }
+}
 // Returns +id (published, drawable) / -id (failed before publication), each reported once.
 extern "C" JNIEXPORT jlongArray JNICALL
 Java_com_iosmaps_renderer_demo_VulkanClearSession_mapEvents(JNIEnv* env, jclass, jlong handle) {

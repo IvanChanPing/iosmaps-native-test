@@ -16,6 +16,7 @@ struct VulkanMapDraw;
 struct VulkanMapComposite;
 struct VulkanSatelliteDraw;
 struct VulkanMapBuildingDraw;
+struct VulkanMapTreeDraw;
 struct DaVinciLighting;
 
 // Purpose: development Vulkan WSI with an optional immutable opaque path, independent of JNI.
@@ -80,6 +81,10 @@ public:
     int mapOfferBuildings(uint64_t tile, uint64_t id, std::vector<uint8_t> bytes, bool terrain);
     void mapBuildings(std::vector<VulkanMapBuildingDraw> main, std::vector<VulkanMapBuildingDraw> layer, DaVinciLighting light);
     std::vector<uint64_t> mapBuildingMaterials(uint64_t id);
+    // Step 7d trees (VulkanMapPass::offerTreeMesh / offerTreeInstances / trees), under the dispatch lock.
+    int mapOfferTreeMesh(uint64_t tile, uint64_t id, std::vector<uint8_t> bytes, std::vector<uint8_t> atlas);
+    int mapOfferTreeInstances(uint64_t tile, uint64_t id, std::vector<uint8_t> bytes);
+    void mapTrees(std::vector<VulkanMapTreeDraw> main, std::vector<VulkanMapTreeDraw> layer);
     // Purpose: nonblocking callback observation while draw holds the dispatch mutex.
     // Contract: caller pins this owner; never synchronizes or cancels presentation.
     bool presentInFlight() const { return presenting.load(); }

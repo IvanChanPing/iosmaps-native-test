@@ -43,6 +43,19 @@ struct VulkanMapBuildingDraw {
     float tx = 0, ty = 0, unit = 1, lift = 0, aoRadius = -1;
     std::vector<uint32_t> palette;
 };
+// Purpose (Step 7d, 2026-12-10): one tree group draw = GLES NativeGpuRenderer.drawTileTrees -> drawTrees(mesh, instances, tx, ty,
+// unit, unit / distance, textured, terrain, ambient, sun). Contract: mesh / instances name ids admitted with offerTreeMesh /
+// offerTreeInstances; heightMode = GLES uTerrain (0 legacy clamp, 1 ground-relative, 2 absolute base); textured = the GLES
+// `textured` argument (TESTAPP_TREE_TEXTURES), drawn textured only when the mesh's atlas became a texture; before = index of
+// the building draw in the same frame list that this tree draw precedes (GLES draws a tile's trees right before that tile's
+// buildings; >= list size = after every building). Lists must be ordered by `before`. Verification: map host check.
+struct VulkanMapTreeDraw {
+    uint64_t mesh = 0, instances = 0;
+    float tx = 0, ty = 0, unit = 1, lift = 0, ambient = 0.62f, sun = 0.38f;
+    int heightMode = 0;
+    bool textured = false;
+    uint32_t before = 0;
+};
 
 // Layer content for one frame: none, fading tiles on a transparent layer, or the outgoing scene on an opaque one.
 enum : int { VulkanMapLayerNone = 0, VulkanMapLayerTiles = 1, VulkanMapLayerOutgoing = 2 };
@@ -77,7 +90,8 @@ public:
     ~VulkanMapPass();
     VulkanMapPass(const VulkanMapPass&) = delete;
     VulkanMapPass& operator=(const VulkanMapPass&) = delete;
-    VkResult initialize(VkInstance instance, VkPhysicalDevice physical, VkDevice device);
+    // astc: the caller enabled textureCompressionASTC_LDR on `device` (Step 7d tree atlases; false = untextured trees).
+    VkResult initialize(VkInstance instance, VkPhysicalDevice physical, VkDevice device, bool astc = false);
     // Purpose: choose the first stencil format the device supports as an optimal-tiling attachment.
     // Contract: D24S8, then D32S8, then S8 (all accepted by VulkanPathPass); UNDEFINED if none.
     static VkFormat chooseStencil(VkPhysicalDevice physical);
@@ -97,6 +111,15 @@ public:
     // is painted), with one DaVinci lighting per frame (per-tile AO rides in each draw). Call after frame()/fades();
     // frame() clears both lists.
     void buildings(std::vector<VulkanMapBuildingDraw> main, std::vector<VulkanMapBuildingDraw> layer, DaVinciLighting light);
+    // Step 7d trees: a library model mesh (TreeAssets.buildMesh bytes; atlas = TreeAssets.atlas .astc file, empty = none) and
+    // a tile group's instance list join the same residency and answer as offer(). Shared meshes use one caller-chosen tile key.
+    // The atlas becomes a texture on first admission (0 = untextured, the GLES treeTexture false branch) and is released when
+    // the mesh id leaves (retire, eviction, failure).
+    int offerTreeMesh(uint64_t tile, uint64_t id, std::vector<uint8_t> bytes, const std::vector<uint8_t>& atlas);
+    int offerTreeInstances(uint64_t tile, uint64_t id, std::vector<uint8_t> bytes);
+    // This frame's tree draws (main pass, fade layer); call after frame(), which clears both. Throws invalid_argument when a
+    // list is not ordered by `before`.
+    void trees(std::vector<VulkanMapTreeDraw> main, std::vector<VulkanMapTreeDraw> layer);
     // Step 7b: the caller threw away a recorded command buffer before a successful submit (VulkanClearRenderer
     // end/submit failure): building uploads and lighting slots recorded into it are not consumed.
     void discardRecording();
@@ -194,11 +217,20 @@ private:
     bool buildingTargets = false, mainBuildingsPrepared = false, layerBuildingsPrepared = false;
     uint32_t recordSlot = 0;
     uint64_t buildingDrawn = 0, buildingMissing = 0, buildingDeferred = 0;
-    void recordBuildings(VkCommandBuffer command, VulkanBuildingPass& pass, const std::vector<VulkanMapBuildingDraw>& list,
-                         uint32_t width, uint32_t height, uint32_t logicalWidth, uint32_t logicalHeight,
-                         VkSurfaceTransformFlagBitsKHR transform);
-    // Shared admission for paths and building meshes: residency records first, then the queue's own transactional offer.
-    int admit(uint64_t tile, uint64_t id, size_t size, bool building, const std::function<bool()>& queueOffer);
+    // Step 7d: one tree pass (atlases shared) with pipeline slot 0 = swapchain pass, 1 = fade layer pass.
+    VulkanTreePass treePass;
+    std::vector<VulkanMapTreeDraw> treeDraws, layerTreeDraws;
+    std::unordered_map<uint64_t, uint64_t> treeTextures;   // tree mesh id -> VulkanTreePass texture handle (one reference)
+    bool treeTargets = false;
+    uint64_t treeDrawn = 0, treeMissing = 0;
+    void releaseTreeTexture(uint64_t id) noexcept;
+    // GLES drawBuildingPass order: each tree draw right before the building draw it names, then the rest after all buildings.
+    void record3d(VkCommandBuffer command, VulkanBuildingPass& pass, bool buildingsPrepared,
+                  const std::vector<VulkanMapBuildingDraw>& buildingList, const std::vector<VulkanMapTreeDraw>& treeList,
+                  uint32_t treeSlot, uint32_t width, uint32_t height, uint32_t logicalWidth, uint32_t logicalHeight,
+                  VkSurfaceTransformFlagBitsKHR transform);
+    // Shared admission for paths, building meshes and tree resources: residency records first, then the queue's own offer.
+    int admit(uint64_t tile, uint64_t id, size_t size, VulkanResourceQueue::Kind kind, const std::function<bool()>& queueOffer);
     int layerKind = VulkanMapLayerNone;
     std::vector<VulkanMapDraw> layerDraws;
     std::vector<VulkanMapComposite> composites;

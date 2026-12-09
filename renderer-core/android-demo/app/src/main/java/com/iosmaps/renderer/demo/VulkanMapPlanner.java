@@ -30,7 +30,10 @@ import java.util.LinkedHashMap;
  * (terrain 32-byte meshes with TESTAPP_TERRAIN, else legacy 12-byte; zoom/tall/tiny filters, rise ease, per-tile AO radius,
  * material-colour hold, kept buildings, the 3D preload counters, buildings inside the outgoing fade layer, release on leaving
  * 3D, Java 3D copies released after upload and re-read when native dropped them). Native: VulkanMapPass building passes.
- * Not yet: 3D detailed surfaces / ground raster (roads stay flat in 3D), trees, labels, navigation, glass, Flyover.
+ * Step 7d (2026-12-10): 3D trees = the GLES drawTileTrees port (per tile group: LOD by projected height, TESTAPP_TREE_LOD0_PX /
+ * LOD1_PX / MIN_PX / TEXTURES / TREES, landmark light, each tile's trees right before its buildings; shared meshes under
+ * TREE_MESH_TILE, instances re-sent when a tile's tree set changes, kept on leaving 3D like GLES; "vktree" diag line).
+ * Not yet: 3D detailed surfaces / ground raster (roads stay flat in 3D), labels, navigation, glass, Flyover.
  * A not-ready tile shows last frame's drawn tiles clipped to its area (the GLES held-tile path).
  * LOD copies are offered on first use; until one is published the full path draws (the copies differ by at
  * most TESTAPP_LOD_PX device px, so this is invisible). Residency is NATIVE (VulkanMapPass, 2026-12-09, user: "move more
@@ -68,7 +71,17 @@ final class VulkanMapPlanner extends MapRenderCoordinator {
         long riseStart;
         long[] buildingMaterials;
         int[] buildingColours;
+        // Step 7d: native ids / states of this tile's tree groups (GLES treeInstanceIds) and the instance set they came from.
+        NativeMapGeometry.TreeInstances treeSet;
+        long[] treeIds, treeStates;
     }
+    // Step 7d trees: library meshes are shared by every tile, so they live under one native tile key that no tile uses
+    // (gpuId + 1 never reaches it), touched every 3D frame; GLES keeps treeMeshes for the session, here native may evict them
+    // outside 3D and they are offered again when needed. Instance lists use their tile's key.
+    static final long TREE_MESH_TILE = Long.MAX_VALUE;
+    private static final class TreeMesh { long id, state; }
+    private final HashMap<String, TreeMesh> treeMeshes = new HashMap<>();
+    private final HashMap<Long, Object> byTree = new HashMap<>();   // native tree id -> TreeMesh, or the Cached owning instances
     private final LinkedHashMap<Long, Cached> cache = new LinkedHashMap<>(MAX_TILES, 0.75f, true);
     private final HashMap<Long, Cached> byPath = new HashMap<>();   // gpuId -> owner, for event dispatch only
     private final HashMap<Long, Cached> byBuilding = new HashMap<>();   // native building id -> owner (events, eviction)
@@ -132,6 +145,8 @@ final class VulkanMapPlanner extends MapRenderCoordinator {
     void events(long[] events) {
         if (events == null) return;
         for (long e : events) {
+            Object tree = byTree.get(Math.abs(e));
+            if (tree != null) { treeEvent(tree, e); continue; }   // Step 7d: tree mesh or tile instances
             Cached owner = byBuilding.get(Math.abs(e));
             if (owner != null) {   // a building mesh (Step 7b): same queue, its own id space
                 if (owner.buildingId != Math.abs(e) || owner.buildingState != QUEUED) continue;
@@ -156,8 +171,14 @@ final class VulkanMapPlanner extends MapRenderCoordinator {
     private void evicted(long[] keys) {
         if (keys == null) return;
         for (long key : keys) {
+            if (key == TREE_MESH_TILE) {   // Step 7d: native dropped the shared tree meshes (outside 3D); offer again when needed
+                for (TreeMesh m : treeMeshes.values()) { if (m.state == QUEUED) queued--; byTree.remove(m.id); }
+                treeMeshes.clear(); perfEvicted++;
+                continue;
+            }
             Cached item = cache.remove(key - 1);
             if (item == null) continue;
+            forgetTrees(item, true);   // native retired the tile's tree instances with it
             for (TilePath p : item.owned) {
                 if (item.states.get(p.gpuId) == QUEUED) queued--;
                 byPath.remove(p.gpuId);
@@ -196,6 +217,7 @@ final class VulkanMapPlanner extends MapRenderCoordinator {
         boolean satelliteFrame = false;
         main.count = 0; layer.count = 0; compositeCount = 0; layerKind = LAYER_NONE; animating = false; toLayer = false;
         mainBuildings.clear(); layerBuildings.clear(); lightingSet = false; buildingRising = false;
+        mainTrees.clear(); layerTrees.clear();
         if (scene != null && scene.mode != NativeMapView.MODE_SATELLITE) {
             frame++;
             // GLES onDrawFrame: TESTAPP_TERRAIN (default 1) = terrain 32-byte building meshes in 3D; 1 = objects stand on the flat
@@ -220,6 +242,7 @@ final class VulkanMapPlanner extends MapRenderCoordinator {
             // fades, the outgoing scene and every fading tile's predecessors. An old resident tile coming back into view must
             // not be evicted by an earlier tile's offer in this frame.
             retain(scene.required); retain(scene.tiles); retain(complete); retain(transitionFrom);
+            if (scene.mode == NativeMapView.MODE_3D) session.mapTouch(TREE_MESH_TILE);   // Step 7d: shared tree meshes stay
             for (Tile t : lastDrawn) retain(t);
             if (prevTiles != null) for (Tile t : prevTiles) retain(t);
             for (Fade f : fades.values()) for (Tile t : f.under) retain(t);
@@ -235,7 +258,7 @@ final class VulkanMapPlanner extends MapRenderCoordinator {
                 ArrayList<Tile> outDrawn = new ArrayList<>(outgoing.tiles.length);
                 for (Tile t : outgoing.tiles) { if (render(t, outgoing, styles, z)) outDrawn.add(t); else perfFadeUnderMiss++; }
                 // GLES drawOutgoingScene: in 3D the old scene's buildings are drawn inside the opaque layer too.
-                if (outgoing.mode == NativeMapView.MODE_3D) buildingPass(outgoing, outDrawn, layerBuildings);
+                if (outgoing.mode == NativeMapView.MODE_3D) buildingPass(outgoing, outDrawn, layerBuildings, layerTrees);
                 toLayer = false;
             }
             ArrayList<Tile> fading = tileFade ? classifyFades(s, now) : NO_TILES;
@@ -277,7 +300,7 @@ final class VulkanMapPlanner extends MapRenderCoordinator {
             if (drawn.isEmpty()) { if (s.tiles.length == 0) perfEmptyScene++; else perfEmptyFrames++; }
             // GLES: 3D draws the raised buildings after the flat tiles (kept buildings included) and counts preload readiness.
             if (s.mode == NativeMapView.MODE_3D) {
-                buildingPass(s, withKeptBuildings(s, drawn), mainBuildings);
+                buildingPass(s, withKeptBuildings(s, drawn), mainBuildings, mainTrees);
                 countPending3d(s);
             }
             // Blends in the GLES composite order: fading tiles (own eased clock), then the outgoing scene over everything.
@@ -320,6 +343,12 @@ final class VulkanMapPlanner extends MapRenderCoordinator {
                     Arrays.copyOf(mainBuildings.palette, mainBuildings.colours), Arrays.copyOf(layerBuildings.ids, layerBuildings.count),
                     Arrays.copyOf(layerBuildings.values, layerBuildings.count * 5), Arrays.copyOf(layerBuildings.counts, layerBuildings.count),
                     Arrays.copyOf(layerBuildings.palette, layerBuildings.colours));
+        if (mainTrees.count > 0 || layerTrees.count > 0)   // Step 7d: after mapFrame, which clears the previous frame's trees
+            session.mapTrees(Arrays.copyOf(mainTrees.meshes, mainTrees.count), Arrays.copyOf(mainTrees.instances, mainTrees.count),
+                    Arrays.copyOf(mainTrees.values, mainTrees.count * 6), Arrays.copyOf(mainTrees.flags, mainTrees.count),
+                    Arrays.copyOf(mainTrees.before, mainTrees.count), Arrays.copyOf(layerTrees.meshes, layerTrees.count),
+                    Arrays.copyOf(layerTrees.instances, layerTrees.count), Arrays.copyOf(layerTrees.values, layerTrees.count * 6),
+                    Arrays.copyOf(layerTrees.flags, layerTrees.count), Arrays.copyOf(layerTrees.before, layerTrees.count));
         if (satelliteFrame) raster.draw(scene, satGpu);   // uploads + this frame's quads (satFrame after mapFrame)
         perf(System.nanoTime() - started);
     }
@@ -558,12 +587,30 @@ final class VulkanMapPlanner extends MapRenderCoordinator {
         }
     }
     private final BuildingList mainBuildings = new BuildingList(), layerBuildings = new BuildingList();
+    // Step 7d tree draws for one frame (see VulkanClearSession.mapTrees): mesh/instance ids, 6 floats, flags, building index.
+    private static final class TreeList {
+        long[] meshes = new long[64], instances = new long[64];
+        float[] values = new float[64 * 6];
+        int[] flags = new int[64], before = new int[64];
+        int count;
+        void clear() { count = 0; }
+        void add(long mesh, long inst, float tx, float ty, float unit, float lift, float ambient, float sun, int flag, int at) {
+            if (count == meshes.length) {
+                meshes = Arrays.copyOf(meshes, count * 2); instances = Arrays.copyOf(instances, count * 2);
+                values = Arrays.copyOf(values, count * 12); flags = Arrays.copyOf(flags, count * 2); before = Arrays.copyOf(before, count * 2);
+            }
+            int v = count * 6;
+            values[v] = tx; values[v + 1] = ty; values[v + 2] = unit; values[v + 3] = lift; values[v + 4] = ambient; values[v + 5] = sun;
+            meshes[count] = mesh; instances[count] = inst; flags[count] = flag; before[count] = at; count++;
+        }
+    }
+    private final TreeList mainTrees = new TreeList(), layerTrees = new TreeList();
     private final float[] daVinciUniforms = new float[16], frameLighting = new float[16];
     private boolean lightingSet;
 
-    /** GLES drawBuildingPass for the layers Vulkan draws (trees = Step 7d): per tile, the zoom / tall / tiny filters, rise ease,
-     *  configureDaVinci (per-tile AO radius), material colours (hold the tile while any is loading), then one draw. */
-    private void buildingPass(Scene s, java.util.List<Tile> drawn, BuildingList out) {
+    /** GLES drawBuildingPass: per tile its trees first (Step 7d, drawTileTrees), then the zoom / tall / tiny filters, rise ease,
+     *  configureDaVinci (per-tile AO radius), material colours (hold the tile while any is loading) and one building draw. */
+    private void buildingPass(Scene s, java.util.List<Tile> drawn, BuildingList out, TreeList trees) {
         java.util.IdentityHashMap<NativeMapGeometry, Boolean> done = new java.util.IdentityHashMap<>();
         double distance = (height / 2.0) / Math.tan(Math.toRadians(NativeGpuRenderer.BUILDING_FOV_DEG) / 2);
         float zoom = (float) (Math.log(16.0 * s.unit / s.density) / Math.log(2));
@@ -573,14 +620,20 @@ final class VulkanMapPlanner extends MapRenderCoordinator {
         double riseMs = com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_BUILDING_RISE_MS", 1000d);
         long nowNs = System.nanoTime();
         buildingRising = false;
+        boolean treesOn = com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_TREES", 1d) > 0d;
         for (Tile tile : drawn) {
             NativeMapGeometry g = tile.geometry;
-            if ((terrain ? !g.hasTerrainMesh() : g.buildings.length == 0) || done.put(g, Boolean.TRUE) != null) continue;
+            boolean hasTrees = treesOn && g.trees.groupAsset.length > 0;
+            if (g.trees.count() > 0 || !g.trees.error.isEmpty()) noteTreeTile(g);
+            if (((terrain ? !g.hasTerrainMesh() : g.buildings.length == 0) && !hasTrees) || done.put(g, Boolean.TRUE) != null) continue;
             Cached item = cache.get(g.gpuId);
-            if (item == null || item.buildingId == 0 || item.buildingState != PUBLISHED || (terrain && item.token3dFor != g.token3d)) continue;
+            if (item == null) continue;
             float unit = (float) (s.unit * tile.span);
             float tx = (float) ((tile.x - s.x) * s.unit + width / 2.0);
             float ty = (float) ((tile.y + tile.span - s.y) * s.unit + height / 2.0);
+            // GLES: a tile's trees are drawn right before its buildings, in the same depth pass.
+            if (hasTrees) tileTrees(item, g.trees, tx, ty, unit, distance, depthScale(s, tile), out.count, trees);
+            if (item.buildingId == 0 || item.buildingState != PUBLISHED || (terrain && item.token3dFor != g.token3d)) continue;
             double yc = tile.y + tile.span / 2;
             double lat = Math.atan(Math.sinh(Math.PI * (1 - 2 * yc / 4096.0)));
             double metres = tile.span * 40075016.686 / 4096.0 * Math.cos(lat);
@@ -611,6 +664,128 @@ final class VulkanMapPlanner extends MapRenderCoordinator {
             out.add(item.buildingId, tx, ty, unit, (float) (unit / metres / distance) * rise, daVinciUniforms[8],
                     terrain ? item.buildingColours : null);
         }
+    }
+    // Step 7d: GLES drawTileTrees port. One draw per (model, material map) group: instances offered once per tile instance
+    // set (outside the vertex time slice like GLES, but never past a busy queue), LOD from the group's projected mean
+    // height (TESTAPP_TREE_LOD0_PX 60 / LOD1_PX 20, under TESTAPP_TREE_MIN_PX 1.5 skipped), mesh = TreeAssets.mesh (null while
+    // TreeAssets loads; it asks for a frame), landmark light (non-generic DVas) TESTAPP_LANDMARK_AMBIENT/SUN 0.83/0.51, trees
+    // TESTAPP_TREE_AMBIENT/SUN 0.62/0.38, height mode = GLES uTerrain (instances are always elevated). A rejected or failed
+    // tree upload is terminal like a failed path. Counters go to the once-per-second "vktree" line.
+    private long treeTilesSeen, treeTileErrors, treeGroupsDrawn, treeInstancesDrawn, treeGroupsPending, perfFarTreeSkip;
+    private final long[] treeLodDraws = new long[TreeAssets.LODS];
+    private String treeFirstError = "";
+    private final java.util.Set<NativeMapGeometry> treeTilesNoted = java.util.Collections.newSetFromMap(new java.util.WeakHashMap<>());
+    private void noteTreeTile(NativeMapGeometry g) {
+        if (!treeTilesNoted.add(g)) return;
+        treeTilesSeen++;
+        if (!g.trees.error.isEmpty()) { treeTileErrors++; if (treeFirstError.isEmpty()) treeFirstError = g.trees.error; }
+    }
+    private void tileTrees(Cached item, NativeMapGeometry.TreeInstances t, float tx, float ty, float unit, double distance,
+                           double depth, int before, TreeList out) {
+        if (item.treeSet != t) {   // first trees of this tile, or a different instance set (new 3D content): send them again
+            retireTrees(item);
+            item.treeSet = t; item.treeIds = new long[t.groupBytes.length]; item.treeStates = new long[t.groupBytes.length];
+        }
+        com.iosmaps.rea.flyover.FlyoverRules rules = com.iosmaps.rea.flyover.FlyoverRules.INSTANCE;
+        int variant = TreeAssets.variant(), zoom = TreeAssets.colourZoom();
+        double lod0 = rules.dbl("TESTAPP_TREE_LOD0_PX", 60d), lod1 = rules.dbl("TESTAPP_TREE_LOD1_PX", 20d);
+        boolean textured = rules.dbl("TESTAPP_TREE_TEXTURES", 1d) >= 0.5;
+        double minPx = rules.dbl("TESTAPP_TREE_MIN_PX", 1.5d);
+        int heightMode = terrain ? (groundRelative ? 1 : 2) : 0;
+        for (int i = 0; i < t.groupBytes.length; i++) {
+            long inst = treeInstances(item, t, i);
+            if (inst == FAILED) failTrees(item, "instances");
+            double px = t.groupMeanHeight[i] * unit * depth;
+            if (px < minPx) { perfFarTreeSkip++; continue; }
+            int lod = px >= lod0 ? 0 : px >= lod1 ? 1 : 2;
+            String key = TreeAssets.key(t.groupAsset[i], t.groupMap[i], variant, zoom);
+            TreeMesh mesh = treeMesh(key + "/" + lod, key, t.groupAsset[i], t.groupMap[i], variant, zoom, lod);
+            if (mesh != null && mesh.state == FAILED) failTrees(item, "mesh");
+            if (mesh == null || mesh.state != PUBLISHED || inst != PUBLISHED) { treeGroupsPending++; continue; }
+            boolean landmark = (t.groupAsset[i] >>> 32) != 0x11080000L;
+            float ambient = (float) rules.dbl(landmark ? "TESTAPP_LANDMARK_AMBIENT" : "TESTAPP_TREE_AMBIENT", landmark ? 0.83 : 0.62);
+            float sun = (float) rules.dbl(landmark ? "TESTAPP_LANDMARK_SUN" : "TESTAPP_TREE_SUN", landmark ? 0.51 : 0.38);
+            out.add(mesh.id, item.treeIds[i], tx, ty, unit, (float) (unit / distance), ambient, sun,
+                    heightMode | (textured ? 4 : 0), before);
+            treeGroupsDrawn++; treeLodDraws[lod]++; treeInstancesDrawn += t.groupBytes[i].length / 28;
+        }
+    }
+    /** Offer one tile group's instance list once; returns its state. */
+    private long treeInstances(Cached item, NativeMapGeometry.TreeInstances t, int i) {
+        if (item.treeIds[i] != 0) return item.treeStates[i];
+        if (busyFrame) return NONE;
+        long id = ++nextBuildingId;
+        long offerStart = System.nanoTime();
+        int result = session.mapOfferTreeInstances(item.key, id, t.groupBytes[i]);
+        offerNanosFrame += System.nanoTime() - offerStart;
+        if (result == 0) { busyFrame = true; perfBusy++; return NONE; }
+        offersFrame++; item.treeIds[i] = id;
+        if (result < 0) { item.treeStates[i] = FAILED; perfRejected++; return FAILED; }
+        item.treeStates[i] = QUEUED; byTree.put(id, item); item.resident++; queued++; perfOffered++;
+        return QUEUED;
+    }
+    /** Offer one shared tree mesh (with its atlas) once; null = not offered yet (TreeAssets loading or busy queue). */
+    private TreeMesh treeMesh(String meshKey, String key, long asset, long map, int variant, int zoom, int lod) {
+        TreeMesh m = treeMeshes.get(meshKey);
+        if (m != null) return m;
+        byte[] bytes = TreeAssets.INSTANCE.mesh(key, asset, map, variant, zoom, lod);
+        if (bytes == null || busyFrame) return null;
+        long id = ++nextBuildingId;
+        long offerStart = System.nanoTime();
+        int result = session.mapOfferTreeMesh(TREE_MESH_TILE, id, bytes, TreeAssets.INSTANCE.atlas(key));
+        offerNanosFrame += System.nanoTime() - offerStart;
+        if (result == 0) { busyFrame = true; perfBusy++; return null; }
+        offersFrame++;
+        m = new TreeMesh(); m.id = id; treeMeshes.put(meshKey, m);
+        if (result < 0) { m.state = FAILED; perfRejected++; return m; }
+        m.state = QUEUED; byTree.put(id, m); queued++; perfOffered++;
+        return m;
+    }
+    private void treeEvent(Object tree, long e) {
+        long id = Math.abs(e);
+        if (tree instanceof TreeMesh) {
+            TreeMesh m = (TreeMesh) tree;
+            if (m.id != id || m.state != QUEUED) return;
+            m.state = e > 0 ? PUBLISHED : FAILED; queued--;
+        } else {
+            Cached owner = (Cached) tree;
+            if (owner.treeIds == null) return;
+            int i = 0;
+            while (i < owner.treeIds.length && owner.treeIds[i] != id) i++;
+            if (i == owner.treeIds.length || owner.treeStates[i] != QUEUED) return;
+            owner.treeStates[i] = e > 0 ? PUBLISHED : FAILED; queued--;
+            if (e < 0) owner.resident--;
+        }
+        if (e > 0) perfPublished++; else perfFailed++;
+    }
+    private void failTrees(Cached item, String what) {
+        DiagLog.log("vkmap fatal reason=failed_trees what=" + what + " tile=" + item.key);
+        throw new IllegalStateException("vk_map_failed_path");
+    }
+    /** Retire a tile's tree instance lists natively (freed after their last reader's fence) and forget them here. */
+    private void retireTrees(Cached item) {
+        if (item.treeIds == null) return;
+        long[] live = new long[item.treeIds.length];
+        int n = 0;
+        for (int i = 0; i < item.treeIds.length; i++) {
+            long st = item.treeStates[i];
+            if (item.treeIds[i] != 0 && (st == QUEUED || st == PUBLISHED)) {
+                live[n++] = item.treeIds[i]; item.resident--;
+                if (st == QUEUED) queued--;
+            }
+        }
+        if (n > 0) session.mapRetire(Arrays.copyOf(live, n));
+        forgetTrees(item, false);
+    }
+    /** Forget a tile's tree records only. countQueued = native evicted them (their QUEUED uploads leave the queued count here). */
+    private void forgetTrees(Cached item, boolean countQueued) {
+        if (item.treeIds != null)
+            for (int i = 0; i < item.treeIds.length; i++) {
+                if (item.treeIds[i] == 0) continue;
+                byTree.remove(item.treeIds[i]);
+                if (countQueued && item.treeStates[i] == QUEUED) queued--;
+            }
+        item.treeSet = null; item.treeIds = null; item.treeStates = null;
     }
     /** GLES configureDaVinci (same live keys and formula). Uniform 8 (AO radius) is per tile and goes on each draw; the rest
      *  depends only on the zoom and rules, so the frame's lighting is taken from the first tile that draws. */
@@ -690,6 +865,7 @@ final class VulkanMapPlanner extends MapRenderCoordinator {
             if (item.frame == frame || item.resident > 0) continue;
             for (TilePath p : item.owned) byPath.remove(p.gpuId);
             if (item.buildingId != 0) byBuilding.remove(item.buildingId);
+            if (item.treeIds != null) for (long id : item.treeIds) if (id != 0) byTree.remove(id);
             entries.remove(); perfSwept++;
         }
     }
@@ -727,6 +903,15 @@ final class VulkanMapPlanner extends MapRenderCoordinator {
                     perfFrames, terrain ? 1 : 0, (double) perfBuildingDraws / perfFrames, (double) perfLayerBuildingDraws / perfFrames,
                     perfSectionTiles, perfMaterialWait, perfTallTiles, perfTinyTiles, perfKeptBuildingDraws, perfReload3d, pending3d,
                     byBuilding.size(), buildingRising ? 1 : 0));
+        // Step 7d: the GLES treeDiag fields, once per second while trees were seen (auto-uploaded DiagLog line).
+        if (treeTilesSeen + treeGroupsDrawn + treeGroupsPending > 0)
+            DiagLog.log("vktree v=1 tilesSeen=" + treeTilesSeen + " tileErrors=" + treeTileErrors + " groupsDrawn=" + treeGroupsDrawn
+                    + " instancesDrawn=" + treeInstancesDrawn + " pending=" + treeGroupsPending + " lod=" + treeLodDraws[0] + "/"
+                    + treeLodDraws[1] + "/" + treeLodDraws[2] + " meshes=" + treeMeshes.size() + " treeIds=" + byTree.size()
+                    + " farSkip=" + perfFarTreeSkip + " " + TreeAssets.INSTANCE.diag()
+                    + (treeFirstError.isEmpty() ? "" : " firstTileErr=" + treeFirstError));
+        treeGroupsDrawn = treeInstancesDrawn = treeGroupsPending = perfFarTreeSkip = 0;
+        Arrays.fill(treeLodDraws, 0);
         perfBuildingDraws = perfLayerBuildingDraws = perfSectionTiles = perfMaterialWait = perfTallTiles = perfTinyTiles = 0;
         perfReload3d = perfKeptBuildingDraws = 0;
         perfWindow = now; perfFrames = perfNanos = perfMax = perfTiles = perfDraws = perfDeferred = perfHeld = 0;

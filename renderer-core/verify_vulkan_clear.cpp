@@ -77,6 +77,9 @@ VKAPI_ATTR void VKAPI_CALL properties(VkPhysicalDevice, VkPhysicalDeviceProperti
     *p = {}; p->apiVersion = VK_API_VERSION_1_1;
     p->deviceType = driver.cpu ? VK_PHYSICAL_DEVICE_TYPE_CPU : VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
 }
+// Step 7d (2026-12-10): VulkanClearRenderer queries core features for textureCompressionASTC_LDR. This fake device has no
+// optional features (the Khronos mock ICD fills every bool; here all stay VK_FALSE so the untextured path is exercised).
+VKAPI_ATTR void VKAPI_CALL features10(VkPhysicalDevice, VkPhysicalDeviceFeatures* p) { *p = {}; }
 VKAPI_ATTR void VKAPI_CALL features(VkPhysicalDevice, VkPhysicalDeviceFeatures2* p) {
     static_cast<VkPhysicalDeviceSwapchainMaintenance1FeaturesEXT*>(p->pNext)->swapchainMaintenance1 = VK_TRUE;
 }
@@ -113,6 +116,7 @@ VKAPI_ATTR VkResult VKAPI_CALL modes(VkPhysicalDevice, VkSurfaceKHR, uint32_t* n
 }
 VKAPI_ATTR VkResult VKAPI_CALL createDevice(VkPhysicalDevice, const VkDeviceCreateInfo* p, const VkAllocationCallbacks*, VkDevice* out) {
     require(p->queueCreateInfoCount == 1 && p->enabledExtensionCount == (driver.maintenance ? 2u : 1u), "device contract");
+    require(!p->pEnabledFeatures || !p->pEnabledFeatures->textureCompressionASTC_LDR, "enabled a feature the device lacks");
     *out = make<VkDevice>("device"); driver.deviceCreates++; return VK_SUCCESS;
 }
 VKAPI_ATTR void VKAPI_CALL destroyDevice(VkDevice value, const VkAllocationCallbacks*) { drop(value, "device"); }
@@ -238,6 +242,7 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL proc(VkInstance, const char* name) {
     ENTRY(vkEnumerateInstanceLayerProperties, layers); ENTRY(vkCreateInstance, createInstance);
     ENTRY(vkDestroyInstance, destroyInstance); ENTRY(vkEnumeratePhysicalDevices, physicalDevices);
     ENTRY(vkGetPhysicalDeviceProperties, properties); ENTRY(vkGetPhysicalDeviceFeatures2, features);
+    ENTRY(vkGetPhysicalDeviceFeatures, features10);
     ENTRY(vkEnumerateDeviceExtensionProperties, deviceExtensions); ENTRY(vkGetPhysicalDeviceQueueFamilyProperties, queues);
     ENTRY(vkGetPhysicalDeviceSurfaceSupportKHR, support); ENTRY(vkGetPhysicalDeviceSurfaceCapabilitiesKHR, capabilities);
     ENTRY(vkGetPhysicalDeviceSurfaceFormatsKHR, formats); ENTRY(vkGetPhysicalDeviceSurfacePresentModesKHR, modes);
