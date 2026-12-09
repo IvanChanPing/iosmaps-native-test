@@ -205,14 +205,14 @@ int VulkanMapPass::pending() {
     publishedSince = false;
     return bits;
 }
-void VulkanMapPass::frame(float p, float b, uint32_t clear, std::vector<VulkanMapDraw> list) {
-    pitch = p; bearing = b; background = clear; draws = std::move(list);
+void VulkanMapPass::frame(float p, float b, uint32_t clear, std::vector<VulkanMapDraw> list, uint64_t budgetNs) {
+    pitch = p; bearing = b; background = clear; draws = std::move(list); uploadBudgetNs = budgetNs;
 }
 // Purpose: adopt completed fills, start one new fill batch (up to fillBytes), and report each watched id once.
 // Invocation: start of every render-owner draw, after the current frame slot's fence was observed.
 void VulkanMapPass::pump() {
     if (!queue) return;
-    queue->pump(completedSerial);
+    queue->pump(completedSerial, uploadBudgetNs);
     for (size_t i = 0; i < watching.size();) {
         auto state = queue->state(watching[i]);
         if (state == VulkanResourceQueue::State::Published) { events.push_back(static_cast<int64_t>(watching[i])); publishedSince = true; }

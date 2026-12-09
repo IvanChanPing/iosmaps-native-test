@@ -92,10 +92,11 @@ void VulkanClearRenderer::mapRetire(const std::vector<uint64_t>& ids) {
     if (!map) throw std::logic_error("map_not_configured");
     map->retire(ids);
 }
-void VulkanClearRenderer::mapFrame(float pitch, float bearing, uint32_t background, std::vector<VulkanMapDraw> draws) {
+void VulkanClearRenderer::mapFrame(float pitch, float bearing, uint32_t background, std::vector<VulkanMapDraw> draws,
+        uint64_t uploadBudgetNs) {
     std::lock_guard<std::mutex> lock(vulkan_dispatch_mutex());
     if (!map) throw std::logic_error("map_not_configured");
-    map->frame(pitch, bearing, background, std::move(draws));
+    map->frame(pitch, bearing, background, std::move(draws), uploadBudgetNs);
 }
 std::vector<int64_t> VulkanClearRenderer::mapEvents() {
     std::lock_guard<std::mutex> lock(vulkan_dispatch_mutex());

@@ -202,7 +202,7 @@ Java_com_iosmaps_renderer_demo_VulkanClearSession_mapOffer(JNIEnv* env, jclass, 
 // values: 12 floats per draw (tx, ty, unit, radius, clip[4], stripe[4]); colours: straight ARGB per draw.
 extern "C" JNIEXPORT void JNICALL
 Java_com_iosmaps_renderer_demo_VulkanClearSession_mapFrame(JNIEnv* env, jclass, jlong handle, jfloat pitch,
-        jfloat bearing, jint background, jlongArray ids, jfloatArray values, jintArray colours) {
+        jfloat bearing, jint background, jlongArray ids, jfloatArray values, jintArray colours, jlong uploadBudgetNs) {
     try {
         if (!ids || !values || !colours) throw std::invalid_argument("map_frame_arrays");
         jsize n = env->GetArrayLength(ids);
@@ -224,7 +224,8 @@ Java_com_iosmaps_renderer_demo_VulkanClearSession_mapFrame(JNIEnv* env, jclass, 
             for (int k = 0; k < 4; ++k) { d.clip[k] = v[4 + k]; d.stripe[k] = v[8 + k]; }
             d.colour = static_cast<uint32_t>(colour[i]);
         }
-        session(handle).renderer.mapFrame(pitch, bearing, static_cast<uint32_t>(background), std::move(draws));
+        session(handle).renderer.mapFrame(pitch, bearing, static_cast<uint32_t>(background), std::move(draws),
+            uploadBudgetNs < 0 ? 0 : static_cast<uint64_t>(uploadBudgetNs));
     } catch (const std::exception& error) { throwJni(env, error.what()); }
 }
 extern "C" JNIEXPORT void JNICALL

@@ -60,8 +60,8 @@ final class VulkanClearSession {
     long[] mapEvicted() { return mapEvicted(handle); }
     int mapPending() { return mapPending(handle); }
     int mapTrim() { return mapTrim(handle); }
-    void mapFrame(float pitch, float bearing, int background, long[] ids, float[] values, int[] colours) {
-        mapFrame(handle, pitch, bearing, background, ids, values, colours);
+    void mapFrame(float pitch, float bearing, int background, long[] ids, float[] values, int[] colours, long uploadBudgetNs) {
+        mapFrame(handle, pitch, bearing, background, ids, values, colours, uploadBudgetNs);
     }
     void mapRetire(long[] ids) { mapRetire(handle, ids); }
     long[] mapEvents() { return mapEvents(handle); }
@@ -105,7 +105,8 @@ final class VulkanClearSession {
     private static native long[] mapEvicted(long handle);
     private static native int mapPending(long handle);
     private static native int mapTrim(long handle);
-    private static native void mapFrame(long handle, float pitch, float bearing, int background, long[] ids, float[] values, int[] colours);
+    private static native void mapFrame(long handle, float pitch, float bearing, int background, long[] ids, float[] values, int[] colours,
+                                        long uploadBudgetNs);
     private static native void mapRetire(long handle, long[] ids);
     private static native long[] mapEvents(long handle);
 }

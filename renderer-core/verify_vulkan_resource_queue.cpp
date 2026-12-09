@@ -122,6 +122,13 @@ int main(int argc,char** argv) {
                 require(mates.queue.state(1)==VulkanResourceQueue::State::Missing && mates.queue.binding(2) &&
                         mates.queue.failure()==VK_SUCCESS,"retiring one batch member changed its mate");
             }
+            // Purpose: a spent time slice still takes one path (progress) but no more.
+            {
+                QueueTarget slice(target,limits);
+                require(slice.queue.offer(1,geometry,false) && slice.queue.offer(2,geometry,false),"slice offers rejected");
+                slice.queue.pump(0,0);
+                require(slice.queue.state(1)==VulkanResourceQueue::State::Filling && slice.queue.state(2)==VulkanResourceQueue::State::Queued,"a spent time slice still took more than one path");
+            }
             QueueTarget scope(target,limits);auto& queue=scope.queue;
             require(queue.offer(1,geometry,false) && queue.offer(2,geometry,false),"bounded offers rejected");
             require(!queue.offer(3,geometry,false),"pending job/byte cap exceeded");
@@ -172,7 +179,7 @@ int main(int argc,char** argv) {
         }
         require(faults>=6,"metadata fault controls did not reach actual allocations");
         std::cout << "VULKAN_RESOURCE_QUEUE_PASS index16_32 metadata_faults=" << faults << " fence_guards=" << fenceGuards
-            << " invalid_limits=" << invalidLimits << " bounds batches split_budget batch_retire paged publication epoch retained_coverage pixels bytes guards shutdown\n";
+            << " invalid_limits=" << invalidLimits << " bounds batches split_budget time_slice batch_retire paged publication epoch retained_coverage pixels bytes guards shutdown\n";
         return 0;
     }catch(const std::exception& error){metadataFailAfter=-1;std::cerr << "FAIL " << error.what() << '\n';return 1;}
 }

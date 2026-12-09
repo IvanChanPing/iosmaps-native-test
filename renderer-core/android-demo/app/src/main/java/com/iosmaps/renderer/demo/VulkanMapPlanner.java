@@ -16,8 +16,10 @@ import java.util.LinkedHashMap;
  * Invocation: VulkanMapSurface's render worker, once per draw: plan() -> session.render() -> afterRender().
  * Contract: render-worker only. A tile is ready (prepare true) only when every flat path of it (and, in Map mode
  * with the iOS look, its building fill/outline) is PUBLISHED by the native queue — never merely queued; the
- * native side additionally skips any draw whose binding is not published. Offers are bounded per frame by
- * TESTAPP_VK_OFFER_MB (2, the GLES per-frame upload budget) and stop for the frame at the first busy answer.
+ * native side additionally skips any draw whose binding is not published. Upload work per frame is bounded by TIME
+ * (user 2026-12-10: take everything only if it does not lag): TESTAPP_VK_UPLOAD_MS (default 4 = the GLES
+ * UPLOAD_TIME_BUDGET_NS that a phone trace set; Unity asyncUploadTimeSlice pattern). Offers stop once the frame spent
+ * it (always >=1 offer) or at the first busy answer; the rest of the slice goes to native reservations via mapFrame.
  * Not in 6a: tile/scene cross-fades (Step 6b, VulkanFadeLayer), 3D ground/detail/buildings/trees, labels,
  * navigation, glass, satellite. A not-ready tile shows last frame's drawn tiles clipped to its area (the GLES
  * held-tile path); with fades off holdOrSwitch still holds the whole old view until the new one is ready.
@@ -57,7 +59,8 @@ final class VulkanMapPlanner extends MapRenderCoordinator {
     private VulkanClearSession session;
     private long frame, queued;
     private int pendingPaths, failedPaths;   // per prepare(): paths of the tile not yet published / failed
-    private long offeredFrame;
+    private long offerNanosFrame, uploadBudgetNs;   // render-thread time spent offering this frame / this frame's slice
+    private int offersFrame;
     private boolean busyFrame;
     private double lodTilePx = Double.MAX_VALUE;
     private volatile boolean trimRequested;
@@ -110,7 +113,8 @@ final class VulkanMapPlanner extends MapRenderCoordinator {
     void plan(VulkanClearSession value, Scene scene, int w, int h) {
         long started = System.nanoTime();
         session = value; width = w; height = h;
-        count = 0; deferredThisFrame = 0; offeredFrame = 0; busyFrame = false;
+        count = 0; deferredThisFrame = 0; offerNanosFrame = 0; offersFrame = 0; busyFrame = false;
+        uploadBudgetNs = (long) (com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_VK_UPLOAD_MS", 4d) * 1_000_000d);
         events(session.mapEvents());
         session.mapBegin(); evicted(session.mapEvicted());   // native dropped stale incomplete tiles (Codex F4)
         if (trimRequested) {
@@ -158,7 +162,7 @@ final class VulkanMapPlanner extends MapRenderCoordinator {
             sweep();
         }
         session.mapFrame(pitch, bearing, BACKGROUND, Arrays.copyOf(ids, count), Arrays.copyOf(values, count * 12),
-                Arrays.copyOf(colours, count));
+                Arrays.copyOf(colours, count), Math.max(0L, uploadBudgetNs - offerNanosFrame));
         perf(System.nanoTime() - started);
     }
 
@@ -256,12 +260,13 @@ final class VulkanMapPlanner extends MapRenderCoordinator {
         if (st != LongLongMap.MISSING) return st;
         if (busyFrame) return NONE;
         if (p.vertexBytes() == null) { item.states.put(p.gpuId, FAILED); perfFailed++; return FAILED; }   // released copy
-        long size = p.byteSize();
-        long budget = (long) (com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_VK_OFFER_MB", 2d) * (1 << 20));
-        if (offeredFrame > 0 && offeredFrame + size > budget) { busyFrame = true; return NONE; }
+        // Time slice: once this frame's offers (JNI copy + native admission) used the budget, the rest waits a frame.
+        if (offersFrame > 0 && offerNanosFrame >= uploadBudgetNs) { busyFrame = true; perfSliceStops++; return NONE; }
+        long offerStart = System.nanoTime();
         int result = session.mapOffer(item.key, p.gpuId + 1, p);
+        offerNanosFrame += System.nanoTime() - offerStart;
         if (result == 0) { busyFrame = true; perfBusy++; return NONE; }
-        offeredFrame += size;
+        offersFrame++;
         if (result < 0) { item.states.put(p.gpuId, FAILED); perfRejected++; return FAILED; }
         item.states.put(p.gpuId, QUEUED); item.owned.add(p); byPath.put(p.gpuId, item);
         item.resident++; queued++; perfOffered++;
@@ -303,10 +308,10 @@ final class VulkanMapPlanner extends MapRenderCoordinator {
     // Once per second through the existing DiagLog uploader (same window as the GLES "gl" line).
     private long perfWindow, perfFrames, perfNanos, perfMax, perfTiles, perfDraws, perfHeld, perfDeferred, perfEvicted;
     private long perfOffered, perfPublished, perfFailed, perfRejected, perfBusy, perfLodPending, perfSkipped;
-    private long perfEmptyFrames, perfEmptyScene, perfPressureResets, perfSwept;
+    private long perfEmptyFrames, perfEmptyScene, perfPressureResets, perfSwept, perfSliceStops, perfOfferMax;
     private void perf(long spent) {
         perfFrames++; perfNanos += spent; perfMax = Math.max(perfMax, spent);
-        perfDraws += count; perfDeferred += deferredThisFrame;
+        perfDraws += count; perfDeferred += deferredThisFrame; perfOfferMax = Math.max(perfOfferMax, offerNanosFrame);
         long now = System.nanoTime();
         if (perfWindow == 0) perfWindow = now;
         if (now - perfWindow < 1_000_000_000L) return;
@@ -314,15 +319,15 @@ final class VulkanMapPlanner extends MapRenderCoordinator {
                 "vkmap frames=%d holdFrames=%d holdSwitches=%d holdTimeouts=%d holdNoCover=%d holdWaitTiles=%d"
                 + " planAvgMs=%.2f planMaxMs=%.2f tiles/f=%.1f draws/f=%.0f deferred=%d held=%d"
                 + " offered=%d published=%d failed=%d rejected=%d busy=%d queued=%d lodPending=%d skipped=%d"
-                + " tiles=%d evicted=%d swept=%d emptyFrames=%d emptyScene=%d pressureResets=%d",
+                + " tiles=%d evicted=%d swept=%d emptyFrames=%d emptyScene=%d pressureResets=%d sliceStops=%d offerMaxMs=%.2f",
                 perfFrames, perfHoldFrames, perfHoldSwitches, perfHoldTimeouts, perfHoldNoCover, perfHoldWaitTiles,
                 perfNanos / 1e6 / perfFrames, perfMax / 1e6, (double) perfTiles / perfFrames, (double) perfDraws / perfFrames,
                 perfDeferred, perfHeld, perfOffered, perfPublished, perfFailed, perfRejected, perfBusy, queued,
                 perfLodPending, perfSkipped, cache.size(), perfEvicted, perfSwept, perfEmptyFrames, perfEmptyScene,
-                perfPressureResets));
+                perfPressureResets, perfSliceStops, perfOfferMax / 1e6));
         perfWindow = now; perfFrames = perfNanos = perfMax = perfTiles = perfDraws = perfDeferred = perfHeld = 0;
         perfOffered = perfPublished = perfFailed = perfRejected = perfBusy = perfLodPending = perfSkipped = 0;
-        perfEmptyFrames = perfEmptyScene = perfSwept = 0;
+        perfEmptyFrames = perfEmptyScene = perfSwept = perfSliceStops = perfOfferMax = 0;
         perfHoldFrames = perfHoldSwitches = perfHoldTimeouts = perfHoldNoCover = perfHoldWaitTiles = 0;
     }
 }

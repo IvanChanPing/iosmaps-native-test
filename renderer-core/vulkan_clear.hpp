@@ -62,7 +62,7 @@ public:
     int mapPending();
     size_t mapTrim();
     void mapRetire(const std::vector<uint64_t>& ids);
-    void mapFrame(float pitch, float bearing, uint32_t background, std::vector<VulkanMapDraw> draws);
+    void mapFrame(float pitch, float bearing, uint32_t background, std::vector<VulkanMapDraw> draws, uint64_t uploadBudgetNs = UINT64_MAX);
     std::vector<int64_t> mapEvents();
     // Purpose: nonblocking callback observation while draw holds the dispatch mutex.
     // Contract: caller pins this owner; never synchronizes or cancels presentation.

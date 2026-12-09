@@ -68,10 +68,12 @@ void VulkanResourceQueue::collect(uint64_t completedSerial) {
 // one reservation retry after collecting only explicitly retired, completed resources.
 // The batch takes queued paths in order while their source bytes fit fillBytes (always at
 // least one); a later path under memory pressure waits for the next pump, while a failure on
-// the batch's first path stays terminal as before. One worker job fills the whole batch.
+// the batch's first path stays terminal as before. One worker job fills the whole batch. The batch also stops
+// when this pump's reservations used budgetNs (user 2026-12-10: take everything only if it does not lag; Unity
+// asyncUploadTimeSlice / GLES UPLOAD_TIME_BUDGET_NS pattern); the first path is always taken so the map fills.
 // Preserve first failed reservation and last attempt separately; no validation error hides.
 // Verification: actual mapped flags/bytes, pending binding rejection and cancellation tests.
-void VulkanResourceQueue::pump(uint64_t completedSerial) {
+void VulkanResourceQueue::pump(uint64_t completedSerial,uint64_t budgetNs) {
     collect(completedSerial);
     if (job) {
         VkResult result=job->poll();
@@ -89,10 +91,12 @@ void VulkanResourceQueue::pump(uint64_t completedSerial) {
         active.clear();collect(completedSerial);
     }
     if (closing || failed!=VK_SUCCESS || queued.empty()) return;
-    size_t batchBytes=0;
+    size_t batchBytes=0;const auto sliceStart=std::chrono::steady_clock::now();
     while (!queued.empty()) {
         auto entry=queued.front();
         if (!active.empty() && batchBytes+entry->bytes>limits.fillBytes) break;
+        if (!active.empty() && static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now()-sliceStart).count())>=budgetNs) { ++sliceStops;break; }
         VkResult result=VK_SUCCESS,originalReservation=VK_SUCCESS;bool pressure=false;
         for (int attempt=0;attempt<2;++attempt) {
             result=storage.reserveUpload(entry->source.vertices.size(),VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,entry->vertices);
@@ -216,7 +220,7 @@ std::string VulkanResourceQueue::record() const {
         " ranges="+std::to_string(storage.rangeCount())+" logical_bytes="+std::to_string(logical)+" pending_bytes="+std::to_string(pending)+
         " retired_bytes="+std::to_string(retired)+" committed_bytes="+std::to_string(storage.committed())+
         " copied_bytes="+std::to_string(copied)+" allocation_us="+std::to_string(allocationNs/1000)+
-        " fill_us="+std::to_string(fillNs/1000)+" flush_us="+std::to_string(flushNs/1000)+" oldest_ms="+std::to_string(age)+
+        " fill_us="+std::to_string(fillNs/1000)+" flush_us="+std::to_string(flushNs/1000)+" oldest_ms="+std::to_string(age)+" slice_stops="+std::to_string(sliceStops)+
         " first_result="+std::to_string(firstReservation)+" last_result="+std::to_string(lastAttempt);
 }
 }

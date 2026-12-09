@@ -50,7 +50,8 @@ public:
     VulkanResourceQueue(const VulkanResourceQueue&) = delete;
     VulkanResourceQueue& operator=(const VulkanResourceQueue&) = delete;
     bool offer(uint64_t id,VulkanFlatGeometry geometry,bool triangles);
-    void pump(uint64_t completedSerial);
+    // budgetNs: render-thread time this pump may spend reserving a batch (the frame's leftover upload time slice).
+    void pump(uint64_t completedSerial, uint64_t budgetNs = UINT64_MAX);
     void awaitPreparation(uint64_t waitNs); // Finite host verifier wait; app uses pump's zero wait.
     State state(uint64_t id) const;
     std::optional<VulkanPathBinding> binding(uint64_t id) const;
@@ -87,7 +88,7 @@ private:
     size_t retireCursor = 0;
     std::vector<std::shared_ptr<Entry>> active;          // current fill batch (capacity jobs, never reallocates)
     std::unique_ptr<VulkanMappedPreparation> job;        // declared after active: destroyed (joined) first
-    uint64_t epoch = 0,allocationNs = 0,fillNs = 0,flushNs = 0,copied = 0;
+    uint64_t epoch = 0,allocationNs = 0,fillNs = 0,flushNs = 0,copied = 0,sliceStops = 0;
     size_t logical = 0,pending = 0,retired = 0,pendingJobs = 0;
     bool closing = false;
     VkResult failed = VK_SUCCESS,firstReservation = VK_SUCCESS,lastAttempt = VK_SUCCESS;

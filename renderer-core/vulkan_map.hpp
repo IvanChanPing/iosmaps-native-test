@@ -74,7 +74,8 @@ public:
     // bit0: something published since the last call (a redraw can adopt it, F3); bit1: uploads still queued/filling.
     int pending();
     // background = straight ARGB clear colour the GLES map clears with (planner supplies it per frame).
-    void frame(float pitch, float bearing, uint32_t background, std::vector<VulkanMapDraw> draws);
+    // uploadBudgetNs: what is left of this frame's upload time slice after the planner's offers (pump uses it).
+    void frame(float pitch, float bearing, uint32_t background, std::vector<VulkanMapDraw> draws, uint64_t uploadBudgetNs = UINT64_MAX);
     uint32_t clearColour() const { return background; }
     void pump();
     // Finite host-verifier wait for the active fill (same hook as VulkanResourceQueue); the app only uses pump().
@@ -119,6 +120,7 @@ private:
     bool pipelines = false;
     float pitch = 0, bearing = 0;
     uint32_t background = 0xFFF9F5EDu;
+    uint64_t uploadBudgetNs = UINT64_MAX;
     std::vector<VulkanMapDraw> draws;
     std::vector<uint64_t> used, watching;
     std::vector<int64_t> events;
