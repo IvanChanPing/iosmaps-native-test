@@ -153,7 +153,8 @@ int main(int argc, char** argv) {
             map.frame(angle[0], angle[1], 0xfff9f5ed, list(clip.data(), tx, 2));
             auto dropped = target.draw(flat, record, {}, submitted);
             map.completed(target.completedSerial);
-            if (clip[0] == 0) { ++fullCases; if (comparePath(dropped, expected, fill, flat, target.subpixelBits, gles.subpixelBits).hard > 0) ++negatives; }
+            // This negative control needs existence, not a census of every deliberately damaged pixel.
+            if (clip[0] == 0) { ++fullCases; if (comparePath(dropped, expected, fill, flat, target.subpixelBits, gles.subpixelBits, {249,245,237,255}, true).hard > 0) ++negatives; }
             ++cases;
         }
         require(failed == 0, "map ordered-frame comparison failed; differences printed above");
@@ -225,7 +226,7 @@ int main(int argc, char** argv) {
             require(frameWith(true) == actual, "fade repeated frame differs");
             if (clip[0] == 0) {
                 ++fadeFullCases;
-                if (comparePath(frameWith(false), expected, fill, flat, target.subpixelBits, gles.subpixelBits).hard > 0) ++fadeNegatives;
+                if (comparePath(frameWith(false), expected, fill, flat, target.subpixelBits, gles.subpixelBits, {249,245,237,255}, true).hard > 0) ++fadeNegatives;
             }
             ++fadeCases;
         }

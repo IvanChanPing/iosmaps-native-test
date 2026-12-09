@@ -26,10 +26,13 @@ struct PathTarget {
 // Invocation: full-image and damaged-interior comparisons. Contract: only background versus
 // an exact colour present in the GLES oracle may differ at a source-proven external edge;
 // unknown colours, strokes, stripes/interiors/clip edges get no tolerance or mismatch budget.
+// Negative controls may request only existence of a hard mismatch: stop after its first proof.
+// In that mode counts describe the visited prefix only. Positive image comparisons keep the
+// default full scan; the pixel predicate and boundary evidence are identical in both modes.
 // Verification: every negative interior rejects and every repeated image remains byte-exact.
 ImageComparison comparePath(const std::vector<uint8_t>& actual,const std::vector<uint8_t>& expected,
         const VulkanFlatGeometry& geometry,const VulkanFlatPush& push,uint32_t vkBits,GLint glBits,
-        std::array<uint8_t,4> background={249,245,237,255}) {
+        std::array<uint8_t,4> background={249,245,237,255},bool stopAfterHard=false) {
     require(actual.size()==expected.size(),"path image size");
     ImageComparison out;
     std::set<uint32_t> oracleColours;
@@ -46,6 +49,7 @@ ImageComparison comparePath(const std::vector<uint8_t>& actual,const std::vector
             partial=oracleColours.count(colour)!=0;
         }
         if(partial) ++out.partial;else ++out.hard;
+        if(stopAfterHard && out.hard) break;
     }
     return out;
 }
