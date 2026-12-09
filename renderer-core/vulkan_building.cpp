@@ -9,11 +9,6 @@ const uint32_t vertexShader[] =
 const uint32_t fragmentShader[] =
 #include "building.frag.inc"
 ;
-struct alignas(16) LightingData {
-    float directionEnabled[4], direct[4], ambient[4], sunAO[4], flatLook[4];
-};
-static_assert(sizeof(LightingData) == 80 && offsetof(LightingData, sunAO) == 48 &&
-    offsetof(LightingData, flatLook) == 64, "building lighting ABI");
 }
 
 VulkanBuildingMesh VulkanBuildingMesh::describe(const std::vector<uint8_t>& bytes, bool absolute) {
@@ -52,7 +47,7 @@ VulkanBuildingPush make_building_push(int width, int height, float pitch, float 
     return out;
 }
 
-// Purpose: create immutable cube resources and two persistently mapped lighting descriptors.
+// Purpose: initialize building pipelines around the shared VulkanDaVinciLighting resource owner.
 // Invocation: once per logical device, before target(). Contract: capability rejection precedes
 // resources; partial failure destroys only unsubmitted objects. VMA owns all buffers/images.
 // Verification: real host initialization, cube upload and frame-slot reuse/error guards.
@@ -63,71 +58,12 @@ VkResult VulkanBuildingPass::initialize(VkPhysicalDevice value, VkDevice logical
         VkFormatProperties properties{}; vkGetPhysicalDeviceFormatProperties(value, format, &properties);
         if (!(properties.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT)) return VK_ERROR_FORMAT_NOT_SUPPORTED;
     }
-    VkFormatProperties format{}; vkGetPhysicalDeviceFormatProperties(value, VK_FORMAT_R8G8B8A8_UNORM, &format);
-    const auto needed = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
-                        VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
-    if ((format.optimalTilingFeatures & needed) != needed) return VK_ERROR_FORMAT_NOT_SUPPORTED;
     VkPhysicalDeviceProperties limits{}; vkGetPhysicalDeviceProperties(value, &limits);
-    if (limits.limits.maxPushConstantsSize < sizeof(VulkanBuildingPush) || limits.limits.maxUniformBufferRange < sizeof(LightingData))
-        return VK_ERROR_FEATURE_NOT_PRESENT;
-    physical = value; device = logical; storage = &memory; volkLoadDeviceTable(&api, device);
+    if (limits.limits.maxPushConstantsSize < sizeof(VulkanBuildingPush)) return VK_ERROR_FEATURE_NOT_PRESENT;
+    physical = value; device = logical; volkLoadDeviceTable(&api, device);
     depthClipControlEnabled = clipControl;
-    VkResult result = VK_SUCCESS;
-    try {
-        std::vector<uint8_t> pixels(std::begin(sky20Grey), std::end(sky20Grey));
-        result = storage->upload(pixels, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, staging);
-    } catch (const std::bad_alloc&) { result = VK_ERROR_OUT_OF_HOST_MEMORY; }
-    VkImageCreateInfo image{}; image.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
-    image.flags = VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT; image.imageType = VK_IMAGE_TYPE_2D;
-    image.format = VK_FORMAT_R8G8B8A8_UNORM; image.extent = {8,8,1}; image.mipLevels = 1; image.arrayLayers = 6;
-    image.samples = VK_SAMPLE_COUNT_1_BIT; image.tiling = VK_IMAGE_TILING_OPTIMAL;
-    image.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
-    image.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    VmaAllocationCreateInfo allocation{}; allocation.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
-    if (result == VK_SUCCESS) result = vmaCreateImage(storage->handle(), &image, &allocation, &cube, &cubeAllocation, nullptr);
-    VkImageViewCreateInfo view{}; view.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-    view.image = cube; view.viewType = VK_IMAGE_VIEW_TYPE_CUBE; view.format = image.format;
-    view.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,6};
-    if (result == VK_SUCCESS) result = api.vkCreateImageView(device, &view, nullptr, &cubeView);
-    VkSamplerCreateInfo sample{}; sample.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
-    sample.magFilter = sample.minFilter = VK_FILTER_LINEAR; sample.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
-    sample.addressModeU = sample.addressModeV = sample.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-    sample.maxAnisotropy = 1;
-    if (result == VK_SUCCESS) result = api.vkCreateSampler(device, &sample, nullptr, &sampler);
-    VkDescriptorSetLayoutBinding bindings[]{{0,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,1,VK_SHADER_STAGE_FRAGMENT_BIT,nullptr},
-                                          {1,VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,1,VK_SHADER_STAGE_FRAGMENT_BIT,nullptr}};
-    VkDescriptorSetLayoutCreateInfo descriptor{}; descriptor.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-    descriptor.bindingCount = 2; descriptor.pBindings = bindings;
-    if (result == VK_SUCCESS) result = api.vkCreateDescriptorSetLayout(device,&descriptor,nullptr,&descriptors);
-    VkDescriptorPoolSize sizes[]{{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,2},{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,2}};
-    VkDescriptorPoolCreateInfo poolInfo{}; poolInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-    poolInfo.maxSets = 2; poolInfo.poolSizeCount = 2; poolInfo.pPoolSizes = sizes;
-    if (result == VK_SUCCESS) result = api.vkCreateDescriptorPool(device,&poolInfo,nullptr,&pool);
-    for (auto& frame : frames) {
-        if (result != VK_SUCCESS) break;
-        VkBufferCreateInfo buffer{}; buffer.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-        buffer.size = sizeof(LightingData); buffer.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
-        buffer.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-        VmaAllocationCreateInfo host{}; host.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
-        host.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
-        host.requiredFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
-        VmaAllocationInfo mapped{};
-        result = vmaCreateBuffer(storage->handle(), &buffer, &host, &frame.buffer, &frame.allocation, &mapped);
-        if (result != VK_SUCCESS) break;
-        frame.mapped = mapped.pMappedData;
-        if (!frame.mapped) { result = VK_ERROR_MEMORY_MAP_FAILED; break; }
-        VkDescriptorSetAllocateInfo alloc{}; alloc.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
-        alloc.descriptorPool = pool; alloc.descriptorSetCount = 1; alloc.pSetLayouts = &descriptors;
-        result = api.vkAllocateDescriptorSets(device, &alloc, &frame.set);
-        if (result != VK_SUCCESS) break;
-        VkDescriptorImageInfo sampled{sampler,cubeView,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-        VkDescriptorBufferInfo uniform{frame.buffer,0,sizeof(LightingData)}; // offset0 satisfies every UBO alignment
-        VkWriteDescriptorSet writes[2]{};
-        for (auto& write : writes) { write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; write.dstSet = frame.set; write.descriptorCount = 1; }
-        writes[0].dstBinding = 0; writes[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; writes[0].pImageInfo = &sampled;
-        writes[1].dstBinding = 1; writes[1].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER; writes[1].pBufferInfo = &uniform;
-        api.vkUpdateDescriptorSets(device,2,writes,0,nullptr);
-    }
+    VkResult result = lighting.initialize(value, logical, memory);
+    const VkDescriptorSetLayout descriptors = lighting.descriptorLayout();
     VkPushConstantRange range{VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,0,sizeof(VulkanBuildingPush)};
     VkPipelineLayoutCreateInfo pipelineLayout{}; pipelineLayout.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
     pipelineLayout.setLayoutCount = 1; pipelineLayout.pSetLayouts = &descriptors;
@@ -224,26 +160,7 @@ VkResult VulkanBuildingPass::target(VkRenderPass pass, VkSampleCountFlagBits sam
 // VMA noncoherent flush; no descriptor mutation or driver wait. VK_NOT_READY preserves old bytes.
 // Verification: slot reuse rejected before its serial; changed lighting pixels and stable repeats.
 VkResult VulkanBuildingPass::prepareFrame(uint32_t slot, uint64_t completed, const DaVinciLighting& light) {
-    if (!device || slot >= frames.size()) return VK_ERROR_INITIALIZATION_FAILED;
-    auto& frame = frames[slot];
-    if (frame.lastUse > completed) return VK_NOT_READY;
-    frame.prepared = false;
-    for (float value : {light.azimuth,light.altitude,light.aoRadius,light.aoIntensity,light.flatAmbient,light.flatSun})
-        if (!std::isfinite(value)) return VK_ERROR_INITIALIZATION_FAILED;
-    for (float value : light.direct) if (!std::isfinite(value)) return VK_ERROR_INITIALIZATION_FAILED;
-    for (float value : light.ambient) if (!std::isfinite(value)) return VK_ERROR_INITIALIZATION_FAILED;
-    const float az = light.azimuth * 0.017453292519943295f, alt = light.altitude * 0.017453292519943295f;
-    LightingData data{};
-    data.directionEnabled[0] = std::sin(az)*std::cos(alt); data.directionEnabled[1] = std::cos(az)*std::cos(alt);
-    data.directionEnabled[2] = std::sin(alt); data.directionEnabled[3] = light.enabled ? 1.f : 0.f;
-    std::copy(light.direct.begin(),light.direct.end(),data.direct); std::copy(light.ambient.begin(),light.ambient.end(),data.ambient);
-    data.sunAO[0] = std::cos(az); data.sunAO[1] = std::sin(az); data.sunAO[2] = light.aoRadius;
-    data.sunAO[3] = light.aoEnabled ? light.aoIntensity : 0.f;
-    data.flatLook[0] = light.flatLook ? 1.f : 0.f; data.flatLook[1] = light.flatAmbient; data.flatLook[2] = light.flatSun;
-    std::memcpy(frame.mapped,&data,sizeof(data));
-    VkResult result = vmaFlushAllocation(storage->handle(),frame.allocation,0,sizeof(data));
-    frame.prepared = result == VK_SUCCESS; frame.groundRelative = light.groundRelative; frame.aoRadius = light.aoRadius;
-    return result;
+    return lighting.prepareFrame(slot, completed, light);
 }
 
 // Purpose: stage the actual six sky20Grey faces once, in the first consuming graphics submission.
@@ -251,21 +168,7 @@ VkResult VulkanBuildingPass::prepareFrame(uint32_t slot, uint64_t completed, con
 // caller discards unsubmitted recordings explicitly and reports actual submit/completion serials.
 // Verification: cube-lit material parity; staging cannot retire before its consuming fence.
 void VulkanBuildingPass::encodeUploads(VkCommandBuffer command) {
-    if (!device || !command) throw std::logic_error("building_upload_owner");
-    if (uploadSerial || uploadRecorded) return;
-    VkImageMemoryBarrier barrier{}; barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-    barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    barrier.image = cube; barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,6};
-    barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED; barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-    barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-    api.vkCmdPipelineBarrier(command,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,0,0,nullptr,0,nullptr,1,&barrier);
-    VkBufferImageCopy copy{}; copy.bufferOffset = staging.offset; copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT,0,0,6};
-    copy.imageExtent = {8,8,1};
-    api.vkCmdCopyBufferToImage(command,staging.buffer,cube,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1,&copy);
-    barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL; barrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-    api.vkCmdPipelineBarrier(command,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,0,0,nullptr,0,nullptr,1,&barrier);
-    uploadRecorded = true;
+    lighting.encodeUploads(command);
 }
 
 // Purpose: draw a published building mesh in the original contiguous material-run order.
@@ -276,21 +179,22 @@ void VulkanBuildingPass::encodeUploads(VkCommandBuffer command) {
 void VulkanBuildingPass::draw(VkCommandBuffer command, uint32_t slot, uint32_t width, uint32_t height,
         const VulkanBuildingBinding& binding, const VulkanBuildingMesh& mesh, VulkanBuildingPush push,
         const std::vector<uint32_t>& palette) {
-    if (!device || slot >= frames.size() || !frames[slot].prepared || !pipelines[mesh.terrain ? 1 : 0] ||
-            (!uploadSerial && !uploadRecorded) || !binding.published || !binding.vertices || !width || !height ||
+    if (!device || !lighting.ready(slot) || !pipelines[mesh.terrain ? 1 : 0] ||
+            !binding.published || !binding.vertices || !width || !height ||
             binding.offset % 4 || binding.bytes < static_cast<VkDeviceSize>(mesh.count) * (mesh.terrain ? 32 : 12))
         throw std::logic_error("building_draw_not_ready");
     if (!mesh.count) return;
     // Record the tile-specific radius with this draw; never overwrite a shared UBO between draws.
-    if (push.aoRadius == -1) push.aoRadius = frames[slot].aoRadius;
+    if (push.aoRadius == -1) push.aoRadius = lighting.aoRadius(slot);
     else if (!std::isfinite(push.aoRadius) || push.aoRadius < 0) throw std::invalid_argument("building_draw_ao_radius");
     VkViewport viewport{0,0,static_cast<float>(width),static_cast<float>(height),0,1};
     VkRect2D scissor{{0,0},{width,height}};
     api.vkCmdSetViewport(command,0,1,&viewport); api.vkCmdSetScissor(command,0,1,&scissor);
     api.vkCmdBindPipeline(command,VK_PIPELINE_BIND_POINT_GRAPHICS,pipelines[mesh.terrain ? 1 : 0]);
-    api.vkCmdBindDescriptorSets(command,VK_PIPELINE_BIND_POINT_GRAPHICS,layout,0,1,&frames[slot].set,0,nullptr);
+    const VkDescriptorSet descriptor = lighting.descriptor(slot);
+    api.vkCmdBindDescriptorSets(command,VK_PIPELINE_BIND_POINT_GRAPHICS,layout,0,1,&descriptor,0,nullptr);
     api.vkCmdBindVertexBuffers(command,0,1,&binding.vertices,&binding.offset);
-    push.style[0] = mesh.terrain ? 1 : 0; push.style[1] = mesh.terrain && frames[slot].groundRelative ? 1 : 0;
+    push.style[0] = mesh.terrain ? 1 : 0; push.style[1] = mesh.terrain && lighting.groundRelative(slot) ? 1 : 0;
     push.style[3] = depthClipControlEnabled ? 1 : 0;
     auto run = [&](uint32_t first, uint32_t count, uint32_t colour) {
         if (first > mesh.count || count > mesh.count-first) throw std::invalid_argument("building_material_range");
@@ -306,15 +210,13 @@ void VulkanBuildingPass::draw(VkCommandBuffer command, uint32_t slot, uint32_t w
 // callback only. Contract: monotonic nonzero serial and prepared slot; geometry tracking is the
 // caller's responsibility. Verification: uniform reuse and destruction guards before observation.
 void VulkanBuildingPass::submitted(uint32_t slot, uint64_t serial) {
-    if (slot >= frames.size() || !frames[slot].prepared || !serial || serial <= lastUse)
-        throw std::logic_error("building_submit_serial");
-    frames[slot].lastUse = serial; frames[slot].prepared = false; lastUse = serial;
-    if (uploadRecorded) { uploadSerial = serial; uploadRecorded = false; }
+    lighting.submitted(slot, serial);
+    lastUse = serial;
 }
 // Purpose: release only the cube's upload staging after its reader finished. Invocation: observed
 // fence update. Contract: image/descriptors persist, no waits; Verification: real pixel repeats.
 void VulkanBuildingPass::collect(uint64_t completed) {
-    if (uploadSerial && uploadSerial <= completed && storage) storage->destroy(staging);
+    lighting.collect(completed);
 }
 // Purpose: retire target pipelines without discarding device-wide cube/lighting resources.
 // Invocation: target recreation or shutdown. Contract: false preserves every pipeline when the
@@ -331,17 +233,10 @@ bool VulkanBuildingPass::releaseTarget(uint64_t completed, bool deviceLost) {
 bool VulkanBuildingPass::shutdown(uint64_t completed, bool deviceLost) {
     if (!releaseTarget(completed,deviceLost)) return false;
     if (layout) api.vkDestroyPipelineLayout(device,layout,nullptr);
-    if (pool) api.vkDestroyDescriptorPool(device,pool,nullptr);
-    if (descriptors) api.vkDestroyDescriptorSetLayout(device,descriptors,nullptr);
-    for (auto& f : frames) { if (f.buffer) vmaDestroyBuffer(storage->handle(),f.buffer,f.allocation); f = {}; }
-    if (sampler) api.vkDestroySampler(device,sampler,nullptr);
-    if (cubeView) api.vkDestroyImageView(device,cubeView,nullptr);
-    if (cube) vmaDestroyImage(storage->handle(),cube,cubeAllocation);
-    if (storage) storage->destroy(staging);
-    cube = VK_NULL_HANDLE; cubeAllocation = VK_NULL_HANDLE; cubeView = VK_NULL_HANDLE; sampler = VK_NULL_HANDLE;
-    layout = VK_NULL_HANDLE; pool = VK_NULL_HANDLE; descriptors = VK_NULL_HANDLE;
-    device = VK_NULL_HANDLE; physical = VK_NULL_HANDLE; storage = nullptr;
-    uploadSerial = lastUse = 0; uploadRecorded = false;
+    lighting.shutdown(completed,deviceLost);
+    layout = VK_NULL_HANDLE;
+    device = VK_NULL_HANDLE; physical = VK_NULL_HANDLE;
+    lastUse = 0;
     return true;
 }
 }

@@ -1,5 +1,5 @@
 #pragma once
-#include "davinci_lighting.hpp"
+#include "vulkan_davinci_lighting.hpp"
 #include "vulkan_flat_data.hpp"
 #include "vulkan_memory.hpp"
 #include <array>
@@ -66,36 +66,18 @@ public:
               const VulkanBuildingBinding& binding, const VulkanBuildingMesh& mesh,
               VulkanBuildingPush push, const std::vector<uint32_t>& palette = {});
     void submitted(uint32_t slot, uint64_t serial);
-    void discardRecording() { uploadRecorded = false; }
+    void discardRecording() { lighting.discardRecording(); }
     void collect(uint64_t completedSerial);
     bool releaseTarget(uint64_t completedSerial, bool deviceLost = false);
     bool shutdown(uint64_t completedSerial, bool deviceLost = false);
 private:
-    struct Frame {
-        VkBuffer buffer = VK_NULL_HANDLE;
-        VmaAllocation allocation = VK_NULL_HANDLE;
-        void* mapped = nullptr;
-        VkDescriptorSet set = VK_NULL_HANDLE;
-        uint64_t lastUse = 0;
-        bool prepared = false, groundRelative = false;
-        float aoRadius = 0; // fallback only; per-tile values travel in immutable draw push constants
-    };
     VkPhysicalDevice physical = VK_NULL_HANDLE;
     VkDevice device = VK_NULL_HANDLE;
     VolkDeviceTable api{};
-    VulkanMemory* storage = nullptr;
-    std::array<Frame, 2> frames{};
-    VkImage cube = VK_NULL_HANDLE;
-    VmaAllocation cubeAllocation = VK_NULL_HANDLE;
-    VkImageView cubeView = VK_NULL_HANDLE;
-    VkSampler sampler = VK_NULL_HANDLE;
-    VulkanMemory::Buffer staging;
-    VkDescriptorSetLayout descriptors = VK_NULL_HANDLE;
-    VkDescriptorPool pool = VK_NULL_HANDLE;
+    VulkanDaVinciLighting lighting;
     VkPipelineLayout layout = VK_NULL_HANDLE;
     VkPipeline pipelines[2]{};
-    uint64_t uploadSerial = 0, lastUse = 0;
-    bool uploadRecorded = false;
+    uint64_t lastUse = 0;
     // Caller must have enabled VK_EXT_depth_clip_control and its feature on this logical device.
     bool depthClipControlEnabled = false;
     VkResult pipeline(VkRenderPass pass, VkSampleCountFlagBits samples, bool terrain,
