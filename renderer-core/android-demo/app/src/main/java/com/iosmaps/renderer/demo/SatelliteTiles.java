@@ -25,7 +25,8 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 /** Purpose: pure satellite raster pipeline, using the vector view's selected XYZ placements.
- * Invocation: NativeMapView plans on UI; one worker fetches/caches/decodes; NativeGpuRenderer draws on GL.
+ * Invocation: NativeMapView plans on UI; one worker fetches/caches/decodes; the active backend draws through Gpu
+ * (GLES: NativeGpuRenderer via GlesGpu; Vulkan: VulkanMapPlanner via VulkanSatelliteGpu — Build 2 Step 9 split, 2026-12-10).
  * Contract: no IO/decode on UI/GL; short lock protects metadata/ready handoff only. One active decode,
  * 24 MiB ready payload ceiling, byte-bounded GPU/disk LRUs, and generation rejection on mode/scale changes.
  * iOS evidence supplied in task: mode 3, RasterRenderLayer type 2, opaque textured quad, RGB5551,
@@ -59,11 +60,26 @@ final class SatelliteTiles {
         long size() { return (long) width * height * 6; }
     }
 
-    /** Purpose: GL-only texture identity and full mip-chain accounting. Invocation: successful upload. */
-    private static final class Texture {
-        final int id;
+    /** Purpose: one backend texture (GL name or Vulkan id) and its full mip-chain bytes. Invocation: successful upload. */
+    static final class Texture {
+        final long handle;
         final long bytes;
-        Texture(int id, long bytes) { this.id = id; this.bytes = bytes; }
+        Texture(long handle, long bytes) { this.handle = handle; this.bytes = bytes; }
+    }
+
+    /** Purpose: the backend half of the raster pass (Build 2 Step 9 split, 2026-12-10; plan: "separate CPU placement/bitmap
+     * data from GL submission and port each GPU pass"). Every policy stays in SatelliteTiles; only these calls differ per API.
+     * Invocation: draw(scene, gpu) on that backend's render thread. Contract: upload returns the texture with its full
+     * mip-chain bytes or throws (logged and retried like any upload failure); delete and dispose(true) make backend calls;
+     * dispose(false) only forgets (context/device already gone). Implementations: GlesGpu below, VulkanSatelliteGpu. */
+    interface Gpu {
+        void clear();
+        Texture upload(TileKey key, int width, int height, ByteBuffer rgb5551, ByteBuffer rgba8);
+        void delete(Texture texture);
+        void begin();
+        void quad(Texture texture, float x, float y, float span, float u, float v, float du, float dv);
+        void end();
+        void dispose(boolean current);
     }
 
     private final NativeTileClient source;
@@ -103,7 +119,8 @@ final class SatelliteTiles {
     private volatile long gpuBytes;
     private final LinkedHashMap<TileKey, Texture> textures = new LinkedHashMap<>(64, 0.75f, true);
     private long glGeneration = -1, lastBudget;
-    private int program, vao, cameraUniform, tileUniform, uvUniform;
+    private Gpu owner;                                // backend that created `textures` (one at a time)
+    private final GlesGpu gles = new GlesGpu();
 
     /** Purpose: report even a stationary viewport without continuous GL frames.
      * Invocation: main-thread two-second timer. Contract: numeric gauges only, existing DiagLog uploader. */
@@ -351,15 +368,18 @@ final class SatelliteTiles {
         }
     }
 
-    /** Purpose: opaque raster pass with the existing camera. Invocation: GL thread before vector paths.
+    /** Purpose: opaque raster pass with the existing camera on GLES. Invocation: GL thread before vector paths. */
+    void draw(MapScene.Scene scene, float[] camera) { gles.camera = camera; draw(scene, gles); }
+
+    /** Purpose: opaque raster pass, backend-neutral. Invocation: the backend's render thread before vector paths.
      * Contract: release on generation changes; upload budget; full mip-chain GPU accounting includes RGBA fallback.
-     * Each visible cell walks nearest loaded ancestor and crops its UVs; no fade, reverse alpha or CLUT. */
-    void draw(MapScene.Scene scene, float[] camera) {
-        GLES30.glDisable(GLES30.GL_BLEND); GLES30.glDisable(GLES30.GL_DEPTH_TEST);
-        GLES30.glDisable(GLES30.GL_STENCIL_TEST); GLES30.glDisable(GLES30.GL_SCISSOR_TEST);
-        GLES30.glClearColor(0.3176f, 0.3176f, 0.3176f, 1f); GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT);
+     * Each visible cell walks nearest loaded ancestor and crops its UVs; no fade, reverse alpha or CLUT. One backend owns
+     * `textures` at a time: a different backend's textures died with it and are forgotten without GPU calls. */
+    void draw(MapScene.Scene scene, Gpu gpu) {
+        gpu.clear();
         long epoch;
         synchronized (lock) { if (!active) return; epoch = generation; }
+        if (owner != gpu) { release(false); owner = gpu; }
         if (glGeneration != epoch) { release(true); glGeneration = epoch; }
         long cap = (long) tune("TESTAPP_SAT_GPU_MB", 96, 1, 512) << 20;
         if (cap != lastBudget) { synchronized (lock) { budgetHeld.clear(); } lastBudget = cap; }
@@ -383,9 +403,9 @@ final class SatelliteTiles {
             trim(cap, reserve);
             long started = System.nanoTime();
             try {
-                Texture texture = upload(d);
+                Texture texture = gpu.upload(d.key, d.width, d.height, d.rgb, d.rgba);
                 Texture previous = textures.put(d.key, texture);
-                if (previous != null) { GLES30.glDeleteTextures(1, new int[] {previous.id}, 0); gpuBytes -= previous.bytes; }
+                if (previous != null) { gpu.delete(previous); gpuBytes -= previous.bytes; }
                 gpuBytes += texture.bytes;
                 synchronized (lock) { resident.add(d.key); }
                 DiagLog.log("sat tile " + label(d.key) + " ok http=" + d.code + " bytes=" + d.bytes
@@ -398,10 +418,8 @@ final class SatelliteTiles {
             } finally { synchronized (lock) { uploading.remove(d.key); } }
             if (System.nanoTime() >= until) break;
         }
-        try { ensureProgram(); }
+        try { gpu.begin(); }
         catch (RuntimeException error) { DiagLog.log("sat program FAILED " + error.getMessage()); throw error; }
-        GLES30.glUseProgram(program); GLES30.glBindVertexArray(vao);
-        GLES30.glUniformMatrix4fv(cameraUniform, 1, false, camera, 0); GLES30.glActiveTexture(GLES30.GL_TEXTURE0);
         drawn = standins = 0;
         // Stand-ins first, exact detail on top. Cells are disjoint, including world-wrap copies.
         for (int pass = 0; pass < 2; pass++) for (Placement p : scene.satelliteTiles) {
@@ -415,14 +433,12 @@ final class SatelliteTiles {
             int factor = 1 << (p.key.z - sourceKey.z);
             float u = (p.key.x - sourceKey.x * factor) / (float) factor;
             float v = (p.key.y - sourceKey.y * factor) / (float) factor;
-            GLES30.glUniform4f(tileUniform, (float) ((p.x - scene.x) * scene.unit),
-                    (float) ((scene.y - p.y) * scene.unit), (float) (p.span * scene.unit), 0);
-            GLES30.glUniform4f(uvUniform, u, v, 1f / factor, 1f / factor);
-            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, texture.id); GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4);
+            gpu.quad(texture, (float) ((p.x - scene.x) * scene.unit), (float) ((scene.y - p.y) * scene.unit),
+                    (float) (p.span * scene.unit), u, v, 1f / factor, 1f / factor);
             drawn++; if (sourceKey.z != p.key.z) standins++;
         }
-        GLES30.glBindVertexArray(0);
-        check("draw"); wake();
+        gpu.end();
+        wake();
         synchronized (lock) { if (!ready.isEmpty()) render.run(); }
     }
 
@@ -436,62 +452,93 @@ final class SatelliteTiles {
     private void trim(long cap, long incoming) {
         Iterator<Map.Entry<TileKey, Texture>> it = textures.entrySet().iterator();
         while (gpuBytes + incoming > cap && it.hasNext()) {
-            Map.Entry<TileKey, Texture> e = it.next(); GLES30.glDeleteTextures(1, new int[] {e.getValue().id}, 0);
+            Map.Entry<TileKey, Texture> e = it.next(); owner.delete(e.getValue());
             gpuBytes -= e.getValue().bytes;
             synchronized (lock) { resident.remove(e.getKey()); if (wantedSet.contains(e.getKey())) budgetHeld.add(e.getKey()); }
             it.remove();
         }
     }
-    /** Purpose: upload RGB5551, fall back explicitly to RGBA8 on driver failure.
-     * Invocation: GL only, worker-packed buffers. Contract: linear mipmaps/clamp, no decode or pixel loops here. */
-    private static Texture upload(Decoded d) {
-        int[] id = new int[1]; GLES30.glGenTextures(1, id, 0);
-        boolean success = false;
-        try {
-            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, id[0]); GLES30.glPixelStorei(GLES30.GL_UNPACK_ALIGNMENT, 1);
-            GLES30.glBindBuffer(GLES30.GL_PIXEL_UNPACK_BUFFER, 0);
-            GLES30.glPixelStorei(GLES30.GL_UNPACK_ROW_LENGTH, 0);
-            GLES30.glPixelStorei(GLES30.GL_UNPACK_SKIP_ROWS, 0); GLES30.glPixelStorei(GLES30.GL_UNPACK_SKIP_PIXELS, 0);
-            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR_MIPMAP_LINEAR);
-            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR);
-            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE);
-            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE);
-            check("texture setup");
-            GLES30.glTexImage2D(GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGB5_A1, d.width, d.height, 0,
-                    GLES30.GL_RGBA, GLES30.GL_UNSIGNED_SHORT_5_5_5_1, d.rgb);
-            int error = GLES30.glGetError(), bpp = 2;
-            if (error != GLES30.GL_NO_ERROR) {
-                DiagLog.log("sat tile " + label(d.key) + " RGB5551 FAILED gl=" + error + " fallback=RGBA8");
-                GLES30.glTexImage2D(GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA8, d.width, d.height, 0,
-                        GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, d.rgba); bpp = 4; check("RGBA8 upload");
+    /** Purpose: the GLES30 half (the unchanged pre-split texture/program calls, moved here). Invocation: GL thread via
+     * draw(scene, camera). Contract: identical call order to the pre-split draw: clear, uploads, program/VAO/camera/texture
+     * unit, per-quad tile+uv uniforms and strip, VAO unbind + error check. */
+    private static final class GlesGpu implements Gpu {
+        float[] camera;
+        private int program, vao, cameraUniform, tileUniform, uvUniform;
+        @Override public void clear() {
+            GLES30.glDisable(GLES30.GL_BLEND); GLES30.glDisable(GLES30.GL_DEPTH_TEST);
+            GLES30.glDisable(GLES30.GL_STENCIL_TEST); GLES30.glDisable(GLES30.GL_SCISSOR_TEST);
+            GLES30.glClearColor(0.3176f, 0.3176f, 0.3176f, 1f); GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT);
+        }
+        @Override public void delete(Texture texture) { GLES30.glDeleteTextures(1, new int[] {(int) texture.handle}, 0); }
+        @Override public void begin() {
+            ensureProgram();
+            GLES30.glUseProgram(program); GLES30.glBindVertexArray(vao);
+            GLES30.glUniformMatrix4fv(cameraUniform, 1, false, camera, 0); GLES30.glActiveTexture(GLES30.GL_TEXTURE0);
+        }
+        @Override public void quad(Texture texture, float x, float y, float span, float u, float v, float du, float dv) {
+            GLES30.glUniform4f(tileUniform, x, y, span, 0);
+            GLES30.glUniform4f(uvUniform, u, v, du, dv);
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, (int) texture.handle); GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4);
+        }
+        @Override public void end() { GLES30.glBindVertexArray(0); check("draw"); }
+        @Override public void dispose(boolean current) {
+            if (current) {
+                if (program != 0) GLES30.glDeleteProgram(program);
+                if (vao != 0) GLES30.glDeleteVertexArrays(1, new int[] {vao}, 0);
             }
-            GLES30.glGenerateMipmap(GLES30.GL_TEXTURE_2D); check("mipmaps"); success = true;
-            return new Texture(id[0], mipBytes(d.width, d.height, bpp));
-        } finally { if (!success) GLES30.glDeleteTextures(1, id, 0); }
-    }
-    /** Purpose: create one unit quad program using the existing shader compiler and native camera.
-     * Invocation: first GL raster frame. Contract: gl_VertexID needs no per-tile vertex buffers;
-     * texture row zero is north; no color lookup, alpha inversion or fade. */
-    private void ensureProgram() {
-        if (program != 0) return;
-        String vs = "#version 300 es\nuniform mat4 camera; uniform vec4 tile; uniform vec4 uv; out highp vec2 tex;\n"
-                + "void main(){ vec2 p=vec2(float(gl_VertexID&1),float(gl_VertexID>>1));"
-                + "tex=uv.xy+p*uv.zw; gl_Position=camera*vec4(tile.xy+vec2(p.x,-p.y)*tile.z,0.,1.);}";
-        String fs = "#version 300 es\nprecision highp float; in vec2 tex; uniform sampler2D image; out vec4 colour;"
-                + "void main(){colour=vec4(texture(image,tex).rgb,1.);}";
-        int vertex = MapRoadLabels.shader(GLES30.GL_VERTEX_SHADER, vs), fragment = 0, candidate = 0;
-        try {
-            fragment = MapRoadLabels.shader(GLES30.GL_FRAGMENT_SHADER, fs); candidate = GLES30.glCreateProgram();
-            GLES30.glAttachShader(candidate, vertex); GLES30.glAttachShader(candidate, fragment); GLES30.glLinkProgram(candidate);
-            int[] status = new int[1]; GLES30.glGetProgramiv(candidate, GLES30.GL_LINK_STATUS, status, 0);
-            if (status[0] == 0) throw new IllegalStateException("sat link " + GLES30.glGetProgramInfoLog(candidate));
-            GLES30.glUseProgram(candidate); cameraUniform = GLES30.glGetUniformLocation(candidate, "camera");
-            tileUniform = GLES30.glGetUniformLocation(candidate, "tile"); uvUniform = GLES30.glGetUniformLocation(candidate, "uv");
-            GLES30.glUniform1i(GLES30.glGetUniformLocation(candidate, "image"), 0);
-            GLES30.glGenVertexArrays(1, status, 0); vao = status[0]; check("program"); program = candidate; candidate = 0;
-        } finally {
-            GLES30.glDeleteShader(vertex); if (fragment != 0) GLES30.glDeleteShader(fragment);
-            if (candidate != 0) GLES30.glDeleteProgram(candidate);
+            program = vao = 0;
+        }
+        /** Purpose: upload RGB5551, fall back explicitly to RGBA8 on driver failure.
+         * Invocation: GL only, worker-packed buffers. Contract: linear mipmaps/clamp, no decode or pixel loops here. */
+        @Override public Texture upload(TileKey key, int width, int height, ByteBuffer rgb, ByteBuffer rgba) {
+            int[] id = new int[1]; GLES30.glGenTextures(1, id, 0);
+            boolean success = false;
+            try {
+                GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, id[0]); GLES30.glPixelStorei(GLES30.GL_UNPACK_ALIGNMENT, 1);
+                GLES30.glBindBuffer(GLES30.GL_PIXEL_UNPACK_BUFFER, 0);
+                GLES30.glPixelStorei(GLES30.GL_UNPACK_ROW_LENGTH, 0);
+                GLES30.glPixelStorei(GLES30.GL_UNPACK_SKIP_ROWS, 0); GLES30.glPixelStorei(GLES30.GL_UNPACK_SKIP_PIXELS, 0);
+                GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR_MIPMAP_LINEAR);
+                GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR);
+                GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE);
+                GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE);
+                check("texture setup");
+                GLES30.glTexImage2D(GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGB5_A1, width, height, 0,
+                        GLES30.GL_RGBA, GLES30.GL_UNSIGNED_SHORT_5_5_5_1, rgb);
+                int error = GLES30.glGetError(), bpp = 2;
+                if (error != GLES30.GL_NO_ERROR) {
+                    DiagLog.log("sat tile " + label(key) + " RGB5551 FAILED gl=" + error + " fallback=RGBA8");
+                    GLES30.glTexImage2D(GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA8, width, height, 0,
+                            GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, rgba); bpp = 4; check("RGBA8 upload");
+                }
+                GLES30.glGenerateMipmap(GLES30.GL_TEXTURE_2D); check("mipmaps"); success = true;
+                return new Texture(id[0], mipBytes(width, height, bpp));
+            } finally { if (!success) GLES30.glDeleteTextures(1, id, 0); }
+        }
+        /** Purpose: create one unit quad program using the existing shader compiler and native camera.
+         * Invocation: first GL raster frame. Contract: gl_VertexID needs no per-tile vertex buffers;
+         * texture row zero is north; no color lookup, alpha inversion or fade. */
+        private void ensureProgram() {
+            if (program != 0) return;
+            String vs = "#version 300 es\nuniform mat4 camera; uniform vec4 tile; uniform vec4 uv; out highp vec2 tex;\n"
+                    + "void main(){ vec2 p=vec2(float(gl_VertexID&1),float(gl_VertexID>>1));"
+                    + "tex=uv.xy+p*uv.zw; gl_Position=camera*vec4(tile.xy+vec2(p.x,-p.y)*tile.z,0.,1.);}";
+            String fs = "#version 300 es\nprecision highp float; in vec2 tex; uniform sampler2D image; out vec4 colour;"
+                    + "void main(){colour=vec4(texture(image,tex).rgb,1.);}";
+            int vertex = MapRoadLabels.shader(GLES30.GL_VERTEX_SHADER, vs), fragment = 0, candidate = 0;
+            try {
+                fragment = MapRoadLabels.shader(GLES30.GL_FRAGMENT_SHADER, fs); candidate = GLES30.glCreateProgram();
+                GLES30.glAttachShader(candidate, vertex); GLES30.glAttachShader(candidate, fragment); GLES30.glLinkProgram(candidate);
+                int[] status = new int[1]; GLES30.glGetProgramiv(candidate, GLES30.GL_LINK_STATUS, status, 0);
+                if (status[0] == 0) throw new IllegalStateException("sat link " + GLES30.glGetProgramInfoLog(candidate));
+                GLES30.glUseProgram(candidate); cameraUniform = GLES30.glGetUniformLocation(candidate, "camera");
+                tileUniform = GLES30.glGetUniformLocation(candidate, "tile"); uvUniform = GLES30.glGetUniformLocation(candidate, "uv");
+                GLES30.glUniform1i(GLES30.glGetUniformLocation(candidate, "image"), 0);
+                GLES30.glGenVertexArrays(1, status, 0); vao = status[0]; check("program"); program = candidate; candidate = 0;
+            } finally {
+                GLES30.glDeleteShader(vertex); if (fragment != 0) GLES30.glDeleteShader(fragment);
+                if (candidate != 0) GLES30.glDeleteProgram(candidate);
+            }
         }
     }
     /** Purpose: surface GL errors through NativeGpuRenderer's existing visible error callback and DiagLog. */
@@ -506,12 +553,12 @@ final class SatelliteTiles {
      * Invocation: GL queue/draw with current=true, or renderer abandon after context destruction.
      * Contract: false makes no GL calls; CPU decoded buffers may be reused after context recreation. */
     void release(boolean current) {
-        if (current) {
-            for (Texture texture : textures.values()) GLES30.glDeleteTextures(1, new int[] {texture.id}, 0);
-            if (program != 0) GLES30.glDeleteProgram(program);
-            if (vao != 0) GLES30.glDeleteVertexArrays(1, new int[] {vao}, 0);
+        Gpu gpu = owner;
+        if (gpu != null) {
+            if (current) for (Texture texture : textures.values()) gpu.delete(texture);
+            gpu.dispose(current);
         }
-        textures.clear(); gpuBytes = 0; program = vao = 0; glGeneration = -1;
+        textures.clear(); gpuBytes = 0; glGeneration = -1;
         synchronized (lock) { resident.clear(); budgetHeld.clear(); uploading.clear(); }
     }
 }
