@@ -29,7 +29,8 @@ VkResult VulkanFadeLayer::image(VkFormat format, VkImageUsageFlags usage, VkImag
 VkResult VulkanFadeLayer::initialize(VkPhysicalDevice physical, VkDevice value, VkRenderPass destination,
         uint32_t w, uint32_t h, VkFormat depthFormat, VulkanMemory& memory) {
     if (device || !value || !destination || !w || !h) return VK_ERROR_INITIALIZATION_FAILED;
-    if (depthFormat != VK_FORMAT_D24_UNORM_S8_UINT && depthFormat != VK_FORMAT_D32_SFLOAT_S8_UINT)
+    // Same three formats VulkanMapPass::chooseStencil may pick (S8 has no depth aspect).
+    if (depthFormat != VK_FORMAT_D24_UNORM_S8_UINT && depthFormat != VK_FORMAT_D32_SFLOAT_S8_UINT && depthFormat != VK_FORMAT_S8_UINT)
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
     VkPhysicalDeviceProperties limits{}; vkGetPhysicalDeviceProperties(physical,&limits);
     if (w>limits.limits.maxImageDimension2D || h>limits.limits.maxImageDimension2D) return VK_ERROR_FORMAT_NOT_SUPPORTED;
@@ -40,8 +41,8 @@ VkResult VulkanFadeLayer::initialize(VkPhysicalDevice physical, VkDevice value, 
     if (!(format.optimalTilingFeatures&VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT)) return VK_ERROR_FORMAT_NOT_SUPPORTED;
     device = value; storage = &memory; width = w; height = h; volkLoadDeviceTable(&api,device);
     VkResult result = image(VK_FORMAT_R8G8B8A8_UNORM,VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT|VK_IMAGE_USAGE_SAMPLED_BIT,VK_IMAGE_ASPECT_COLOR_BIT,colour);
-    if (result==VK_SUCCESS) result = image(depthFormat,VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
-        VK_IMAGE_ASPECT_DEPTH_BIT|VK_IMAGE_ASPECT_STENCIL_BIT,depth);
+    if (result==VK_SUCCESS) result = image(depthFormat,VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,depthFormat==VK_FORMAT_S8_UINT ?
+        VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT|VK_IMAGE_ASPECT_STENCIL_BIT,depth);
     VkAttachmentDescription attachments[2]{};
     attachments[0].format = VK_FORMAT_R8G8B8A8_UNORM; attachments[0].samples = VK_SAMPLE_COUNT_1_BIT;
     attachments[0].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; attachments[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
@@ -112,12 +113,17 @@ VkResult VulkanFadeLayer::initialize(VkPhysicalDevice physical, VkDevice value, 
     if (result!=VK_SUCCESS) shutdown();
     return result;
 }
-// Purpose: fence-gate reuse before any layout transition or attachment write.
-// Invocation: before the destination render pass. Contract: caller's completed serial is
-// authoritative; a pending reader, nested begin or absent target rejects before commands.
-// Verification: deliberately stale completion cannot begin a new layer.
-void VulkanFadeLayer::begin(VkCommandBuffer command,uint64_t completedSerial,const VkClearColorValue& background) {
-    if (!device || !framebuffer || painting || completedSerial<lastUse) throw std::logic_error("fade_target_not_retired");
+// Purpose: start painting the one shared layer for this frame (both frames in flight use the same layer).
+// Invocation: before the destination render pass, on the single graphics queue. Contract: reuse while an earlier
+// submission still samples or writes the layer is ordered on the GPU by this pass's external dependency (2026-12-10):
+// its first scope is every command earlier in submission order (Vulkan-Docs renderpass.adoc), write-after-read needs
+// only that execution dependency (synchronization.adoc), and Khronos' synchronization example for a render pass that
+// re-uses an attachment uses exactly this EXTERNAL->0 form; the map's one stencil image is shared on the same basis.
+// The completed serial is therefore no longer a gate here; only destruction (shutdown) waits for the last reader's
+// fence. A nested begin or a missing target still rejects before any command.
+// Verification: verify_vulkan_fade / verify_vulkan_map repeated frames; Android via the emulator and phone gate.
+void VulkanFadeLayer::begin(VkCommandBuffer command,uint64_t,const VkClearColorValue& background) {
+    if (!device || !framebuffer || painting) throw std::logic_error("fade_target_not_ready");
     VkClearValue clears[2]{}; clears[0].color = background; clears[1].depthStencil = {1,0};
     VkRenderPassBeginInfo render{}; render.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
     render.renderPass = renderPass; render.framebuffer = framebuffer; render.renderArea.extent = {width,height};

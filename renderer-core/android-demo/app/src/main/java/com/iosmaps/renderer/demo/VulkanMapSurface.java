@@ -33,7 +33,7 @@ final class VulkanMapSurface extends SurfaceView implements MapGpuBackend, Surfa
         hint = new GlPerfHint(context);
         // "Vulkan map" (Build 2 Step 6a): live key TESTAPP_VK_MAP (default 1 since 2026-12-10 so a phone build shows the map;
         // 0 = the old clear-only test) turns the Debug Vulkan clear test into the full
-        // ordered flat map planned by VulkanMapPlanner (same policy/layers as GLES, no fades yet). Native limits are
+        // ordered flat map planned by VulkanMapPlanner (same policy/layers and tile/zoom fades as GLES). Native limits are
         // live keys too: TESTAPP_VK_GPU_MB (per-heap VMA limit, 256), TESTAPP_VK_LOGICAL_MB (queue admission, 192),
         // TESTAPP_VK_ENTRIES (queue ids, 65536), and the NATIVE tile cache (since 2026-12-09) TESTAPP_VK_CACHE_MB (160, kept
         // below LOGICAL_MB) and TESTAPP_VK_MAX_PATHS (40000, kept below ENTRIES). All are read once per session creation.

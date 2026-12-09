@@ -1,5 +1,6 @@
 #include "vulkan_map.hpp"
 #include <algorithm>
+#include <cmath>
 
 namespace iosmaps {
 // Codex review 2: the public defaults must form a valid pair (the constructor rejects a cache outside the queue).
@@ -67,6 +68,11 @@ VkResult VulkanMapPass::target(VkRenderPass renderPass, uint32_t width, uint32_t
     if (result != VK_SUCCESS) { destroyImage(); return result; }
     result = path.initialize(physical, device, renderPass, VK_SAMPLE_COUNT_1_BIT, stencil, storage);
     if (result != VK_SUCCESS) { destroyImage(); return result; }
+    // Step 6b: the fade layer (GLES layerFbo_: screen-sized colour + depth/stencil) and path pipelines for its own pass
+    // (a differently-bound pass is not render-pass compatible, so the map pipelines cannot be reused there).
+    result = fade.initialize(physical, device, renderPass, width, height, stencil, storage);
+    if (result == VK_SUCCESS) result = layerPath.initialize(physical, device, fade.pass(), VK_SAMPLE_COUNT_1_BIT, stencil, storage);
+    if (result != VK_SUCCESS) { layerPath.shutdown(); fade.shutdown(UINT64_MAX); path.shutdown(); destroyImage(); return result; }
     pipelines = true;
     return VK_SUCCESS;
 }
@@ -75,8 +81,10 @@ void VulkanMapPass::destroyImage() {
     if (depth.image) vmaDestroyImage(storage.handle(), depth.image, depth.allocation);
     depth = {};
 }
+// Callers (target, retireSwapchain, shutdown) run after every reader's fence was observed or the device was lost, so the
+// fade layer's last use has completed: it is destroyed without a serial gate (UINT64_MAX).
 void VulkanMapPass::releaseTarget() {
-    if (pipelines) path.shutdown();
+    if (pipelines) { path.shutdown(); layerPath.shutdown(); fade.shutdown(UINT64_MAX); }
     pipelines = false;
     if (device) destroyImage();
 }
@@ -207,6 +215,11 @@ int VulkanMapPass::pending() {
 }
 void VulkanMapPass::frame(float p, float b, uint32_t clear, std::vector<VulkanMapDraw> list, uint64_t budgetNs) {
     pitch = p; bearing = b; background = clear; draws = std::move(list); uploadBudgetNs = budgetNs;
+    layerKind = VulkanMapLayerNone; layerDraws.clear(); composites.clear();
+}
+void VulkanMapPass::fades(int kind, std::vector<VulkanMapDraw> layer, std::vector<VulkanMapComposite> blends) {
+    if (kind < VulkanMapLayerNone || kind > VulkanMapLayerOutgoing) throw std::invalid_argument("map_fade_layer_kind");
+    layerKind = kind; layerDraws = std::move(layer); composites = std::move(blends);
 }
 // Purpose: adopt completed fills, start one new fill batch (up to fillBytes), and report each watched id once.
 // Invocation: start of every render-owner draw, after the current frame slot's fence was observed.
@@ -229,23 +242,109 @@ void VulkanMapPass::pump() {
 // invalid placement skips that draw and is counted; it never records an unpublished range.
 void VulkanMapPass::encode(VkCommandBuffer command, uint32_t width, uint32_t height, uint32_t logicalWidth,
         uint32_t logicalHeight, VkSurfaceTransformFlagBitsKHR transform) {
-    used.clear();
+    if (!layerRecorded) used.clear();   // encodeLayer of this frame already started the used list
+    layerRecorded = false;
     if (!queue || !pipelines) return;
     ++frames;
-    for (const auto& d : draws) {
-        auto binding = queue->binding(d.id);
-        if (!binding) { ++missing; continue; }
+    recordDraws(command, draws, path, width, height, logicalWidth, logicalHeight, transform);
+}
+// One ordered list into the given pass. Id 0 = a tile's ground cover (GLES groundTile); other ids need a Published binding.
+void VulkanMapPass::recordDraws(VkCommandBuffer command, const std::vector<VulkanMapDraw>& list, VulkanPathPass& pass,
+        uint32_t width, uint32_t height, uint32_t logicalWidth, uint32_t logicalHeight, VkSurfaceTransformFlagBitsKHR transform) {
+    for (const auto& d : list) {
+        std::optional<VulkanPathBinding> binding;
+        if (d.id) { binding = queue->binding(d.id); if (!binding) { ++missing; continue; } }
         try {
             auto push = make_path_push(logicalWidth, logicalHeight, pitch, bearing, d.tx, d.ty, d.unit, d.clip,
                                        d.radius, d.colour, d.stripe, transform);
-            path.draw(command, width, height, *binding, push);
+            if (!d.id) { pass.drawCover(command, width, height, push); continue; }
+            pass.draw(command, width, height, *binding, push);
             used.push_back(d.id); ++drawn;
         } catch (const std::invalid_argument&) { ++invalid; }
     }
 }
+// Purpose: GLES beginLayer (transparent; tile fades) or drawOutgoingScene (opaque ground; whole-scene fade) .. endLayer.
+// Invocation: render owner, before the swapchain render pass. Contract: the layer's draws count as used by this submission.
+void VulkanMapPass::encodeLayer(VkCommandBuffer command, uint32_t width, uint32_t height, uint32_t logicalWidth,
+        uint32_t logicalHeight, VkSurfaceTransformFlagBitsKHR transform) {
+    used.clear(); layerRecorded = true; layerPainted = false;
+    if (!queue || !pipelines || layerKind == VulkanMapLayerNone) return;
+    VkClearColorValue clear{};   // transparent: only pixels a fading tile paints are blended back
+    if (layerKind == VulkanMapLayerOutgoing)   // GLES begin(): the opaque land colour, then the old scene on top
+        clear = {{((background >> 16) & 255) / 255.f, ((background >> 8) & 255) / 255.f, (background & 255) / 255.f, 1.f}};
+    fade.begin(command, completedSerial, clear);
+    recordDraws(command, layerDraws, layerPath, width, height, logicalWidth, logicalHeight, transform);
+    fade.end(command);
+    layerPainted = true; fadeUsed = true; ++fadeLayers;
+}
+// Purpose: GLES composite() for every blend of this frame, inside the swapchain render pass after encode.
+void VulkanMapPass::composite(VkCommandBuffer command, VkFramebuffer destination, uint32_t width, uint32_t height,
+        uint32_t logicalWidth, uint32_t logicalHeight, VkSurfaceTransformFlagBitsKHR transform) {
+    if (!layerPainted) { if (!composites.empty()) ++fadeSkipped; return; }
+    layerPainted = false;
+    for (const auto& c : composites) {
+        VkRect2D scissor{};
+        if (!fadeScissor(c, width, height, logicalWidth, logicalHeight, transform, scissor)) continue;
+        fade.composite(command, destination, c.alpha, scissor); ++fadeComposites;
+    }
+}
+// Purpose: the GLES composite() scissor. Tile blends: the clip rectangle's screen bounds (bottom-left origin) under the
+// pitched/rotated camera (TileGpuRenderer::projectedBounds; whole screen if a corner is at/behind the camera), padded by one
+// pixel and clamped; the outgoing scene: the whole screen. Then GL bottom-left pixels -> the physical framebuffer: the same
+// clip-space pre-rotation orient_flat_push applies to the camera, run on the rectangle's corners, then the shader's Y flip.
+// False = nothing to blend.
+bool VulkanMapPass::fadeScissor(const VulkanMapComposite& c, uint32_t width, uint32_t height, uint32_t logicalWidth,
+        uint32_t logicalHeight, VkSurfaceTransformFlagBitsKHR transform, VkRect2D& out) const {
+    if (!width || !height || !logicalWidth || !logicalHeight) return false;
+    const float lw = static_cast<float>(logicalWidth), lh = static_cast<float>(logicalHeight);
+    int sx = 0, sy = 0, ex = static_cast<int>(logicalWidth), ey = static_cast<int>(logicalHeight);
+    if (!c.full) {
+        if (!std::isfinite(c.tx) || !std::isfinite(c.ty) || !std::isfinite(c.unit)) return false;
+        for (float v : c.clip) if (!std::isfinite(v)) return false;
+        float x0 = c.tx + c.clip[0] * c.unit, x1 = c.tx + c.clip[2] * c.unit;
+        float y0 = lh - c.ty + c.clip[1] * c.unit, y1 = lh - c.ty + c.clip[3] * c.unit;
+        if (pitch != 0.f || bearing != 0.f) {
+            auto camera = build_map_camera(static_cast<int>(logicalWidth), static_cast<int>(logicalHeight), pitch, bearing);
+            const float* m = camera.ndc.data();
+            float mnx = 1e30f, mny = 1e30f, mxx = -1e30f, mxy = -1e30f;
+            bool behind = false;
+            for (int i = 0; i < 4; ++i) {
+                const float u = (i & 1) ? c.clip[2] : c.clip[0], v = (i & 2) ? c.clip[3] : c.clip[1];
+                const float nx = u * 2 * c.unit / lw + 2 * c.tx / lw - 1, ny = v * 2 * c.unit / lh + 1 - 2 * c.ty / lh;
+                const float cx = m[0] * nx + m[4] * ny + m[12], cy = m[1] * nx + m[5] * ny + m[13], cw = m[3] * nx + m[7] * ny + m[15];
+                if (cw <= 1e-4f) { behind = true; break; }
+                const float px = (cx / cw * 0.5f + 0.5f) * lw, py = (cy / cw * 0.5f + 0.5f) * lh;
+                mnx = std::min(mnx, px); mxx = std::max(mxx, px); mny = std::min(mny, py); mxy = std::max(mxy, py);
+            }
+            if (behind) { x0 = 0; y0 = 0; x1 = lw; y1 = lh; } else { x0 = mnx; y0 = mny; x1 = mxx; y1 = mxy; }
+        }
+        sx = std::max(0, static_cast<int>(std::floor(std::min(x0, x1))) - 1);
+        sy = std::max(0, static_cast<int>(std::floor(std::min(y0, y1))) - 1);
+        ex = std::min(static_cast<int>(logicalWidth), static_cast<int>(std::ceil(std::max(x0, x1))) + 1);
+        ey = std::min(static_cast<int>(logicalHeight), static_cast<int>(std::ceil(std::max(y0, y1))) + 1);
+        if (ex <= sx || ey <= sy) return false;
+    }
+    float px[2], py[2];
+    for (int k = 0; k < 2; ++k) {
+        VulkanFlatPush probe{};
+        probe.camera[0] = 2.f * static_cast<float>(k ? ex : sx) / lw - 1.f;
+        probe.camera[1] = 2.f * static_cast<float>(k ? ey : sy) / lh - 1.f;
+        probe = orient_flat_push(probe, transform);
+        px[k] = (probe.camera[0] + 1.f) * 0.5f * static_cast<float>(width);
+        py[k] = (1.f - probe.camera[1]) * 0.5f * static_cast<float>(height);
+    }
+    long x = std::lround(std::min(px[0], px[1])), y = std::lround(std::min(py[0], py[1]));
+    long r = std::lround(std::max(px[0], px[1])), b = std::lround(std::max(py[0], py[1]));
+    x = std::clamp(x, 0L, static_cast<long>(width)); r = std::clamp(r, 0L, static_cast<long>(width));
+    y = std::clamp(y, 0L, static_cast<long>(height)); b = std::clamp(b, 0L, static_cast<long>(height));
+    if (r <= x || b <= y) return false;
+    out = {{static_cast<int32_t>(x), static_cast<int32_t>(y)}, {static_cast<uint32_t>(r - x), static_cast<uint32_t>(b - y)}};
+    return true;
+}
 void VulkanMapPass::submitted(uint64_t serial) {
     if (!queue) return;
     for (uint64_t id : used) queue->submitted(id, serial);
+    if (fadeUsed) { fade.submitted(serial); fadeUsed = false; }   // the layer's last reader, for its destruction gate
 }
 std::vector<int64_t> VulkanMapPass::takeEvents() { std::vector<int64_t> out; out.swap(events); return out; }
 // Purpose: finite close; false retains allocator/queue until the writer and readers retire.
@@ -268,6 +367,7 @@ std::string VulkanMapPass::stats() const {
         " watching=" + std::to_string(watching.size()) + " stencil=" + std::to_string(stencil) +
         " tiles=" + std::to_string(tiles.size()) + " paths=" + std::to_string(pathTile.size()) + " resident_kb=" + std::to_string(residentBytes >> 10) +
         " evicted=" + std::to_string(evictedTiles) + " stale=" + std::to_string(staleTiles) + " over=" + std::to_string(overBudget) +
+        " fade_layers=" + std::to_string(fadeLayers) + " fades=" + std::to_string(fadeComposites) + " fade_skipped=" + std::to_string(fadeSkipped) +
         " completed=" + std::to_string(completedSerial) + " physical_limit_mb=" + std::to_string(physicalLimit >> 20) +
         (queue ? " " + queue->record() : std::string());
 }

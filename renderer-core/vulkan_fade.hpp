@@ -9,7 +9,7 @@ namespace iosmaps {
 // queried RGBA8 sampled colour and depth/stencil, nearest/clamped sampling and original
 // t.a>0 coverage rule. Colour-write->fragment-read dependency publishes the sampled image.
 // Caller holds the existing dispatch lock for setup, marks only successful submission serials,
-// and provides authoritative completed serials before target reuse/destruction. Pending readers
+// and provides authoritative completed serials before target destruction (reuse is GPU-ordered, see begin). Pending readers
 // retain all images/pipelines; real device loss uses the caller's separate lost-device path.
 // Visual: only painted pixels fade; untouched transparent areas cannot wash out neighbours.
 // Verification: real GLES layer/pixel comparisons, repeated frames and fence-reuse guards.

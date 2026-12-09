@@ -63,6 +63,9 @@ public:
                         VkFormat stencilFormat, VulkanMemory& memory);
     void draw(VkCommandBuffer command, uint32_t width, uint32_t height,
               const VulkanPathBinding& binding, VulkanPathPush push);
+    // GLES TileGpuRenderer::groundTile: one tile's ground colour through its clip (the unit cover, no stencil), used by
+    // the fade layer so only pixels a fading tile paints are blended back. Radius/stripe are ignored like GLES.
+    void drawCover(VkCommandBuffer command, uint32_t width, uint32_t height, VulkanPathPush push);
     void shutdown();
 private:
     VkDevice device = VK_NULL_HANDLE;

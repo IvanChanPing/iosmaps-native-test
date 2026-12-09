@@ -159,6 +159,80 @@ int main(int argc, char** argv) {
         require(failed == 0, "map ordered-frame comparison failed; differences printed above");
         require(negatives == fullCases, "dropped draw not detected");
 
+        // Step 6b fades vs GLES (beginLayer, groundTile or begin, draws, endLayer, begin, main draws, composite): a fading
+        // tile's layer (its ground cover + the two strokes) blended over its predecessor (the fill) inside the tile clip's
+        // projected bounds; and the outgoing scene (opaque layer) blended over the whole screen. Every camera/clip, all 8
+        // surface orientations, two alphas; the same frame without its blend must differ (negative control).
+        int fadeCases = 0, fadeFailed = 0, fadeNegatives = 0, fadeFullCases = 0;
+        uint64_t fadesBefore = field(map.stats(), "fades");
+        for (auto angle : {std::array<float, 2>{0, 0}, std::array<float, 2>{0.6f, 0.45f}, std::array<float, 2>{0.9f, -1.2f}})
+        for (auto clip : {std::array<float, 4>{0, 0, 1, 1}, std::array<float, 4>{0.25f, 0.25f, 0.75f, 0.75f}})
+        for (unsigned orientation = 0; orientation < 8; ++orientation)
+        for (float alpha : {0.25f, 0.75f})
+        for (bool outgoing : {false, true}) {
+            const float tx = 16.f;
+            auto transform = static_cast<VkSurfaceTransformFlagBitsKHR>(1u << orientation);
+            auto flat = make_flat_push(size, size, angle[0], angle[1], tx, size, size, clip.data(), 0, 0xff276fc0);
+            std::vector<VulkanMapDraw> layer;
+            if (!outgoing) {
+                VulkanMapDraw ground; ground.id = 0; ground.tx = tx; ground.ty = size; ground.unit = size; ground.colour = 0xfff9f5ed;
+                for (int k = 0; k < 4; ++k) ground.clip[k] = clip[k];
+                layer.push_back(ground);
+            }
+            for (const auto& d : list(clip.data(), tx, 3)) if (d.id != 1) layer.push_back(d);
+            VulkanMapComposite blend; blend.alpha = alpha; blend.tx = tx; blend.ty = size; blend.unit = size; blend.full = outgoing;
+            for (int k = 0; k < 4; ++k) blend.clip[k] = clip[k];
+            auto before = [&](VkCommandBuffer command) { map.encodeLayer(command, size, size, size, size, transform); };
+            auto recordFade = [&](VkCommandBuffer command) {
+                map.encode(command, size, size, size, size, transform);
+                map.composite(command, target.framebuffer, size, size, size, size, transform);
+            };
+            auto frameWith = [&](bool blended) {
+                map.frame(angle[0], angle[1], 0xfff9f5ed, list(clip.data(), tx, 1));
+                map.fades(outgoing ? VulkanMapLayerOutgoing : VulkanMapLayerTiles, layer,
+                          blended ? std::vector<VulkanMapComposite>{blend} : std::vector<VulkanMapComposite>{});
+                auto raw = target.draw(flat, recordFade, before, submitted);
+                map.completed(target.completedSerial); map.pump();
+                return presentedImage(raw, orientation);
+            };
+            auto actual = frameWith(true);
+            auto glRecord = [&](TileGpuRenderer& renderer, uint64_t) {
+                renderer.beginLayer(size, size);
+                if (outgoing) renderer.begin(size, size); else renderer.groundTile(tx, size, size, clip.data(), 0xfff9f5ed);
+                for (size_t i = 1; i < 3; ++i)
+                    renderer.draw(items[i].gl, tx, size, size, clip.data(), items[i].radius, items[i].argb, items[i].stripe,
+                                  (items[i].argb >> 24) == 255 && items[i].stroke);
+                renderer.endLayer(); glBindFramebuffer(GL_FRAMEBUFFER, gles.framebuffer); renderer.begin(size, size);
+                renderer.draw(items[0].gl, tx, size, size, clip.data(), items[0].radius, items[0].argb, items[0].stripe, false);
+                if (outgoing) {   // NativeGpuRenderer: pitch/bearing 0 so the blend covers the unrotated screen
+                    renderer.setPitch(0); renderer.setBearing(0); const float whole[]{0, 0, 1, 1};
+                    renderer.composite(alpha, 0, size, size, whole); renderer.setPitch(angle[0]); renderer.setBearing(angle[1]);
+                } else renderer.composite(alpha, tx, size, size, clip.data());
+            };
+            auto expected = gles.draw(angle[0], angle[1], tx, clip.data(), 0, glRecord);
+            auto comparison = comparePath(actual, expected, fill, flat, target.subpixelBits, gles.subpixelBits);
+            partial += comparison.partial;
+            if (comparison.hard) {
+                ++fadeFailed;
+                std::cout << "FADE_DIFFERENCE camera=" << angle[0] << ',' << angle[1] << " clip=" << clip[0] << " orientation=" << orientation
+                          << " alpha=" << alpha << " outgoing=" << outgoing << " raw=" << comparison.raw << " hard=" << comparison.hard << '\n';
+                for (size_t i = 0, shown = 0; i < actual.size() && shown < 3; i += 4) if (std::memcmp(actual.data() + i, expected.data() + i, 4)) {
+                    std::cout << "FADE_PIXEL x=" << (i / 4) % size << " y=" << (i / 4) / size;
+                    for (int c = 0; c < 4; ++c) std::cout << " vk" << c << '=' << unsigned(actual[i + c]) << " gl" << c << '=' << unsigned(expected[i + c]);
+                    std::cout << '\n'; ++shown;
+                }
+            }
+            require(frameWith(true) == actual, "fade repeated frame differs");
+            if (clip[0] == 0) {
+                ++fadeFullCases;
+                if (comparePath(frameWith(false), expected, fill, flat, target.subpixelBits, gles.subpixelBits).hard > 0) ++fadeNegatives;
+            }
+            ++fadeCases;
+        }
+        require(fadeFailed == 0, "fade frame comparison failed; differences printed above");
+        require(fadeNegatives == fadeFullCases, "missing fade blend not detected");
+        require(field(map.stats(), "fades") >= fadesBefore + static_cast<uint64_t>(fadeCases), "fade blends not recorded");
+
         // Fence-safe retirement: id 3 was used by the last frame (serial lastSerial); keep its bytes until reported.
         map.frame(0, 0, 0xfff9f5ed, list(full, 0, 3));
         target.draw(flat0, record, {}, submitted);
@@ -225,7 +299,8 @@ int main(int argc, char** argv) {
         require(stats.size() < 480, "map record longer than one DiagLog record");
         require(field(stats, "committed_bytes") <= (64ull << 20), "map physical limit exceeded");
         std::cout << "VULKAN_MAP_PASS cases=" << cases << " partial_samples=" << partial << " negative_controls=" << negatives
-                  << " offers=queued,busy,rejected events=3 unpublished_skip ordered_pixels repeat retire_fence residency=protect,stale,lru,pending,trim alloc_fault_points=" << faults << "\n";
+                  << " offers=queued,busy,rejected events=3 unpublished_skip ordered_pixels repeat retire_fence residency=protect,stale,lru,pending,trim alloc_fault_points=" << faults
+                  << " fade_cases=" << fadeCases << " fade_negatives=" << fadeNegatives << " fade=tile,outgoing,orientations8\n";
         return 0;
     } catch (const std::exception& error) { std::cerr << "FAIL " << error.what() << '\n'; return 1; }
 }

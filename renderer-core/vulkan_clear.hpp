@@ -13,6 +13,7 @@ namespace iosmaps {
 class VulkanFlatPass;
 class VulkanMapPass;
 struct VulkanMapDraw;
+struct VulkanMapComposite;
 
 // Purpose: development Vulkan WSI with an optional immutable opaque path, independent of JNI.
 // Invocation: VulkanMapSurface's serial render owner supplies a surface factory retaining its
@@ -63,6 +64,8 @@ public:
     size_t mapTrim();
     void mapRetire(const std::vector<uint64_t>& ids);
     void mapFrame(float pitch, float bearing, uint32_t background, std::vector<VulkanMapDraw> draws, uint64_t uploadBudgetNs = UINT64_MAX);
+    // Step 6b: the frame's fade layer + blends (after mapFrame, which clears them). See VulkanMapPass::fades.
+    void mapFades(int layerKind, std::vector<VulkanMapDraw> layerDraws, std::vector<VulkanMapComposite> composites);
     std::vector<int64_t> mapEvents();
     // Purpose: nonblocking callback observation while draw holds the dispatch mutex.
     // Contract: caller pins this owner; never synchronizes or cancels presentation.

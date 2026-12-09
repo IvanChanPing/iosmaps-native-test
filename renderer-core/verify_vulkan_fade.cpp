@@ -58,9 +58,9 @@ int main(int argc,char** argv) {
                 auto record=[&](VkCommandBuffer command){layer.composite(command,target.framebuffer,alpha,{{0,0},{size,size}});};
                 auto submitted=[&](uint64_t serial) {
                     layer.submitted(serial);
-                    require(!layer.shutdown(target.completedSerial),"fade destroyed before fence observation");
-                    bool rejected=false;try{layer.begin(VK_NULL_HANDLE,target.completedSerial,background);}catch(const std::logic_error&){rejected=true;}
-                    require(rejected,"fade target reused before fence observation");++guards;
+                    // Destruction still waits for the last reader's fence. Reuse in a later submission on the same queue is
+                    // GPU-ordered by the layer pass's external dependency (2026-12-10, see VulkanFadeLayer::begin).
+                    require(!layer.shutdown(target.completedSerial),"fade destroyed before fence observation");++guards;
                 };
                 auto raw=target.draw(flat,record,before,submitted);auto actual=presentedImage(raw,orientation);
                 auto glRecord=[&](TileGpuRenderer& renderer,uint64_t id) {

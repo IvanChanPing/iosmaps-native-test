@@ -80,6 +80,21 @@ void VulkanPathPass::draw(VkCommandBuffer command, uint32_t width, uint32_t heig
         api.vkCmdDraw(command,6,1,0,0);
     }
 }
+// Purpose: GLES groundTile (setCover(1), stencil off, straight-alpha blend) for the fade layer's tile ground.
+// Invocation: VulkanMapPass layer list, draw id 0. Contract: same push camera/clip; the direct pipeline; six cover vertices.
+// Verification: verify_vulkan_map fade cases against GLES beginLayer/groundTile/composite.
+void VulkanPathPass::drawCover(VkCommandBuffer command, uint32_t width, uint32_t height, VulkanPathPush push) {
+    if (!device || !layout || !cover.buffer || !width || !height) throw std::logic_error("path_target_unavailable");
+    if (!(push.style[0]>>24)) return;
+    VkViewport viewport{0,0,static_cast<float>(width),static_cast<float>(height),0,1};
+    VkRect2D rect{{0,0},{width,height}};
+    api.vkCmdSetViewport(command,0,1,&viewport); api.vkCmdSetScissor(command,0,1,&rect);
+    api.vkCmdBindPipeline(command,VK_PIPELINE_BIND_POINT_GRAPHICS,pipelines[0]);
+    push.style[1] = 0; push.style[2] = 1;
+    api.vkCmdPushConstants(command,layout,VK_SHADER_STAGE_VERTEX_BIT|VK_SHADER_STAGE_FRAGMENT_BIT,0,sizeof(push),&push);
+    api.vkCmdBindVertexBuffers(command,0,1,&cover.buffer,&cover.offset);
+    api.vkCmdDraw(command,6,1,0,0);
+}
 void VulkanPathPass::shutdown() {
     for (auto& pipeline : pipelines) {
         if (pipeline) api.vkDestroyPipeline(device,pipeline,nullptr);

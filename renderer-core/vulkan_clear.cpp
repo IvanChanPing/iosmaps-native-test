@@ -105,6 +105,11 @@ void VulkanClearRenderer::mapFrame(float pitch, float bearing, uint32_t backgrou
     if (!map) throw std::logic_error("map_not_configured");
     map->frame(pitch, bearing, background, std::move(draws), uploadBudgetNs);
 }
+void VulkanClearRenderer::mapFades(int layerKind, std::vector<VulkanMapDraw> layerDraws, std::vector<VulkanMapComposite> composites) {
+    std::lock_guard<std::mutex> lock(vulkan_dispatch_mutex());
+    if (!map) throw std::logic_error("map_not_configured");
+    map->fades(layerKind, std::move(layerDraws), std::move(composites));
+}
 std::vector<int64_t> VulkanClearRenderer::mapEvents() {
     std::lock_guard<std::mutex> lock(vulkan_dispatch_mutex());
     if (!map) throw std::logic_error("map_not_configured");
@@ -547,9 +552,14 @@ WsiResult VulkanClearRenderer::draw(uint32_t width, uint32_t height) {
     VkRenderPassBeginInfo render{}; render.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
     render.renderPass = renderPass; render.framebuffer = image.framebuffer; render.renderArea.extent = extent;
     render.clearValueCount = map ? 2 : 1; render.pClearValues = clears;
+    // Step 6b fades: the layer pass (GLES beginLayer..endLayer) is recorded before the swapchain pass.
+    if (map) map->encodeLayer(frame.command, extent.width, extent.height, logicalExtent.width, logicalExtent.height, preTransform);
     api.vkCmdBeginRenderPass(frame.command, &render, VK_SUBPASS_CONTENTS_INLINE);
     if (flat) flat->draw(frame.command, extent.width, extent.height, flatView.push(logicalExtent.width,logicalExtent.height,preTransform));
     if (map) map->encode(frame.command, extent.width, extent.height, logicalExtent.width, logicalExtent.height, preTransform);
+    // GLES composite(): fading tiles over their predecessors, then the outgoing scene over everything.
+    if (map) map->composite(frame.command, image.framebuffer, extent.width, extent.height, logicalExtent.width,
+                            logicalExtent.height, preTransform);
     api.vkCmdEndRenderPass(frame.command);
     result = api.vkEndCommandBuffer(frame.command);
     if (result != VK_SUCCESS) return failure("end_commands", result);

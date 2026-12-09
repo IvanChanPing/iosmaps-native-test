@@ -45,7 +45,10 @@ final class VulkanClearSession {
      * Invocation: VulkanMapPlanner on the render owner; mapCreate once before start(), the rest per frame.
      * Contract: ids are TilePath.gpuId + 1, tile keys NativeMapGeometry.gpuId + 1 (native rejects 0). mapOffer: 1
      * queued/published, 0 busy (retry next frame), -1 rejected geometry. mapEvents: +id published / -id failed, each once.
-     * mapFrame values = 12 floats per draw (tx, ty, unit, radius, clip[4], stripe[4]). Residency is native (2026-12-09):
+     * mapFrame values = 12 floats per draw (tx, ty, unit, radius, clip[4], stripe[4]). Step 6b (2026-12-10): plus the frame's
+     * fade layer (layerKind 0 none / 1 fading tiles on a transparent layer / 2 outgoing scene on an opaque one; its own
+     * ordered list in the same format, id 0 = a tile's ground cover) and blends (9 floats each: alpha, tx, ty, unit,
+     * clip[4], full 0/1). Residency is native (2026-12-09):
      * mapBegin per planned frame, mapTouch per tile the frame may use, mapEvicted = tile keys native dropped (LRU over
      * cacheMb/maxPaths, stale incomplete, mapTrim), mapPending bit0 = published since last call, bit1 = uploads pending.
      * Verification: JNI strict syntax (host); Android behaviour via the emulator CI gate (pending). */
@@ -60,8 +63,10 @@ final class VulkanClearSession {
     long[] mapEvicted() { return mapEvicted(handle); }
     int mapPending() { return mapPending(handle); }
     int mapTrim() { return mapTrim(handle); }
-    void mapFrame(float pitch, float bearing, int background, long[] ids, float[] values, int[] colours, long uploadBudgetNs) {
-        mapFrame(handle, pitch, bearing, background, ids, values, colours, uploadBudgetNs);
+    void mapFrame(float pitch, float bearing, int background, long[] ids, float[] values, int[] colours, int layerKind,
+                  long[] layerIds, float[] layerValues, int[] layerColours, float[] composites, long uploadBudgetNs) {
+        mapFrame(handle, pitch, bearing, background, ids, values, colours, layerKind, layerIds, layerValues, layerColours,
+                 composites, uploadBudgetNs);
     }
     void mapRetire(long[] ids) { mapRetire(handle, ids); }
     long[] mapEvents() { return mapEvents(handle); }
@@ -106,6 +111,7 @@ final class VulkanClearSession {
     private static native int mapPending(long handle);
     private static native int mapTrim(long handle);
     private static native void mapFrame(long handle, float pitch, float bearing, int background, long[] ids, float[] values, int[] colours,
+                                        int layerKind, long[] layerIds, float[] layerValues, int[] layerColours, float[] composites,
                                         long uploadBudgetNs);
     private static native void mapRetire(long handle, long[] ids);
     private static native long[] mapEvents(long handle);

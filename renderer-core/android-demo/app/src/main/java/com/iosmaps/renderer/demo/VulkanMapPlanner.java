@@ -20,9 +20,12 @@ import java.util.LinkedHashMap;
  * (user 2026-12-10: take everything only if it does not lag): TESTAPP_VK_UPLOAD_MS (default 4 = the GLES
  * UPLOAD_TIME_BUDGET_NS that a phone trace set; Unity asyncUploadTimeSlice pattern). Offers stop once the frame spent
  * it (always >=1 offer) or at the first busy answer; the rest of the slice goes to native reservations via mapFrame.
- * Not in 6a: tile/scene cross-fades (Step 6b, VulkanFadeLayer), 3D ground/detail/buildings/trees, labels,
- * navigation, glass, satellite. A not-ready tile shows last frame's drawn tiles clipped to its area (the GLES
- * held-tile path); with fades off holdOrSwitch still holds the whole old view until the new one is ready.
+ * Step 6b (2026-12-10): the GLES fades, ported from NativeGpuRenderer.onDrawFrame with the same TESTAPP_TILE_FADE_MS clock
+ * (0 = off), FADE_EASE curve and TESTAPP_FADE_FROM_DRAWN key: per-tile fade-ins (classifyFades: the new tile and its own
+ * ground on a transparent layer, blended over its predecessors inside the tile's projected bounds) and the whole-scene
+ * cross-fade (holdOrSwitch's transitionFrom on an opaque layer, blended over everything). Native: VulkanFadeLayer.
+ * Not yet: 3D ground/detail/buildings/trees, labels, navigation, glass, satellite. A not-ready tile shows last frame's
+ * drawn tiles clipped to its area (the GLES held-tile path).
  * LOD copies are offered on first use; until one is published the full path draws (the copies differ by at
  * most TESTAPP_LOD_PX device px, so this is invisible). Residency is NATIVE (VulkanMapPass, 2026-12-09, user: "move more
  * of what Java did into the C++"): each frame starts with mapBegin (native drops stale incomplete tiles, Codex F4), every
@@ -33,7 +36,7 @@ import java.util.LinkedHashMap;
  * with a FAILED path ends the Vulkan map (F1, GLES parity: backend falls back to GLES); another frame is requested while native uploads are pending or something was
  * just published (F3, native pending bits).
  * Visual: the same Map-mode flat map as GLES (ground, land cover, water, footprints, roads, surfaces, lanes,
- * crosswalks, points), without tile/zoom fades.
+ * crosswalks, points), with the GLES tile and zoom fades.
  * Verification: javac with the app sources (host); pixels and GLES parity via the emulator CI gate (pending).
  */
 final class VulkanMapPlanner extends MapRenderCoordinator {
@@ -64,11 +67,32 @@ final class VulkanMapPlanner extends MapRenderCoordinator {
     private boolean busyFrame;
     private double lodTilePx = Double.MAX_VALUE;
     private volatile boolean trimRequested;
-    // Ordered draw list for this frame (12 floats per draw, see VulkanClearSession.mapFrame).
-    private long[] ids = new long[1024];
-    private float[] values = new float[1024 * 12];
-    private int[] colours = new int[1024];
-    private int count;
+    // Ordered draw lists for this frame (12 floats per draw, see VulkanClearSession.mapFrame): the main pass and the fade layer.
+    private static final class DrawList {
+        long[] ids = new long[1024];
+        float[] values = new float[1024 * 12];
+        int[] colours = new int[1024];
+        int count;
+        void add(long id, int colour, float tx, float ty, float unit, float radius, float l, float t, float r, float b,
+                 float sa, float sb, float sc, float on) {
+            if (count == ids.length) {
+                ids = Arrays.copyOf(ids, count * 2); colours = Arrays.copyOf(colours, count * 2);
+                values = Arrays.copyOf(values, count * 2 * 12);
+            }
+            int v = count * 12;
+            values[v] = tx; values[v + 1] = ty; values[v + 2] = unit; values[v + 3] = radius;
+            values[v + 4] = l; values[v + 5] = t; values[v + 6] = r; values[v + 7] = b;
+            values[v + 8] = sa; values[v + 9] = sb; values[v + 10] = sc; values[v + 11] = on;
+            ids[count] = id; colours[count] = colour; count++;
+        }
+    }
+    private static final int LAYER_NONE = 0, LAYER_TILES = 1, LAYER_OUTGOING = 2;   // native VulkanMapLayer*
+    private final DrawList main = new DrawList(), layer = new DrawList();
+    private boolean toLayer;            // render()/path() currently fill the fade layer
+    private int layerKind;
+    private float[] composites = new float[16 * 9];   // blends: alpha, tx, ty, unit, clip[4], full
+    private int compositeCount;
+    private boolean animating;          // a fade is still running: draw another frame
 
     VulkanMapPlanner(Runnable again) { this.again = again; }
 
@@ -105,7 +129,7 @@ final class VulkanMapPlanner extends MapRenderCoordinator {
      *  still queued/filling, or this frame deferred a tile. */
     boolean afterRender(VulkanClearSession value) {
         events(value.mapEvents()); evicted(value.mapEvicted());
-        return value.mapPending() != 0 || deferredThisFrame > 0;
+        return value.mapPending() != 0 || deferredThisFrame > 0 || animating;
     }
     void trimMemory() { trimRequested = true; }
 
@@ -113,7 +137,7 @@ final class VulkanMapPlanner extends MapRenderCoordinator {
     void plan(VulkanClearSession value, Scene scene, int w, int h) {
         long started = System.nanoTime();
         session = value; width = w; height = h;
-        count = 0; deferredThisFrame = 0; offerNanosFrame = 0; offersFrame = 0; busyFrame = false;
+        deferredThisFrame = 0; offerNanosFrame = 0; offersFrame = 0; busyFrame = false;
         uploadBudgetNs = (long) (com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_VK_UPLOAD_MS", 4d) * 1_000_000d);
         events(session.mapEvents());
         session.mapBegin(); evicted(session.mapEvicted());   // native dropped stale incomplete tiles (Codex F4)
@@ -123,22 +147,57 @@ final class VulkanMapPlanner extends MapRenderCoordinator {
             DiagLog.log("memTrim v=1 vk evictedTiles=" + trimmed + " tiles=" + cache.size());
         }
         float pitch = 0f, bearing = 0f;
+        main.count = 0; layer.count = 0; compositeCount = 0; layerKind = LAYER_NONE; animating = false; toLayer = false;
         if (scene != null && scene.mode != NativeMapView.MODE_SATELLITE) {
             frame++; terrain = false;
-            sceneFadeEnabled = false; fadeNs = FADE_NS; transitionFrom = null;   // Step 6a: fades belong to 6b
-            if (TileStore.pressureLevel() >= 2 && complete != null) { resetSceneHold(); perfPressureResets++; }
+            // Step 6b: the GLES fade clock (NativeGpuRenderer.onDrawFrame): live key TESTAPP_TILE_FADE_MS (300 ms, 0 = off).
+            double fadeMs = com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_TILE_FADE_MS", 300d);
+            sceneFadeEnabled = Double.isFinite(fadeMs) && fadeMs > 0d;
+            fadeNs = sceneFadeEnabled ? Math.max(1L, (long) (Math.min(fadeMs, 5000d) * 1_000_000d)) : FADE_NS;
+            if (TileStore.pressureLevel() >= 2 && (complete != null || transitionFrom != null || prevTiles != null || !fades.isEmpty())) {
+                resetSceneHold(); perfPressureResets++;
+            }
             IosRoadStyles styles = IosRoadStyles.loaded();
             float z = (float) (Math.log(16.0 * scene.unit / scene.density) / Math.log(2));
             // Retain everything this frame may use BEFORE any offer can make room (MapLibre retain set; Cesium
             // markStartOfRenderFrame / loaders.gl sentinel: selection marks tiles before any trim): the hold's required
-            // cohort, the incoming tiles, the held complete view and last frame's drawn tiles (held-tile fallback). An old
-            // resident tile coming back into view must not be evicted by an earlier tile's offer in this frame.
-            retain(scene.required); retain(scene.tiles); retain(complete);
+            // cohort, the incoming tiles, the held complete view, last frame's drawn tiles (held-tile fallback) and, for the
+            // fades, the outgoing scene and every fading tile's predecessors. An old resident tile coming back into view must
+            // not be evicted by an earlier tile's offer in this frame.
+            retain(scene.required); retain(scene.tiles); retain(complete); retain(transitionFrom);
             for (Tile t : lastDrawn) retain(t);
+            if (prevTiles != null) for (Tile t : prevTiles) retain(t);
+            for (Fade f : fades.values()) for (Tile t : f.under) retain(t);
             Scene s = holdOrSwitch(scene);
+            long now = System.nanoTime();   // after holdOrSwitch can start the shared transition (as GLES)
             pitch = s.pitch; bearing = s.bearing;
+            boolean tileFade = sceneFadeEnabled && transitionFrom == null && (s.demand == null || holdReleased
+                    || s.mode == NativeMapView.MODE_FLYOVER);
+            if (!tileFade) fades.clear();
+            if (transitionFrom != null) {   // GLES drawOutgoingScene: the old view on an opaque layer
+                layerKind = LAYER_OUTGOING; toLayer = true;
+                Scene outgoing = new Scene(s, transitionFrom);
+                for (Tile t : outgoing.tiles) if (!render(t, outgoing, styles, z)) perfFadeUnderMiss++;
+                toLayer = false;
+            }
+            ArrayList<Tile> fading = tileFade ? classifyFades(s, now) : NO_TILES;
+            if (!fading.isEmpty()) {   // GLES: each fading tile's own ground, then the tile, on a transparent layer
+                layerKind = LAYER_TILES; toLayer = true;
+                for (Tile tile : fading) {
+                    Fade f = fades.get(tile.geometry);
+                    ground(tile, s);
+                    if (render(tile, s, styles, z)) { if (f.start < 0) f.start = now; }
+                    else f.start = -1;
+                }
+                toLayer = false;
+            }
             ArrayList<Tile> drawn = new ArrayList<>(s.tiles.length);
             for (Tile tile : s.tiles) {
+                Fade fade = fading.isEmpty() ? null : fades.get(tile.geometry);
+                if (fade != null) {   // the main pass shows the fading tile's predecessors; the layer blends it in on top
+                    for (Tile under : fade.under) { if (render(under, s, styles, z)) drawn.add(under); else perfFadeUnderMiss++; }
+                    continue;
+                }
                 if (render(tile, s, styles, z)) { drawn.add(tile); continue; }
                 perfHeld++;
                 // Same held-tile fallback as GLES: last frame's drawn tiles, clipped to this tile's area.
@@ -158,11 +217,33 @@ final class VulkanMapPlanner extends MapRenderCoordinator {
                 }
             }
             if (drawn.isEmpty()) { if (s.tiles.length == 0) perfEmptyScene++; else perfEmptyFrames++; }
+            // Blends in the GLES composite order: fading tiles (own eased clock), then the outgoing scene over everything.
+            boolean animate = transitionFrom != null;
+            ArrayList<Tile> shown = new ArrayList<>(drawn);
+            for (Tile tile : fading) {
+                Fade f = fades.get(tile.geometry);
+                if (f == null) continue;
+                if (f.start < 0) { animate = true; continue; }
+                shown.add(tile);
+                float t = Math.min(1f, (now - f.start) / (float) fadeNs);
+                blend(FADE_EASE.getInterpolation(t), tile, s, false);
+                if (t >= 1f) fades.remove(tile.geometry); else animate = true;
+            }
+            if (transitionFrom != null) {
+                float t = Math.min(1f, (now - transitionStart) / (float) fadeNs);
+                blend(1f - FADE_EASE.getInterpolation(t), null, s, true);
+            }
+            // GLES flash fix (2026-12-04): fades start from what was actually on screen (live key TESTAPP_FADE_FROM_DRAWN).
+            boolean fromDrawn = com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_FADE_FROM_DRAWN", 1d) > 0d;
+            if (tileFade) rememberFrame(s, fromDrawn ? shown : Arrays.asList(s.tiles)); else prevTiles = null;
+            animating = animate;
             lastDrawn = drawn;
             sweep();
         }
-        session.mapFrame(pitch, bearing, BACKGROUND, Arrays.copyOf(ids, count), Arrays.copyOf(values, count * 12),
-                Arrays.copyOf(colours, count), Math.max(0L, uploadBudgetNs - offerNanosFrame));
+        session.mapFrame(pitch, bearing, BACKGROUND, Arrays.copyOf(main.ids, main.count), Arrays.copyOf(main.values, main.count * 12),
+                Arrays.copyOf(main.colours, main.count), layerKind, Arrays.copyOf(layer.ids, layer.count),
+                Arrays.copyOf(layer.values, layer.count * 12), Arrays.copyOf(layer.colours, layer.count),
+                Arrays.copyOf(composites, compositeCount * 9), Math.max(0L, uploadBudgetNs - offerNanosFrame));
         perf(System.nanoTime() - started);
     }
 
@@ -181,6 +262,28 @@ final class VulkanMapPlanner extends MapRenderCoordinator {
                 tx, ty, unit, false, false, widths, sink);
         perfTiles++;
         return true;
+    }
+
+    /** GLES groundTile: the tile's land colour through its clip, painted into the fade layer under the tile (id 0). */
+    private void ground(Tile tile, Scene s) {
+        float unit = (float) (s.unit * tile.span);
+        float tx = (float) ((tile.x - s.x) * s.unit + width / 2.0);
+        float ty = (float) ((tile.y + tile.span - s.y) * s.unit + height / 2.0);
+        layer.add(0, BACKGROUND, tx, ty, unit, 0, tile.left, 1 - tile.bottom, tile.right, 1 - tile.top, 0, 0, 0, 0);
+    }
+    /** One GLES composite: a fading tile (its placement; native projects the clip) or the whole screen (outgoing scene). */
+    private void blend(float alpha, Tile tile, Scene s, boolean full) {
+        if (compositeCount * 9 + 9 > composites.length) composites = Arrays.copyOf(composites, composites.length * 2);
+        int v = compositeCount * 9;
+        composites[v] = alpha;
+        if (tile != null) {
+            composites[v + 1] = (float) ((tile.x - s.x) * s.unit + width / 2.0);
+            composites[v + 2] = (float) ((tile.y + tile.span - s.y) * s.unit + height / 2.0);
+            composites[v + 3] = (float) (s.unit * tile.span);
+            composites[v + 4] = tile.left; composites[v + 5] = 1 - tile.bottom; composites[v + 6] = tile.right; composites[v + 7] = 1 - tile.top;
+        } else for (int k = 1; k < 8; k++) composites[v + k] = 0;
+        composites[v + 8] = full ? 1 : 0;
+        compositeCount++; perfBlends++;
     }
 
     /** Same readiness as NativeGpuRenderer.prepare for Map mode, with "uploaded" meaning PUBLISHED. */
@@ -290,15 +393,8 @@ final class VulkanMapPlanner extends MapRenderCoordinator {
         if (lodPx > 0) path = path.lodFor(lodTilePx, lodPx);
         if (path != full && offer(item, path) != PUBLISHED) { path = full; perfLodPending++; }
         if (item.states.get(path.gpuId) != PUBLISHED) { perfSkipped++; return; }
-        if (count == ids.length) {
-            ids = Arrays.copyOf(ids, count * 2); colours = Arrays.copyOf(colours, count * 2);
-            values = Arrays.copyOf(values, count * 2 * 12);
-        }
-        int v = count * 12;
-        values[v] = tx; values[v + 1] = ty; values[v + 2] = unit; values[v + 3] = radius;
-        values[v + 4] = tile.left; values[v + 5] = 1 - tile.bottom; values[v + 6] = tile.right; values[v + 7] = 1 - tile.top;
-        values[v + 8] = a; values[v + 9] = b; values[v + 10] = c; values[v + 11] = stripe;
-        ids[count] = path.gpuId + 1; colours[count] = color; count++;
+        (toLayer ? layer : main).add(path.gpuId + 1, color, tx, ty, unit, radius, tile.left, 1 - tile.bottom, tile.right,
+                1 - tile.top, a, b, c, stripe);
     }
 
     // Java records only (GPU residency is native): a tile not used this frame with nothing resident natively (no path admitted
@@ -316,10 +412,11 @@ final class VulkanMapPlanner extends MapRenderCoordinator {
     // Once per second through the existing DiagLog uploader (same window as the GLES "gl" line).
     private long perfWindow, perfFrames, perfNanos, perfMax, perfTiles, perfDraws, perfHeld, perfDeferred, perfEvicted;
     private long perfOffered, perfPublished, perfFailed, perfRejected, perfBusy, perfLodPending, perfSkipped;
-    private long perfEmptyFrames, perfEmptyScene, perfPressureResets, perfSwept, perfSliceStops, perfOfferMax;
+    private long perfEmptyFrames, perfEmptyScene, perfPressureResets, perfSwept, perfSliceStops, perfOfferMax, perfBlends, perfLayerDraws;
     private void perf(long spent) {
         perfFrames++; perfNanos += spent; perfMax = Math.max(perfMax, spent);
-        perfDraws += count; perfDeferred += deferredThisFrame; perfOfferMax = Math.max(perfOfferMax, offerNanosFrame);
+        perfDraws += main.count; perfLayerDraws += layer.count; perfDeferred += deferredThisFrame;
+        perfOfferMax = Math.max(perfOfferMax, offerNanosFrame);
         long now = System.nanoTime();
         if (perfWindow == 0) perfWindow = now;
         if (now - perfWindow < 1_000_000_000L) return;
@@ -327,15 +424,18 @@ final class VulkanMapPlanner extends MapRenderCoordinator {
                 "vkmap frames=%d holdFrames=%d holdSwitches=%d holdTimeouts=%d holdNoCover=%d holdWaitTiles=%d"
                 + " planAvgMs=%.2f planMaxMs=%.2f tiles/f=%.1f draws/f=%.0f deferred=%d held=%d"
                 + " offered=%d published=%d failed=%d rejected=%d busy=%d queued=%d lodPending=%d skipped=%d"
-                + " tiles=%d evicted=%d swept=%d emptyFrames=%d emptyScene=%d pressureResets=%d sliceStops=%d offerMaxMs=%.2f",
+                + " tiles=%d evicted=%d swept=%d emptyFrames=%d emptyScene=%d pressureResets=%d sliceStops=%d offerMaxMs=%.2f"
+                + " blends=%d layerDraws/f=%.0f sceneFades=%d coverFades=%d fadeUnderMiss=%d",
                 perfFrames, perfHoldFrames, perfHoldSwitches, perfHoldTimeouts, perfHoldNoCover, perfHoldWaitTiles,
                 perfNanos / 1e6 / perfFrames, perfMax / 1e6, (double) perfTiles / perfFrames, (double) perfDraws / perfFrames,
                 perfDeferred, perfHeld, perfOffered, perfPublished, perfFailed, perfRejected, perfBusy, queued,
                 perfLodPending, perfSkipped, cache.size(), perfEvicted, perfSwept, perfEmptyFrames, perfEmptyScene,
-                perfPressureResets, perfSliceStops, perfOfferMax / 1e6));
+                perfPressureResets, perfSliceStops, perfOfferMax / 1e6, perfBlends, (double) perfLayerDraws / perfFrames, perfSceneFades,
+                perfCoverFades, perfFadeUnderMiss));
         perfWindow = now; perfFrames = perfNanos = perfMax = perfTiles = perfDraws = perfDeferred = perfHeld = 0;
         perfOffered = perfPublished = perfFailed = perfRejected = perfBusy = perfLodPending = perfSkipped = 0;
-        perfEmptyFrames = perfEmptyScene = perfSwept = perfSliceStops = perfOfferMax = 0;
+        perfEmptyFrames = perfEmptyScene = perfSwept = perfSliceStops = perfOfferMax = perfBlends = perfLayerDraws = 0;
+        perfSceneFades = perfCoverFades = perfFadeUnderMiss = 0;
         perfHoldFrames = perfHoldSwitches = perfHoldTimeouts = perfHoldNoCover = perfHoldWaitTiles = 0;
     }
 }

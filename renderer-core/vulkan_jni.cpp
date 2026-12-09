@@ -202,30 +202,53 @@ Java_com_iosmaps_renderer_demo_VulkanClearSession_mapOffer(JNIEnv* env, jclass, 
 // values: 12 floats per draw (tx, ty, unit, radius, clip[4], stripe[4]); colours: straight ARGB per draw.
 extern "C" JNIEXPORT void JNICALL
 Java_com_iosmaps_renderer_demo_VulkanClearSession_mapFrame(JNIEnv* env, jclass, jlong handle, jfloat pitch,
-        jfloat bearing, jint background, jlongArray ids, jfloatArray values, jintArray colours, jlong uploadBudgetNs) {
+        jfloat bearing, jint background, jlongArray ids, jfloatArray values, jintArray colours, jint layerKind,
+        jlongArray layerIds, jfloatArray layerValues, jintArray layerColours, jfloatArray composites, jlong uploadBudgetNs) {
     try {
-        if (!ids || !values || !colours) throw std::invalid_argument("map_frame_arrays");
-        jsize n = env->GetArrayLength(ids);
-        if (n < 0 || n > 65536 || env->GetArrayLength(values) != n * 12 || env->GetArrayLength(colours) != n)
-            throw std::invalid_argument("map_frame_counts");
-        std::vector<jlong> id(n); std::vector<jfloat> value(static_cast<size_t>(n) * 12); std::vector<jint> colour(n);
-        if (n) {
-            env->GetLongArrayRegion(ids, 0, n, id.data());
-            env->GetFloatArrayRegion(values, 0, n * 12, value.data());
-            env->GetIntArrayRegion(colours, 0, n, colour.data());
-            if (env->ExceptionCheck()) return;
+        // One ordered draw list: 12 floats per draw (tx, ty, unit, radius, clip[4], stripe[4]); id <= 0 = ground cover (id 0).
+        auto drawList = [&](jlongArray ids, jfloatArray values, jintArray colours, std::vector<iosmaps::VulkanMapDraw>& draws) {
+            if (!ids || !values || !colours) throw std::invalid_argument("map_frame_arrays");
+            jsize n = env->GetArrayLength(ids);
+            if (n < 0 || n > 65536 || env->GetArrayLength(values) != n * 12 || env->GetArrayLength(colours) != n)
+                throw std::invalid_argument("map_frame_counts");
+            std::vector<jlong> id(n); std::vector<jfloat> value(static_cast<size_t>(n) * 12); std::vector<jint> colour(n);
+            if (n) {
+                env->GetLongArrayRegion(ids, 0, n, id.data());
+                env->GetFloatArrayRegion(values, 0, n * 12, value.data());
+                env->GetIntArrayRegion(colours, 0, n, colour.data());
+                if (env->ExceptionCheck()) return false;
+            }
+            draws.resize(n);
+            for (jsize i = 0; i < n; ++i) {
+                const jfloat* v = value.data() + static_cast<size_t>(i) * 12;
+                auto& d = draws[i];
+                d.id = id[i] > 0 ? static_cast<uint64_t>(id[i]) : 0;
+                d.tx = v[0]; d.ty = v[1]; d.unit = v[2]; d.radius = v[3];
+                for (int k = 0; k < 4; ++k) { d.clip[k] = v[4 + k]; d.stripe[k] = v[8 + k]; }
+                d.colour = static_cast<uint32_t>(colour[i]);
+            }
+            return true;
+        };
+        std::vector<iosmaps::VulkanMapDraw> draws, layer;
+        if (!drawList(ids, values, colours, draws) || !drawList(layerIds, layerValues, layerColours, layer)) return;
+        // Blends: 9 floats each (alpha, tx, ty, unit, clip[4], full>0.5 = whole screen).
+        if (!composites) throw std::invalid_argument("map_fade_arrays");
+        jsize c = env->GetArrayLength(composites);
+        if (c < 0 || c % 9 != 0 || c > 4096 * 9) throw std::invalid_argument("map_fade_counts");
+        std::vector<jfloat> raw(c);
+        if (c) { env->GetFloatArrayRegion(composites, 0, c, raw.data()); if (env->ExceptionCheck()) return; }
+        std::vector<iosmaps::VulkanMapComposite> blends(c / 9);
+        for (size_t i = 0; i < blends.size(); ++i) {
+            const jfloat* v = raw.data() + i * 9;
+            auto& b = blends[i];
+            b.alpha = v[0]; b.tx = v[1]; b.ty = v[2]; b.unit = v[3];
+            for (int k = 0; k < 4; ++k) b.clip[k] = v[4 + k];
+            b.full = v[8] > 0.5f;
         }
-        std::vector<iosmaps::VulkanMapDraw> draws(n);
-        for (jsize i = 0; i < n; ++i) {
-            const jfloat* v = value.data() + static_cast<size_t>(i) * 12;
-            auto& d = draws[i];
-            d.id = id[i] > 0 ? static_cast<uint64_t>(id[i]) : 0;
-            d.tx = v[0]; d.ty = v[1]; d.unit = v[2]; d.radius = v[3];
-            for (int k = 0; k < 4; ++k) { d.clip[k] = v[4 + k]; d.stripe[k] = v[8 + k]; }
-            d.colour = static_cast<uint32_t>(colour[i]);
-        }
-        session(handle).renderer.mapFrame(pitch, bearing, static_cast<uint32_t>(background), std::move(draws),
+        auto& renderer = session(handle).renderer;
+        renderer.mapFrame(pitch, bearing, static_cast<uint32_t>(background), std::move(draws),
             uploadBudgetNs < 0 ? 0 : static_cast<uint64_t>(uploadBudgetNs));
+        renderer.mapFades(layerKind, std::move(layer), std::move(blends));
     } catch (const std::exception& error) { throwJni(env, error.what()); }
 }
 extern "C" JNIEXPORT void JNICALL

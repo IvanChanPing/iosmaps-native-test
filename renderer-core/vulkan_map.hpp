@@ -1,6 +1,7 @@
 #pragma once
 #include "vulkan_resource_queue.hpp"
 #include "vulkan_path.hpp"
+#include "vulkan_fade.hpp"
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -19,6 +20,19 @@ struct VulkanMapDraw {
     float stripe[4]{0,0,0,0};
     uint32_t colour = 0;
 };
+
+// Purpose: one fade blend, the GLES TileGpuRenderer::composite call (Step 6b, 2026-12-10).
+// Invocation: VulkanMapPlanner, one per fading tile (alpha = FADE_EASE of its own clock) or one full-screen blend of the
+// outgoing scene (alpha = 1 - FADE_EASE). Contract: tx/ty/unit/clip are the tile's drawPrepared placement; the blended
+// area is GLES's: the tile clip projected through the camera (projectedBounds) padded by one pixel, or the whole screen.
+// Verification: verify_vulkan_map fade cases against GLES.
+struct VulkanMapComposite {
+    float alpha = 0, tx = 0, ty = 0, unit = 1;
+    float clip[4]{0,0,1,1};
+    bool full = false;
+};
+// Layer content for one frame: none, fading tiles on a transparent layer, or the outgoing scene on an opaque one.
+enum : int { VulkanMapLayerNone = 0, VulkanMapLayerTiles = 1, VulkanMapLayerOutgoing = 2 };
 
 // Purpose: native tile residency budget (moved from Java, user 2026-12-09 "move more of what Java did into the C++").
 // Contract (MapLibre Native TilePyramid model: a retain set is never evicted, the rest is an LRU TileCache):
@@ -40,7 +54,9 @@ struct VulkanMapBudget {
 // Only Published bindings are recorded; ids used by a frame are marked with the real submit serial;
 // the caller reports observed fence serials. Java receives publication/failure events once.
 // Residency is native (tile LRU + stale-incomplete drop + trim, reported as evicted tile keys); Java may still retire ids
-// explicitly (mapRetire), the 6a planner leaves residency to this owner. Fades (Step 6b), paint and 3D are not part of it.
+// explicitly (mapRetire), the 6a planner leaves residency to this owner. Step 6b fades (2026-12-10): one VulkanFadeLayer per
+// target, painted by encodeLayer before the swapchain pass and blended by composite inside it (GLES layer/composite).
+// Paint and 3D are not part of it.
 // Verification: host offscreen map-frame test with real fixture paths; Android pixels via CI.
 class VulkanMapPass {
 public:
@@ -76,12 +92,21 @@ public:
     // background = straight ARGB clear colour the GLES map clears with (planner supplies it per frame).
     // uploadBudgetNs: what is left of this frame's upload time slice after the planner's offers (pump uses it).
     void frame(float pitch, float bearing, uint32_t background, std::vector<VulkanMapDraw> draws, uint64_t uploadBudgetNs = UINT64_MAX);
+    // Step 6b fades for the frame set by frame() (which clears them): layer kind, the layer's ordered draws (id 0 = a tile's
+    // ground cover, GLES groundTile) and the blends. Throws invalid_argument on an unknown kind.
+    void fades(int layerKind, std::vector<VulkanMapDraw> layerDraws, std::vector<VulkanMapComposite> composites);
     uint32_t clearColour() const { return background; }
     void pump();
     // Finite host-verifier wait for the active fill (same hook as VulkanResourceQueue); the app only uses pump().
     void awaitPreparation(uint64_t waitNs) { if (queue) queue->awaitPreparation(waitNs); }
     void encode(VkCommandBuffer command, uint32_t width, uint32_t height, uint32_t logicalWidth,
                 uint32_t logicalHeight, VkSurfaceTransformFlagBitsKHR transform);
+    // Fades: encodeLayer records the layer pass BEFORE the swapchain render pass (GLES beginLayer..endLayer); composite
+    // blends it INSIDE that pass after encode (GLES composite). Both are no-ops without a layer this frame.
+    void encodeLayer(VkCommandBuffer command, uint32_t width, uint32_t height, uint32_t logicalWidth,
+                     uint32_t logicalHeight, VkSurfaceTransformFlagBitsKHR transform);
+    void composite(VkCommandBuffer command, VkFramebuffer destination, uint32_t width, uint32_t height, uint32_t logicalWidth,
+                   uint32_t logicalHeight, VkSurfaceTransformFlagBitsKHR transform);
     void submitted(uint64_t serial);
     void completed(uint64_t serial) { completedSerial = std::max(completedSerial, serial); }
     // +id = published (drawable), -id = failed/cancelled before publication.
@@ -112,6 +137,18 @@ private:
     VulkanMemory storage;
     std::unique_ptr<VulkanResourceQueue> queue;
     VulkanPathPass path;
+    // Step 6b: one fade layer (GLES layerFbo_) + path pipelines for its render pass; created per swapchain target.
+    VulkanFadeLayer fade;
+    VulkanPathPass layerPath;
+    int layerKind = VulkanMapLayerNone;
+    std::vector<VulkanMapDraw> layerDraws;
+    std::vector<VulkanMapComposite> composites;
+    bool layerRecorded = false, layerPainted = false, fadeUsed = false;
+    uint64_t fadeLayers = 0, fadeComposites = 0, fadeSkipped = 0;
+    void recordDraws(VkCommandBuffer command, const std::vector<VulkanMapDraw>& list, VulkanPathPass& pass, uint32_t width,
+                     uint32_t height, uint32_t logicalWidth, uint32_t logicalHeight, VkSurfaceTransformFlagBitsKHR transform);
+    bool fadeScissor(const VulkanMapComposite& c, uint32_t width, uint32_t height, uint32_t logicalWidth, uint32_t logicalHeight,
+                     VkSurfaceTransformFlagBitsKHR transform, VkRect2D& out) const;
     VkPhysicalDevice physical = VK_NULL_HANDLE;
     VkDevice device = VK_NULL_HANDLE;
     VolkDeviceTable api{};
