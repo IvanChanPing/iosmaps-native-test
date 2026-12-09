@@ -32,7 +32,7 @@ final class VulkanMapSurface extends SurfaceView implements MapGpuBackend, Surfa
             new java.util.concurrent.atomic.AtomicReference<>();
 
     VulkanMapSurface(Context context, long generation, boolean validation, boolean forceFailure, VulkanFlatScene flat,
-                     Consumer<String> failure) {
+                     Consumer<String> failure, Consumer<NativeMapGeometry> uploaded3d, Consumer<NativeMapGeometry> missing3d) {
         super(context);
         this.generation = generation;
         hint = new GlPerfHint(context);
@@ -53,7 +53,7 @@ final class VulkanMapSurface extends SurfaceView implements MapGpuBackend, Surfa
         owner = new VulkanSurfaceOwner<>((surface, epoch) -> {
             VulkanClearSession session = new VulkanClearSession(surface, validation, generation);
             active = session;
-            VulkanMapPlanner planner = mapMode ? new VulkanMapPlanner(again, new VulkanSatelliteGpu(session)) : null;
+            VulkanMapPlanner planner = mapMode ? new VulkanMapPlanner(again, new VulkanSatelliteGpu(session), uploaded3d, missing3d) : null;
             activePlanner = planner;
             return new VulkanSurfaceOwner.Session() {
                 @Override public int start(int w, int h) {
@@ -121,6 +121,7 @@ final class VulkanMapSurface extends SurfaceView implements MapGpuBackend, Surfa
         VulkanMapPlanner planner = activePlanner;
         if (planner != null) { planner.trimMemory(); owner.request(); }
     }
-    @Override public int pending3d() { return 1; }
-    @Override public long frames3d() { return 0; }
+    // Step 7b: the planner's 3D preload counters (GLES countPending3d); without a map planner nothing is ever 3D-ready.
+    @Override public int pending3d() { VulkanMapPlanner p = activePlanner; return p == null ? 1 : p.pending3d(); }
+    @Override public long frames3d() { VulkanMapPlanner p = activePlanner; return p == null ? 0 : p.frames3d(); }
 }

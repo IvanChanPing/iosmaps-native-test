@@ -26,8 +26,12 @@ import java.util.LinkedHashMap;
  * cross-fade (holdOrSwitch's transitionFrom on an opaque layer, blended over everything). Native: VulkanFadeLayer.
  * Step 9 (2026-12-10): Satellite mode = the GLES pure-raster branch (NativeGpuRenderer: no vector/label/tree/fade path):
  * SatelliteTiles.draw through VulkanSatelliteGpu after mapFrame, on the grey clear, camera = the scene's pitch/bearing.
- * Not yet: 3D ground/detail/buildings/trees, labels, navigation, glass, Flyover. A not-ready tile shows last frame's
- * drawn tiles clipped to its area (the GLES held-tile path).
+ * Step 7b (2026-12-10): 3D mode raised buildings = the GLES NativeGpuRenderer upload3d / ready3d / drawBuildingPass port
+ * (terrain 32-byte meshes with TESTAPP_TERRAIN, else legacy 12-byte; zoom/tall/tiny filters, rise ease, per-tile AO radius,
+ * material-colour hold, kept buildings, the 3D preload counters, buildings inside the outgoing fade layer, release on leaving
+ * 3D, Java 3D copies released after upload and re-read when native dropped them). Native: VulkanMapPass building passes.
+ * Not yet: 3D detailed surfaces / ground raster (roads stay flat in 3D), trees, labels, navigation, glass, Flyover.
+ * A not-ready tile shows last frame's drawn tiles clipped to its area (the GLES held-tile path).
  * LOD copies are offered on first use; until one is published the full path draws (the copies differ by at
  * most TESTAPP_LOD_PX device px, so this is invisible). Residency is NATIVE (VulkanMapPass, 2026-12-09, user: "move more
  * of what Java did into the C++"): each frame starts with mapBegin (native drops stale incomplete tiles, Codex F4), every
@@ -56,9 +60,23 @@ final class VulkanMapPlanner extends MapRenderCoordinator {
         boolean uploaded;                // every flat path published
         BuildingFootprints footprints;
         boolean footprintsReleased, drawFootprints;
+        // Step 7b 3D buildings (GLES Cached buildingsId/terrainBuildingsId/token3dFor/ready3d/...): one native building id
+        // from the building id space, its publication state, and the GLES per-tile 3D bookkeeping.
+        long buildingId, buildingState;
+        boolean buildingTerrain, ready3d, releaseSent, lateBuildings;
+        Object token3dFor, reloadAskedFor;
+        long riseStart;
+        long[] buildingMaterials;
+        int[] buildingColours;
     }
     private final LinkedHashMap<Long, Cached> cache = new LinkedHashMap<>(MAX_TILES, 0.75f, true);
     private final HashMap<Long, Cached> byPath = new HashMap<>();   // gpuId -> owner, for event dispatch only
+    private final HashMap<Long, Cached> byBuilding = new HashMap<>();   // native building id -> owner (events, eviction)
+    // Building ids never meet path ids (TilePath.gpuId + 1, small): they start at 2^62 (native rejects 0; VulkanResourceQueue
+    // sameKind rejects a kind clash).
+    private long nextBuildingId = 1L << 62;
+    private boolean lastMode3d, groundRelative = true, buildingRising;
+    private final java.util.function.Consumer<NativeMapGeometry> uploaded3d, missing3d;
     private final Runnable again;
     private final float[] widths = new float[2];
     private final MapFlatLayers.PathSink<Cached> sink = this::path;
@@ -99,7 +117,13 @@ final class VulkanMapPlanner extends MapRenderCoordinator {
 
     private final VulkanSatelliteGpu satGpu;   // this session's Satellite-mode texture/quad sink
 
-    VulkanMapPlanner(Runnable again, VulkanSatelliteGpu satellite) { this.again = again; this.satGpu = satellite; }
+    /** uploaded3d / missing3d = NativeMapView's TileStore.release3dCpu / reload3d posts (the GLES setTile3dCallbacks pair). */
+    VulkanMapPlanner(Runnable again, VulkanSatelliteGpu satellite, java.util.function.Consumer<NativeMapGeometry> uploaded3d,
+                     java.util.function.Consumer<NativeMapGeometry> missing3d) {
+        this.again = again; this.satGpu = satellite; this.uploaded3d = uploaded3d; this.missing3d = missing3d;
+        // GLES NativeGpuRenderer.setRenderAgain does the same: a resolved building material colour asks for a frame.
+        TreeAssets.INSTANCE.setRenderAgain(again);
+    }
 
     /** Leaving Satellite mode (VulkanMapSurface.releaseSatellite): free this session's satellite textures, on the worker. */
     void releaseSatellite(SatelliteTiles raster) { raster.release(satGpu, true); }
@@ -108,6 +132,15 @@ final class VulkanMapPlanner extends MapRenderCoordinator {
     void events(long[] events) {
         if (events == null) return;
         for (long e : events) {
+            Cached owner = byBuilding.get(Math.abs(e));
+            if (owner != null) {   // a building mesh (Step 7b): same queue, its own id space
+                if (owner.buildingId != Math.abs(e) || owner.buildingState != QUEUED) continue;
+                owner.buildingState = e > 0 ? PUBLISHED : FAILED;
+                queued--;
+                if (e < 0) owner.resident--;
+                if (e > 0) perfPublished++; else perfFailed++;
+                continue;
+            }
             long gpu = Math.abs(e) - 1;
             Cached item = byPath.get(gpu);
             if (item == null) continue;
@@ -128,6 +161,10 @@ final class VulkanMapPlanner extends MapRenderCoordinator {
             for (TilePath p : item.owned) {
                 if (item.states.get(p.gpuId) == QUEUED) queued--;
                 byPath.remove(p.gpuId);
+            }
+            if (item.buildingId != 0) {   // native retired the tile's building mesh with it
+                if (item.buildingState == QUEUED) queued--;
+                byBuilding.remove(item.buildingId);
             }
             perfEvicted++;
         }
@@ -158,8 +195,16 @@ final class VulkanMapPlanner extends MapRenderCoordinator {
         int background = BACKGROUND;
         boolean satelliteFrame = false;
         main.count = 0; layer.count = 0; compositeCount = 0; layerKind = LAYER_NONE; animating = false; toLayer = false;
+        mainBuildings.clear(); layerBuildings.clear(); lightingSet = false; buildingRising = false;
         if (scene != null && scene.mode != NativeMapView.MODE_SATELLITE) {
-            frame++; terrain = false;
+            frame++;
+            // GLES onDrawFrame: TESTAPP_TERRAIN (default 1) = terrain 32-byte building meshes in 3D; 1 = objects stand on the flat
+            // map, 2 = absolute heights. Leaving 3D frees every tile's 3D GPU data (GLES release3dAll, OOM fix 2026-12-07).
+            double terrainKey = com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_TERRAIN", 1d);
+            terrain = scene.mode == NativeMapView.MODE_3D && terrainKey > 0d;
+            groundRelative = terrainKey < 1.5d;
+            if (scene.mode != NativeMapView.MODE_3D && lastMode3d) release3dAll();
+            lastMode3d = scene.mode == NativeMapView.MODE_3D;
             // Step 6b: the GLES fade clock (NativeGpuRenderer.onDrawFrame): live key TESTAPP_TILE_FADE_MS (300 ms, 0 = off).
             double fadeMs = com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_TILE_FADE_MS", 300d);
             sceneFadeEnabled = Double.isFinite(fadeMs) && fadeMs > 0d;
@@ -187,7 +232,10 @@ final class VulkanMapPlanner extends MapRenderCoordinator {
             if (transitionFrom != null) {   // GLES drawOutgoingScene: the old view on an opaque layer
                 layerKind = LAYER_OUTGOING; toLayer = true;
                 Scene outgoing = new Scene(s, transitionFrom);
-                for (Tile t : outgoing.tiles) if (!render(t, outgoing, styles, z)) perfFadeUnderMiss++;
+                ArrayList<Tile> outDrawn = new ArrayList<>(outgoing.tiles.length);
+                for (Tile t : outgoing.tiles) { if (render(t, outgoing, styles, z)) outDrawn.add(t); else perfFadeUnderMiss++; }
+                // GLES drawOutgoingScene: in 3D the old scene's buildings are drawn inside the opaque layer too.
+                if (outgoing.mode == NativeMapView.MODE_3D) buildingPass(outgoing, outDrawn, layerBuildings);
                 toLayer = false;
             }
             ArrayList<Tile> fading = tileFade ? classifyFades(s, now) : NO_TILES;
@@ -227,8 +275,13 @@ final class VulkanMapPlanner extends MapRenderCoordinator {
                 }
             }
             if (drawn.isEmpty()) { if (s.tiles.length == 0) perfEmptyScene++; else perfEmptyFrames++; }
+            // GLES: 3D draws the raised buildings after the flat tiles (kept buildings included) and counts preload readiness.
+            if (s.mode == NativeMapView.MODE_3D) {
+                buildingPass(s, withKeptBuildings(s, drawn), mainBuildings);
+                countPending3d(s);
+            }
             // Blends in the GLES composite order: fading tiles (own eased clock), then the outgoing scene over everything.
-            boolean animate = transitionFrom != null;
+            boolean animate = transitionFrom != null || buildingRising;   // GLES: rising buildings keep frames coming
             ArrayList<Tile> shown = new ArrayList<>(drawn);
             for (Tile tile : fading) {
                 Fade f = fades.get(tile.geometry);
@@ -261,6 +314,12 @@ final class VulkanMapPlanner extends MapRenderCoordinator {
                 Arrays.copyOf(main.colours, main.count), layerKind, Arrays.copyOf(layer.ids, layer.count),
                 Arrays.copyOf(layer.values, layer.count * 12), Arrays.copyOf(layer.colours, layer.count),
                 Arrays.copyOf(composites, compositeCount * 9), Math.max(0L, uploadBudgetNs - offerNanosFrame));
+        if (mainBuildings.count > 0 || layerBuildings.count > 0)   // after mapFrame, which clears the previous frame's buildings
+            session.mapBuildings(frameLighting, Arrays.copyOf(mainBuildings.ids, mainBuildings.count),
+                    Arrays.copyOf(mainBuildings.values, mainBuildings.count * 5), Arrays.copyOf(mainBuildings.counts, mainBuildings.count),
+                    Arrays.copyOf(mainBuildings.palette, mainBuildings.colours), Arrays.copyOf(layerBuildings.ids, layerBuildings.count),
+                    Arrays.copyOf(layerBuildings.values, layerBuildings.count * 5), Arrays.copyOf(layerBuildings.counts, layerBuildings.count),
+                    Arrays.copyOf(layerBuildings.palette, layerBuildings.colours));
         if (satelliteFrame) raster.draw(scene, satGpu);   // uploads + this frame's quads (satFrame after mapFrame)
         perf(System.nanoTime() - started);
     }
@@ -331,6 +390,13 @@ final class VulkanMapPlanner extends MapRenderCoordinator {
             if (pendingPaths > 0) { deferredThisFrame++; return false; }
             item.uploaded = true;
         }
+        // GLES prepare: 3D layers only in 3D mode; a far tile (depthScale below TESTAPP_SECTION_SCALE, 0.5) draws flat now and its
+        // buildings rise in when published (horizon sections); near tiles wait so the view appears together.
+        if (s.mode == NativeMapView.MODE_3D && !upload3d(item, g)) {
+            deferredThisFrame++;
+            if (!(depthScale(s, tile) < com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_SECTION_SCALE", 0.5d))) return false;
+            item.lateBuildings = true; perfSectionTiles++;
+        }
         BuildingFootprints footprints = null;
         IosBuildingAppearance buildingLook = IosBuildingAppearance.loaded();
         if (s.mode == NativeMapView.MODE_MAP && s.appleColors && buildingLook != null && g.buildings.length > 0) {
@@ -372,8 +438,208 @@ final class VulkanMapPlanner extends MapRenderCoordinator {
         item.drawFootprints = footprints != null;
         return true;
     }
-    /** Vulkan has no 3D layers in 6a. */
-    @Override boolean ready3d(Tile tile) { return false; }
+    /** GLES ready3d (3D preload gate): terrain = this content's building mesh published and its material colours resolved;
+     *  legacy = no buildings or the mesh published. Detailed surfaces / ground raster are not Vulkan layers yet (Step 7c). */
+    @Override boolean ready3d(Tile t) {
+        NativeMapGeometry g = t.geometry;
+        Cached c = g == null ? null : cache.get(g.gpuId);
+        return c != null && (terrain
+                ? g.has3d && c.ready3d && c.token3dFor == g.token3d && !materialsLoading(c)
+                : g.buildings.length == 0 || c.buildingState == PUBLISHED);
+    }
+    private static boolean materialsLoading(Cached c) {
+        if (c.buildingMaterials == null) return false;
+        for (long id : c.buildingMaterials) if (TreeAssets.INSTANCE.materialPending(id)) return true;
+        return false;
+    }
+
+    /** GLES upload3d for the layers Vulkan draws (terrain or legacy building mesh). True = ready. A rejected/failed mesh is
+     *  terminal like a failed path (GLES addBuildings throws -> renderer failure -> fallback). */
+    private boolean upload3d(Cached item, NativeMapGeometry g) {
+        if (!terrain) {
+            if (g.buildings.length == 0) return true;
+            if (item.buildingId != 0 && item.buildingTerrain) { retireBuilding(item); item.token3dFor = null; item.ready3d = false; }   // TESTAPP_TERRAIN changed live
+            long st = offerBuilding(item, g.buildings, false);
+            if (st == FAILED) failBuilding(item);
+            return st == PUBLISHED;
+        }
+        if (!g.has3d) return true;   // a flat-only copy (same gpuId) must never undo the 3D upload
+        if (item.buildingId != 0 && !item.buildingTerrain) { retireBuilding(item); item.token3dFor = null; }   // legacy mesh from TERRAIN=0
+        if (item.token3dFor != g.token3d) {   // first 3D upload, or this gpuId now carries different 3D content
+            retireBuilding(item);
+            item.ready3d = false; item.releaseSent = false; item.token3dFor = null;
+            if (g.cpu3dReleased) {   // the Java copy was dropped after an earlier upload: ask TileStore to re-read, draw flat
+                if (item.reloadAskedFor != g.token3d) {
+                    item.reloadAskedFor = g.token3d; perfReload3d++;
+                    if (missing3d != null) missing3d.accept(g);
+                }
+                return true;
+            }
+            item.token3dFor = g.token3d;
+        }
+        if (g.terrainBuildings.length > 0 || item.buildingId != 0) {
+            long st = offerBuilding(item, g.terrainBuildings, true);
+            if (st == FAILED) failBuilding(item);
+            if (st != PUBLISHED) return false;
+        }
+        item.ready3d = true;
+        if (!g.cpu3dReleased && !item.releaseSent) {   // native holds the mesh: TileStore may drop the Java copy (GLES step 2)
+            item.releaseSent = true;
+            if (uploaded3d != null) uploaded3d.accept(g);
+        }
+        return true;
+    }
+    private void failBuilding(Cached item) {
+        DiagLog.log("vkmap fatal reason=failed_buildings tile=" + item.key + " terrain=" + item.buildingTerrain);
+        throw new IllegalStateException("vk_map_failed_path");
+    }
+    /** Offer a tile's building mesh once (same per-frame time slice and back-pressure as paths). Returns its state. */
+    private long offerBuilding(Cached item, byte[] mesh, boolean terrainMesh) {
+        if (item.buildingId != 0) return item.buildingState;
+        if (busyFrame) return NONE;
+        if (offersFrame > 0 && offerNanosFrame >= uploadBudgetNs) { busyFrame = true; perfSliceStops++; return NONE; }
+        long id = ++nextBuildingId;
+        long offerStart = System.nanoTime();
+        int result = session.mapOfferBuildings(item.key, id, mesh, terrainMesh);
+        offerNanosFrame += System.nanoTime() - offerStart;
+        if (result == 0) { busyFrame = true; perfBusy++; return NONE; }
+        offersFrame++;
+        item.buildingId = id; item.buildingTerrain = terrainMesh;
+        if (result < 0) { item.buildingState = FAILED; perfRejected++; return FAILED; }
+        item.buildingState = QUEUED; byBuilding.put(id, item); item.resident++; queued++; perfOffered++;
+        if (terrainMesh) {   // GLES: material ids right after the upload, colours prefetched (dark-flash fix)
+            item.buildingMaterials = session.mapBuildingMaterials(id);
+            item.buildingColours = new int[item.buildingMaterials.length];
+            for (long m : item.buildingMaterials) TreeAssets.INSTANCE.materialColour(m, 16f);
+        }
+        return QUEUED;
+    }
+    /** Retire a tile's building mesh natively (freed after its last reader's fence) and forget it here. */
+    private void retireBuilding(Cached item) {
+        if (item.buildingId == 0) return;
+        if (item.buildingState == QUEUED || item.buildingState == PUBLISHED) {
+            session.mapRetire(new long[]{item.buildingId}); item.resident--;
+            if (item.buildingState == QUEUED) queued--;
+        }
+        byBuilding.remove(item.buildingId);
+        item.buildingId = 0; item.buildingState = NONE; item.buildingMaterials = null; item.buildingColours = null;
+    }
+    /** GLES release3dAll: leaving 3D frees every resident tile's 3D GPU data; flat paths stay. */
+    private void release3dAll() {
+        int freed = 0;
+        for (Cached item : cache.values()) {
+            if (item.buildingId != 0) freed++;
+            retireBuilding(item);
+            item.token3dFor = null; item.ready3d = false; item.releaseSent = false; item.lateBuildings = false; item.riseStart = 0;
+        }
+        DiagLog.log("mem3d v=1 vk released3dTiles=" + freed);
+    }
+
+    // Building draws for one frame (5 floats each: tx, ty, unit, lift, aoRadius) + per-draw palette (ARGB, material order).
+    private static final class BuildingList {
+        long[] ids = new long[64];
+        float[] values = new float[64 * 5];
+        int[] counts = new int[64];
+        int[] palette = new int[256];
+        int count, colours;
+        /** Per-frame reset: both logical lengths (draws and palette colours) go to 0, arrays kept. Native buildingDraws
+         *  requires sum(counts) == palette length, so a stale colours would throw map_buildings_palette_left (Codex review). */
+        void clear() { count = 0; colours = 0; }
+        void add(long id, float tx, float ty, float unit, float lift, float ao, int[] pal) {
+            if (count == ids.length) {
+                ids = Arrays.copyOf(ids, count * 2); counts = Arrays.copyOf(counts, count * 2); values = Arrays.copyOf(values, count * 10);
+            }
+            int n = pal == null ? 0 : pal.length;
+            if (colours + n > palette.length) palette = Arrays.copyOf(palette, Math.max(palette.length * 2, colours + n));
+            if (n > 0) System.arraycopy(pal, 0, palette, colours, n);
+            int v = count * 5;
+            values[v] = tx; values[v + 1] = ty; values[v + 2] = unit; values[v + 3] = lift; values[v + 4] = ao;
+            ids[count] = id; counts[count] = n; count++; colours += n;
+        }
+    }
+    private final BuildingList mainBuildings = new BuildingList(), layerBuildings = new BuildingList();
+    private final float[] daVinciUniforms = new float[16], frameLighting = new float[16];
+    private boolean lightingSet;
+
+    /** GLES drawBuildingPass for the layers Vulkan draws (trees = Step 7d): per tile, the zoom / tall / tiny filters, rise ease,
+     *  configureDaVinci (per-tile AO radius), material colours (hold the tile while any is loading), then one draw. */
+    private void buildingPass(Scene s, java.util.List<Tile> drawn, BuildingList out) {
+        java.util.IdentityHashMap<NativeMapGeometry, Boolean> done = new java.util.IdentityHashMap<>();
+        double distance = (height / 2.0) / Math.tan(Math.toRadians(NativeGpuRenderer.BUILDING_FOV_DEG) / 2);
+        float zoom = (float) (Math.log(16.0 * s.unit / s.density) / Math.log(2));
+        boolean buildingsOn = zoom >= com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_BUILDINGS_MIN_Z", 15d);
+        double tallPxMin = com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_BUILDING_TALL_PX", 32d);
+        double tinyPx = com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_BUILDING_MIN_PX", 2d);
+        double riseMs = com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_BUILDING_RISE_MS", 1000d);
+        long nowNs = System.nanoTime();
+        buildingRising = false;
+        for (Tile tile : drawn) {
+            NativeMapGeometry g = tile.geometry;
+            if ((terrain ? !g.hasTerrainMesh() : g.buildings.length == 0) || done.put(g, Boolean.TRUE) != null) continue;
+            Cached item = cache.get(g.gpuId);
+            if (item == null || item.buildingId == 0 || item.buildingState != PUBLISHED || (terrain && item.token3dFor != g.token3d)) continue;
+            float unit = (float) (s.unit * tile.span);
+            float tx = (float) ((tile.x - s.x) * s.unit + width / 2.0);
+            float ty = (float) ((tile.y + tile.span - s.y) * s.unit + height / 2.0);
+            double yc = tile.y + tile.span / 2;
+            double lat = Math.atan(Math.sinh(Math.PI * (1 - 2 * yc / 4096.0)));
+            double metres = tile.span * 40075016.686 / 4096.0 * Math.cos(lat);
+            float tallest = g.tallestBuildingMetres();
+            double tallPx = Float.isNaN(tallest) ? Double.NaN : tallest * unit / metres * depthScale(s, tile);
+            if (tallPx < tinyPx) { perfTinyTiles++; continue; }
+            if (!buildingsOn) {
+                if (Double.isNaN(tallPx)) continue;
+                if (tallPx < tallPxMin) continue;
+                perfTallTiles++;
+            }
+            float rise = 1f;
+            if (item.lateBuildings && riseMs > 0) {
+                if (item.riseStart == 0) item.riseStart = nowNs;
+                double t = Math.min(1, (nowNs - item.riseStart) / (riseMs * 1e6));
+                rise = (float) (1 - Math.pow(1 - t, 3));   // GLES ease-out
+                if (t < 1) buildingRising = true;
+            }
+            configureDaVinci(s, tile, unit, zoom);
+            if (terrain && item.buildingMaterials != null) {
+                boolean materialsLoading = false;
+                for (int m = 0; m < item.buildingMaterials.length; m++) {
+                    item.buildingColours[m] = TreeAssets.INSTANCE.materialColour(item.buildingMaterials[m], zoom);
+                    if (item.buildingColours[m] == 0 && TreeAssets.INSTANCE.materialPending(item.buildingMaterials[m])) materialsLoading = true;
+                }
+                if (materialsLoading) { perfMaterialWait++; continue; }   // GLES dark-flash fix: hold until colours exist
+            }
+            out.add(item.buildingId, tx, ty, unit, (float) (unit / metres / distance) * rise, daVinciUniforms[8],
+                    terrain ? item.buildingColours : null);
+        }
+    }
+    /** GLES configureDaVinci (same live keys and formula). Uniform 8 (AO radius) is per tile and goes on each draw; the rest
+     *  depends only on the zoom and rules, so the frame's lighting is taken from the first tile that draws. */
+    private void configureDaVinci(Scene s, Tile tile, float unit, float zoom) {
+        com.iosmaps.rea.flyover.FlyoverRules r = com.iosmaps.rea.flyover.FlyoverRules.INSTANCE;
+        daVinciUniforms[0] = (float) r.dbl(zoom < 12 ? "TESTAPP_LIGHT_AZIMUTH_LOW" : "TESTAPP_LIGHT_AZIMUTH", zoom < 12 ? 240 : 270);
+        daVinciUniforms[1] = (float) r.dbl(zoom < 14 ? "TESTAPP_LIGHT_ALTITUDE_LOW" : "TESTAPP_LIGHT_ALTITUDE", zoom < 14 ? 65 : 70);
+        int direct = (int) r.dbl("TESTAPP_LIGHT_COLOUR", 0xdedede);
+        int ambient = (int) r.dbl("TESTAPP_AMBIENT_COLOUR", 0xb4b4b4);
+        for (int k = 0; k < 3; k++) {
+            daVinciUniforms[2+k] = ((direct >> (16-8*k)) & 255) / 255f;
+            daVinciUniforms[5+k] = ((ambient >> (16-8*k)) & 255) / 255f;
+        }
+        double tileMetres = tile.span * 40075017.0 / 4096.0;
+        double u = r.dbl("TESTAPP_AO_U", -1), q = r.dbl("TESTAPP_AO_Q", -1), c = r.dbl("TESTAPP_AO_C", -1);
+        if (u < 0) u = 1.0 / tileMetres;
+        if (q < 0) q = zoom;
+        if (c < 0) c = (height / 2.0) / Math.tan(Math.toRadians(NativeGpuRenderer.BUILDING_FOV_DEG) / 2) * tileMetres / unit;
+        daVinciUniforms[8] = (float) Math.max(0, r.dbl("TESTAPP_AO_RADIUS", 0.07) * u
+                * Math.max(0, 0.125*q-0.875) * Math.max(250, 0.5*c));
+        daVinciUniforms[9] = (float) Math.max(0, Math.min(1, r.dbl("TESTAPP_AO_INTENSITY", 0.5)));
+        daVinciUniforms[10] = r.dbl("TESTAPP_LIGHTING", 1) > 0 ? 1 : 0;
+        daVinciUniforms[11] = r.dbl("TESTAPP_AO", 1) > 0 ? 1 : 0;
+        daVinciUniforms[12] = r.dbl("TESTAPP_BUILDING_LOOK", 1) > 0 ? 1 : 0;
+        daVinciUniforms[13] = (float) r.dbl("TESTAPP_BUILDING_AMBIENT", 0.745);
+        daVinciUniforms[14] = (float) r.dbl("TESTAPP_BUILDING_SUN", 0.186);
+        daVinciUniforms[15] = groundRelative ? 1 : 0;
+        if (!lightingSet) { System.arraycopy(daVinciUniforms, 0, frameLighting, 0, 16); lightingSet = true; }
+    }
 
     private void retain(Tile[] tiles) { if (tiles != null) for (Tile t : tiles) retain(t); }
     private void retain(Tile t) { if (t != null && t.geometry != null) session.mapTouch(t.geometry.gpuId + 1); }
@@ -423,6 +689,7 @@ final class VulkanMapPlanner extends MapRenderCoordinator {
             Cached item = entries.next();
             if (item.frame == frame || item.resident > 0) continue;
             for (TilePath p : item.owned) byPath.remove(p.gpuId);
+            if (item.buildingId != 0) byBuilding.remove(item.buildingId);
             entries.remove(); perfSwept++;
         }
     }
@@ -431,9 +698,11 @@ final class VulkanMapPlanner extends MapRenderCoordinator {
     private long perfWindow, perfFrames, perfNanos, perfMax, perfTiles, perfDraws, perfHeld, perfDeferred, perfEvicted;
     private long perfOffered, perfPublished, perfFailed, perfRejected, perfBusy, perfLodPending, perfSkipped;
     private long perfEmptyFrames, perfEmptyScene, perfPressureResets, perfSwept, perfSliceStops, perfOfferMax, perfBlends, perfLayerDraws;
+    private long perfBuildingDraws, perfLayerBuildingDraws, perfSectionTiles, perfMaterialWait, perfTallTiles, perfTinyTiles, perfReload3d;
     private void perf(long spent) {
         perfFrames++; perfNanos += spent; perfMax = Math.max(perfMax, spent);
         perfDraws += main.count; perfLayerDraws += layer.count; perfDeferred += deferredThisFrame;
+        perfBuildingDraws += mainBuildings.count; perfLayerBuildingDraws += layerBuildings.count;
         perfOfferMax = Math.max(perfOfferMax, offerNanosFrame);
         long now = System.nanoTime();
         if (perfWindow == 0) perfWindow = now;
@@ -450,6 +719,16 @@ final class VulkanMapPlanner extends MapRenderCoordinator {
                 perfLodPending, perfSkipped, cache.size(), perfEvicted, perfSwept, perfEmptyFrames, perfEmptyScene,
                 perfPressureResets, perfSliceStops, perfOfferMax / 1e6, perfBlends, (double) perfLayerDraws / perfFrames, perfSceneFades,
                 perfCoverFades, perfFadeUnderMiss));
+        // Step 7b 3D line (separate record so vkmap stays under one DiagLog record).
+        if (lastMode3d || perfBuildingDraws + perfLayerBuildingDraws + perfReload3d > 0)
+            DiagLog.log(String.format(java.util.Locale.US,
+                    "vkmap3d frames=%d terrain=%d bldgDraws/f=%.1f layerBldgDraws/f=%.1f sectionTiles=%d matWaitTiles=%d tallTiles=%d"
+                    + " tinyTiles=%d keptBuildingDraws=%d reload3d=%d pending3d=%d buildingIds=%d rising=%d",
+                    perfFrames, terrain ? 1 : 0, (double) perfBuildingDraws / perfFrames, (double) perfLayerBuildingDraws / perfFrames,
+                    perfSectionTiles, perfMaterialWait, perfTallTiles, perfTinyTiles, perfKeptBuildingDraws, perfReload3d, pending3d,
+                    byBuilding.size(), buildingRising ? 1 : 0));
+        perfBuildingDraws = perfLayerBuildingDraws = perfSectionTiles = perfMaterialWait = perfTallTiles = perfTinyTiles = 0;
+        perfReload3d = perfKeptBuildingDraws = 0;
         perfWindow = now; perfFrames = perfNanos = perfMax = perfTiles = perfDraws = perfDeferred = perfHeld = 0;
         perfOffered = perfPublished = perfFailed = perfRejected = perfBusy = perfLodPending = perfSkipped = 0;
         perfEmptyFrames = perfEmptyScene = perfSwept = perfSliceStops = perfOfferMax = perfBlends = perfLayerDraws = 0;

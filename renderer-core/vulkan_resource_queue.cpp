@@ -194,6 +194,11 @@ std::optional<VulkanResourceQueue::BuildingResource> VulkanResourceQueue::buildi
     const auto& e=*found->second;
     return BuildingResource{VulkanBuildingBinding{e.vertices.buffer,e.vertices.offset,e.bytes,true},&e.mesh};
 }
+std::vector<uint64_t> VulkanResourceQueue::buildingMaterials(uint64_t id) const {
+    auto found=entries.find(id);
+    if(found==entries.end() || !found->second->building)return {};
+    return found->second->mesh.materials;
+}
 // Purpose: tie resource retirement to successful submissions, not record/enqueue time.
 // Invocation: after actual queue success. Contract: published ID and nonzero serial required;
 // maximum serial preserves causality. Verification: real callback before fence observation.

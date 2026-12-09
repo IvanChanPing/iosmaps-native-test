@@ -68,6 +68,9 @@ public:
     // Published building entries only (paths never answer here, buildings never answer binding()). The mesh pointer is
     // owned by the entry and stays valid until that id is retired.
     std::optional<BuildingResource> buildingBinding(uint64_t id) const;
+    // Step 7b: the material ids of a building mesh this queue holds in any state (described at offer, kept after publication),
+    // in palette order (VulkanBuildingMesh::describe); empty for an unknown id or a path.
+    std::vector<uint64_t> buildingMaterials(uint64_t id) const;
     void submitted(uint64_t id,uint64_t serial);
     void retire(uint64_t id);
     void advanceEpoch(uint64_t epoch);

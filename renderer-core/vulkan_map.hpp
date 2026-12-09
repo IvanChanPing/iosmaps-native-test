@@ -157,6 +157,8 @@ public:
     // 480-char cap (2026-12-10: the joined record reached 489 after the 6b fade counters and lost its tail on the phone).
     std::string stats() const;
     std::string queueStats() const;
+    // Step 7b: palette order of a building mesh offered here (any state; empty if unknown). GLES equivalent: buildingMaterials JNI.
+    std::vector<uint64_t> buildingMaterials(uint64_t id) const { return queue ? queue->buildingMaterials(id) : std::vector<uint64_t>{}; }
 private:
     struct Image { VkImage image = VK_NULL_HANDLE; VmaAllocation allocation = VK_NULL_HANDLE; VkImageView view = VK_NULL_HANDLE; };
     // touched = planning frame (protection); order = per-touch sequence number, unique, so LRU never ties.

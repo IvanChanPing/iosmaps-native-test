@@ -132,6 +132,23 @@ void VulkanClearRenderer::satFrame(std::vector<VulkanSatelliteDraw> quads) {
     if (!map) throw std::logic_error("map_not_configured");
     map->satFrame(std::move(quads));
 }
+// Step 7b: building meshes join the map's queue/residency (same mutex: admission reserves VMA memory like mapOffer).
+int VulkanClearRenderer::mapOfferBuildings(uint64_t tile, uint64_t id, std::vector<uint8_t> bytes, bool terrain) {
+    std::lock_guard<std::mutex> lock(vulkan_dispatch_mutex());
+    if (!map) throw std::logic_error("map_not_configured");
+    return map->offerBuildings(tile, id, std::move(bytes), terrain);
+}
+void VulkanClearRenderer::mapBuildings(std::vector<VulkanMapBuildingDraw> main, std::vector<VulkanMapBuildingDraw> layer,
+        DaVinciLighting light) {
+    std::lock_guard<std::mutex> lock(vulkan_dispatch_mutex());
+    if (!map) throw std::logic_error("map_not_configured");
+    map->buildings(std::move(main), std::move(layer), light);
+}
+std::vector<uint64_t> VulkanClearRenderer::mapBuildingMaterials(uint64_t id) {
+    std::lock_guard<std::mutex> lock(vulkan_dispatch_mutex());
+    if (!map) throw std::logic_error("map_not_configured");
+    return map->buildingMaterials(id);
+}
 void VulkanClearRenderer::setFlatView(VulkanFlatView camera) {
     if (!flat) throw std::logic_error("flat_camera_without_geometry");
     flatView = camera;
@@ -577,7 +594,13 @@ WsiResult VulkanClearRenderer::draw(uint32_t width, uint32_t height) {
     if (map) {
         VkResult uploads = map->encodeUploads(frame.command, currentFrame);
         if (uploads != VK_SUCCESS) {
-            api.vkEndCommandBuffer(frame.command); map->discardRecording();
+            // Codex review 2026-12-10: an end failure must not hide behind the transient VK_NOT_READY (Dawn wraps
+            // vkEndCommandBuffer in CheckVkSuccess; a failed end leaves the buffer invalid, reset by the next pool reset).
+            const VkResult ended = api.vkEndCommandBuffer(frame.command); map->discardRecording();
+            if (ended != VK_SUCCESS) {
+                record("vk.map encode_uploads=" + std::to_string(uploads) + " end=" + std::to_string(ended));
+                return failure("map_end_after_uploads", ended);
+            }
             if (uploads == VK_NOT_READY) return {WsiAction::Deferred, uploads, "map_building_slot"};
             return failure("map_encode_uploads", uploads);
         }

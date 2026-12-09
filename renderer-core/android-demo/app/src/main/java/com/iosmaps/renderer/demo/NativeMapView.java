@@ -627,7 +627,11 @@ public final class NativeMapView extends FrameLayout {
                         reason -> {
                             if (generation == backendGeneration && backendAttached && !backendSwitching)
                                 backendController.vulkanFailure(reason, generation);
-                        });
+                        }, g -> backendUi.post(() -> {   // Step 7b: same TileStore 3D release/reload posts as createGles
+                            if (generation == backendGeneration && !backendSwitching && tiles != null) tiles.release3dCpu(g);
+                        }), g -> backendUi.post(() -> {
+                            if (generation == backendGeneration && !backendSwitching && tiles != null) tiles.reload3d(g);
+                        }));
             } else next = createGles(generation);
             gpu = next; activeDiagnostic = diagnostic;
             next.setSatellite(satellite); next.setLive(live);

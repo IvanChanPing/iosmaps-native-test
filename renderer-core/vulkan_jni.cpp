@@ -4,6 +4,8 @@
 #include <jni.h>
 #include <exception>
 #include <android/native_window_jni.h>
+#include <algorithm>
+#include <cmath>
 #include <memory>
 #include <stdexcept>
 
@@ -348,6 +350,99 @@ Java_com_iosmaps_renderer_demo_VulkanClearSession_satFrame(JNIEnv* env, jclass, 
         }
         session(handle).renderer.satFrame(std::move(quads));
     } catch (const std::exception& error) { throwJni(env, error.what()); }
+}
+// Purpose: Step 7b 3D buildings on the Vulkan map (2026-12-10) — the GLES NativeGpuRenderer upload3d/drawBuildingPass
+// calls (addBuildings, setDaVinciLighting, drawBuildings) for VulkanMapPass, on the render owner.
+// Invocation: VulkanMapPlanner in MODE_3D: mapOfferBuildings once per tile mesh (id = building id space, tile = tile key),
+// mapBuildings once per frame AFTER mapFrame (which clears the previous frame's buildings).
+// Contract: mesh = NativeMapGeometry.buildings (legacy 12 B/vertex) or terrainBuildings (32 B/vertex) bytes, copied; over
+// VulkanQueueLimits.pendingBytes it is offered empty so the queue's validator answers -1 without a huge copy (as mapOffer).
+// lighting = the GLES setDaVinciLighting uniform array (12/15/16 floats, same parse as tile_gpu_jni.cpp). Draws: 5 floats
+// each (tx, ty, unit, lift, aoRadius; exactly -1 = the frame lighting's, any other negative or non-finite value is rejected by
+// VulkanBuildingPass::draw as building_draw_ao_radius; Codex review 2026-12-10) + paletteCounts[i] ARGB colours taken in order
+// from palette (0 colours = vertex colours; a 0 colour = vertex colour for that material, VulkanBuildingPass::draw).
+// Verification: host strict JNI syntax; native pass/map checks verify_vulkan_building + verify_vulkan_map_buildings.
+namespace {
+iosmaps::DaVinciLighting daVinciUniforms(JNIEnv* env, jfloatArray values) {
+    const jsize count = values ? env->GetArrayLength(values) : 0;
+    if (count != 12 && count != 15 && count != 16) throw std::invalid_argument("map_buildings_lighting_count");
+    float v[16] = {}; env->GetFloatArrayRegion(values, 0, count, v);
+    if (env->ExceptionCheck()) throw std::invalid_argument("map_buildings_lighting_read");
+    for (float f : v) if (!std::isfinite(f)) throw std::invalid_argument("map_buildings_lighting_nonfinite");
+    iosmaps::DaVinciLighting light;   // tile_gpu_jni.cpp setDaVinciLighting, unchanged
+    light.azimuth = v[0]; light.altitude = v[1];
+    for (int k = 0; k < 3; ++k) { light.direct[k] = v[2 + k]; light.ambient[k] = v[5 + k]; }
+    light.aoRadius = std::max(0.f, v[8]); light.aoIntensity = std::clamp(v[9], 0.f, 1.f);
+    light.enabled = v[10] > 0; light.aoEnabled = v[11] > 0;
+    if (count == 15) { light.flatLook = v[12] > 0; light.flatAmbient = std::clamp(v[13], 0.f, 2.f); light.flatSun = std::clamp(v[14], 0.f, 2.f); }
+    if (count == 16) light.groundRelative = v[15] > 0.5f;
+    return light;
+}
+bool buildingDraws(JNIEnv* env, jlongArray ids, jfloatArray values, jintArray counts, jintArray palette,
+                   std::vector<iosmaps::VulkanMapBuildingDraw>& out) {
+    if (!ids || !values || !counts || !palette) throw std::invalid_argument("map_buildings_arrays");
+    jsize n = env->GetArrayLength(ids), colours = env->GetArrayLength(palette);
+    if (n < 0 || n > 65536 || env->GetArrayLength(values) != n * 5 || env->GetArrayLength(counts) != n || colours > 1 << 20)
+        throw std::invalid_argument("map_buildings_counts");
+    std::vector<jlong> id(n); std::vector<jfloat> value(static_cast<size_t>(n) * 5); std::vector<jint> count(n), colour(colours);
+    if (n) {
+        env->GetLongArrayRegion(ids, 0, n, id.data()); env->GetFloatArrayRegion(values, 0, n * 5, value.data());
+        env->GetIntArrayRegion(counts, 0, n, count.data());
+    }
+    if (colours) env->GetIntArrayRegion(palette, 0, colours, colour.data());
+    if (env->ExceptionCheck()) return false;
+    out.resize(n);
+    size_t next = 0;
+    for (jsize i = 0; i < n; ++i) {
+        if (id[i] <= 0 || count[i] < 0 || next + static_cast<size_t>(count[i]) > colour.size())
+            throw std::invalid_argument("map_buildings_draw");
+        const jfloat* v = value.data() + static_cast<size_t>(i) * 5;
+        auto& d = out[i];
+        d.id = static_cast<uint64_t>(id[i]); d.tx = v[0]; d.ty = v[1]; d.unit = v[2]; d.lift = v[3]; d.aoRadius = v[4];
+        d.palette.assign(colour.begin() + next, colour.begin() + next + count[i]);
+        next += static_cast<size_t>(count[i]);
+    }
+    if (next != colour.size()) throw std::invalid_argument("map_buildings_palette_left");
+    return true;
+}
+}
+extern "C" JNIEXPORT jint JNICALL
+Java_com_iosmaps_renderer_demo_VulkanClearSession_mapOfferBuildings(JNIEnv* env, jclass, jlong handle, jlong tile, jlong id,
+        jbyteArray mesh, jboolean terrain) {
+    try {
+        if (id <= 0 || tile <= 0) throw std::invalid_argument("map_offer_buildings_id");
+        jsize size = mesh ? env->GetArrayLength(mesh) : 0;
+        std::vector<uint8_t> bytes;
+        if (size > 0 && static_cast<size_t>(size) <= iosmaps::VulkanQueueLimits{}.pendingBytes) {
+            bytes.resize(static_cast<size_t>(size));
+            env->GetByteArrayRegion(mesh, 0, size, reinterpret_cast<jbyte*>(bytes.data()));
+            if (env->ExceptionCheck()) return 0;
+        }
+        return session(handle).renderer.mapOfferBuildings(static_cast<uint64_t>(tile), static_cast<uint64_t>(id),
+            std::move(bytes), terrain == JNI_TRUE);
+    } catch (const std::exception& error) { throwJni(env, error.what()); return 0; }
+}
+extern "C" JNIEXPORT void JNICALL
+Java_com_iosmaps_renderer_demo_VulkanClearSession_mapBuildings(JNIEnv* env, jclass, jlong handle, jfloatArray lighting,
+        jlongArray ids, jfloatArray values, jintArray paletteCounts, jintArray palette, jlongArray layerIds,
+        jfloatArray layerValues, jintArray layerPaletteCounts, jintArray layerPalette) {
+    try {
+        iosmaps::DaVinciLighting light = daVinciUniforms(env, lighting);
+        std::vector<iosmaps::VulkanMapBuildingDraw> main, layer;
+        if (!buildingDraws(env, ids, values, paletteCounts, palette, main) ||
+            !buildingDraws(env, layerIds, layerValues, layerPaletteCounts, layerPalette, layer)) return;
+        session(handle).renderer.mapBuildings(std::move(main), std::move(layer), light);
+    } catch (const std::exception& error) { throwJni(env, error.what()); }
+}
+// Material ids of an offered building mesh in palette order (GLES NativeGpuRenderer.buildingMaterials after addBuildings).
+extern "C" JNIEXPORT jlongArray JNICALL
+Java_com_iosmaps_renderer_demo_VulkanClearSession_mapBuildingMaterials(JNIEnv* env, jclass, jlong handle, jlong id) {
+    try {
+        auto ids = id > 0 ? session(handle).renderer.mapBuildingMaterials(static_cast<uint64_t>(id)) : std::vector<uint64_t>{};
+        jlongArray out = env->NewLongArray(static_cast<jsize>(ids.size()));
+        if (out && !ids.empty()) env->SetLongArrayRegion(out, 0, static_cast<jsize>(ids.size()), reinterpret_cast<const jlong*>(ids.data()));
+        return out;
+    } catch (const std::exception& error) { throwJni(env, error.what()); return nullptr; }
 }
 // Returns +id (published, drawable) / -id (failed before publication), each reported once.
 extern "C" JNIEXPORT jlongArray JNICALL

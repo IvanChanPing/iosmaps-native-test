@@ -81,6 +81,22 @@ final class VulkanClearSession {
     void satDelete(long id) { satDelete(handle, id); }
     void satFrame(long[] ids, float[] values) { satFrame(handle, ids, values); }
     long[] mapEvents() { return mapEvents(handle); }
+    /** Purpose: Step 7b 3D buildings on the Vulkan map (2026-12-10) — the GLES upload3d/drawBuildingPass calls.
+     * Invocation: VulkanMapPlanner in MODE_3D on the render owner. mapOfferBuildings once per tile mesh (legacy 12-byte or
+     * terrain 32-byte NativeMapGeometry building bytes; ids from the building id space, never a TilePath id): 1 queued or
+     * published, 0 busy, -1 rejected. mapBuildings once per frame AFTER mapFrame: lighting = the GLES setDaVinciLighting
+     * array (16 floats), 5 floats per draw (tx, ty, unit, lift, aoRadius) + paletteCounts[i] ARGB colours from palette,
+     * for the main pass and the fade layer. Publication arrives through mapEvents like paths.
+     * Verification: native verify_vulkan_map_buildings (host); Android via CI/phone. */
+    int mapOfferBuildings(long tile, long id, byte[] mesh, boolean terrain) {
+        return mapOfferBuildings(handle, tile, id, mesh, terrain);
+    }
+    void mapBuildings(float[] lighting, long[] ids, float[] values, int[] paletteCounts, int[] palette,
+                      long[] layerIds, float[] layerValues, int[] layerPaletteCounts, int[] layerPalette) {
+        mapBuildings(handle, lighting, ids, values, paletteCounts, palette, layerIds, layerValues, layerPaletteCounts, layerPalette);
+    }
+    /** Material ids of an offered terrain building mesh, in palette order (empty for an unknown id). */
+    long[] mapBuildingMaterials(long id) { return mapBuildingMaterials(handle, id); }
     boolean close() {
         if (handle == 0) return true;
         drain();
@@ -129,4 +145,9 @@ final class VulkanClearSession {
     private static native long satUpload(long handle, long id, int width, int height, java.nio.ByteBuffer rgb5551, java.nio.ByteBuffer rgba8);
     private static native void satDelete(long handle, long id);
     private static native void satFrame(long handle, long[] ids, float[] values);
+    private static native int mapOfferBuildings(long handle, long tile, long id, byte[] mesh, boolean terrain);
+    private static native long[] mapBuildingMaterials(long handle, long id);
+    private static native void mapBuildings(long handle, float[] lighting, long[] ids, float[] values, int[] paletteCounts,
+                                            int[] palette, long[] layerIds, float[] layerValues, int[] layerPaletteCounts,
+                                            int[] layerPalette);
 }

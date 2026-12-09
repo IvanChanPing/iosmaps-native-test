@@ -15,6 +15,8 @@ class VulkanMapPass;
 struct VulkanMapDraw;
 struct VulkanMapComposite;
 struct VulkanSatelliteDraw;
+struct VulkanMapBuildingDraw;
+struct DaVinciLighting;
 
 // Purpose: development Vulkan WSI with an optional immutable opaque path, independent of JNI.
 // Invocation: VulkanMapSurface's serial render owner supplies a surface factory retaining its
@@ -73,6 +75,11 @@ public:
                        const uint8_t* rgba8, size_t rgbaBytes);
     void satDelete(uint64_t id);
     void satFrame(std::vector<VulkanSatelliteDraw> quads);
+    // Step 7b (2026-12-10): 3D building meshes (VulkanMapPass::offerBuildings: 1 queued/published, 0 busy, -1 rejected) and
+    // this frame's building draws (main pass + fade layer) with the frame's DaVinci lighting, after mapFrame/mapFades.
+    int mapOfferBuildings(uint64_t tile, uint64_t id, std::vector<uint8_t> bytes, bool terrain);
+    void mapBuildings(std::vector<VulkanMapBuildingDraw> main, std::vector<VulkanMapBuildingDraw> layer, DaVinciLighting light);
+    std::vector<uint64_t> mapBuildingMaterials(uint64_t id);
     // Purpose: nonblocking callback observation while draw holds the dispatch mutex.
     // Contract: caller pins this owner; never synchronizes or cancels presentation.
     bool presentInFlight() const { return presenting.load(); }
