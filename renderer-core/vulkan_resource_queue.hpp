@@ -1,6 +1,7 @@
 #pragma once
 #include "vulkan_mapped_preparation.hpp"
 #include "vulkan_path.hpp"
+#include "vulkan_building.hpp"
 #include <algorithm>
 #include <chrono>
 #include <deque>
@@ -54,7 +55,19 @@ public:
     void pump(uint64_t completedSerial, uint64_t budgetNs = UINT64_MAX);
     void awaitPreparation(uint64_t waitNs); // Finite host verifier wait; app uses pump's zero wait.
     State state(uint64_t id) const;
+    // Step 7b: true when `id` is unknown or already held as the same kind (building mesh vs path); never throws.
+    bool sameKind(uint64_t id, bool building) const;
     std::optional<VulkanPathBinding> binding(uint64_t id) const;
+    // Purpose (Step 7b, 2026-12-10): admit one tile's immutable building mesh — the exact building_mesh bytes GLES
+    // addBuildings takes (legacy 12-byte or terrain 32-byte vertices) — as its own entry kind, never disguised as a path.
+    // Contract: same ledger, single fill job, publication, epoch cancel and fence retirement as paths. The layout is
+    // validated by VulkanBuildingMesh::describe; a malformed, empty, wrong-kind or never-admissible (larger than
+    // pendingBytes) mesh throws std::invalid_argument (rejected, like a malformed path); back-pressure returns false.
+    bool offerBuilding(uint64_t id,std::vector<uint8_t> bytes,bool terrain);
+    struct BuildingResource { VulkanBuildingBinding binding; const VulkanBuildingMesh* mesh = nullptr; };
+    // Published building entries only (paths never answer here, buildings never answer binding()). The mesh pointer is
+    // owned by the entry and stays valid until that id is retired.
+    std::optional<BuildingResource> buildingBinding(uint64_t id) const;
     void submitted(uint64_t id,uint64_t serial);
     void retire(uint64_t id);
     void advanceEpoch(uint64_t epoch);
@@ -70,6 +83,9 @@ private:
         Entry(uint64_t value,VulkanFlatGeometry data,bool triangles,size_t size)
             : id(value),source(std::move(data)),bytes(size),count(source.count()),wide(source.wide),
               stroke(source.stroke),direct(source.stroke||triangles) {}
+        Entry(uint64_t value,std::vector<uint8_t> data,VulkanBuildingMesh described)
+            : id(value),bytes(data.size()),count(described.count),wide(false),stroke(false),direct(false),
+              building(true),raw(std::move(data)),mesh(std::move(described)) {}
         uint64_t id, lastUse = 0;
         VulkanFlatGeometry source;
         size_t bytes, copied = 0;
@@ -78,6 +94,10 @@ private:
         State state = State::Queued;
         VulkanMemory::Buffer vertices,indices;
         std::chrono::steady_clock::time_point queuedAt = std::chrono::steady_clock::now();
+        bool building = false;
+        std::vector<uint8_t> raw;          // building vertex bytes (Step 7b); paths keep theirs in source
+        VulkanBuildingMesh mesh;           // building layout/material runs, read by the draw while published
+        std::vector<uint8_t>& vertexBytes() { return building ? raw : source.vertices; }
     };
     VulkanMemory& storage;
     const uint64_t generation;

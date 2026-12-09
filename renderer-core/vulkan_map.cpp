@@ -29,15 +29,16 @@ VkImageAspectFlags VulkanMapPass::stencilAspect() const {
     return stencil == VK_FORMAT_S8_UINT ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
 }
 // Purpose: create the shared allocator/queue once per logical device.
-// Invocation: VulkanClearRenderer::initializeLocked after device creation. Contract: the physical limit is
-// applied to EACH VMA heap separately (split=false); it does not yet bound all heaps together — that combined
-// ceiling is open item S2 (VulkanMemory). Paths, cover and stencil share this allocator; failure leaves no queue.
+// Invocation: VulkanClearRenderer::initializeLocked after device creation. Contract: the physical limit is ONE combined
+// ceiling: VulkanMemory::initialize ignores its split argument and divides it into fixed per-heap VMA quotas
+// (total/heapCount each, summing exactly to the limit; unused quota on one heap is not borrowed by another). Paths, cover,
+// stencil, Satellite and building resources share this allocator; failure leaves no queue (and no building passes).
 VkResult VulkanMapPass::initialize(VkInstance instance, VkPhysicalDevice value, VkDevice logical) {
     if (device || !value || !logical) return VK_ERROR_INITIALIZATION_FAILED;
     stencil = chooseStencil(value);
     if (stencil == VK_FORMAT_UNDEFINED) return VK_ERROR_FORMAT_NOT_SUPPORTED;
-    // Per-heap limit (split=false): every path/cover buffer lands in the one host-visible heap, so a
-    // per-heap share (limit/heapCount) would silently shrink the budget on multi-heap devices.
+    // split=false is ignored by VulkanMemory (vulkan_memory.cpp initialize): on a multi-heap device whichever heap
+    // holds the path/cover/building buffers gets only physicalLimit/heapCount of this budget (open note, not changed here).
     VkResult result = storage.initialize(instance, value, logical, physicalLimit, false);
     if (result != VK_SUCCESS) return result;
     // Paths are ranges of shared 4MiB pages (VulkanMemory::usePages): no driver buffer per path. Refusal only
@@ -47,6 +48,14 @@ VkResult VulkanMapPass::initialize(VkInstance instance, VkPhysicalDevice value, 
     // Satellite mode's sampler/descriptor objects (RGBA8 sampling + blits are mandatory formats; failure = out of memory).
     result = satellite.initialize(value, logical, storage);
     if (result != VK_SUCCESS) { storage.shutdown(); physical = VK_NULL_HANDLE; device = VK_NULL_HANDLE; return result; }
+    // Step 7b: building lighting slots, sky cube and descriptors, one family per render pass it draws into. Nothing is
+    // submitted yet, so a failure releases both (gate passes) and everything above before the allocator goes.
+    result = mainBuildings.initialize(value, logical, storage);
+    if (result == VK_SUCCESS) result = layerBuildings.initialize(value, logical, storage);
+    if (result != VK_SUCCESS) {
+        mainBuildings.shutdown(UINT64_MAX); layerBuildings.shutdown(UINT64_MAX); satellite.shutdown();
+        storage.shutdown(); physical = VK_NULL_HANDLE; device = VK_NULL_HANDLE; return result;
+    }
     queue = std::make_unique<VulkanResourceQueue>(storage, generation, limits);
     return VK_SUCCESS;
 }
@@ -80,6 +89,18 @@ VkResult VulkanMapPass::target(VkRenderPass renderPass, uint32_t width, uint32_t
     if (result != VK_SUCCESS) {
         layerPath.shutdown(); fade.shutdown(UINT64_MAX); satellite.releaseTarget(); path.shutdown(); destroyImage(); return result;
     }
+    // Step 7b: building pipelines for the swapchain pass and the fade layer pass. An S8-only stencil (no depth) cannot draw
+    // raised buildings: the flat map still runs and the stats show bldg_targets=0 (Vulkan formats.adoc: a conformant device
+    // exposes D24S8 or D32S8, which chooseStencil prefers). Any other failure is fatal like the other pipelines.
+    result = mainBuildings.target(renderPass, VK_SAMPLE_COUNT_1_BIT, stencil, completedSerial);
+    if (result == VK_SUCCESS) result = layerBuildings.target(fade.pass(), VK_SAMPLE_COUNT_1_BIT, stencil, completedSerial);
+    buildingTargets = result == VK_SUCCESS;
+    if (!buildingTargets) {
+        mainBuildings.releaseTarget(UINT64_MAX); layerBuildings.releaseTarget(UINT64_MAX);
+        if (result != VK_ERROR_FORMAT_NOT_SUPPORTED) {
+            layerPath.shutdown(); fade.shutdown(UINT64_MAX); satellite.releaseTarget(); path.shutdown(); destroyImage(); return result;
+        }
+    }
     pipelines = true;
     return VK_SUCCESS;
 }
@@ -91,15 +112,30 @@ void VulkanMapPass::destroyImage() {
 // Callers (target, retireSwapchain, shutdown) run after every reader's fence was observed or the device was lost, so the
 // fade layer's last use has completed: it is destroyed without a serial gate (UINT64_MAX).
 void VulkanMapPass::releaseTarget() {
-    if (pipelines) { path.shutdown(); layerPath.shutdown(); fade.shutdown(UINT64_MAX); satellite.releaseTarget(); }
-    pipelines = false;
+    if (pipelines) {
+        path.shutdown(); layerPath.shutdown(); fade.shutdown(UINT64_MAX); satellite.releaseTarget();
+        mainBuildings.releaseTarget(UINT64_MAX); layerBuildings.releaseTarget(UINT64_MAX);   // same fence argument as fade
+    }
+    pipelines = false; buildingTargets = false;
     if (device) destroyImage();
 }
 // Purpose: admit one immutable path; a duplicate or already-published id is answered, not re-copied.
 // Invocation: JNI mapOffer on the render owner. Contract: malformed geometry returns -1 (Java marks it
 // failed, never retried); back-pressure returns 0 so Java retries next frame.
 int VulkanMapPass::offer(uint64_t tile, uint64_t id, VulkanFlatGeometry geometry, bool triangles) {
+    const size_t size = geometry.vertices.size() + geometry.indices.size();
+    return admit(tile, id, size, false, [&] { return queue->offer(id, std::move(geometry), triangles); });
+}
+// Step 7b: a tile's building mesh joins the same residency as its paths (evicted, protected and trimmed with the tile).
+int VulkanMapPass::offerBuildings(uint64_t tile, uint64_t id, std::vector<uint8_t> bytes, bool terrain) {
+    const size_t size = bytes.size();
+    return admit(tile, id, size, true, [&] { return queue->offerBuilding(id, std::move(bytes), terrain); });
+}
+int VulkanMapPass::admit(uint64_t tile, uint64_t id, size_t size, bool building, const std::function<bool()>& queueOffer) {
     if (!queue || !id || !tile) return 0;
+    // Step 7b: an id already held as the other kind is a caller error (separate id spaces), answered "rejected" before the
+    // duplicate shortcut below could answer it as already resident.
+    if (!queue->sameKind(id, building)) { ++rejected; return -1; }
     // find, never operator[] (LWG 2469: [] inserts): a tile enters residency only when one of its paths is admitted, like
     // MapLibre TileCache::add, which never caches a tile with nothing renderable. (Refused/rejected offers used to leave
     // empty phantom tiles that were then "evicted" first — host trace evicted=20,10, 2026-12-09.)
@@ -109,7 +145,6 @@ int VulkanMapPass::offer(uint64_t tile, uint64_t id, VulkanFlatGeometry geometry
     if (state == VulkanResourceQueue::State::Published) { events.push_back(static_cast<int64_t>(id)); return 1; }
     if (state == VulkanResourceQueue::State::Queued || state == VulkanResourceQueue::State::Filling) return 1;
     // Make room inside the native cache first (MapLibre TileCache::setSize analogue): only unprotected whole tiles go.
-    size_t size = geometry.vertices.size() + geometry.indices.size();
     auto over = [&] { return residentBytes + size > budget.cacheBytes || pathTile.size() + 1 > budget.maxPaths; };
     while (over() && evictOne()) {}
     if (over()) ++overBudget;   // everything left is needed now: admit if the queue still can, never evict a needed tile
@@ -132,7 +167,7 @@ int VulkanMapPass::offer(uint64_t tile, uint64_t id, VulkanFlatGeometry geometry
         entry.paths.push_back(id); pushed = true;
         pathTile.emplace(id, std::make_pair(tile, size)); recorded = true;
         if (std::find(watching.begin(), watching.end(), id) == watching.end()) { watching.push_back(id); watched = true; }
-        admitted = queue->offer(id, std::move(geometry), triangles);
+        admitted = queueOffer();
     } catch (const std::invalid_argument&) { undo(); ++rejected; return -1; }
     catch (...) { undo(); throw; }
     if (!admitted) { undo(); ++refused; return 0; }
@@ -224,6 +259,56 @@ void VulkanMapPass::frame(float p, float b, uint32_t clear, std::vector<VulkanMa
     pitch = p; bearing = b; background = clear; draws = std::move(list); uploadBudgetNs = budgetNs;
     layerKind = VulkanMapLayerNone; layerDraws.clear(); composites.clear();
     satellite.frame({});   // Satellite quads are per frame too (satFrame after this call)
+    buildingDraws.clear(); layerBuildingDraws.clear();   // Step 7b: buildings() after this call
+}
+void VulkanMapPass::buildings(std::vector<VulkanMapBuildingDraw> main, std::vector<VulkanMapBuildingDraw> layer, DaVinciLighting light) {
+    buildingDraws = std::move(main); layerBuildingDraws = std::move(layer); lighting = light;
+}
+// Step 7b: every building pass that draws this frame first publishes its lighting into the frame slot (VulkanBuildingPass
+// contract: prepareFrame + encodeUploads before any draw), so a put-off frame has recorded nothing; then Satellite uploads and
+// the passes' one-time sky-cube uploads are recorded. Result boundary (Codex review 2026-12-10; Vulkan fundamentals: success
+// codes are non-negative, VK_NOT_READY = "not yet completed"): VK_NOT_READY is returned for the caller to put the frame off;
+// every other non-success comes back unchanged for the caller's failure handling. Requested buildings are never skipped:
+// a target without a depth+stencil format (S8 only) cannot draw them and answers VK_ERROR_FORMAT_NOT_SUPPORTED.
+VkResult VulkanMapPass::encodeUploads(VkCommandBuffer command, uint32_t slot) {
+    recordSlot = slot; mainBuildingsPrepared = layerBuildingsPrepared = false;
+    const bool wantMain = !buildingDraws.empty(), wantLayer = layerKind != VulkanMapLayerNone && !layerBuildingDraws.empty();
+    if (wantMain || wantLayer) {
+        if (!queue || !pipelines) return VK_ERROR_INITIALIZATION_FAILED;
+        if (!buildingTargets) return VK_ERROR_FORMAT_NOT_SUPPORTED;
+        auto prepare = [&](VulkanBuildingPass& pass) {
+            VkResult result = pass.prepareFrame(slot, completedSerial, lighting);
+            if (result == VK_NOT_READY) ++buildingDeferred;
+            return result;
+        };
+        VkResult result = wantMain ? prepare(mainBuildings) : VK_SUCCESS;
+        if (result == VK_SUCCESS && wantLayer) result = prepare(layerBuildings);
+        if (result != VK_SUCCESS) return result;
+        mainBuildingsPrepared = wantMain; layerBuildingsPrepared = wantLayer;
+    }
+    satellite.encodeUploads(command);
+    if (mainBuildingsPrepared) mainBuildings.encodeUploads(command);
+    if (layerBuildingsPrepared) layerBuildings.encodeUploads(command);
+    return VK_SUCCESS;
+}
+void VulkanMapPass::discardRecording() {
+    mainBuildings.discardRecording(); layerBuildings.discardRecording();
+    mainBuildingsPrepared = layerBuildingsPrepared = false;
+}
+// Step 7b: GLES drawBuildingPass order — after every flat draw of the pass, in the planner's order; only Published meshes.
+void VulkanMapPass::recordBuildings(VkCommandBuffer command, VulkanBuildingPass& pass, const std::vector<VulkanMapBuildingDraw>& list,
+        uint32_t width, uint32_t height, uint32_t logicalWidth, uint32_t logicalHeight, VkSurfaceTransformFlagBitsKHR transform) {
+    for (const auto& d : list) {
+        auto resource = queue->buildingBinding(d.id);
+        if (!resource) { ++buildingMissing; continue; }
+        try {
+            auto push = make_building_push(static_cast<int>(logicalWidth), static_cast<int>(logicalHeight), pitch, bearing,
+                                           d.tx, d.ty, d.unit, d.lift, resource->mesh->terrain, transform);
+            push.aoRadius = d.aoRadius;
+            pass.draw(command, recordSlot, width, height, resource->binding, *resource->mesh, push, d.palette);
+            used.push_back(d.id); ++buildingDrawn;
+        } catch (const std::invalid_argument&) { ++invalid; }
+    }
 }
 void VulkanMapPass::fades(int kind, std::vector<VulkanMapDraw> layer, std::vector<VulkanMapComposite> blends) {
     if (kind < VulkanMapLayerNone || kind > VulkanMapLayerOutgoing) throw std::invalid_argument("map_fade_layer_kind");
@@ -234,6 +319,7 @@ void VulkanMapPass::fades(int kind, std::vector<VulkanMapDraw> layer, std::vecto
 void VulkanMapPass::pump() {
     if (!queue) return;
     satellite.collect(completedSerial);   // free removed textures / used staging whose last submit finished
+    mainBuildings.collect(completedSerial); layerBuildings.collect(completedSerial);   // Step 7b: sky-cube staging
     queue->pump(completedSerial, uploadBudgetNs);
     for (size_t i = 0; i < watching.size();) {
         auto state = queue->state(watching[i]);
@@ -258,6 +344,8 @@ void VulkanMapPass::encode(VkCommandBuffer command, uint32_t width, uint32_t hei
     // Satellite mode: the raster quads (GLES SatelliteTiles.draw, opaque, before anything else; Map mode sends none).
     satellite.draw(command, width, height, logicalWidth, logicalHeight, transform, pitch, bearing);
     recordDraws(command, draws, path, width, height, logicalWidth, logicalHeight, transform);
+    if (mainBuildingsPrepared)
+        recordBuildings(command, mainBuildings, buildingDraws, width, height, logicalWidth, logicalHeight, transform);
 }
 // One ordered list into the given pass. Id 0 = a tile's ground cover (GLES groundTile); other ids need a Published binding.
 void VulkanMapPass::recordDraws(VkCommandBuffer command, const std::vector<VulkanMapDraw>& list, VulkanPathPass& pass,
@@ -285,6 +373,8 @@ void VulkanMapPass::encodeLayer(VkCommandBuffer command, uint32_t width, uint32_
         clear = {{((background >> 16) & 255) / 255.f, ((background >> 8) & 255) / 255.f, (background & 255) / 255.f, 1.f}};
     fade.begin(command, completedSerial, clear);
     recordDraws(command, layerDraws, layerPath, width, height, logicalWidth, logicalHeight, transform);
+    if (layerBuildingsPrepared)   // NativeGpuRenderer.drawOutgoingScene (MODE_3D): drawBuildingPass inside the layer
+        recordBuildings(command, layerBuildings, layerBuildingDraws, width, height, logicalWidth, logicalHeight, transform);
     fade.end(command);
     layerPainted = true; fadeUsed = true; ++fadeLayers;
 }
@@ -354,6 +444,9 @@ bool VulkanMapPass::fadeScissor(const VulkanMapComposite& c, uint32_t width, uin
 }
 void VulkanMapPass::submitted(uint64_t serial) {
     satellite.submitted(serial);   // this submission's uploads (staging readers) and drawn textures
+    // Step 7b: lighting slots / sky-cube uploads prepared for this submission (the slot recorded by encodeUploads).
+    if (mainBuildingsPrepared) { mainBuildings.submitted(recordSlot, serial); mainBuildingsPrepared = false; }
+    if (layerBuildingsPrepared) { layerBuildings.submitted(recordSlot, serial); layerBuildingsPrepared = false; }
     if (!queue) return;
     for (uint64_t id : used) queue->submitted(id, serial);
     if (fadeUsed) { fade.submitted(serial); fadeUsed = false; }   // the layer's last reader, for its destruction gate
@@ -366,6 +459,9 @@ bool VulkanMapPass::shutdown(bool deviceLost) {
         if (!queue->shutdown(completedSerial, deviceLost)) return false;
         queue.reset();
     }
+    // Step 7b: lighting buffers, sky cubes and descriptors come from `storage`; their last reader's fence gates destruction
+    // (false keeps them for a later retry, like the queue; a repeated shutdown of a released pass is a no-op).
+    if (!mainBuildings.shutdown(completedSerial, deviceLost) || !layerBuildings.shutdown(completedSerial, deviceLost)) return false;
     releaseTarget();
     satellite.shutdown();   // its images/staging come from `storage`: before the allocator goes
     if (device) storage.shutdown();
@@ -381,7 +477,9 @@ std::string VulkanMapPass::stats() const {
         " tiles=" + std::to_string(tiles.size()) + " paths=" + std::to_string(pathTile.size()) + " resident_kb=" + std::to_string(residentBytes >> 10) +
         " evicted=" + std::to_string(evictedTiles) + " stale=" + std::to_string(staleTiles) + " over=" + std::to_string(overBudget) +
         " fade_layers=" + std::to_string(fadeLayers) + " fades=" + std::to_string(fadeComposites) + " fade_skipped=" + std::to_string(fadeSkipped) +
-        " completed=" + std::to_string(completedSerial) + " physical_limit_mb=" + std::to_string(physicalLimit >> 20);
+        " completed=" + std::to_string(completedSerial) + " physical_limit_mb=" + std::to_string(physicalLimit >> 20) +
+        " bldg=" + std::to_string(buildingDrawn) + " bldg_missing=" + std::to_string(buildingMissing) +
+        " bldg_deferred=" + std::to_string(buildingDeferred) + " bldg_targets=" + (buildingTargets ? "1" : "0");
 }
 std::string VulkanMapPass::queueStats() const { return queue ? queue->record() : std::string(); }
 }

@@ -3,6 +3,7 @@
 #include "vulkan_path.hpp"
 #include "vulkan_fade.hpp"
 #include "vulkan_satellite.hpp"
+#include <functional>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -32,6 +33,17 @@ struct VulkanMapComposite {
     float clip[4]{0,0,1,1};
     bool full = false;
 };
+// Purpose (Step 7b, 2026-12-10): one tile's raised-building draw = GLES NativeGpuRenderer.drawBuildingPass ->
+// drawBuildings(id, tx, ty, unit, lift * rise, colours). Contract: id names a mesh admitted with offerBuildings (its
+// layout says legacy or terrain); tx/ty/unit = the tile placement; lift = unit / metres / distance * rise; aoRadius = the
+// tile's configureDaVinci AO radius (-1 = the frame lighting's); palette = per-material ARGB in the mesh's material order
+// (terrain only; 0 = vertex colour; empty = vertex colours). Verification: map host check vs VulkanBuildingPass directly.
+struct VulkanMapBuildingDraw {
+    uint64_t id = 0;
+    float tx = 0, ty = 0, unit = 1, lift = 0, aoRadius = -1;
+    std::vector<uint32_t> palette;
+};
+
 // Layer content for one frame: none, fading tiles on a transparent layer, or the outgoing scene on an opaque one.
 enum : int { VulkanMapLayerNone = 0, VulkanMapLayerTiles = 1, VulkanMapLayerOutgoing = 2 };
 
@@ -78,6 +90,16 @@ public:
     // 1 = queued/filling/published (+id event when published), 0 = back-pressure (retry next frame),
     // -1 = rejected by the canonical geometry validator (never admitted; caller marks the path failed).
     int offer(uint64_t tile, uint64_t id, VulkanFlatGeometry geometry, bool triangles);
+    // Step 7b: admit one tile's building mesh (exact GLES addBuildings bytes, legacy or terrain layout) into the same
+    // residency (tile LRU, protection, eviction) and answers as offer().
+    int offerBuildings(uint64_t tile, uint64_t id, std::vector<uint8_t> bytes, bool terrain);
+    // Step 7b: this frame's building draws for the swapchain pass and for the fade layer (drawn there only when a layer
+    // is painted), with one DaVinci lighting per frame (per-tile AO rides in each draw). Call after frame()/fades();
+    // frame() clears both lists.
+    void buildings(std::vector<VulkanMapBuildingDraw> main, std::vector<VulkanMapBuildingDraw> layer, DaVinciLighting light);
+    // Step 7b: the caller threw away a recorded command buffer before a successful submit (VulkanClearRenderer
+    // end/submit failure): building uploads and lighting slots recorded into it are not consumed.
+    void discardRecording();
     void retire(const std::vector<uint64_t>& ids);
     // Residency (native since 2026-12-09): beginFrame starts a planning frame and drops stale INCOMPLETE tiles (not touched
     // this frame or the previous one: their queued work is obsolete, Codex F4); touch marks a tile needed in this frame.
@@ -117,7 +139,13 @@ public:
     }
     void satRemove(uint64_t id) { satellite.remove(id); }
     void satFrame(std::vector<VulkanSatelliteDraw> list) { satellite.frame(std::move(list)); }
-    void encodeUploads(VkCommandBuffer command) { satellite.encodeUploads(command); }
+    // Outside any render pass, before encodeLayer: (Step 7b) each building pass that draws this frame first publishes its
+    // lighting into frame slot `slot` (VulkanClearRenderer's frame slot); then Satellite texture uploads and the passes'
+    // one-time sky-cube uploads are recorded. Requested buildings are never dropped silently (Codex review 2026-12-10):
+    // VK_NOT_READY = a slot's previous reader is unobserved, nothing recorded, the caller puts the frame off (bldg_deferred);
+    // any other non-success (no building pipelines, lighting/flush error) is returned unchanged. On any non-success the
+    // caller must also call discardRecording.
+    [[nodiscard]] VkResult encodeUploads(VkCommandBuffer command, uint32_t slot = 0);
     std::string satelliteStats() const { return satellite.stats(); }
     void submitted(uint64_t serial);
     void completed(uint64_t serial) { completedSerial = std::max(completedSerial, serial); }
@@ -156,6 +184,19 @@ private:
     VulkanFadeLayer fade;
     VulkanPathPass layerPath;
     VulkanSatellitePass satellite;   // Step 9: Satellite-mode raster (initialized with the allocator, pipeline per target)
+    // Step 7b: building passes for the swapchain pass and the fade layer pass (render-pass compatibility, like path /
+    // layerPath; Codex 2026-12-10). Each owns its two lighting slots and sky cube; both borrow the queue's published meshes.
+    VulkanBuildingPass mainBuildings, layerBuildings;
+    std::vector<VulkanMapBuildingDraw> buildingDraws, layerBuildingDraws;
+    DaVinciLighting lighting;
+    bool buildingTargets = false, mainBuildingsPrepared = false, layerBuildingsPrepared = false;
+    uint32_t recordSlot = 0;
+    uint64_t buildingDrawn = 0, buildingMissing = 0, buildingDeferred = 0;
+    void recordBuildings(VkCommandBuffer command, VulkanBuildingPass& pass, const std::vector<VulkanMapBuildingDraw>& list,
+                         uint32_t width, uint32_t height, uint32_t logicalWidth, uint32_t logicalHeight,
+                         VkSurfaceTransformFlagBitsKHR transform);
+    // Shared admission for paths and building meshes: residency records first, then the queue's own transactional offer.
+    int admit(uint64_t tile, uint64_t id, size_t size, bool building, const std::function<bool()>& queueOffer);
     int layerKind = VulkanMapLayerNone;
     std::vector<VulkanMapDraw> layerDraws;
     std::vector<VulkanMapComposite> composites;

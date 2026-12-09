@@ -186,7 +186,7 @@ int main(int argc, char** argv) {
             map.satUpload(5, tex, tex, pixels.rgb5551.data(), pixels.rgb5551.size(), pixels.rgba8.data(), pixels.rgba8.size());
             GlSat glsat(pixels, map.satelliteStats().find("format=rgba8") != std::string::npos);
             const float full[4]{0, 0, 1, 1};
-            auto before = [&](VkCommandBuffer command) { map.encodeUploads(command); };
+            auto before = [&](VkCommandBuffer command) { check(map.encodeUploads(command), "map_encode_uploads"); };
             auto record = [&](VkCommandBuffer command) { map.encode(command, size, size, size, size, VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR); };
             auto submitted = [&](uint64_t serial) { map.submitted(serial); };
             auto frame = [&](float pitch, float bearing, bool quad, const VulkanSatelliteDraw& shape) {

@@ -1,5 +1,6 @@
 #include "verify_vulkan_path_common.hpp"
 #include "vulkan_resource_queue.hpp"
+#include "bldg142.hpp"
 #include <cstdlib>
 
 // Purpose: exercise real standard-container allocation failures without a production fault API.
@@ -44,8 +45,10 @@ struct QueueTarget {
 // real VMA allocations and real GPU copies/draws; no synthetic geometry or enqueue-as-ready.
 // Verification: both index widths, metadata exceptions, back-pressure, stale epoch suppression,
 // retained published coverage, every GPU byte/guard, exact GLES pixels and pre-fence retention.
+// Step 7b (2026-12-10): optional second argument = a real style-73 VMP4 building tile (claude-review/bldg/s73-z15.bin);
+// with it, real building_mesh legacy12 + terrain32 bytes go through offerBuilding (the PASS line says whether it ran).
 int main(int argc,char** argv) {
-    if(argc!=2)return 2;
+    if(argc!=2 && argc!=3)return 2;
     try {
         int faults=0,fenceGuards=0,invalidLimits=0;
         for(int mode=0;mode<4;++mode) {
@@ -178,8 +181,60 @@ int main(int argc,char** argv) {
             require(target.pass->memory().committed()<=VulkanMemory::ceiling,"queue physical ceiling");
         }
         require(faults>=6,"metadata fault controls did not reach actual allocations");
+        // Step 7b: building meshes are their own entry kind (offerBuilding/buildingBinding), never paths.
+        std::string buildings="not_requested";
+        if(argc==3) {
+            std::vector<uint8_t> legacy,terrain;
+            building_mesh(read(argv[2]),{},legacy,&terrain);
+            require(!legacy.empty() && !terrain.empty(),"real building fixture produced no mesh");
+            VulkanFlatGeometry geometry{read(std::string(argv[1])+"/stroke.vertices"),read(std::string(argv[1])+"/stroke.indices16"),false,true};
+            Target target;target.initialize(geometry,true);
+            VulkanQueueLimits limits;   // the app's default admission window
+            QueueTarget scope(target,limits);auto& queue=scope.queue;
+            require(queue.offer(1,geometry,false),"building case path offer rejected");
+            require(queue.offerBuilding(2,legacy,false) && queue.offerBuilding(3,terrain,true),"real building meshes rejected");
+            auto rejects=[](auto&& call){ try { call(); } catch(const std::invalid_argument&) { return true; } return false; };
+            auto bad=terrain;bad.pop_back();
+            require(rejects([&]{queue.offerBuilding(1,legacy,false);}) && rejects([&]{queue.offer(2,geometry,false);}),"path/building id kinds mixed");
+            require(rejects([&]{queue.offerBuilding(4,{},false);}) && rejects([&]{queue.offerBuilding(5,bad,true);}) &&
+                    rejects([&]{queue.offerBuilding(6,std::vector<uint8_t>(limits.pendingBytes+36,0),false);}),"bad building admission accepted");
+            const size_t total=geometry.vertices.size()+geometry.indices.size()+legacy.size()+terrain.size();
+            require(queue.logicalBytes()==total && queue.pendingBytes()==total,"building ledger wrong");
+            for(int round=0;round<8 && !(queue.buildingBinding(2) && queue.buildingBinding(3) && queue.binding(1));++round) {
+                queue.pump(0);queue.awaitPreparation(5'000'000'000);
+            }
+            auto legacyGpu=queue.buildingBinding(2),terrainGpu=queue.buildingBinding(3);
+            require(legacyGpu && terrainGpu && queue.binding(1) && queue.failure()==VK_SUCCESS && queue.pendingBytes()==0,"building meshes not published");
+            require(!queue.binding(2) && !queue.binding(3) && !queue.buildingBinding(1),"path/building bindings crossed");
+            auto wantLegacy=VulkanBuildingMesh::describe(legacy,false),wantTerrain=VulkanBuildingMesh::describe(terrain,true);
+            require(legacyGpu->mesh->count==wantLegacy.count && !legacyGpu->mesh->terrain && terrainGpu->mesh->count==wantTerrain.count &&
+                    terrainGpu->mesh->terrain && terrainGpu->mesh->materials==wantTerrain.materials &&
+                    terrainGpu->mesh->runs.size()==wantTerrain.runs.size() && terrainGpu->binding.bytes==terrain.size() &&
+                    legacyGpu->binding.bytes==legacy.size(),"published building metadata differs");
+            check(target.pass->memory().readback(terrain.size()+32,scope.vertexCopy),"building_vertex_copy");
+            auto gpu=terrainGpu->binding;
+            const float clip[]{0,0,1,1};
+            auto flat=make_flat_push(size,size,0,0,0,size,size,clip,0,0xff276fc0);
+            auto before=[&](VkCommandBuffer command) {
+                VkBufferCopy copy{gpu.offset-16,0,scope.vertexCopy.size};
+                target.api.vkCmdCopyBuffer(command,gpu.vertices,scope.vertexCopy.buffer,1,&copy);
+            };
+            auto submitted=[&](uint64_t serial) {
+                queue.submitted(3,serial);queue.retire(3);queue.collect(target.completedSerial);
+                require(queue.retiredBytes()==terrain.size(),"pending building reader freed or uncharged");++fenceGuards;
+            };
+            target.draw(flat,[](VkCommandBuffer){},before,submitted);
+            check(target.pass->memory().invalidate(scope.vertexCopy),"building_vertex_invalidate");
+            target.bytes(terrain,scope.vertexCopy);   // exact bytes + both 16-byte guards
+            queue.collect(target.completedSerial);
+            require(queue.state(3)==VulkanResourceQueue::State::Missing && queue.retiredBytes()==0,"completed building reader not collected");
+            require(queue.buildingBinding(2) && queue.binding(1),"building retirement removed another entry");
+            require(queue.shutdown(target.completedSerial) && queue.logicalBytes()==0 && queue.pendingBytes()==0,"building shutdown retained resources");
+            buildings="legacy12,terrain32,kinds,rejects,metadata,bytes,fence";
+        }
         std::cout << "VULKAN_RESOURCE_QUEUE_PASS index16_32 metadata_faults=" << faults << " fence_guards=" << fenceGuards
-            << " invalid_limits=" << invalidLimits << " bounds batches split_budget time_slice batch_retire paged publication epoch retained_coverage pixels bytes guards shutdown\n";
+            << " invalid_limits=" << invalidLimits << " bounds batches split_budget time_slice batch_retire paged publication epoch retained_coverage pixels bytes guards shutdown"
+            << " buildings=" << buildings << '\n';
         return 0;
     }catch(const std::exception& error){metadataFailAfter=-1;std::cerr << "FAIL " << error.what() << '\n';return 1;}
 }

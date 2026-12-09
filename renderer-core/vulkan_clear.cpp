@@ -570,7 +570,18 @@ WsiResult VulkanClearRenderer::draw(uint32_t width, uint32_t height) {
     render.renderPass = renderPass; render.framebuffer = image.framebuffer; render.renderArea.extent = extent;
     render.clearValueCount = map ? 2 : 1; render.pClearValues = clears;
     // Step 9: new Satellite textures (copy + mip blits) are recorded first, outside any render pass.
-    if (map) map->encodeUploads(frame.command);
+    // Step 7b: the frame slot picks the building lighting uniform slot (two, like `frames`). VK_NOT_READY (a slot still read
+    // by an unobserved submit; the map recorded nothing) puts this frame off like acquired_present_fence; any other result is
+    // fatal (requested 3D buildings are never dropped). The recording is ended before the next draw's pool reset (NVIDIA
+    // guidance in Mesa MR 27220: End, then Reset, a recording command buffer) and the map forgets its prepared slots.
+    if (map) {
+        VkResult uploads = map->encodeUploads(frame.command, currentFrame);
+        if (uploads != VK_SUCCESS) {
+            api.vkEndCommandBuffer(frame.command); map->discardRecording();
+            if (uploads == VK_NOT_READY) return {WsiAction::Deferred, uploads, "map_building_slot"};
+            return failure("map_encode_uploads", uploads);
+        }
+    }
     // Step 6b fades: the layer pass (GLES beginLayer..endLayer) is recorded before the swapchain pass.
     if (map) map->encodeLayer(frame.command, extent.width, extent.height, logicalExtent.width, logicalExtent.height, preTransform);
     api.vkCmdBeginRenderPass(frame.command, &render, VK_SUBPASS_CONTENTS_INLINE);
@@ -581,16 +592,17 @@ WsiResult VulkanClearRenderer::draw(uint32_t width, uint32_t height) {
                             logicalExtent.height, preTransform);
     api.vkCmdEndRenderPass(frame.command);
     result = api.vkEndCommandBuffer(frame.command);
-    if (result != VK_SUCCESS) return failure("end_commands", result);
+    // Step 7b: a recorded-but-never-submitted command buffer must not count as the building sky-cube upload.
+    if (result != VK_SUCCESS) { if (map) map->discardRecording(); return failure("end_commands", result); }
     VkPipelineStageFlags stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
     VkSubmitInfo submit{}; submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     submit.waitSemaphoreCount = 1; submit.pWaitSemaphores = &frame.acquired; submit.pWaitDstStageMask = &stage;
     submit.commandBufferCount = 1; submit.pCommandBuffers = &frame.command;
     submit.signalSemaphoreCount = 1; submit.pSignalSemaphores = &image.rendered;
     result = api.vkResetFences(device, 1, &frame.submitted);
-    if (result != VK_SUCCESS) return failure("reset_submit_fence", result);
+    if (result != VK_SUCCESS) { if (map) map->discardRecording(); return failure("reset_submit_fence", result); }
     result = api.vkQueueSubmit(queue, 1, &submit, frame.submitted);
-    if (result != VK_SUCCESS) return failure("submit", result);
+    if (result != VK_SUCCESS) { if (map) map->discardRecording(); return failure("submit", result); }
     frame.submitPending = true; frame.acquirePending = false;
     // Purpose: correlate actual submissions with protected frame/image slots, without
     // per-draw upload logging. Invocation: successful submit, first and once per second.

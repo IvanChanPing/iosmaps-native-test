@@ -18,7 +18,7 @@ target_link_libraries(iosmaps_renderer PRIVATE z GLESv3)
 # owns WSI and the opaque diagnostic path. Full scene/path/fade/queue integration is a later gate.
 # Validation/fault injection are restricted to Debug builds.
 # Verification: host probe matrix, JNI syntax and ELF dependency checks; Android build via CI.
-add_library(iosmaps_vulkan SHARED vulkan_probe.cpp vulkan_clear.cpp vulkan_flat.cpp vulkan_path.cpp vulkan_fade.cpp vulkan_resource_queue.cpp vulkan_map.cpp vulkan_memory.cpp vulkan_satellite.cpp vulkan_jni.cpp third_party/volk/volk.c)
+add_library(iosmaps_vulkan SHARED vulkan_probe.cpp vulkan_clear.cpp vulkan_flat.cpp vulkan_path.cpp vulkan_fade.cpp vulkan_resource_queue.cpp vulkan_map.cpp vulkan_memory.cpp vulkan_satellite.cpp vulkan_building.cpp vulkan_jni.cpp third_party/volk/volk.c)
 target_compile_features(iosmaps_vulkan PRIVATE cxx_std_17)
 target_compile_options(iosmaps_vulkan PRIVATE -O2)
 target_compile_definitions(iosmaps_vulkan PRIVATE VK_NO_PROTOTYPES VK_USE_PLATFORM_ANDROID_KHR)
@@ -32,7 +32,7 @@ target_link_libraries(iosmaps_vulkan PRIVATE android log dl)
 find_program(IOSMAPS_GLSLC NAMES glslc HINTS "${CMAKE_ANDROID_NDK}/shader-tools/linux-x86_64" REQUIRED)
 set(IOSMAPS_VK_SHADER_DIR "${CMAKE_CURRENT_SOURCE_DIR}/android-demo/app/src/main/shaders")
 set(IOSMAPS_VK_GENERATED "${CMAKE_CURRENT_BINARY_DIR}/vulkan-shaders")
-foreach(family flat path fade sat)
+foreach(family flat path fade sat building)
   foreach(stage vert frag)
     set(output "${IOSMAPS_VK_GENERATED}/${family}.${stage}.inc")
     add_custom_command(OUTPUT "${output}"

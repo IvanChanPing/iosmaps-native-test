@@ -18,7 +18,10 @@ VulkanResourceQueue::VulkanResourceQueue(VulkanMemory& memory,uint64_t value,Vul
 // Verification: real payload bounds and20 injected standard-container allocation failures.
 bool VulkanResourceQueue::offer(uint64_t id,VulkanFlatGeometry geometry,bool triangles) {
     if (closing || failed!=VK_SUCCESS || !id) return false;
-    if (entries.count(id)) return entries.at(id)->state!=State::Retired && !entries.at(id)->obsolete;
+    if (entries.count(id)) {
+        if (entries.at(id)->building) throw std::invalid_argument("queue_id_kind_mismatch");   // Step 7b: kinds never mix
+        return entries.at(id)->state!=State::Retired && !entries.at(id)->obsolete;
+    }
     geometry.validate();size_t bytes=geometry.vertices.size()+geometry.indices.size();
     if (pendingJobs>=limits.jobs || entries.size()>=limits.entries || bytes>limits.pendingBytes-pending ||
             bytes>limits.logicalBytes-logical) return false;
@@ -28,6 +31,26 @@ bool VulkanResourceQueue::offer(uint64_t id,VulkanFlatGeometry geometry,bool tri
     queued.push_back(entry);
     try { entries.emplace(id,entry); } catch (...) { queued.pop_back();throw; }
     logical+=bytes;pending+=bytes;++pendingJobs;
+    return true;
+}
+// Purpose: Step 7b building-mesh admission (see header). Same two-container commit and ledger as offer().
+bool VulkanResourceQueue::offerBuilding(uint64_t id,std::vector<uint8_t> bytes,bool terrain) {
+    if (closing || failed!=VK_SUCCESS || !id) return false;
+    if (entries.count(id)) {
+        const auto& known=entries.at(id);
+        if (!known->building) throw std::invalid_argument("queue_id_kind_mismatch");
+        return known->state!=State::Retired && !known->obsolete;
+    }
+    // GLES uploads a mesh only when it has bytes; one larger than the pending window could never be admitted.
+    if (bytes.empty() || bytes.size()>limits.pendingBytes) throw std::invalid_argument("building_bytes_outside_queue_limit");
+    VulkanBuildingMesh mesh=VulkanBuildingMesh::describe(bytes,terrain);
+    const size_t size=bytes.size();
+    if (pendingJobs>=limits.jobs || entries.size()>=limits.entries || size>limits.pendingBytes-pending ||
+            size>limits.logicalBytes-logical) return false;
+    auto entry=std::make_shared<Entry>(id,std::move(bytes),std::move(mesh));
+    queued.push_back(entry);
+    try { entries.emplace(id,entry); } catch (...) { queued.pop_back();throw; }
+    logical+=size;pending+=size;++pendingJobs;
     return true;
 }
 // Purpose: remove the pending charge exactly once after publication/cancel acknowledgement.
@@ -99,7 +122,7 @@ void VulkanResourceQueue::pump(uint64_t completedSerial,uint64_t budgetNs) {
                 std::chrono::steady_clock::now()-sliceStart).count())>=budgetNs) { ++sliceStops;break; }
         VkResult result=VK_SUCCESS,originalReservation=VK_SUCCESS;bool pressure=false;
         for (int attempt=0;attempt<2;++attempt) {
-            result=storage.reserveUpload(entry->source.vertices.size(),VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,entry->vertices);
+            result=storage.reserveUpload(entry->vertexBytes().size(),VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,entry->vertices);
             if (result==VK_SUCCESS && !entry->source.indices.empty())
                 result=storage.reserveUpload(entry->source.indices.size(),VK_BUFFER_USAGE_INDEX_BUFFER_BIT,entry->indices);
             allocationNs+=entry->vertices.allocationNs+entry->indices.allocationNs;
@@ -131,14 +154,14 @@ void VulkanResourceQueue::pump(uint64_t completedSerial,uint64_t budgetNs) {
         for (const auto& item : *batch) {
             Entry* entry=item.get();
             if (filled==VK_SUCCESS && !cancelled.load()) {
-                filled=memory->fillUpload(entry->source.vertices,entry->vertices);
-                entry->copied+=entry->source.vertices.size();
+                filled=memory->fillUpload(entry->vertexBytes(),entry->vertices);
+                entry->copied+=entry->vertexBytes().size();
             }
             if (filled==VK_SUCCESS && !entry->source.indices.empty() && !cancelled.load()) {
                 filled=memory->fillUpload(entry->source.indices,entry->indices);
                 entry->copied+=entry->source.indices.size();
             }
-            std::vector<uint8_t>().swap(entry->source.vertices);std::vector<uint8_t>().swap(entry->source.indices);
+            std::vector<uint8_t>().swap(entry->vertexBytes());std::vector<uint8_t>().swap(entry->source.indices);
         }
         return filled;
     });
@@ -153,13 +176,23 @@ void VulkanResourceQueue::awaitPreparation(uint64_t waitNs) { if (job) job->poll
 VulkanResourceQueue::State VulkanResourceQueue::state(uint64_t id) const {
     auto found=entries.find(id);return found==entries.end() ? State::Missing : found->second->state;
 }
+bool VulkanResourceQueue::sameKind(uint64_t id, bool building) const {
+    auto found=entries.find(id);return found==entries.end() || found->second->building==building;
+}
 // Purpose: expose only actual host-published GPU bindings to cohort/draw planning.
 // Invocation: render owner before recording. Contract: queued/filling/retired yields no
 // binding; caller retains selected resources until submission. Verification: no early promotion.
 std::optional<VulkanPathBinding> VulkanResourceQueue::binding(uint64_t id) const {
-    auto found=entries.find(id);if(found==entries.end() || found->second->state!=State::Published)return std::nullopt;
+    auto found=entries.find(id);
+    if(found==entries.end() || found->second->building || found->second->state!=State::Published)return std::nullopt;
     const auto& e=*found->second;
     return VulkanPathBinding{e.vertices.buffer,e.indices.buffer,e.vertices.offset,e.indices.offset,e.count,e.wide,e.stroke,e.direct,true};
+}
+std::optional<VulkanResourceQueue::BuildingResource> VulkanResourceQueue::buildingBinding(uint64_t id) const {
+    auto found=entries.find(id);
+    if(found==entries.end() || !found->second->building || found->second->state!=State::Published)return std::nullopt;
+    const auto& e=*found->second;
+    return BuildingResource{VulkanBuildingBinding{e.vertices.buffer,e.vertices.offset,e.bytes,true},&e.mesh};
 }
 // Purpose: tie resource retirement to successful submissions, not record/enqueue time.
 // Invocation: after actual queue success. Contract: published ID and nonzero serial required;
