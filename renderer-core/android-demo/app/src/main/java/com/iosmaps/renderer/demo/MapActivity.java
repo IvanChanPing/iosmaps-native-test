@@ -35,9 +35,35 @@ public final class MapActivity extends Activity {
     private LinearLayout controlsRef; private TextView statusRef;
     private static final int REQ_LOCATION = 41, REQ_NOTIFICATIONS = 42;
 
+    // CI harness (Claude 2026-12-09, Build 2 Vulkan-vs-GLES emulator gate; debug builds only - Flutter-style debug trust
+    // boundary for intent extras). "testTune" = "KEY=VALUE,KEY=VALUE": live-key overrides applied before the map and its
+    // backend probe exist (the app replaces its rules with main's copy, which carries no Vulkan keys). Logged to DiagLog.
+    private void applyTestTune(android.content.Intent intent) {
+        String spec = intent == null ? null : intent.getStringExtra("testTune");
+        if (spec == null || spec.isEmpty()) return;
+        java.util.HashMap<String, Double> tune = new java.util.HashMap<>();
+        for (String part : spec.split(",")) {
+            int eq = part.indexOf('=');
+            double value = Double.NaN;
+            if (eq > 0) try { value = Double.parseDouble(part.substring(eq + 1).trim()); } catch (NumberFormatException ignored) { }
+            if (Double.isFinite(value)) tune.put(part.substring(0, eq).trim(), value);
+            else DiagLog.log("ci testTune rejected part=" + part);
+        }
+        com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.setTestTune(tune);
+        DiagLog.log("ci testTune " + tune);
+    }
+    // "vkDiagnostic" = true: press the Debug "Vulkan clear test" once the backend probe accepted the device (retry 1 s, max 60).
+    private void startVulkanDiagnostic(int attempt) {
+        if (isFinishing() || isDestroyed()) return;
+        if (map.testVulkanClear(false)) { DiagLog.log("ci vkDiagnostic started attempt=" + attempt); return; }
+        if (attempt >= 60) { DiagLog.log("ci vkDiagnostic gave_up attempts=" + attempt); return; }
+        map.postDelayed(() -> startVulkanDiagnostic(attempt + 1), 1000);
+    }
+
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
         DiagLog.init(this);   // DEBUG perf trace upload (Claude 2026-12-01)
+        if (BuildConfig.DEBUG) applyTestTune(getIntent());   // CI harness, before the map + backend probe exist
         // Purpose/Visual: full-screen map under transparent bars, with contrasting system icons.
         // Invocation: activity creation. Contract: native window APIs only; API guards preserve 26-29;
         // UI insets belong to the separate layer below. Verification: javac/source; device UI unexercised.
@@ -64,6 +90,7 @@ public final class MapActivity extends Activity {
         }
         FrameLayout root = new FrameLayout(this);
         map = new NativeMapView(this);
+        if (BuildConfig.DEBUG && getIntent().getBooleanExtra("vkDiagnostic", false)) startVulkanDiagnostic(0);   // CI harness
         // Reopen where the user left off (Claude 2026-12-01): saved-instance state first, else the last camera
         // stored on pause (Apple Maps / Google Maps reopen at the last place).
         if (state != null) map.restoreCamera(state);

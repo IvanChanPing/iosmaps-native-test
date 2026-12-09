@@ -65,9 +65,13 @@ object FlyoverRules {
     fun removeListener(listener: Runnable) { listeners.remove(listener) }
 
     /** Live setting lookups (rules "tune" object, else the caller's built-in default). */
-    fun int(key: String, def: Int): Int = current.tune[key]?.toInt() ?: def
-    fun long(key: String, def: Long): Long = current.tune[key]?.toLong() ?: def
-    fun dbl(key: String, def: Double): Double = current.tune[key] ?: def
+    /** CI harness (debug builds only; set by MapActivity's "testTune" extra before the map exists): wins over the served
+     *  rules and the caller's default, so an emulator run can set TESTAPP_* keys the rules on main do not carry. Intent
+     *  extras are a debug-only trust boundary (Flutter does the same); never persisted, always empty in release. */
+    @Volatile var testTune: Map<String, Double> = emptyMap()
+    fun int(key: String, def: Int): Int = (testTune[key] ?: current.tune[key])?.toInt() ?: def
+    fun long(key: String, def: Long): Long = (testTune[key] ?: current.tune[key])?.toLong() ?: def
+    fun dbl(key: String, def: Double): Double = testTune[key] ?: current.tune[key] ?: def
 
     /** Once per process (= per app open). Never blocks the caller. */
     fun refreshOnce(filesDir: File, log: (String) -> Unit = {}) {
