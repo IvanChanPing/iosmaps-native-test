@@ -1,5 +1,6 @@
 # Changelog
 
+- 2026-12-09: Test builds now write one clear line whenever street names start or stop being drawn (with the reason), and one summary each time names are picked, instead of a once-a-second sample.
 - 2026-12-09: Test builds now record why street names are not drawn, so missing names can be tracked down; phones using the app are unchanged.
 - 2026-12-09: The map draws faster when no route is shown: the route layer no longer saves and restores graphics settings on frames where it has nothing to draw.
 - 2026-12-09: Test-only: a real-phone screenshot test (Firebase Test Lab) that opens the map at one spot and saves pictures; phones using the app are unchanged.

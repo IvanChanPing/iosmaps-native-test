@@ -121,19 +121,28 @@ final class MapRoadLabels {
     // come from the same rendered frame. Word quads preserve native whole-label visibility semantics.
     // Visual: names and halos ease in/out together; ordinary redraws preserve opacity.
     // Verification: parser/order/projection checks; GL output and phone gestures await authorized build.
-    // DBG/labels (Claude 2026-12-09, debugging-mode, REMOVE after the fix): emulator run 48228954518 drew streets but no
-    // names, and roadLabelDiag never logged, so draw() always left early. Once a second this says which early exit was
-    // taken and whether the drawn tiles carry any road/place names at all, and how many label stagings finished.
-    private long dbgLabelsAt;
-    private void dbgLabelsEmpty(String why, List<NativeGpuRenderer.Tile> tiles, LabelStager.Staged staged, float zoom) {
-        long now = System.nanoTime();
-        if (now - dbgLabelsAt < 1_000_000_000L) return;
-        dbgLabelsAt = now;
+    // Label pass state line (Claude 2026-12-09; replaces the temporary DBG/labels line). Emulator run 48228954518 drew
+    // streets but no names and roadLabelDiag never logged: draw() left early every frame with no record of why.
+    // Research (user-asked): AOSP commit 2200f3d5c5aa "Add logs and traces when draw doesn't run" logs only when the
+    // draw switches state, with the reason, plus a trace mark. So: one "labelPass" line when the pass changes between
+    // drawing / noSheet (road styles not loaded) / noStaged (no names picked yet or none found), with the drawn tiles'
+    // name counts; per-state frame counts since the previous line (nothing lost between lines); and a Perfetto counter
+    // track "labels.state" (0 drawing, 1 noSheet, 2 noStaged; API 29+). GL thread only.
+    private String passState = "";
+    private final int[] passFrames = new int[3];
+    private void passState(String state, int code, List<NativeGpuRenderer.Tile> tiles, LabelStager.Staged staged, float zoom) {
+        passFrames[code]++;
+        if (state.equals(passState)) return;
+        if (android.os.Build.VERSION.SDK_INT >= 29) android.os.Trace.setCounter("labels.state", code);
         int roads = 0, places = 0;
         for (NativeGpuRenderer.Tile tile : tiles) { roads += tile.geometry.labels.length; places += tile.geometry.places.length; }
-        DiagLog.log("DBG/labels empty why=" + why + " tiles=" + tiles.size() + " roadLabels=" + roads + " places=" + places
+        DiagLog.log("labelPass state=" + state + " was=" + (passState.isEmpty() ? "start" : passState)
+                + " framesDrawing=" + passFrames[0] + " framesNoSheet=" + passFrames[1] + " framesNoStaged=" + passFrames[2]
+                + " tiles=" + tiles.size() + " roadLabels=" + roads + " places=" + places
                 + " staged=" + (staged == null ? "null" : String.valueOf(staged.entries.size()))
                 + " stages=" + stager.diagStages + " zoom=" + zoom);
+        passState = state;
+        java.util.Arrays.fill(passFrames, 0);
     }
 
     boolean draw(NativeGpuRenderer.Scene snapshot, List<NativeGpuRenderer.Tile> tiles, int width, int height, float zoom,
@@ -141,7 +150,7 @@ final class MapRoadLabels {
         if (width <= 0 || height <= 0) return false;
         this.width = width; this.height = height;
         IosRoadStyles sheet = IosRoadStyles.loaded();
-        if (sheet == null) { dbgLabelsEmpty("noSheet", tiles, null, zoom); return false; }
+        if (sheet == null) { passState("noSheet", 1, tiles, null, zoom); return false; }
         IosLabelAppearance appearance = sheet.labelAppearance;
         double fadeMillis = com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_LABEL_FADE_MS", 300d);
         // TESTAPP_LABEL_TEXT_SP controls displayed road-name size (native10 fallback); rasters stay 13sp.
@@ -167,7 +176,8 @@ final class MapRoadLabels {
         if (staged != null) wanted.addAll(staged.wanted);
         rasters.retain(wanted);
         if ((staged == null || staged.entries.isEmpty()) && fades.isEmpty() && placeFades.isEmpty()
-                && occlusion.isEmpty() && hiddenEntries.isEmpty()) { dbgLabelsEmpty("noStaged", tiles, staged, zoom); trim(); return stagingDue; }
+                && occlusion.isEmpty() && hiddenEntries.isEmpty()) { passState("noStaged", 2, tiles, staged, zoom); trim(); return stagingDue; }
+        passState("drawing", 0, tiles, staged, zoom);
         initialize();
         gl.begin(snapshot, width, height);
         occlusion.beginFrame(snapshot, camera, depthVersion, width, height);

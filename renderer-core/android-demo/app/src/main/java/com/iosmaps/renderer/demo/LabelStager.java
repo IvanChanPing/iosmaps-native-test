@@ -151,18 +151,51 @@ final class LabelStager {
                 }
                 input = pendingInput; pendingInput = null;
             }
+            long started = System.nanoTime();
+            Staged staged = null;
+            String failure = null;
             try {
-                long started = System.nanoTime();
-                Staged staged = stage(input, started);
+                staged = stage(input, started);
                 latest.set(staged);
                 diagStages++; diagStageNanosMax = Math.max(diagStageNanosMax, staged.nanos);
             } catch (RuntimeException error) {
+                failure = error.toString();
                 DiagLog.log("labelStage failed " + error);
             } finally {
+                logStage(input, staged, failure, started);
                 synchronized (lock) { running = false; }
                 Runnable callback = wake;
                 if (callback != null) callback.run();
             }
+        }
+    }
+
+    // Canonical staging line (Claude 2026-12-09, user-asked logging research: Stripe/brandur canonical log lines = one
+    // key=value line per unit of work, written in finally, guarded so logging can never break the work; PostHog/
+    // Honeycomb = keep every failure/slow case, sample the boring ones). One staging = one unit of work. Logged:
+    // the first staging, every failure, every slow one (> 50 ms), and whenever the result flips between "names
+    // found" and "no names"; quiet stagings are only counted (quietSince=). Worker thread; DiagLog is bounded+async.
+    private Boolean lastStageEmpty;   // worker thread only
+    private long stagesQuiet;         // worker thread only
+    private void logStage(Input in, Staged staged, String failure, long started) {
+        try {
+            long nanos = System.nanoTime() - started;
+            boolean empty = staged == null || staged.entries.isEmpty();
+            boolean flipped = lastStageEmpty == null || lastStageEmpty != empty;
+            lastStageEmpty = empty;
+            if (failure == null && !flipped && nanos <= 50_000_000L) { stagesQuiet++; return; }
+            int roads = 0, places = 0;
+            for (NativeGpuRenderer.Tile tile : in.tiles) { roads += tile.geometry.labels.length; places += tile.geometry.places.length; }
+            DiagLog.log("labelStage n=" + diagStages + " ms=" + String.format(java.util.Locale.ROOT, "%.1f", nanos / 1e6)
+                    + " tiles=" + in.tiles.length + " roadLabels=" + roads + " places=" + places
+                    + " entries=" + (staged == null ? -1 : staged.entries.size())
+                    + " culled=" + (staged == null ? -1 : staged.culled) + " bent=" + (staged == null ? -1 : staged.bent)
+                    + " offPath=" + (staged == null ? -1 : staged.offPath)
+                    + " zoom=" + in.zoom + " size=" + in.width + "x" + in.height + " quietSince=" + stagesQuiet
+                    + (failure == null ? "" : " failed=" + failure));
+            stagesQuiet = 0;
+        } catch (RuntimeException logError) {
+            android.util.Log.w("LabelStager", "labelStage log line failed", logError);   // never break staging for a log line
         }
     }
 
