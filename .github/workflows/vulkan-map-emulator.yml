@@ -7,7 +7,8 @@
 # Vulkan phase uses the debug-only key TESTAPP_VK_ALLOW_CPU=1. Keys reach the app through the debug-only MapActivity extra
 # testTune (the app replaces its rules with main's copy, which has no Vulkan keys); vkDiagnostic=true presses the Debug
 # "Vulkan clear test" once the backend probe accepted the device. Both phases start from the same default camera (fresh
-# install, no taps). Pixels are a software-GPU rendering; timings are not phone timings.
+# install, no taps). allowNoMsaa=true: the emulator offers no multisampled GL surface (run 48351610382 crashed at startup
+# without it). Pixels are a software-GPU rendering; timings are not phone timings.
 # Verification: the run's artifact (screenshots + logcat + apk hash) is the only proof of what rendered.
 name: Vulkan map vs GLES on emulator
 
@@ -113,12 +114,12 @@ jobs:
             adb shell settings put global hide_error_dialogs 1
             { adb shell pm list features | grep -i vulkan; adb shell cmd gpu vkjson; } > capture/guest-vulkan.txt 2>&1 || true
             adb shell log -t DBG/ci "phase gles start"
-            adb shell am start -W -n com.iosmaps.renderer.demo/.MapActivity > capture/am-start-gles.txt
+            adb shell am start -W -n com.iosmaps.renderer.demo/.MapActivity --ez allowNoMsaa true > capture/am-start-gles.txt
             sleep 45; adb shell am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS > /dev/null; adb exec-out screencap -p > capture/gles-45s.png
             sleep 45; adb exec-out screencap -p > capture/gles-90s.png
             adb shell input keyevent KEYCODE_HOME; sleep 3; adb shell am force-stop com.iosmaps.renderer.demo
             adb shell log -t DBG/ci "phase vulkan start"
-            adb shell am start -W -n com.iosmaps.renderer.demo/.MapActivity --es testTune "TESTAPP_VK_MAP=1,TESTAPP_VK_ALLOW_CPU=1" --ez vkDiagnostic true > capture/am-start-vulkan.txt
+            adb shell am start -W -n com.iosmaps.renderer.demo/.MapActivity --ez allowNoMsaa true --es testTune "TESTAPP_VK_MAP=1,TESTAPP_VK_ALLOW_CPU=1" --ez vkDiagnostic true > capture/am-start-vulkan.txt
             sleep 45; adb shell am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS > /dev/null; adb exec-out screencap -p > capture/vulkan-45s.png
             sleep 45; adb exec-out screencap -p > capture/vulkan-90s.png
             adb logcat -d > capture/logcat.txt

@@ -1152,9 +1152,19 @@ final class NativeGpuRenderer extends MapRenderCoordinator implements GLSurfaceV
         }
         if (best == null && overCap != null) { best = overCap; samples = overSamples; }   // only >4x offered: smallest of those
         DiagLog.log("egl msaa chosen=" + samples + " maxAvailable=" + maxAvailable);
+        // Test-only fallback (Claude 2026-12-09, ported unchanged from claude/nav-screens): the GitHub emulator's software GPU
+        // offers no config with samples > 0 (Build 2 run 48351610382: "Multisampled map surface unavailable" at startup in
+        // both phases). Only when MapActivity got the launch extra allowNoMsaa=true is a no-antialiasing config accepted;
+        // phones keep the explicit failure.
+        if (best == null && allowNoMsaa && count[0] > 0) {
+            best = configs[0];
+            DiagLog.log("egl msaa fallback samples=0 (allowNoMsaa test extra)");
+        }
         if (best == null) throw new IllegalStateException("Multisampled map surface unavailable");
         return best;
     }
+    /** Set by MapActivity from the test launch extra "allowNoMsaa" (emulator workflows only). */
+    static volatile boolean allowNoMsaa;
 
     private static native long create();
     private static native void destroy(long owner, boolean current);
