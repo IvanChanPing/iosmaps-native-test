@@ -160,18 +160,27 @@ jobs:
           grep -qE 'tile 14/4823/6158 style 1 attempt=[0-9]+ status=200' capture/core-lines.txt
           grep -qE 'decode ms=.*polygons shapes=[1-9]' capture/core-lines.txt
           grep -qE 'vk upload vertices=[1-9]' capture/core-lines.txt
+          # Charter numbers (journal DESIGN CHARTER rules 1, 3, 5): one buffer per upload, CPU vertices freed after upload,
+          # time from start to the tile's first frame logged.
+          grep -qE 'vk upload vertices=[1-9].* buffers=1 ms=[0-9.]+ cpu vertex bytes held after upload=0([^0-9]|$)' capture/core-lines.txt || { echo 'upload line lacks buffers=1 / CPU bytes held 0'; exit 1; }
+          if grep -E 'cpu vertex bytes held after upload=[1-9]' capture/core-lines.txt; then echo 'CPU vertices kept after upload'; exit 1; fi
+          grep -qE 'tile frame ms since start=[0-9]+' capture/core-lines.txt
           # Before HOME: a frame carrying the tile. After the PHASE_RESUME_START marker: a NEW one (new surface, new upload).
           # Single awk calls, no pipes: `awk | grep -q` under pipefail can fail on SIGPIPE when grep exits early.
           M=$(awk '/coreci *: PHASE_RESUME_START/ { print NR; exit }' "$L")
           [[ -n "$M" ]] || { echo 'resume marker missing'; exit 1; }
           awk -v pid="$PID" -v m="$M" 'NR < m && $3 == pid && /iosmapscore *: frame presented with scene vertices=[1-9]/ { f = 1 } END { exit !f }' "$L" || { echo 'no tile frame before HOME'; exit 1; }
-          awk -v pid="$PID" -v m="$M" 'NR > m && $3 == pid && /iosmapscore *: frame presented with scene vertices=[1-9]/ { f = 1 } END { exit !f }' "$L" || { echo 'no tile frame after resume'; exit 1; }
+          # After the marker the surface must first be released (the app really left the screen), then a new tile frame.
+          RS=$(awk -v pid="$PID" -v m="$M" 'NR > m && $3 == pid && /iosmapscore *: render surface released/ { print NR; exit }' "$L")
+          [[ -n "$RS" ]] || { echo 'surface not released after HOME'; exit 1; }
+          awk -v pid="$PID" -v m="$RS" 'NR > m && $3 == pid && /iosmapscore *: frame presented with scene vertices=[1-9]/ { f = 1 } END { exit !f }' "$L" || { echo 'no tile frame after resume'; exit 1; }
 
       # Scenario 2 (recovery path, the CI run 48576626394 failure), all through user-level actions: Airplane mode is toggled
       # in the Settings screen (.github/scripts/core_airplane.py taps the row; user's UI-first rule), power key to sleep,
       # wake + swipe to unlock, Settings in front while the network comes back, then the app brought back. Same process.
-      # Required: an offline failure before sleep; NO attempt START line between each pause and the following resume
-      # (app logs "lifecycle resumed=0/1" and "<what> attempt=N start"; one finishing in flight is allowed);
+      # Required: an offline failure before sleep; NO request ADMITTED (logged "<what> attempt=N start") while the last
+      # lifecycle state is paused. Admission is what is ordered; a transfer admitted just before a pause may begin after it
+      # (core.cpp admit, Astra review F3); one finishing in flight is allowed;
       # after the final resume manifest 200, tile 200, a tile-bearing frame; no native ERROR, no crash.
       - name: Check recovery after offline start, screen-off and Settings
         run: |
@@ -198,7 +207,7 @@ jobs:
               else if ($0 ~ / attempt=[0-9]+ start seq=/) ev = "S"; else if ($0 ~ / held .paused. seq=/) ev = "H"
               if (ev != "") print s, ev, NR }' "$L2" | sort -n > capture/s2-seq.txt
           cat capture/s2-seq.txt
-          awk 'BEGIN { st = "P" } $2 == "P" || $2 == "R" { st = $2 } $2 == "S" && st != "R" { print "scenario 2: attempt started while paused, seq " $1; bad = 1 } END { exit bad }' capture/s2-seq.txt
+          awk 'BEGIN { st = "P" } $2 == "P" || $2 == "R" { st = $2 } $2 == "S" && st != "R" { print "scenario 2: request admitted while paused, seq " $1; bad = 1 } END { exit bad }' capture/s2-seq.txt
           test "$(awk '$2 == "P"' capture/s2-seq.txt | wc -l)" -ge 2 || { echo 'scenario 2: fewer than 2 pauses seen (screen-off, Settings)'; exit 1; }
           test "$(count "$MT" "$MB" 'held .paused. seq=')" -ge 1 || { echo 'scenario 2: no request was held while Settings was in front'; exit 1; }
           RB=$(first "$MB" 'lifecycle resumed=1 seq=')

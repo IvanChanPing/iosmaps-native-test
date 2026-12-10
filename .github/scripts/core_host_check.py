@@ -33,7 +33,8 @@ MANIFEST_URL = ("https://gspe35-ssl.ls.apple.com/geo_manifest/dynamic/config?app
                 "&country_code=US&hardware=iPhone17,1&os=ios&os_build=24B156&os_version=27.2.1")
 # (style, zoom, x, y, place) or (style, zoom, longitude, latitude, place) with float coordinates.
 # Style 1 = the base tiles the app reads today (live 2026-12-10: no curve pools, max zoom 14). Style 20 (roads) tiles go
-# through the same decoder and carry real curves, z15 with the fine tolerance; they prove the curve path.
+# through the same decoder (z15 = the fine-tolerance branch). No real tile carries curve pools today (checked 2026-12-10),
+# so the curve path is proven by the synthetic tile below. Every listed tile must be compared and decode to something.
 TILES = [
     (1, 14, 4823, 6158, "slice-1 tile (Hudson, west Manhattan)"),
     (1, 14, -73.9654, 40.7829, "Central Park"),
@@ -305,11 +306,12 @@ def main():
         else:
             say("request: app C++ == Python from facts (url, 5 headers, version, zooms)")
 
-    curved = fine_curved = 0
+    curved = fine_curved = compared = 0
     for style, z, a, b, place in TILES:
         _, s_url, s_version, s_zooms = sets[style]
         if z not in s_zooms:
-            say("style %d z%d %s: skipped, tileset does not cover z%d" % (style, z, place, z))
+            failures.append("tile list out of date: style %d does not cover z%d" % (style, z))
+            say("style %d z%d %s: NOT COMPARED, tileset does not cover z%d (update TILES)" % (style, z, place, z))
             continue
         x, y = (a, b) if isinstance(a, int) else tile_xy(z, a, b)
         place = "style %d %s" % (style, place)
@@ -346,8 +348,14 @@ def main():
                 head = runs[0].stdout.decode().splitlines()
                 layers = [h for h in head if h.startswith("layer ")]
                 line += "; new == old byte for byte (%d B text; %s)" % (len(runs[0].stdout), "; ".join(layers))
+                compared += 1
+                if not any(int(h.split("shapes=")[1].split()[0]) for h in layers):
+                    failures.append("real tile %d/%d/%d decoded to no shapes" % (z, x, y))
         say(line)
 
+    if not fetch_only and compared != len(TILES):
+        failures.append("only %d of %d real tiles compared" % (compared, len(TILES)))
+    say("real tiles compared: %d of %d" % (compared, len(TILES)))
     say("real tiles: curve pools read %d (fine-flatten zooms: %d); responses that came gzip-encoded: %d" % (curved, fine_curved, len(ENCODED)))
     synth, raw_points = synthetic_curve_tile()
     for z in (14, 15):

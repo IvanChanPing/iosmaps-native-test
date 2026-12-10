@@ -26,6 +26,8 @@ public:
     enum class Result { Presented, Retry, Recreate, Failed };
     Result draw(std::string& error, double& cpuMs);
     const std::string& describe() const { return description_; }
+    // True once after the first presented frame that carries a newly uploaded scene (core logs time since start).
+    bool takeJustPresentedScene() { const bool v = justPresentedScene_; justPresentedScene_ = false; return v; }
 
 private:
     bool createSwapchain(std::string& error);
@@ -59,7 +61,11 @@ private:
     struct Frame { VkCommandPool pool = VK_NULL_HANDLE; VkCommandBuffer cmd = VK_NULL_HANDLE; VkSemaphore acquired = VK_NULL_HANDLE; VkFence fence = VK_NULL_HANDLE; };
     Frame frames_[2];
     std::uint32_t frame_ = 0;
-    std::shared_ptr<const SceneGeometry> scene_;
+    std::shared_ptr<const SceneGeometry> scene_;   // held only until uploaded; then released (charter rule 1)
+    std::vector<DrawBatch> batches_;               // what the frames need after upload: the small batch list
+    std::uint32_t background_ = 0;
+    std::size_t vertexCount_ = 0;
+    bool justPresentedScene_ = false;
     bool uploaded_ = false;
     bool scenePresented_ = false;   // logged once per upload: proof a frame with the tile geometry was presented
     VkBuffer vertexBuffer_ = VK_NULL_HANDLE;

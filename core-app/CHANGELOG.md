@@ -4,6 +4,10 @@ Fresh C++ + Compose map app (applicationId com.iosmaps.core). Branch codex/nativ
 projects/iosmaps-core/JOURNAL.md on the build box. Times UTC.
 
 ## 2026-12-10
+- 17:20 — Astra stage review #2 fixes: decoded vertices are freed once on the GPU (only the raw tile bytes are kept; a new
+  screen surface rebuilds them); repeated server refusals fetch a fresh manifest and token instead of retrying forever;
+  curve expansion has a point budget; a broken first base-tileset record is an error; upload time, buffer count, memory kept
+  after upload and time to the tile's first frame are logged and checked in CI; the CI tile check must compare every tile.
 - 17:00 — Network requests now ask for and decode gzip: an Apple map server sent a tile compressed without being asked
   (CI run 48589646118), which the app could not have read. The CI tile check decodes the same way and counts such responses.
 - 16:30 — Slice 1's copied files rewritten fresh (user rule: old app = facts only, never code). `engine/apple_client|crypto|url`

@@ -7,6 +7,9 @@
 namespace iosmaps::core {
 namespace {
 constexpr std::uint32_t kPointLimit = 1u << 20;
+// Budget for one shape's points while it is being flattened (before near-duplicates are dropped): 4 x the pool limit,
+// 32 MiB of floats. Bounds the work and memory of a hostile or broken curve (Astra review F1); real tiles are far below.
+constexpr std::size_t kShapeFlattenBudget = 4u * kPointLimit;
 
 std::int32_t asSigned(std::uint32_t v) { return v <= 0x7FFFFFFFu ? static_cast<std::int32_t>(v) : -static_cast<std::int32_t>(~v) - 1; }
 
@@ -48,6 +51,7 @@ void quadratic(Pt a, Pt b, Pt c, float tolerance, std::vector<Pt>& out, int dept
         p.y = p.y + stepY;
         stepX = stepX + accX + accX;
         stepY = stepY + accY + accY;
+        if (out.size() >= kShapeFlattenBudget) throw DecodeError("vertex chapter: curve expands past the point budget");
         out.push_back(p);
     }
 }
@@ -175,8 +179,8 @@ ShapePool readVertexChapter(const std::uint8_t* data, std::size_t size, bool fin
             j = k;
         }
         pool.shapes.push_back({start, static_cast<std::uint32_t>(pool.xy.size() / 2) - start});
+        if (pool.xy.size() / 2 >= kPointLimit) throw DecodeError("vertex chapter: too many points after flattening");
     }
-    if (pool.xy.size() / 2 >= kPointLimit) throw DecodeError("vertex chapter: too many points after flattening");
     return pool;
 }
 }  // namespace iosmaps::core

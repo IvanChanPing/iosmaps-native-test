@@ -181,7 +181,8 @@ Manifest readManifest(const std::uint8_t* data, std::size_t size) {
                 else if (r.number == 16) requestStyle = r.value;
             }
         }
-        if (style != 1 || requestStyle != 1 || scale != 0 || tileSize != 2 || !haveUrl || !haveVersion) continue;
+        if (style != 1 || requestStyle != 1 || scale != 0 || tileSize != 2) continue;
+        if (!haveUrl || !haveVersion) throw ServiceError("manifest: first base tileset record has no URL or version");
 
         // The first matching record is the base tileset; a broken one is an error, never skipped for the next.
         Manifest m;

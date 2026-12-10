@@ -369,6 +369,7 @@ bool VkRenderer::createPipelines(std::string& error) {
 void VkRenderer::setScene(std::shared_ptr<const SceneGeometry> scene) { scene_ = std::move(scene); uploaded_ = false; }
 
 bool VkRenderer::uploadScene(std::string& error) {
+    const auto uploadStart = std::chrono::steady_clock::now();
     if (const VkResult idle = vkDeviceWaitIdle(device_); idle != VK_SUCCESS) { error = vkError("vkDeviceWaitIdle", idle); return false; }
     if (vertexBuffer_) vkDestroyBuffer(device_, vertexBuffer_, nullptr);
     if (vertexMemory_) vkFreeMemory(device_, vertexMemory_, nullptr);
@@ -390,8 +391,15 @@ bool VkRenderer::uploadScene(std::string& error) {
     vkUnmapMemory(device_, vertexMemory_);
     uploaded_ = true;
     scenePresented_ = false;
-    diag::log("vk upload vertices=%zu bytes=%llu batches=%zu", scene_->vertices.size() / 4,
-              static_cast<unsigned long long>(bytes), scene_->batches.size());
+    batches_ = scene_->batches;
+    background_ = scene_->background;
+    vertexCount_ = scene_->vertices.size() / 4;
+    // Charter rule 1: CPU vertices are freed once on the GPU. 0 = this was the last reference (nothing else holds them).
+    const std::size_t heldAfter = scene_.use_count() == 1 ? 0 : static_cast<std::size_t>(bytes);
+    scene_.reset();
+    diag::log("vk upload vertices=%zu bytes=%llu batches=%zu buffers=1 ms=%.2f cpu vertex bytes held after upload=%zu",
+              vertexCount_, static_cast<unsigned long long>(bytes), batches_.size(),
+              std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - uploadStart).count(), heldAfter);
     return true;
 }
 
@@ -414,14 +422,14 @@ VkRenderer::Result VkRenderer::draw(std::string& error, double& cpuMs) {
     VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO}; begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     if ((r = vkBeginCommandBuffer(f.cmd, &begin)) != VK_SUCCESS) { error = vkError("vkBeginCommandBuffer", r); return Result::Failed; }
     VkClearValue clears[2]{};
-    float bg[4]; colorOf(scene_ ? scene_->background : 0xFF202124u, bg);
+    float bg[4]; colorOf(uploaded_ ? background_ : scene_ ? scene_->background : 0xFF202124u, bg);
     std::memcpy(clears[0].color.float32, bg, sizeof bg);
     clears[1].depthStencil = {1.f, 0};
     VkRenderPassBeginInfo rb{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
     rb.renderPass = renderPass_; rb.framebuffer = framebuffers_[index]; rb.renderArea = {{0, 0}, extent_};
     rb.clearValueCount = 2; rb.pClearValues = clears;
     vkCmdBeginRenderPass(f.cmd, &rb, VK_SUBPASS_CONTENTS_INLINE);
-    if (scene_ && uploaded_) {
+    if (uploaded_) {
         VkViewport viewport{0, 0, static_cast<float>(extent_.width), static_cast<float>(extent_.height), 0, 1};
         VkRect2D scissor{{0, 0}, extent_};
         vkCmdSetViewport(f.cmd, 0, 1, &viewport);
@@ -437,7 +445,7 @@ VkRenderer::Result VkRenderer::draw(std::string& error, double& cpuMs) {
         rotationFor(transform_, push.rotation);
         push.line[0] = 2.f / w; push.line[1] = 2.f / h;
         VkPipeline bound = VK_NULL_HANDLE;
-        for (const auto& b : scene_->batches) {
+        for (const auto& b : batches_) {
             const VkPipeline pipe = b.kind == DrawBatch::Kind::Stencil ? stencilPipe_ : b.kind == DrawBatch::Kind::Cover ? coverPipe_ : linePipe_;
             if (pipe != bound) { vkCmdBindPipeline(f.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe); bound = pipe; }
             colorOf(b.argb, push.color);
@@ -462,8 +470,9 @@ VkRenderer::Result VkRenderer::draw(std::string& error, double& cpuMs) {
     if (r != VK_SUCCESS) { error = vkError("vkQueuePresentKHR", r); return Result::Failed; }
     if (uploaded_ && !scenePresented_) {   // CI checks for this line (core-app.yml): the tile itself reached the screen
         scenePresented_ = true;
-        diag::log("frame presented with scene vertices=%zu batches=%zu extent=%ux%u", scene_->vertices.size() / 4,
-                  scene_->batches.size(), extent_.width, extent_.height);
+        justPresentedScene_ = true;
+        diag::log("frame presented with scene vertices=%zu batches=%zu extent=%ux%u", vertexCount_,
+                  batches_.size(), extent_.width, extent_.height);
     }
     return Result::Presented;
 }
