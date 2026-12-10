@@ -38,7 +38,8 @@ bool resized = false, goneRequested = false, goneDone = false;
 std::shared_ptr<const SceneGeometry> scene;
 bool sceneChanged = false;
 std::uint64_t networkEpoch = 0;   // bumped by networkChanged(); wakes getWithRetry's back-off (guarded by mutex)
-bool resumed = false;             // MainActivity between onResume and onPause; retries only start while true (guarded by mutex)
+bool resumed = false;             // MainActivity between onResume and onPause; requests only start while true (guarded by mutex)
+std::uint64_t traceSeq = 0;       // orders lifecycle changes and request admissions in the log (guarded by mutex)
 
 void setStage(const std::string& s) { std::lock_guard<std::mutex> l(mutex); stage = s; }
 void fail(const std::string& what) {
@@ -55,16 +56,35 @@ void fail(const std::string& what) {
 // ends the wait at once. Foreground only: a retry starts only while the activity is resumed (setResumed from
 // MainActivity.onResume/onPause). Surface existence is not used for this: screen-off can pause the activity while its
 // surface stays alive.
-// Ends when the request succeeds or fails permanently; the process owns the thread. Log: attempts 1-10, then every 10th.
+// Ends when the request succeeds or fails permanently; the process owns the thread. Every attempt is logged (start and
+// result; at most one per 15 s after the first few, so the bounded log upload copes).
+//
+// admit — the single admission gate for every request of the load thread (first attempts included): waits until the
+// activity is resumed and takes a sequence number under the same lock setResumed uses, so "lifecycle ... seq=N" and
+// "attempt=N start seq=M" lines order exactly as the state changed, whatever order the log lines are written in.
+// Logs "held (paused)" when a request had to wait. The CI recovery check relies on these lines.
+std::uint64_t admit(const char* what, int attempt) {
+    std::unique_lock<std::mutex> l(mutex);
+    if (!resumed) {
+        const std::uint64_t held = ++traceSeq;
+        l.unlock();
+        diag::log("%s attempt=%d held (paused) seq=%llu", what, attempt, static_cast<unsigned long long>(held));
+        l.lock();
+        changed.wait(l, [] { return resumed; });
+    }
+    return ++traceSeq;
+}
+
 net::Response getWithRetry(const std::string& url, const net::Headers& headers, const char* what) {
     net::Response r;
     for (int attempt = 1;; ++attempt) {
         std::uint64_t epoch;
         { std::lock_guard<std::mutex> l(mutex); epoch = networkEpoch; }
+        const std::uint64_t seq = admit(what, attempt);
+        diag::log("%s attempt=%d start seq=%llu", what, attempt, static_cast<unsigned long long>(seq));
         r = net::get(url, headers);
-        if (attempt <= 10 || attempt % 10 == 0)
-            diag::log("%s attempt=%d status=%ld bytes=%zu ms=%.0f %s", what, attempt, r.status, r.body.size(), r.seconds * 1000,
-                      r.error.c_str());
+        diag::log("%s attempt=%d status=%ld bytes=%zu ms=%.0f %s", what, attempt, r.status, r.body.size(), r.seconds * 1000,
+                  r.error.c_str());
         if (r.status == 200) return r;
         const bool transient = (r.status == 0 && r.retryable) || r.status == 403 || r.status == 429 || r.status >= 500;
         if (!transient) return r;
@@ -72,8 +92,7 @@ net::Response getWithRetry(const std::string& url, const net::Headers& headers, 
         std::unique_lock<std::mutex> l(mutex);
         stage = std::string(what) + ": retry " + std::to_string(attempt) + " (" + r.error.substr(0, 60) + ")";
         changed.wait_for(l, std::chrono::seconds(waitS), [&] { return networkEpoch != epoch; });
-        changed.wait(l, [] { return resumed; });   // foreground only
-    }
+    }   // the next admit() holds the request while the activity is paused (foreground only)
 }
 
 void load() {
@@ -273,11 +292,14 @@ std::string status() {
 }
 
 void setResumed(bool value) {
+    std::uint64_t seq;
     {
         std::lock_guard<std::mutex> l(mutex);
         resumed = value;
+        seq = ++traceSeq;   // same lock as admit(): the log order of lifecycle vs admissions is exact
     }
     changed.notify_all();
+    diag::log("lifecycle resumed=%d seq=%llu", value ? 1 : 0, static_cast<unsigned long long>(seq));
 }
 
 // Called on ConnectivityManager's callback thread, possibly often (capability updates); logs the first 20 only.
