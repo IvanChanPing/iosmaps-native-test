@@ -17,7 +17,7 @@ struct Response {
     std::string error;
     double seconds = 0;              // CURLINFO_TOTAL_TIME
 };
-void init(std::string caBundlePem);  // once, before any request (curl_global_init + CA bundle)
+bool init(std::string caBundlePem);  // once, before any request (curl_global_init + CA bundle); false = curl unusable
 std::size_t caBytes();
 Response get(const std::string& url, const Headers& headers);
 Response post(const std::string& url, const std::string& body, const Headers& headers);

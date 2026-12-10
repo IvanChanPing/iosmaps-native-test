@@ -26,6 +26,7 @@ double msSince(Clock::time_point t) { return std::chrono::duration<double, std::
 std::mutex mutex;
 std::condition_variable changed, released;
 bool started = false;
+bool renderRunning = false;   // the render thread exists (guarded by mutex)
 // Status (guarded by mutex).
 std::string stage = "starting", loadLine, tileLine, decodeLine, gpuLine, frameLine, errorLine;
 // Render-thread inputs (guarded by mutex).
@@ -191,18 +192,36 @@ void start(AAssetManager* assets, const std::string& device, const std::string& 
         if (data) pem.assign(data, static_cast<std::size_t>(AAsset_getLength(a)));
         AAsset_close(a);
     }
-    net::init(pem);
+    const bool netReady = net::init(pem);
     diag::start(diagUrl, device, buildId);
     diag::log("session start device=%s build=%s caBytes=%zu upload=%s", device.c_str(), buildId.c_str(), net::caBytes(),
               diagUrl.empty() ? "off" : "on");
     if (pem.empty()) { fail("CA bundle asset missing"); return; }
-    std::thread(renderLoop).detach();
-    std::thread(load).detach();
+    if (!netReady) { fail("curl_global_init failed"); return; }
+    // The render thread is the only owner of window references; surface()/surfaceGone() check renderRunning so that a
+    // failed start can never leave a window reference held or a surfaceGone() waiting for a thread that does not exist.
+    try {
+        { std::lock_guard<std::mutex> l(mutex); renderRunning = true; }
+        std::thread(renderLoop).detach();
+    } catch (const std::exception& e) {
+        { std::lock_guard<std::mutex> l(mutex); renderRunning = false; }
+        fail(std::string("render thread: ") + e.what());
+        return;
+    }
+    try {
+        std::thread(load).detach();
+    } catch (const std::exception& e) {
+        fail(std::string("load thread: ") + e.what());
+    }
 }
 
 void surface(ANativeWindow* window, int width, int height) {
     std::lock_guard<std::mutex> l(mutex);
     diag::log("surface %dx%d window=%p", width, height, static_cast<void*>(window));
+    if (!renderRunning) {               // startup failed: nothing will ever draw into or release it
+        ANativeWindow_release(window);
+        return;
+    }
     if (window == currentWindow || window == pendingWindow) {
         ANativeWindow_release(window);   // same window: only the size changed
         resized = true;
@@ -215,11 +234,12 @@ void surface(ANativeWindow* window, int width, int height) {
 
 void surfaceGone() {
     std::unique_lock<std::mutex> l(mutex);
-    if (!currentWindow && !pendingWindow) return;
+    if (!renderRunning || (!currentWindow && !pendingWindow)) return;
     goneRequested = true; goneDone = false;
     changed.notify_all();
     // Android: after surfaceDestroyed returns the surface must not be touched, so this waits for the real release (no
-    // give-up timeout). Render-thread work is bounded (acquire waits at most 1 s); a slow release is logged every second.
+    // give-up timeout). NOT time-bounded overall: image acquire waits at most 1 s, but fence waits and the device-idle wait
+    // in teardown have no timeout (a hung GPU would hang here, which is logged every second, rather than use a dead surface).
     for (int seconds = 1; !released.wait_for(l, std::chrono::seconds(1), [] { return goneDone; }); ++seconds)
         diag::log("surfaceGone still waiting for the render thread (%d s)", seconds);
 }

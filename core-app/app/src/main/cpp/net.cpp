@@ -30,36 +30,40 @@ Response perform(const std::string& url, const Headers& headers, const std::stri
     curl_easy_reset(curl);   // keeps the connection cache
     char error[CURL_ERROR_SIZE] = {0};
     curl_slist* list = nullptr;
-    for (const auto& [name, value] : headers) list = curl_slist_append(list, (name + ": " + value).c_str());
+    for (const auto& [name, value] : headers) {
+        curl_slist* next = curl_slist_append(list, (name + ": " + value).c_str());
+        if (!next) { curl_slist_free_all(list); r.error = "curl_slist_append failed"; return r; }
+        list = next;
+    }
     curl_blob blob{const_cast<char*>(ca.data()), ca.size(), CURL_BLOB_NOCOPY};
-    // Security-relevant options are checked: if this curl build rejects them the request is refused, not sent weaker.
+    // Every option result is checked: if this curl build rejects one, the request is refused, never sent weaker.
     // HTTPS only, and NO redirects: custom headers (Maps-Auth-Token) would otherwise travel to the redirect target
     // (curl.se/libcurl/c/CURLOPT_HTTPHEADER.html); a 3xx is returned to the caller and logged instead.
-    const CURLcode hardening[] = {
+    std::vector<CURLcode> options = {
         curl_easy_setopt(curl, CURLOPT_URL, url.c_str()),
         curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "https"),
         curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 0L),
         curl_easy_setopt(curl, CURLOPT_CAINFO_BLOB, &blob),
+        curl_easy_setopt(curl, CURLOPT_HTTPHEADER, list),
+        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L),
+        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L),
+        curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L),            // required with threads
+        curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 15L),
+        curl_easy_setopt(curl, CURLOPT_TIMEOUT, 30L),
+        curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, error),
+        curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, append),
+        curl_easy_setopt(curl, CURLOPT_WRITEDATA, &r.body),
     };
-    for (CURLcode c : hardening) {
+    if (postBody) {
+        options.push_back(curl_easy_setopt(curl, CURLOPT_POSTFIELDS, postBody->data()));
+        options.push_back(curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE_LARGE, static_cast<curl_off_t>(postBody->size())));
+    }
+    for (CURLcode c : options) {
         if (c != CURLE_OK) {
             curl_slist_free_all(list);
             r.error = std::string("curl option refused: ") + curl_easy_strerror(c);
             return r;
         }
-    }
-    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, list);
-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
-    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);            // required with threads
-    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 15L);
-    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 30L);
-    curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, error);
-    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, append);
-    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &r.body);
-    if (postBody) {
-        curl_easy_setopt(curl, CURLOPT_POSTFIELDS, postBody->data());
-        curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE_LARGE, static_cast<curl_off_t>(postBody->size()));
     }
     const CURLcode code = curl_easy_perform(curl);
     curl_slist_free_all(list);
@@ -74,9 +78,9 @@ Response perform(const std::string& url, const Headers& headers, const std::stri
 }
 }  // namespace
 
-void init(std::string caBundlePem) {
+bool init(std::string caBundlePem) {
     ca = std::move(caBundlePem);
-    curl_global_init(CURL_GLOBAL_DEFAULT);
+    return curl_global_init(CURL_GLOBAL_DEFAULT) == CURLE_OK;
 }
 std::size_t caBytes() { return ca.size(); }
 Response get(const std::string& url, const Headers& headers) { return perform(url, headers, nullptr); }
