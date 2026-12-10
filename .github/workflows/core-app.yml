@@ -91,6 +91,9 @@ jobs:
           python3 .github/scripts/test_core_style_check.py
           g++ $FLAGS -I"$C" core-app/hostcheck/style_check.cpp "$C/style.cpp" "$C/scene.cpp" -lz -o "$H/style_check"
           "$H/style_check" "$H/style-fixture.styl"
+          # The tile workers' job picker (job_queue.hpp): empty / all-stale / mixed stale / ties.
+          g++ $FLAGS -I"$C" core-app/hostcheck/job_queue_check.cpp -o "$H/job_queue_check"
+          "$H/job_queue_check" | tee capture/hostcheck/job-queue-check.txt
           # Timing A/B on THIS runner (emulator timings vary several-fold per run): style.cpp/scene.cpp of a71475c (before
           # Astra review #3) vs the current ones, same real sheet and tiles. Informational: printed, kept in capture.
           SHEET_URL=$("$H/new_dump" stylesheet capture/hostcheck/manifest.pb)

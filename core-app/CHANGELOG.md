@@ -4,6 +4,7 @@ Fresh C++ + Compose map app (applicationId com.iosmaps.core). Branch codex/nativ
 projects/iosmaps-core/JOURNAL.md on the build box. Times UTC.
 
 ## 2026-12-10
+- 20:40 — Fixed a bug that could crash the app while you move or zoom the map quickly (the list of tiles waiting to load could be read past its end once some of them were no longer needed).
 - 20:05 — If the app closes unexpectedly, the next time you open it it quietly sends the crash report to the developer, so crashes can be found and fixed without you doing anything. CI now also hammers the map with fast pinches and flings to catch crashes before a build reaches you. The app's log is also much smaller (repeated lines are now counted instead of sent one by one).
 - 19:30 — Every new build of the new app now shows up on the GitHub Releases page as its own download ("iOS Maps Core (new app) build N"), next to the old test app's releases.
 - 19:40 — Slice 3a: the map moves. Drag with one finger to pan and pinch with two to zoom; the app works out which

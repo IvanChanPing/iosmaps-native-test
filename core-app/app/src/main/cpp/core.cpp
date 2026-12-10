@@ -3,6 +3,7 @@
 #include "apple_tiles.hpp"
 #include "camera.hpp"
 #include "diag.hpp"
+#include "job_queue.hpp"
 #include "net.hpp"
 #include "scene.hpp"
 #include "style.hpp"
@@ -249,19 +250,17 @@ void worker() {
         {
             std::unique_lock<std::mutex> l(mutex);
             changed.wait(l, [] { return !jobs.empty() && service && sheet && !manifestRefreshWanted; });
-            std::size_t best = jobs.size();
-            for (std::size_t i = 0; i < jobs.size(); ++i) {
-                Entry& e = store[jobs[i].id];
-                if (e.lastWanted + 2 < renderFrame) {   // stale: not wanted by the last two frames
-                    if (jobs[i].fetch) e.state = Entry::State::Idle; else e.building = false;
-                    jobs[i] = jobs.back(); jobs.pop_back(); --i;
-                    continue;
-                }
-                if (best == jobs.size() || e.rank < store[jobs[best].id].rank) best = i;
-            }
-            if (best == jobs.size()) continue;
-            job = jobs[best];
-            jobs[best] = jobs.back(); jobs.pop_back();
+            const auto next = takeBestJob(
+                jobs,
+                [](const Job& j) {   // stale: not wanted by the last two frames -> back to Idle, queued again if wanted later
+                    Entry& e = store[j.id];
+                    if (e.lastWanted + 2 >= renderFrame) return false;
+                    if (j.fetch) e.state = Entry::State::Idle; else e.building = false;
+                    return true;
+                },
+                [](const Job& j) { return store[j.id].rank; });
+            if (!next) continue;
+            job = *next;
             Entry& e = store[job.id];
             if (job.fetch) e.state = Entry::State::Fetching;
             svc = service; styles = sheet; raw = e.raw;
