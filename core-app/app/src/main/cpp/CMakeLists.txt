@@ -50,6 +50,11 @@ if(NOT iosmaps_curl_POPULATED)
   foreach(option CURL_USE_OPENSSL CURL_ENABLE_SSL CURL_DISABLE_INSTALL CURL_DISABLE_LDAP CURL_DISABLE_LDAPS)
     set(${option} ON CACHE BOOL "" FORCE)
   endforeach()
+  # curl's lib/CMakeLists.txt:342 calls export(TARGETS libcurl_static ...) whenever CURL_ENABLE_EXPORT_TARGET is ON (its
+  # default); CURL_DISABLE_INSTALL does not cover it. A static library's link dependencies must then be exported too, and
+  # the in-tree BoringSSL ssl/crypto targets are not (CI run 48573477338: "requires target ssl that is not in any export
+  # set"). curl added this option for exactly this embedding case (curl PR #7060). We use curl in-tree only.
+  set(CURL_ENABLE_EXPORT_TARGET OFF CACHE BOOL "" FORCE)
   foreach(option BUILD_CURL_EXE BUILD_STATIC_CURL BUILD_LIBCURL_DOCS ENABLE_CURL_MANUAL BUILD_EXAMPLES PICKY_COMPILER
                  CURL_USE_LIBPSL CURL_USE_LIBSSH2 CURL_USE_LIBSSH CURL_USE_GSSAPI USE_LIBIDN2 USE_NGHTTP2 USE_NGTCP2
                  USE_QUICHE ENABLE_ARES CURL_CA_FALLBACK CURL_LTO)
