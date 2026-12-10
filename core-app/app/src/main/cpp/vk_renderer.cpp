@@ -1,0 +1,464 @@
+// vk_renderer.cpp — see vk_renderer.hpp.
+#include "vk_renderer.hpp"
+#include "diag.hpp"
+#include <algorithm>
+#include <chrono>
+#include <cstring>
+
+namespace iosmaps::core {
+namespace {
+const std::uint32_t kVertexShader[] =
+#include "map.vert.inc"
+;
+const std::uint32_t kFragmentShader[] =
+#include "map.frag.inc"
+;
+struct Push { float transform[4], rotation[4], color[4], line[4]; };
+static_assert(sizeof(Push) == 64, "push block layout");
+
+std::string vkError(const char* what, VkResult r) { return std::string(what) + " failed (VkResult " + std::to_string(r) + ")"; }
+
+template <class T, class F> VkResult list(std::vector<T>& out, F query) {
+    std::uint32_t n = 0;
+    VkResult r = query(&n, nullptr);
+    if (r != VK_SUCCESS && r != VK_INCOMPLETE) return r;
+    out.resize(n);
+    r = query(&n, out.data());
+    out.resize(n);
+    return r == VK_INCOMPLETE ? VK_SUCCESS : r;
+}
+bool swapsAxes(VkSurfaceTransformFlagBitsKHR t) {
+    return t == VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR || t == VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR ||
+           t == VK_SURFACE_TRANSFORM_HORIZONTAL_MIRROR_ROTATE_90_BIT_KHR || t == VK_SURFACE_TRANSFORM_HORIZONTAL_MIRROR_ROTATE_270_BIT_KHR;
+}
+// Clip-space pre-rotation, same maths as the old app's orient_flat_push (mirror first, then 90 -> (y,-x), 180 -> (-x,-y),
+// 270 -> (-y,x)). Returned as the 2x2 matrix (r0, r1, r2, r3): x' = r0 x + r1 y, y' = r2 x + r3 y.
+bool rotationFor(VkSurfaceTransformFlagBitsKHR t, float r[4]) {
+    float m = 1;
+    switch (t) {
+        case VK_SURFACE_TRANSFORM_HORIZONTAL_MIRROR_BIT_KHR: case VK_SURFACE_TRANSFORM_HORIZONTAL_MIRROR_ROTATE_90_BIT_KHR:
+        case VK_SURFACE_TRANSFORM_HORIZONTAL_MIRROR_ROTATE_180_BIT_KHR: case VK_SURFACE_TRANSFORM_HORIZONTAL_MIRROR_ROTATE_270_BIT_KHR:
+            m = -1; break;
+        default: break;
+    }
+    switch (t) {
+        case VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR: case VK_SURFACE_TRANSFORM_HORIZONTAL_MIRROR_BIT_KHR:
+            r[0] = m; r[1] = 0; r[2] = 0; r[3] = 1; return true;
+        case VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR: case VK_SURFACE_TRANSFORM_HORIZONTAL_MIRROR_ROTATE_90_BIT_KHR:
+            r[0] = 0; r[1] = 1; r[2] = -m; r[3] = 0; return true;
+        case VK_SURFACE_TRANSFORM_ROTATE_180_BIT_KHR: case VK_SURFACE_TRANSFORM_HORIZONTAL_MIRROR_ROTATE_180_BIT_KHR:
+            r[0] = -m; r[1] = 0; r[2] = 0; r[3] = -1; return true;
+        case VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR: case VK_SURFACE_TRANSFORM_HORIZONTAL_MIRROR_ROTATE_270_BIT_KHR:
+            r[0] = 0; r[1] = -1; r[2] = m; r[3] = 0; return true;
+        default: return false;
+    }
+}
+void colorOf(std::uint32_t argb, float out[4]) {
+    out[0] = ((argb >> 16) & 255) / 255.f; out[1] = ((argb >> 8) & 255) / 255.f;
+    out[2] = (argb & 255) / 255.f; out[3] = ((argb >> 24) & 255) / 255.f;
+}
+}  // namespace
+
+VkRenderer::VkRenderer(ANativeWindow* window) : window_(window) {}
+
+VkRenderer::~VkRenderer() {
+    if (device_) {
+        vkDeviceWaitIdle(device_);
+        destroySwapchain();
+        if (vertexBuffer_) vkDestroyBuffer(device_, vertexBuffer_, nullptr);
+        if (vertexMemory_) vkFreeMemory(device_, vertexMemory_, nullptr);
+        for (VkPipeline p : {stencilPipe_, coverPipe_, linePipe_}) if (p) vkDestroyPipeline(device_, p, nullptr);
+        if (layout_) vkDestroyPipelineLayout(device_, layout_, nullptr);
+        if (renderPass_) vkDestroyRenderPass(device_, renderPass_, nullptr);
+        for (auto& f : frames_) {
+            if (f.fence) vkDestroyFence(device_, f.fence, nullptr);
+            if (f.acquired) vkDestroySemaphore(device_, f.acquired, nullptr);
+            if (f.pool) vkDestroyCommandPool(device_, f.pool, nullptr);
+        }
+        vkDestroyDevice(device_, nullptr);
+    }
+    if (surface_) vkDestroySurfaceKHR(instance_, surface_, nullptr);
+    if (instance_) vkDestroyInstance(instance_, nullptr);
+}
+
+std::uint32_t VkRenderer::memoryType(std::uint32_t bits, VkMemoryPropertyFlags flags) const {
+    VkPhysicalDeviceMemoryProperties props;
+    vkGetPhysicalDeviceMemoryProperties(physical_, &props);
+    for (std::uint32_t i = 0; i < props.memoryTypeCount; ++i)
+        if ((bits & (1u << i)) && (props.memoryTypes[i].propertyFlags & flags) == flags) return i;
+    return UINT32_MAX;
+}
+
+bool VkRenderer::init(std::string& error) {
+    static bool loaded = false;
+    if (!loaded) {
+        const VkResult r = volkInitialize();
+        if (r != VK_SUCCESS) { error = vkError("volkInitialize", r); return false; }
+        loaded = true;
+    }
+    VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
+    app.pApplicationName = "iOS Maps Core"; app.apiVersion = VK_API_VERSION_1_1;
+    const char* instanceExtensions[] = {VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_ANDROID_SURFACE_EXTENSION_NAME};
+    VkInstanceCreateInfo ii{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+    ii.pApplicationInfo = &app; ii.enabledExtensionCount = 2; ii.ppEnabledExtensionNames = instanceExtensions;
+    VkResult r = vkCreateInstance(&ii, nullptr, &instance_);
+    if (r != VK_SUCCESS) { error = vkError("vkCreateInstance", r); return false; }
+    volkLoadInstanceOnly(instance_);
+    VkAndroidSurfaceCreateInfoKHR si{VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR};
+    si.window = window_;
+    r = vkCreateAndroidSurfaceKHR(instance_, &si, nullptr, &surface_);
+    if (r != VK_SUCCESS) { error = vkError("vkCreateAndroidSurfaceKHR", r); return false; }
+
+    // Device: graphics + present queue and the swapchain extension. Hardware GPUs first; a CPU device (the CI emulator's
+    // software Vulkan) only when nothing else exists.
+    std::vector<VkPhysicalDevice> devices;
+    r = list(devices, [&](std::uint32_t* n, VkPhysicalDevice* p) { return vkEnumeratePhysicalDevices(instance_, n, p); });
+    if (r != VK_SUCCESS) { error = vkError("vkEnumeratePhysicalDevices", r); return false; }
+    VkPhysicalDeviceProperties chosen{};
+    for (int pass = 0; pass < 2 && !physical_; ++pass) {
+        for (VkPhysicalDevice d : devices) {
+            VkPhysicalDeviceProperties p; vkGetPhysicalDeviceProperties(d, &p);
+            if ((p.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU) != (pass == 1) || p.apiVersion < VK_API_VERSION_1_1) continue;
+            std::vector<VkExtensionProperties> ext;
+            if (list(ext, [&](std::uint32_t* n, VkExtensionProperties* e) { return vkEnumerateDeviceExtensionProperties(d, nullptr, n, e); }) != VK_SUCCESS) continue;
+            if (std::none_of(ext.begin(), ext.end(), [](const auto& e) { return std::strcmp(e.extensionName, VK_KHR_SWAPCHAIN_EXTENSION_NAME) == 0; })) continue;
+            std::uint32_t families = 0; vkGetPhysicalDeviceQueueFamilyProperties(d, &families, nullptr);
+            std::vector<VkQueueFamilyProperties> props(families); vkGetPhysicalDeviceQueueFamilyProperties(d, &families, props.data());
+            for (std::uint32_t i = 0; i < families; ++i) {
+                VkBool32 present = VK_FALSE;
+                vkGetPhysicalDeviceSurfaceSupportKHR(d, i, surface_, &present);
+                if ((props[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) && props[i].queueCount && present) {
+                    physical_ = d; queueFamily_ = i; chosen = p; break;
+                }
+            }
+            if (physical_) break;
+        }
+    }
+    if (!physical_) { error = "no Vulkan 1.1 device with graphics + present"; return false; }
+    for (VkFormat f : {VK_FORMAT_D24_UNORM_S8_UINT, VK_FORMAT_D32_SFLOAT_S8_UINT, VK_FORMAT_S8_UINT}) {
+        VkFormatProperties fp; vkGetPhysicalDeviceFormatProperties(physical_, f, &fp);
+        if (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) { stencilFormat_ = f; break; }
+    }
+    if (stencilFormat_ == VK_FORMAT_UNDEFINED) { error = "no stencil attachment format"; return false; }
+    const float priority = 1.f;
+    VkDeviceQueueCreateInfo qi{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
+    qi.queueFamilyIndex = queueFamily_; qi.queueCount = 1; qi.pQueuePriorities = &priority;
+    const char* deviceExtensions[] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
+    VkDeviceCreateInfo di{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
+    di.queueCreateInfoCount = 1; di.pQueueCreateInfos = &qi; di.enabledExtensionCount = 1; di.ppEnabledExtensionNames = deviceExtensions;
+    r = vkCreateDevice(physical_, &di, nullptr, &device_);
+    if (r != VK_SUCCESS) { error = vkError("vkCreateDevice", r); return false; }
+    volkLoadDevice(device_);
+    vkGetDeviceQueue(device_, queueFamily_, 0, &queue_);
+    for (auto& f : frames_) {
+        VkCommandPoolCreateInfo pi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+        pi.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT; pi.queueFamilyIndex = queueFamily_;
+        if ((r = vkCreateCommandPool(device_, &pi, nullptr, &f.pool)) != VK_SUCCESS) { error = vkError("vkCreateCommandPool", r); return false; }
+        VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        ai.commandPool = f.pool; ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; ai.commandBufferCount = 1;
+        if ((r = vkAllocateCommandBuffers(device_, &ai, &f.cmd)) != VK_SUCCESS) { error = vkError("vkAllocateCommandBuffers", r); return false; }
+        VkSemaphoreCreateInfo s{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+        if ((r = vkCreateSemaphore(device_, &s, nullptr, &f.acquired)) != VK_SUCCESS) { error = vkError("vkCreateSemaphore", r); return false; }
+        VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO}; fi.flags = VK_FENCE_CREATE_SIGNALED_BIT;
+        if ((r = vkCreateFence(device_, &fi, nullptr, &f.fence)) != VK_SUCCESS) { error = vkError("vkCreateFence", r); return false; }
+    }
+    if (!createSwapchain(error) || !createPipelines(error)) return false;
+    description_ = std::string(chosen.deviceName) + " type=" + std::to_string(chosen.deviceType) + " api=" +
+        std::to_string(VK_API_VERSION_MAJOR(chosen.apiVersion)) + "." + std::to_string(VK_API_VERSION_MINOR(chosen.apiVersion)) +
+        " stencil=" + std::to_string(stencilFormat_);
+    diag::log("vk device %s", description_.c_str());
+    return true;
+}
+
+bool VkRenderer::createSwapchain(std::string& error) {
+    VkSurfaceCapabilitiesKHR caps;
+    VkResult r = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physical_, surface_, &caps);
+    if (r != VK_SUCCESS) { error = vkError("surface capabilities", r); return false; }
+    VkExtent2D extent = caps.currentExtent;
+    if (extent.width == UINT32_MAX) {
+        extent.width = std::clamp<std::uint32_t>(ANativeWindow_getWidth(window_), caps.minImageExtent.width, caps.maxImageExtent.width);
+        extent.height = std::clamp<std::uint32_t>(ANativeWindow_getHeight(window_), caps.minImageExtent.height, caps.maxImageExtent.height);
+    }
+    if (!extent.width || !extent.height) { error = "zero surface extent"; return false; }
+    transform_ = caps.currentTransform;
+    float rot[4];
+    if (!rotationFor(transform_, rot) || !(caps.supportedTransforms & transform_)) { error = "unsupported surface transform " + std::to_string(transform_); return false; }
+    logical_ = extent;   // capabilities report the window (logical) size; the images use natural orientation
+    if (swapsAxes(transform_)) std::swap(extent.width, extent.height);
+    extent_ = extent;
+    if (colorFormat_ == VK_FORMAT_UNDEFINED) {
+        std::vector<VkSurfaceFormatKHR> formats;
+        r = list(formats, [&](std::uint32_t* n, VkSurfaceFormatKHR* f) { return vkGetPhysicalDeviceSurfaceFormatsKHR(physical_, surface_, n, f); });
+        if (r != VK_SUCCESS) { error = vkError("surface formats", r); return false; }
+        for (const auto& f : formats) {
+            if (f.colorSpace != VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) continue;
+            if (f.format == VK_FORMAT_R8G8B8A8_UNORM || f.format == VK_FORMAT_B8G8R8A8_UNORM) { colorFormat_ = f.format; colorSpace_ = f.colorSpace; break; }
+        }
+        if (colorFormat_ == VK_FORMAT_UNDEFINED) { error = "no UNORM surface format"; return false; }
+    }
+    VkCompositeAlphaFlagBitsKHR alpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+    for (auto a : {VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR, VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR, VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR,
+                   VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR})
+        if (caps.supportedCompositeAlpha & a) { alpha = a; break; }
+    std::uint32_t count = caps.minImageCount + 1;
+    if (caps.maxImageCount) count = std::min(count, caps.maxImageCount);
+    VkSwapchainCreateInfoKHR ci{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
+    ci.surface = surface_; ci.minImageCount = count; ci.imageFormat = colorFormat_; ci.imageColorSpace = colorSpace_;
+    ci.imageExtent = extent_; ci.imageArrayLayers = 1; ci.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    ci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE; ci.preTransform = transform_; ci.compositeAlpha = alpha;
+    ci.presentMode = VK_PRESENT_MODE_FIFO_KHR; ci.clipped = VK_TRUE;
+    if ((r = vkCreateSwapchainKHR(device_, &ci, nullptr, &swapchain_)) != VK_SUCCESS) { error = vkError("vkCreateSwapchainKHR", r); return false; }
+    r = list(images_, [&](std::uint32_t* n, VkImage* i) { return vkGetSwapchainImagesKHR(device_, swapchain_, n, i); });
+    if (r != VK_SUCCESS || images_.empty()) { error = vkError("swapchain images", r); return false; }
+
+    // Stencil attachment (one per extent; frames are serialised by the render pass dependency below).
+    VkImageCreateInfo ii{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    ii.imageType = VK_IMAGE_TYPE_2D; ii.format = stencilFormat_; ii.extent = {extent_.width, extent_.height, 1};
+    ii.mipLevels = 1; ii.arrayLayers = 1; ii.samples = VK_SAMPLE_COUNT_1_BIT; ii.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ii.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT; ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    if ((r = vkCreateImage(device_, &ii, nullptr, &stencilImage_)) != VK_SUCCESS) { error = vkError("stencil image", r); return false; }
+    VkMemoryRequirements req; vkGetImageMemoryRequirements(device_, stencilImage_, &req);
+    std::uint32_t type = memoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (type == UINT32_MAX) type = memoryType(req.memoryTypeBits, 0);
+    VkMemoryAllocateInfo mi{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO}; mi.allocationSize = req.size; mi.memoryTypeIndex = type;
+    if (type == UINT32_MAX) { error = "no memory type for the stencil image"; return false; }
+    if ((r = vkAllocateMemory(device_, &mi, nullptr, &stencilMemory_)) != VK_SUCCESS) { error = vkError("stencil memory", r); return false; }
+    if ((r = vkBindImageMemory(device_, stencilImage_, stencilMemory_, 0)) != VK_SUCCESS) { error = vkError("bind stencil memory", r); return false; }
+    VkImageViewCreateInfo sv{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    sv.image = stencilImage_; sv.viewType = VK_IMAGE_VIEW_TYPE_2D; sv.format = stencilFormat_;
+    sv.subresourceRange = {static_cast<VkImageAspectFlags>(stencilFormat_ == VK_FORMAT_S8_UINT ? VK_IMAGE_ASPECT_STENCIL_BIT
+                                                               : (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)), 0, 1, 0, 1};
+    if ((r = vkCreateImageView(device_, &sv, nullptr, &stencilView_)) != VK_SUCCESS) { error = vkError("stencil view", r); return false; }
+
+    if (!renderPass_) {
+        VkAttachmentDescription a[2]{};
+        a[0].format = colorFormat_; a[0].samples = VK_SAMPLE_COUNT_1_BIT;
+        a[0].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; a[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        a[0].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE; a[0].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        a[0].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED; a[0].finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+        a[1].format = stencilFormat_; a[1].samples = VK_SAMPLE_COUNT_1_BIT;
+        a[1].loadOp = a[1].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        a[1].storeOp = a[1].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        a[1].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED; a[1].finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        VkAttachmentReference colorRef{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+        VkAttachmentReference stencilRef{1, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
+        VkSubpassDescription sub{}; sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+        sub.colorAttachmentCount = 1; sub.pColorAttachments = &colorRef; sub.pDepthStencilAttachment = &stencilRef;
+        // Khronos synchronization examples ("swapchain image" + "depth attachment"): wait for the acquire at colour output,
+        // and for the previous frame's stencil writes before this frame clears/writes the shared stencil image.
+        VkSubpassDependency dep[2]{};
+        dep[0].srcSubpass = VK_SUBPASS_EXTERNAL; dep[0].dstSubpass = 0;
+        dep[0].srcStageMask = dep[0].dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        dep[0].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        dep[1].srcSubpass = VK_SUBPASS_EXTERNAL; dep[1].dstSubpass = 0;
+        dep[1].srcStageMask = dep[1].dstStageMask = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+        dep[1].srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+        dep[1].dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+        VkRenderPassCreateInfo rp{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
+        rp.attachmentCount = 2; rp.pAttachments = a; rp.subpassCount = 1; rp.pSubpasses = &sub; rp.dependencyCount = 2; rp.pDependencies = dep;
+        if ((r = vkCreateRenderPass(device_, &rp, nullptr, &renderPass_)) != VK_SUCCESS) { error = vkError("vkCreateRenderPass", r); return false; }
+    }
+    views_.resize(images_.size()); framebuffers_.resize(images_.size()); rendered_.resize(images_.size());
+    for (std::size_t i = 0; i < images_.size(); ++i) {
+        VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        vi.image = images_[i]; vi.viewType = VK_IMAGE_VIEW_TYPE_2D; vi.format = colorFormat_;
+        vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        if ((r = vkCreateImageView(device_, &vi, nullptr, &views_[i])) != VK_SUCCESS) { error = vkError("image view", r); return false; }
+        VkImageView attachments[2] = {views_[i], stencilView_};
+        VkFramebufferCreateInfo fi{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
+        fi.renderPass = renderPass_; fi.attachmentCount = 2; fi.pAttachments = attachments;
+        fi.width = extent_.width; fi.height = extent_.height; fi.layers = 1;
+        if ((r = vkCreateFramebuffer(device_, &fi, nullptr, &framebuffers_[i])) != VK_SUCCESS) { error = vkError("framebuffer", r); return false; }
+        VkSemaphoreCreateInfo s{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+        if ((r = vkCreateSemaphore(device_, &s, nullptr, &rendered_[i])) != VK_SUCCESS) { error = vkError("present semaphore", r); return false; }
+    }
+    diag::log("vk swapchain %ux%u logical %ux%u transform=%d images=%zu format=%d", extent_.width, extent_.height,
+              logical_.width, logical_.height, static_cast<int>(transform_), images_.size(), static_cast<int>(colorFormat_));
+    return true;
+}
+
+void VkRenderer::destroySwapchain() {
+    for (auto s : rendered_) if (s) vkDestroySemaphore(device_, s, nullptr);
+    for (auto f : framebuffers_) if (f) vkDestroyFramebuffer(device_, f, nullptr);
+    for (auto v : views_) if (v) vkDestroyImageView(device_, v, nullptr);
+    rendered_.clear(); framebuffers_.clear(); views_.clear(); images_.clear();
+    if (stencilView_) vkDestroyImageView(device_, stencilView_, nullptr);
+    if (stencilImage_) vkDestroyImage(device_, stencilImage_, nullptr);
+    if (stencilMemory_) vkFreeMemory(device_, stencilMemory_, nullptr);
+    stencilView_ = VK_NULL_HANDLE; stencilImage_ = VK_NULL_HANDLE; stencilMemory_ = VK_NULL_HANDLE;
+    if (swapchain_) vkDestroySwapchainKHR(device_, swapchain_, nullptr);
+    swapchain_ = VK_NULL_HANDLE;
+}
+
+bool VkRenderer::recreateSwapchain(std::string& error) {
+    if (const VkResult idle = vkDeviceWaitIdle(device_); idle != VK_SUCCESS) { error = vkError("vkDeviceWaitIdle", idle); return false; }
+    destroySwapchain();
+    return createSwapchain(error);
+}
+
+bool VkRenderer::createPipelines(std::string& error) {
+    // Shader modules are local: destroyed on every exit path (the destructor does not own them).
+    struct Modules {
+        VkDevice device; VkShaderModule m[2]{};
+        ~Modules() { for (auto x : m) if (x) vkDestroyShaderModule(device, x, nullptr); }
+    } modules{device_};
+    const std::uint32_t* code[2] = {kVertexShader, kFragmentShader};
+    const std::size_t sizes[2] = {sizeof kVertexShader, sizeof kFragmentShader};
+    for (int i = 0; i < 2; ++i) {
+        VkShaderModuleCreateInfo mi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO}; mi.codeSize = sizes[i]; mi.pCode = code[i];
+        const VkResult r = vkCreateShaderModule(device_, &mi, nullptr, &modules.m[i]);
+        if (r != VK_SUCCESS) { error = vkError("vkCreateShaderModule", r); return false; }
+    }
+    VkPushConstantRange range{VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(Push)};
+    VkPipelineLayoutCreateInfo li{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO}; li.pushConstantRangeCount = 1; li.pPushConstantRanges = &range;
+    VkResult r = vkCreatePipelineLayout(device_, &li, nullptr, &layout_);
+    if (r != VK_SUCCESS) { error = vkError("vkCreatePipelineLayout", r); return false; }
+
+    VkPipelineShaderStageCreateInfo stages[2]{};
+    for (int i = 0; i < 2; ++i) {
+        stages[i].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        stages[i].stage = i ? VK_SHADER_STAGE_FRAGMENT_BIT : VK_SHADER_STAGE_VERTEX_BIT;
+        stages[i].module = modules.m[i]; stages[i].pName = "main";
+    }
+    VkVertexInputBindingDescription binding{0, 4 * sizeof(float), VK_VERTEX_INPUT_RATE_VERTEX};
+    VkVertexInputAttributeDescription attrs[2] = {{0, 0, VK_FORMAT_R32G32_SFLOAT, 0}, {1, 0, VK_FORMAT_R32G32_SFLOAT, 2 * sizeof(float)}};
+    VkPipelineVertexInputStateCreateInfo vin{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+    vin.vertexBindingDescriptionCount = 1; vin.pVertexBindingDescriptions = &binding;
+    vin.vertexAttributeDescriptionCount = 2; vin.pVertexAttributeDescriptions = attrs;
+    VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+    ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    VkPipelineViewportStateCreateInfo vp{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO}; vp.viewportCount = 1; vp.scissorCount = 1;
+    VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+    rs.polygonMode = VK_POLYGON_MODE_FILL; rs.cullMode = VK_CULL_MODE_NONE; rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE; rs.lineWidth = 1.f;
+    VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO}; ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    VkDynamicState dyn[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+    VkPipelineDynamicStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO}; ds.dynamicStateCount = 2; ds.pDynamicStates = dyn;
+
+    // Three pipelines: stencil-winding pass (no colour; front faces +1, back faces -1, wrapping), cover (colour where the
+    // stencil is non-zero, resetting it to 0) and plain lines (no stencil).
+    auto make = [&](int mode, VkPipeline* out) {
+        VkPipelineDepthStencilStateCreateInfo dss{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+        VkStencilOpState s{}; s.compareMask = 0xff; s.writeMask = 0xff; s.reference = 0;
+        s.failOp = VK_STENCIL_OP_KEEP; s.depthFailOp = VK_STENCIL_OP_KEEP;
+        if (mode == 0) {
+            dss.stencilTestEnable = VK_TRUE;
+            s.compareOp = VK_COMPARE_OP_ALWAYS;
+            dss.front = s; dss.front.passOp = VK_STENCIL_OP_INCREMENT_AND_WRAP;
+            dss.back = s; dss.back.passOp = VK_STENCIL_OP_DECREMENT_AND_WRAP;
+        } else if (mode == 1) {
+            dss.stencilTestEnable = VK_TRUE;
+            s.compareOp = VK_COMPARE_OP_NOT_EQUAL; s.passOp = VK_STENCIL_OP_ZERO;
+            dss.front = dss.back = s;
+        }
+        VkPipelineColorBlendAttachmentState blend{};
+        blend.colorWriteMask = mode == 0 ? 0 : (VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT);
+        VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO}; cb.attachmentCount = 1; cb.pAttachments = &blend;
+        VkGraphicsPipelineCreateInfo pi{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+        pi.stageCount = 2; pi.pStages = stages; pi.pVertexInputState = &vin; pi.pInputAssemblyState = &ia; pi.pViewportState = &vp;
+        pi.pRasterizationState = &rs; pi.pMultisampleState = &ms; pi.pDepthStencilState = &dss; pi.pColorBlendState = &cb;
+        pi.pDynamicState = &ds; pi.layout = layout_; pi.renderPass = renderPass_; pi.subpass = 0;
+        return vkCreateGraphicsPipelines(device_, VK_NULL_HANDLE, 1, &pi, nullptr, out);
+    };
+    r = make(0, &stencilPipe_);
+    if (r == VK_SUCCESS) r = make(1, &coverPipe_);
+    if (r == VK_SUCCESS) r = make(2, &linePipe_);
+    if (r != VK_SUCCESS) { error = vkError("vkCreateGraphicsPipelines", r); return false; }
+    return true;
+}
+
+void VkRenderer::setScene(std::shared_ptr<const SceneGeometry> scene) { scene_ = std::move(scene); uploaded_ = false; }
+
+bool VkRenderer::uploadScene(std::string& error) {
+    if (const VkResult idle = vkDeviceWaitIdle(device_); idle != VK_SUCCESS) { error = vkError("vkDeviceWaitIdle", idle); return false; }
+    if (vertexBuffer_) vkDestroyBuffer(device_, vertexBuffer_, nullptr);
+    if (vertexMemory_) vkFreeMemory(device_, vertexMemory_, nullptr);
+    vertexBuffer_ = VK_NULL_HANDLE; vertexMemory_ = VK_NULL_HANDLE;
+    const VkDeviceSize bytes = scene_->vertices.size() * sizeof(float);
+    VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    bi.size = bytes; bi.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT; bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    VkResult r = vkCreateBuffer(device_, &bi, nullptr, &vertexBuffer_);
+    if (r != VK_SUCCESS) { error = vkError("vertex buffer", r); return false; }
+    VkMemoryRequirements req; vkGetBufferMemoryRequirements(device_, vertexBuffer_, &req);
+    const auto type = memoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    if (type == UINT32_MAX) { error = "no host-visible coherent memory"; return false; }
+    VkMemoryAllocateInfo mi{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO}; mi.allocationSize = req.size; mi.memoryTypeIndex = type;
+    if ((r = vkAllocateMemory(device_, &mi, nullptr, &vertexMemory_)) != VK_SUCCESS) { error = vkError("vertex memory", r); return false; }
+    if ((r = vkBindBufferMemory(device_, vertexBuffer_, vertexMemory_, 0)) != VK_SUCCESS) { error = vkError("bind vertex memory", r); return false; }
+    void* mapped = nullptr;
+    if ((r = vkMapMemory(device_, vertexMemory_, 0, bytes, 0, &mapped)) != VK_SUCCESS) { error = vkError("map vertex memory", r); return false; }
+    std::memcpy(mapped, scene_->vertices.data(), bytes);
+    vkUnmapMemory(device_, vertexMemory_);
+    uploaded_ = true;
+    diag::log("vk upload vertices=%zu bytes=%llu batches=%zu", scene_->vertices.size() / 4,
+              static_cast<unsigned long long>(bytes), scene_->batches.size());
+    return true;
+}
+
+VkRenderer::Result VkRenderer::draw(std::string& error, double& cpuMs) {
+    const auto start = std::chrono::steady_clock::now();
+    if (scene_ && !uploaded_ && !scene_->vertices.empty() && !uploadScene(error)) return Result::Failed;
+    Frame& f = frames_[frame_];
+    // Every call whose failure invalidates the next step is checked; a failure ends the renderer (the core recreates it on
+    // the next surface event) instead of submitting a half-recorded or invalid command buffer.
+    VkResult r = vkWaitForFences(device_, 1, &f.fence, VK_TRUE, UINT64_MAX);
+    if (r != VK_SUCCESS) { error = vkError("vkWaitForFences", r); return Result::Failed; }
+    std::uint32_t index = 0;
+    r = vkAcquireNextImageKHR(device_, swapchain_, 1000000000ull, f.acquired, VK_NULL_HANDLE, &index);   // 1 s, never forever
+    if (r == VK_TIMEOUT || r == VK_NOT_READY) return Result::Retry;
+    if (r == VK_ERROR_OUT_OF_DATE_KHR) return Result::Recreate;
+    if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) { error = vkError("vkAcquireNextImageKHR", r); return Result::Failed; }
+    const bool suboptimal = r == VK_SUBOPTIMAL_KHR;
+    if ((r = vkResetFences(device_, 1, &f.fence)) != VK_SUCCESS) { error = vkError("vkResetFences", r); return Result::Failed; }
+    if ((r = vkResetCommandBuffer(f.cmd, 0)) != VK_SUCCESS) { error = vkError("vkResetCommandBuffer", r); return Result::Failed; }
+    VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO}; begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    if ((r = vkBeginCommandBuffer(f.cmd, &begin)) != VK_SUCCESS) { error = vkError("vkBeginCommandBuffer", r); return Result::Failed; }
+    VkClearValue clears[2]{};
+    float bg[4]; colorOf(scene_ ? scene_->background : 0xFF202124u, bg);
+    std::memcpy(clears[0].color.float32, bg, sizeof bg);
+    clears[1].depthStencil = {1.f, 0};
+    VkRenderPassBeginInfo rb{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+    rb.renderPass = renderPass_; rb.framebuffer = framebuffers_[index]; rb.renderArea = {{0, 0}, extent_};
+    rb.clearValueCount = 2; rb.pClearValues = clears;
+    vkCmdBeginRenderPass(f.cmd, &rb, VK_SUBPASS_CONTENTS_INLINE);
+    if (scene_ && uploaded_) {
+        VkViewport viewport{0, 0, static_cast<float>(extent_.width), static_cast<float>(extent_.height), 0, 1};
+        VkRect2D scissor{{0, 0}, extent_};
+        vkCmdSetViewport(f.cmd, 0, 1, &viewport);
+        vkCmdSetScissor(f.cmd, 0, 1, &scissor);
+        VkDeviceSize offset = 0;
+        vkCmdBindVertexBuffers(f.cmd, 0, 1, &vertexBuffer_, &offset);
+        // Fit the tile square into the logical (window) rectangle, 92% of the short side, centred; tile y up.
+        Push push{};
+        const float w = static_cast<float>(logical_.width), h = static_cast<float>(logical_.height);
+        const float side = 0.92f * std::min(w, h);
+        push.transform[0] = 2.f * side / w; push.transform[1] = -2.f * side / h;
+        push.transform[2] = -0.5f * push.transform[0]; push.transform[3] = -0.5f * push.transform[1];
+        rotationFor(transform_, push.rotation);
+        push.line[0] = 2.f / w; push.line[1] = 2.f / h;
+        VkPipeline bound = VK_NULL_HANDLE;
+        for (const auto& b : scene_->batches) {
+            const VkPipeline pipe = b.kind == DrawBatch::Kind::Stencil ? stencilPipe_ : b.kind == DrawBatch::Kind::Cover ? coverPipe_ : linePipe_;
+            if (pipe != bound) { vkCmdBindPipeline(f.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe); bound = pipe; }
+            colorOf(b.argb, push.color);
+            push.line[2] = b.kind == DrawBatch::Kind::Line ? b.halfWidthPx : 0.f;
+            vkCmdPushConstants(f.cmd, layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof push, &push);
+            vkCmdDraw(f.cmd, b.count, 1, b.first, 0);
+        }
+    }
+    vkCmdEndRenderPass(f.cmd);
+    if ((r = vkEndCommandBuffer(f.cmd)) != VK_SUCCESS) { error = vkError("vkEndCommandBuffer", r); return Result::Failed; }
+    const VkPipelineStageFlags wait = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    si.waitSemaphoreCount = 1; si.pWaitSemaphores = &f.acquired; si.pWaitDstStageMask = &wait;
+    si.commandBufferCount = 1; si.pCommandBuffers = &f.cmd; si.signalSemaphoreCount = 1; si.pSignalSemaphores = &rendered_[index];
+    if ((r = vkQueueSubmit(queue_, 1, &si, f.fence)) != VK_SUCCESS) { error = vkError("vkQueueSubmit", r); return Result::Failed; }
+    VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
+    pi.waitSemaphoreCount = 1; pi.pWaitSemaphores = &rendered_[index]; pi.swapchainCount = 1; pi.pSwapchains = &swapchain_; pi.pImageIndices = &index;
+    r = vkQueuePresentKHR(queue_, &pi);
+    frame_ = (frame_ + 1) % 2;
+    cpuMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR || suboptimal) return Result::Recreate;
+    if (r != VK_SUCCESS) { error = vkError("vkQueuePresentKHR", r); return Result::Failed; }
+    return Result::Presented;
+}
+}  // namespace iosmaps::core

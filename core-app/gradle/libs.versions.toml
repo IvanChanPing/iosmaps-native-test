@@ -1,0 +1,16 @@
+# Same toolchain as Safari26 (AGP 9.2.0 / Kotlin 2.4.0 / Gradle 9.4.1 wrapper at the repo root / compileSdk 37.2).
+[versions]
+agp = "9.2.0"
+kotlin = "2.4.0"
+activityCompose = "1.13.0"
+composeBom = "2026.11.01"
+
+[libraries]
+androidx-activity-compose = { group = "androidx.activity", name = "activity-compose", version.ref = "activityCompose" }
+androidx-compose-bom = { group = "androidx.compose", name = "compose-bom", version.ref = "composeBom" }
+androidx-ui = { group = "androidx.compose.ui", name = "ui" }
+androidx-foundation = { group = "androidx.compose.foundation", name = "foundation" }
+
+[plugins]
+android-application = { id = "com.android.application", version.ref = "agp" }
+kotlin-compose = { id = "org.jetbrains.kotlin.plugin.compose", version.ref = "kotlin" }

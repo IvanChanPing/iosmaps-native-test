@@ -1,0 +1,18 @@
+package com.iosmaps.core
+
+import android.content.res.AssetManager
+import android.view.Surface
+
+/** NativeCore — the whole JNI surface of libiosmapscore (core_jni.cpp). Four calls; nothing per frame or per tile. */
+object NativeCore {
+    init { System.loadLibrary("iosmapscore") }
+
+    /** Starts the core once per process: log upload, CA bundle from assets, then the tile load on a native thread. */
+    external fun start(assets: AssetManager, device: String, diagUrl: String, buildId: String)
+    /** Surface created or resized (SurfaceHolder.surfaceChanged). */
+    external fun surface(surface: Surface, width: Int, height: Int)
+    /** Surface going away; returns after the render thread released it. */
+    external fun surfaceGone()
+    /** Short multi-line status for the on-screen text. */
+    external fun status(): String
+}

@@ -1,0 +1,17 @@
+#version 450
+// map.vert — iOS Maps Core flat map vertex stage (slice 1). One vertex format for everything: tile-unit position (0..1, y up)
+// + unit normal (tile units; zero for fills). Lines are extruded here by halfWidthPx along the normal, in screen pixels.
+layout(push_constant) uniform Push {
+    vec4 transform;   // xy = scale, zw = offset: logical clip = pos * scale + offset (tile -> clip, y flipped)
+    vec4 rotation;    // 2x2 pre-rotation for the surface transform: clip.x = r.x*x + r.y*y, clip.y = r.z*x + r.w*y
+    vec4 color;       // fragment colour (also read by map.frag)
+    vec4 line;        // xy = 2/logical width, 2/logical height; z = half line width in pixels; w unused
+} pc;
+layout(location = 0) in vec2 position;
+layout(location = 1) in vec2 normal;
+void main() {
+    vec2 p = position * pc.transform.xy + pc.transform.zw;
+    // Tile y is up, clip y is down: a tile-space normal points (n.x, -n.y) on screen.
+    p += vec2(normal.x, -normal.y) * pc.line.z * pc.line.xy;
+    gl_Position = vec4(pc.rotation.x * p.x + pc.rotation.y * p.y, pc.rotation.z * p.x + pc.rotation.w * p.y, 0.0, 1.0);
+}

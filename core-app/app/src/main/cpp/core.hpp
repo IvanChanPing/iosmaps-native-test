@@ -1,0 +1,16 @@
+#pragma once
+// core — the iOS Maps Core engine object (slice 1, 2026-12-10). Two native threads:
+//  - load thread: Apple manifest -> one style-1 tile (14/4823/6158: Hudson River + west Manhattan) -> decode -> scene;
+//  - render thread: owns the window + VkRenderer, redraws only when something changed (static one-tile map).
+// The JNI layer (core_jni.cpp) calls these from the UI thread; every call is short except surfaceGone(), which waits (max 3 s)
+// until the render thread has released the window, as Android requires.
+#include <android/asset_manager.h>
+#include <android/native_window.h>
+#include <string>
+
+namespace iosmaps::core {
+void start(AAssetManager* assets, const std::string& device, const std::string& diagUrl, const std::string& buildId);
+void surface(ANativeWindow* window, int width, int height);   // takes ownership of one window reference
+void surfaceGone();
+std::string status();
+}
