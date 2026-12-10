@@ -1,5 +1,6 @@
 # Changelog
 
+- 2026-12-10: Builds pushed close together now each get their own release; none are dropped while waiting.
 - 2026-12-10: Every new test build now gets its own release, so earlier builds stay available to download.
 - 2026-12-09: README source line now says iOS map servers.
 - 2026-12-09: README intro now lists what the app is built from and what it can do.

@@ -5,7 +5,7 @@
 # test app's key; missing or mismatched signing credentials stop the build.
 # Verification: YAML and shell syntax locally; GitHub compilation and APK checks below.
 # Publish (user 2026-12-05: auto-build main, no logging; user 2026-12-10: a new build must never replace the old
-# one): every push to main creates its OWN release "build-<run>-<sha7>" marked Latest; older builds stay listed.
+# one): every main build attempt creates its OWN release "build-<run-id>-<attempt>-<sha7>"; older builds stay listed.
 # The newest build is always one stable link (GitHub serves the asset of the release marked Latest):
 # https://github.com/IvanChanPing/iosmaps-native-test/releases/latest/download/iosmaps-native-test-debug.apk
 # Push builds never enable diagnostics (inputs.diagnostics is empty on push), so this APK has no logging.
@@ -35,6 +35,7 @@ permissions:
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: false
+  queue: max   # retain pending builds (GitHub's documented maximum is 100), rather than replacing the pending run
 
 jobs:
   build:
@@ -117,27 +118,49 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          # Changelog (user 2026-12-05: "add a changelog", like the one given in chat per build): the CHANGELOG.md
-          # lines added since the previous release's build (the newest existing release, whatever its tag).
-          PREV_TAG=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 1 --exclude-drafts --json tagName -q '.[0].tagName' || true)
+          # Purpose: notes since the nearest released ancestor of this build, not an unrelated or newer release.
+          # Contract: refresh tags after checkout/build, inspect all published build releases, fail on API/git errors.
+          # A rerun gets a new immutable identity; no delete/edit/upload-clobber operation is used. Older reruns do not
+          # displace a released descendant as Latest. Verification: YAML/bash parsing and offline command-contract tests.
+          git fetch --tags origin
+          gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --paginate \
+            --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name' > "$RUNNER_TEMP/release-tags.txt"
           PREV=""
-          if [ -n "$PREV_TAG" ]; then PREV=$(git rev-parse -q --verify "refs/tags/${PREV_TAG}^{commit}" || true); fi
-          if [ -n "$PREV" ] && git merge-base --is-ancestor "$PREV" "$GITHUB_SHA" && [ "$PREV" != "$GITHUB_SHA" ]; then
-            RANGE="$PREV..$GITHUB_SHA"
+          LATEST=true
+          while IFS= read -r PREV_TAG; do
+            [[ "$PREV_TAG" == main-latest || "$PREV_TAG" =~ ^build-[0-9]+(-[0-9]+)?-[0-9a-f]{7}$ ]] || continue
+            CANDIDATE=$(git rev-parse --verify "refs/tags/${PREV_TAG}^{commit}")
+            if git merge-base --is-ancestor "$CANDIDATE" "$GITHUB_SHA"; then
+              if [ -z "$PREV" ] || git merge-base --is-ancestor "$PREV" "$CANDIDATE"; then PREV="$CANDIDATE"; fi
+            elif git merge-base --is-ancestor "$GITHUB_SHA" "$CANDIDATE"; then
+              LATEST=false
+            fi
+          done < "$RUNNER_TEMP/release-tags.txt"
+          if [ -n "$PREV" ]; then
+            git diff --no-ext-diff --unified=0 "$PREV" "$GITHUB_SHA" -- renderer-core/CHANGELOG.md CHANGELOG.md > "$RUNNER_TEMP/changelog.diff"
+            awk '/^\+/ && !/^\+\+\+/ { print substr($0, 2) }' "$RUNNER_TEMP/changelog.diff" > "$RUNNER_TEMP/added.md"
           else
-            RANGE="$GITHUB_SHA~1..$GITHUB_SHA"
+            # First release: include the available changelog, including a repository with only its root commit.
+            : > "$RUNNER_TEMP/added.md"
+            for FILE in renderer-core/CHANGELOG.md CHANGELOG.md; do
+              if git cat-file -e "$GITHUB_SHA:$FILE" 2>/dev/null; then
+                git show "$GITHUB_SHA:$FILE" >> "$RUNNER_TEMP/added.md"
+              fi
+            done
           fi
           {
             # User 2026-12-05: notes must be friendly, plain words for the user, not developer wording.
             echo "## What's new"
-            git diff "$RANGE" -- renderer-core/CHANGELOG.md CHANGELOG.md | grep '^+' | grep -v '^+++' | sed 's/^+//' > "$RUNNER_TEMP/added.md" || true
             if [ -s "$RUNNER_TEMP/added.md" ]; then sed 's/^- [0-9-]*: /- /' "$RUNNER_TEMP/added.md"; else echo "- Small behind-the-scenes changes."; fi
             echo
             echo "Download **iosmaps-native-test-debug.apk** below to install it."
-          } | head -c 120000 > "$RUNNER_TEMP/notes.md"
+          } > "$RUNNER_TEMP/notes-full.md"
+          # Truncate only after the producer finishes, avoiding SIGPIPE under pipefail and split UTF-8 characters.
+          python3 -c 'import pathlib,sys; p=pathlib.Path(sys.argv[1]); pathlib.Path(sys.argv[2]).write_text(p.read_bytes()[:120000].decode("utf-8", errors="ignore"))' "$RUNNER_TEMP/notes-full.md" "$RUNNER_TEMP/notes.md"
           # Never delete or reuse an older release (user 2026-12-10): one new tag per build.
-          TAG="build-${GITHUB_RUN_NUMBER}-${GITHUB_SHA::7}"
+          TAG="build-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${GITHUB_SHA::7}"
+          if git show-ref --verify --quiet "refs/tags/$TAG"; then echo "Refusing to reuse tag $TAG"; exit 1; fi
           gh release create "$TAG" iosmaps-native-test-debug.apk iosmaps-native-test-debug.apk.sha256 \
-            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest="$LATEST" \
             --title "Test app build ${GITHUB_RUN_NUMBER} (${GITHUB_SHA::7})" --notes-file "$RUNNER_TEMP/notes.md"
           echo "Published $TAG: https://github.com/$GITHUB_REPOSITORY/releases/tag/$TAG (newest build always at /releases/latest/download/iosmaps-native-test-debug.apk)" >> "$GITHUB_STEP_SUMMARY"
