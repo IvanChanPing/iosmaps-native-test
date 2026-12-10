@@ -37,11 +37,22 @@ import kotlinx.coroutines.delay
 class MainActivity : ComponentActivity() {
     // networkWatch — tells the native core when the default network is usable (connected, or validated = DNS and internet
     // checked by the system), so a tile load that failed offline or before DNS was ready retries at once instead of
-    // waiting out its back-off. Callbacks arrive on ConnectivityManager's own handler thread; the native call is a lock + notify.
+    // waiting out its back-off. Callbacks arrive on ConnectivityManager's own handler thread (one thread, so no locking);
+    // only real transitions are reported (new network, or validated changing), never repeated capability updates such as
+    // signal strength, so the back-off is not cut short again and again.
     private val networkWatch = object : ConnectivityManager.NetworkCallback() {
-        override fun onAvailable(network: Network) = NativeCore.networkChanged()
-        override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
-            if (capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) NativeCore.networkChanged()
+        private var lastReported: Pair<Network, Boolean>? = null
+        private fun report(network: Network, validated: Boolean) {
+            val key = network to validated
+            if (key == lastReported) return
+            lastReported = key
+            NativeCore.networkChanged()
+        }
+        override fun onAvailable(network: Network) = report(network, false)
+        override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) =
+            report(network, capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED))
+        override fun onLost(network: Network) {
+            if (lastReported?.first == network) lastReported = null
         }
     }
 

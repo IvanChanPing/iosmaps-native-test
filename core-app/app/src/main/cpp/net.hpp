@@ -16,6 +16,10 @@ struct Response {
     std::vector<std::uint8_t> body;
     std::string error;
     double seconds = 0;              // CURLINFO_TOTAL_TIME
+    // status 0 only: the failure is one a later attempt can fix (curl codes 6 resolve, 7 connect, 28 timeout, 55 send,
+    // 56 receive, 52 empty reply, 18 short reply; curl.se/libcurl/c/libcurl-errors.html). Certificate/TLS, URL, option and
+    // allocation failures stay false: retrying them would hide a real fault.
+    bool retryable = false;
 };
 bool init(std::string caBundlePem);  // once, before any request (curl_global_init + CA bundle); false = curl unusable
 std::size_t caBytes();

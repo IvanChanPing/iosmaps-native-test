@@ -47,10 +47,12 @@ void fail(const std::string& what) {
 }
 
 // Keeps retrying transient failures until they succeed, so a network blip at start-up never leaves the map empty
-// (CI run 48576626394: started before the emulator had DNS, gave up after 3 tries). Transient = transport failure
-// (status 0: offline, DNS not ready, timeout), 403 / 429 (CDN refusals seen from Apple's Fastly edge) and 5xx. Any other
-// status goes back to the caller. Back-off 1, 2, 4, 8, then 15 s; a default-network change reported by MainActivity
-// (networkChanged) ends the wait at once. Log: attempts 1-10, then every 10th (bounded upload).
+// (CI run 48576626394: started before the emulator had DNS, gave up after 3 tries). Transient = a retryable transport
+// failure (net::Response::retryable: DNS, connect, timeout, send/receive), 403 / 429 (CDN refusals seen from Apple's Fastly
+// edge) and 5xx. Anything else (certificate, URL, other HTTP status) goes back to the caller and fails visibly.
+// Back-off 1, 2, 4, 8, then 15 s; a default-network change reported by MainActivity (networkChanged, deduplicated there)
+// ends the wait at once. Foreground only: while the app has no surface (backgrounded) it waits for one before retrying.
+// Ends when the request succeeds or fails permanently; the process owns the thread. Log: attempts 1-10, then every 10th.
 net::Response getWithRetry(const std::string& url, const net::Headers& headers, const char* what) {
     net::Response r;
     for (int attempt = 1;; ++attempt) {
@@ -61,12 +63,13 @@ net::Response getWithRetry(const std::string& url, const net::Headers& headers, 
             diag::log("%s attempt=%d status=%ld bytes=%zu ms=%.0f %s", what, attempt, r.status, r.body.size(), r.seconds * 1000,
                       r.error.c_str());
         if (r.status == 200) return r;
-        const bool transient = r.status == 0 || r.status == 403 || r.status == 429 || r.status >= 500;
+        const bool transient = (r.status == 0 && r.retryable) || r.status == 403 || r.status == 429 || r.status >= 500;
         if (!transient) return r;
         const int waitS = std::min(15, 1 << std::min(attempt - 1, 4));
         std::unique_lock<std::mutex> l(mutex);
         stage = std::string(what) + ": retry " + std::to_string(attempt) + " (" + r.error.substr(0, 60) + ")";
         changed.wait_for(l, std::chrono::seconds(waitS), [&] { return networkEpoch != epoch; });
+        changed.wait(l, [] { return currentWindow != nullptr || pendingWindow != nullptr; });   // foreground only
     }
 }
 
