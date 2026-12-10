@@ -123,6 +123,11 @@ jobs:
             adb shell am start -W -n com.iosmaps.renderer.demo/.MapActivity --ez allowNoMsaa true --es testTune "TESTAPP_VK_MAP=1,TESTAPP_VK_ALLOW_CPU=1" --ez vkDiagnostic true > capture/am-start-vulkan.txt
             sleep 45; adb shell am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS > /dev/null; adb exec-out screencap -p > capture/vulkan-45s.png
             sleep 45; adb exec-out screencap -p > capture/vulkan-90s.png
+            # 3D phase (Claude 2026-12-10, native engine W3): tap "3D" (1440x3120 screen, bottom mode row), then "+" x3 so
+            # tile zoom reaches 14 (trees, ground materials) while buildings (style 73, z12-15) use native material colours.
+            adb shell log -t DBG/ci "phase vulkan-3d start"; adb shell input tap 539 2759
+            sleep 20; adb shell input tap 143 2925; sleep 4; adb shell input tap 143 2925; sleep 4; adb shell input tap 143 2925
+            sleep 60; adb exec-out screencap -p > capture/vulkan-3d-60s.png
             adb logcat -d > capture/logcat.txt
 
       - name: Keep the screenshots
