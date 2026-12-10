@@ -13,6 +13,8 @@ object NativeCore {
     external fun surface(surface: Surface, width: Int, height: Int)
     /** Surface going away; returns after the render thread released it. */
     external fun surfaceGone()
+    /** The default network became usable (MainActivity's network callback): a load waiting in its retry back-off tries now. */
+    external fun networkChanged()
     /** Short multi-line status for the on-screen text. */
     external fun status(): String
 }

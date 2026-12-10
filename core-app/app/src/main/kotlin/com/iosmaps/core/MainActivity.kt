@@ -1,5 +1,8 @@
 package com.iosmaps.core
 
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.Bundle
 import android.view.SurfaceHolder
@@ -32,10 +35,26 @@ import kotlinx.coroutines.delay
  * Status: slice 1 (one Apple tile), CI-emulator checked only.
  */
 class MainActivity : ComponentActivity() {
+    // networkWatch — tells the native core when the default network is usable (connected, or validated = DNS and internet
+    // checked by the system), so a tile load that failed offline or before DNS was ready retries at once instead of
+    // waiting out its back-off. Callbacks arrive on ConnectivityManager's own handler thread; the native call is a lock + notify.
+    private val networkWatch = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) = NativeCore.networkChanged()
+        override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
+            if (capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) NativeCore.networkChanged()
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         NativeCore.start(assets, Build.MODEL, BuildConfig.DIAG_URL, BuildConfig.BUILD_ID)
+        getSystemService(ConnectivityManager::class.java).registerDefaultNetworkCallback(networkWatch)
         setContent { CoreScreen() }
+    }
+
+    override fun onDestroy() {
+        getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(networkWatch)
+        super.onDestroy()
     }
 }
 

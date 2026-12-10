@@ -29,6 +29,10 @@ extern "C" JNIEXPORT void JNICALL Java_com_iosmaps_core_NativeCore_surface(JNIEn
 
 extern "C" JNIEXPORT void JNICALL Java_com_iosmaps_core_NativeCore_surfaceGone(JNIEnv*, jobject) { iosmaps::core::surfaceGone(); }
 
+extern "C" JNIEXPORT void JNICALL Java_com_iosmaps_core_NativeCore_networkChanged(JNIEnv*, jobject) {
+    iosmaps::core::networkChanged();
+}
+
 extern "C" JNIEXPORT jstring JNICALL Java_com_iosmaps_core_NativeCore_status(JNIEnv* env, jobject) {
     return env->NewStringUTF(iosmaps::core::status().c_str());
 }

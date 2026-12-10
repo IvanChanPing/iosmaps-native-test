@@ -6,8 +6,10 @@
 #include "scene.hpp"
 #include "vk_renderer.hpp"
 #include "vmp4.hpp"
+#include <algorithm>
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <cstdio>
 #include <memory>
 #include <mutex>
@@ -35,6 +37,7 @@ ANativeWindow* currentWindow = nullptr;
 bool resized = false, goneRequested = false, goneDone = false;
 std::shared_ptr<const SceneGeometry> scene;
 bool sceneChanged = false;
+std::uint64_t networkEpoch = 0;   // bumped by networkChanged(); wakes getWithRetry's back-off (guarded by mutex)
 
 void setStage(const std::string& s) { std::lock_guard<std::mutex> l(mutex); stage = s; }
 void fail(const std::string& what) {
@@ -43,17 +46,28 @@ void fail(const std::string& what) {
     errorLine = what; stage = "failed";
 }
 
+// Keeps retrying transient failures until they succeed, so a network blip at start-up never leaves the map empty
+// (CI run 48576626394: started before the emulator had DNS, gave up after 3 tries). Transient = transport failure
+// (status 0: offline, DNS not ready, timeout), 403 / 429 (CDN refusals seen from Apple's Fastly edge) and 5xx. Any other
+// status goes back to the caller. Back-off 1, 2, 4, 8, then 15 s; a default-network change reported by MainActivity
+// (networkChanged) ends the wait at once. Log: attempts 1-10, then every 10th (bounded upload).
 net::Response getWithRetry(const std::string& url, const net::Headers& headers, const char* what) {
     net::Response r;
-    for (int attempt = 1; attempt <= 3; ++attempt) {
+    for (int attempt = 1;; ++attempt) {
+        std::uint64_t epoch;
+        { std::lock_guard<std::mutex> l(mutex); epoch = networkEpoch; }
         r = net::get(url, headers);
-        diag::log("%s attempt=%d status=%ld bytes=%zu ms=%.0f %s", what, attempt, r.status, r.body.size(), r.seconds * 1000,
-                  r.error.c_str());
+        if (attempt <= 10 || attempt % 10 == 0)
+            diag::log("%s attempt=%d status=%ld bytes=%zu ms=%.0f %s", what, attempt, r.status, r.body.size(), r.seconds * 1000,
+                      r.error.c_str());
         if (r.status == 200) return r;
+        const bool transient = r.status == 0 || r.status == 403 || r.status == 429 || r.status >= 500;
+        if (!transient) return r;
+        const int waitS = std::min(15, 1 << std::min(attempt - 1, 4));
         std::unique_lock<std::mutex> l(mutex);
-        changed.wait_for(l, std::chrono::seconds(2 * attempt));   // app back-off between attempts
+        stage = std::string(what) + ": retry " + std::to_string(attempt) + " (" + r.error.substr(0, 60) + ")";
+        changed.wait_for(l, std::chrono::seconds(waitS), [&] { return networkEpoch != epoch; });
     }
-    return r;
 }
 
 void load() {
@@ -250,5 +264,16 @@ std::string status() {
     for (const auto* line : {&loadLine, &tileLine, &decodeLine, &gpuLine, &frameLine, &errorLine})
         if (!line->empty()) s += "\n" + *line;
     return s;
+}
+
+// Called on ConnectivityManager's callback thread, possibly often (capability updates); logs the first 20 only.
+void networkChanged() {
+    std::uint64_t epoch;
+    {
+        std::lock_guard<std::mutex> l(mutex);
+        epoch = ++networkEpoch;
+    }
+    changed.notify_all();
+    if (epoch <= 20) diag::log("network: default network usable (event %llu)", static_cast<unsigned long long>(epoch));
 }
 }  // namespace iosmaps::core

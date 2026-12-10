@@ -11,10 +11,15 @@ std::string ca;   // must outlive every request (CURL_BLOB_NOCOPY)
 struct Handle {
     CURL* curl = curl_easy_init();
     ~Handle() { if (curl) curl_easy_cleanup(curl); }
+    // A new easy handle starts with an empty DNS cache. Since curl 8.16 a failed name lookup can stay cached for half of
+    // CURLOPT_DNS_CACHE_TIMEOUT (default 60 s; curl.se/libcurl/c/CURLOPT_DNS_CACHE_TIMEOUT.html), so after a resolve or
+    // connect failure the next request must not inherit this handle's state. CI run 48576626394: the app started before
+    // the emulator's DNS was up; retries 2 and 3 failed in 0 ms and the map stayed empty.
+    void renew() { if (curl) curl_easy_cleanup(curl); curl = curl_easy_init(); }
 };
-CURL* threadHandle() {
+Handle& threadHandle() {
     thread_local Handle handle;
-    return handle.curl;
+    return handle;
 }
 std::size_t append(char* data, std::size_t size, std::size_t count, void* user) {
     auto* body = static_cast<std::vector<std::uint8_t>*>(user);
@@ -25,7 +30,9 @@ std::size_t append(char* data, std::size_t size, std::size_t count, void* user) 
 }
 Response perform(const std::string& url, const Headers& headers, const std::string* postBody) {
     Response r;
-    CURL* curl = threadHandle();
+    Handle& handle = threadHandle();
+    if (!handle.curl) handle.renew();   // an earlier renew() may have failed to allocate
+    CURL* curl = handle.curl;
     if (!curl) { r.error = "curl_easy_init failed"; return r; }
     curl_easy_reset(curl);   // keeps the connection cache
     char error[CURL_ERROR_SIZE] = {0};
@@ -71,6 +78,7 @@ Response perform(const std::string& url, const Headers& headers, const std::stri
     if (code != CURLE_OK) {
         r.error = std::string(curl_easy_strerror(code)) + (error[0] ? std::string(": ") + error : std::string());
         r.status = 0;
+        if (code == CURLE_COULDNT_RESOLVE_HOST || code == CURLE_COULDNT_CONNECT) handle.renew();
         return r;
     }
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &r.status);

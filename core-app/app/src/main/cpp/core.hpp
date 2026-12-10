@@ -13,4 +13,5 @@ void start(AAssetManager* assets, const std::string& device, const std::string& 
 void surface(ANativeWindow* window, int width, int height);   // takes ownership of one window reference
 void surfaceGone();
 std::string status();
+void networkChanged();   // the default network became usable: a load waiting to retry tries again now
 }
