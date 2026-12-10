@@ -1,7 +1,6 @@
 package com.iosmaps.renderer.demo;
 
 import android.content.res.AssetManager;
-import com.google.protobuf.CodedInputStream;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -11,11 +10,8 @@ import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
 import java.util.ArrayList;
-import java.util.Base64;
 import java.util.List;
 import java.util.TreeSet;
-import javax.crypto.Mac;
-import javax.crypto.spec.SecretKeySpec;
 
 /**
  * Purpose: fetch native geod manifests and authenticated native VMP4 tiles.
@@ -161,6 +157,12 @@ public final class NativeTileClient {
     private static native byte[] bridgeMesh(byte[] tile, float halfWidth, float deckMetres, int rgb) throws IOException;
     /** iOS 3D trees of one finer style-58 tile: NXYP/9 tree trailer only (tile_wire.hpp tile_trees). */
     private static native byte[] decodeTrees(byte[] tile) throws IOException;
+    /** Native engine W2 (engine_jni.cpp): [token, treeModels, treeMaterials, then per tileset style, scale, url,
+     * version, auth, zooms "a,b"]; throws IOException for an invalid or unsupported manifest. */
+    private static native String[] engineManifest(byte[] manifest) throws IOException;
+    /** Native engine W2: signed style-7 URL (CDN accessKey, fresh nonce, expiry now + 4200 s). */
+    private static native String engineSatelliteUrl(String base, String version, String token, int scale, int z, int x, int y)
+            throws IOException;
     /** Finer-tile tree fetches run in parallel so 4-16 child requests do not serialise a map tile's load. */
     private static final java.util.concurrent.ExecutorService TREE_CHILDREN = java.util.concurrent.Executors.newFixedThreadPool(4, r -> {
         Thread thread = new Thread(() -> { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND); r.run(); }, "tree-children"); thread.setDaemon(true); return thread;   // background priority (perf playbook)
@@ -404,18 +406,17 @@ public final class NativeTileClient {
             this.manifest = manifest; this.set = set; this.scale = scale; version = set.version;
         }
     }
-    private final java.security.SecureRandom satelliteRandom = new java.security.SecureRandom();
     /** Purpose: fetch signed JPEGs with the existing bounded, cancellable HTTP and server pause.
      * Invocation: satellite worker. Contract: query parameters, no vector Maps-* headers;
      * exactly four bytes is interpreted by the raster owner, never by HTTP status.
      * Verification: signature/request source review; device requests untested. */
     byte[] fetchSatellite(SatelliteSpec spec, TileKey key, java.util.function.BooleanSupplier wanted) throws IOException {
-        String base = spec.set.base;
-        String url = base + (base.contains("?") ? "&" : "?") + "style=7&size=2&scale=" + spec.scale
-                + "&v=" + spec.version + "&z=" + key.z + "&x=" + key.x + "&y=" + key.y;
         interest.set(wanted);
         try {
-            String signed = com.iosmaps.rea.flyover.AppleFlyoverSource.Cdn.sign(url, spec.manifest.diagnosticToken, satelliteRandom);
+            // Native engine W2: URL built and CDN-signed in C++ (same bytes as the old Java + Cdn.sign).
+            ensureDecoder();
+            String signed = engineSatelliteUrl(spec.set.base, spec.version, spec.manifest.diagnosticToken,
+                    spec.scale, key.z, key.x, key.y);
             return request(signed, key, "style=7", spec.version, spec.manifest.diagnosticToken, spec.manifest, true);
         } catch (AuthenticationExpired rejected) {
             // Share the existing refresh cooldown; retry remains scheduled by TileRetryPolicy,
@@ -1163,105 +1164,32 @@ public final class NativeTileClient {
     private void refresh() throws IOException {
         byte[] manifestBytes = request(MANIFEST, null, null, null, null, null);
         long diagnosticFetchedAt = TileRetryPolicy.now(); // HTTP completion, not parse/publication time; diagnostics only.
-        CodedInputStream input = CodedInputStream.newInstance(manifestBytes);
-        String token = null;
-        List<byte[]> candidates = new ArrayList<>();
-        for (int tag; (tag = input.readTag()) != 0;) {
-            if (tag == 18) candidates.add(input.readByteArray());
-            else if (tag == 242) token = input.readStringRequireUtf8();
-            else if (!input.skipField(tag)) throw new IOException("Invalid manifest field");
-        }
-        if (token == null) throw new IOException("Native manifest lacks authorization");
-        boolean baseFound = false;
-        Tileset baseSet = null, roadSet = null, surfaceSet = null, buildingSet = null;
-        Tileset elevatedSet = null;
+        // Native engine W2 (Claude 2026-12-10): the manifest protobuf is parsed and each tileset's Maps-Auth-Token
+        // (HMAC-SHA256 over the version, key SHA-512(salt + token)) computed in C++ (engine/apple_client.cpp via
+        // engine_jni.cpp). Same selection rules as the Java this replaced (first record per style; base needs
+        // requestStyle 1; scale 0 except satellite 1/2; size 2; https *.ls.apple.com; zooms from the first version
+        // record). Java keeps only these strings. Host check: cx-impl-b2/engine-keep/w2 (old Java vs native).
+        ensureDecoder();
+        String[] parsed = engineManifest(manifestBytes);
+        String token = parsed[0];
+        String treeModels = parsed[1].isEmpty() ? null : parsed[1];       // style 59 / 60 asset tileset versions
+        String treeMaterials = parsed[2].isEmpty() ? null : parsed[2];
+        Tileset baseSet = null, roadSet = null, surfaceSet = null, buildingSet = null, elevatedSet = null;
         java.util.Map<Integer, Tileset> satelliteSets = new java.util.HashMap<>();
-        String treeModels = null, treeMaterials = null;   // style 59 / 60 asset tileset versions (iOS trees, 2026-12-04)
-        for (byte[] candidate : candidates) {
-            CodedInputStream tile = CodedInputStream.newInstance(candidate);
-            String url = null;
-            int style = -1, scale = -1, size = -1, requestStyle = -1;
-            List<byte[]> versions = new ArrayList<>();
-            for (int tag; (tag = tile.readTag()) != 0;) {
-                switch (tag) {
-                    case 10: url = tile.readStringRequireUtf8(); break;
-                    case 24: style = tile.readUInt32(); break;
-                    case 42: versions.add(tile.readByteArray()); break;
-                    case 48: scale = tile.readUInt32(); break;
-                    case 56: size = tile.readUInt32(); break;
-                    case 128: requestStyle = tile.readUInt32(); break;
-                    default: if (!tile.skipField(tag)) throw new IOException("Invalid tileset field");
-                }
-            }
-            // iOS 3D trees (Claude 2026-12-04): DVas models = style 59, DvMt materials = style 60 asset tilesets
-            // (box probe styles.py: first scale-0 entry, version = field 8 of the first version record).
-            if ((style == 59 && treeModels == null || style == 60 && treeMaterials == null) && scale == 0 && !versions.isEmpty()) {
-                CodedInputStream v = CodedInputStream.newInstance(versions.get(0));
-                for (int tag; (tag = v.readTag()) != 0;) {
-                    if (tag == 8) { String id = Long.toString(Integer.toUnsignedLong(v.readUInt32()));
-                        if (style == 59) treeModels = id; else treeMaterials = id; }
-                    else if (!v.skipField(tag)) throw new IOException("Invalid version field");
-                }
-                continue;
-            }
-            boolean isBase = !baseFound && style == 1 && requestStyle == 1;
-            boolean isRoads = roadSet == null && style == 20;
-            boolean isSurface = surfaceSet == null && style == 58;   // manifest: gspe19 tile.vf, scale0 size2 requestStyle0
-            boolean isBuildings = buildingSet == null && style == 73;   // manifest: gspe19 tile.vf, scale0 size2, z12-15
-            boolean isElevated = elevatedSet == null && style == 66;   // roads + heights (raised bridges), box probe 2026-12-04
-            // Purpose: admit only style-7 scale 1/2 raster entries alongside unchanged vectors.
-            // Contract: common host/version/coverage validation; iOS task requirement 2.
-            boolean isSatellite = style == 7 && (scale == 1 || scale == 2);
-            if ((!isBase && !isRoads && !isSurface && !isBuildings && !isElevated && !isSatellite)
-                    || (!isSatellite && scale != 0) || size != 2 || url == null || versions.isEmpty()) continue;
-            URL selected = new URL(url);
-            if (!"https".equals(selected.getProtocol()) || !selected.getHost().endsWith(".ls.apple.com")) {
-                throw new IOException("Unsupported native tileset host");
-            }
-            CodedInputStream valid = CodedInputStream.newInstance(versions.get(0));
-            long identifier = -1;
+        for (int i = 3; i + 5 < parsed.length; i += 6) {
+            int style = Integer.parseInt(parsed[i]), scale = Integer.parseInt(parsed[i + 1]);
             TreeSet<Integer> zooms = new TreeSet<>();
-            for (int tag; (tag = valid.readTag()) != 0;) {
-                if (tag == 8) identifier = Integer.toUnsignedLong(valid.readUInt32());
-                else if (tag == 18) {
-                    CodedInputStream region = CodedInputStream.newInstance(valid.readByteArray());
-                    int min = -1, max = -1;
-                    for (int field; (field = region.readTag()) != 0;) {
-                        if (field == 40) min = region.readUInt32();
-                        else if (field == 48) max = region.readUInt32();
-                        else if (!region.skipField(field)) throw new IOException("Invalid coverage field");
-                    }
-                    if (min >= 0 && max >= min && max <= 30) for (int z = min; z <= max; z++) zooms.add(z);
-                } else if (!valid.skipField(tag)) throw new IOException("Invalid version field");
-            }
-            if (identifier < 0 || zooms.isEmpty()) throw new IOException("Native tileset lacks version/zooms");
-            String nextVersion = Long.toString(identifier);
-            String recordIdentity = "recordFp=" + diagnosticHash(candidate) + " style=" + style + " scale=" + scale
-                    + " size=" + size + " requestStyle=" + requestStyle + " versionRecord=0 version=" + nextVersion;
-            if (isSatellite) {
-                satelliteSets.putIfAbsent(scale, new Tileset(7, url, nextVersion, "", zooms, recordIdentity));
-                continue;
-            }
-            String nextAuthorization;
-            try {
-                byte[] key = MessageDigest.getInstance("SHA-512").digest(
-                        ("4cjLaD4jGRwlQ9U" + token).getBytes(StandardCharsets.UTF_8));
-                Mac mac = Mac.getInstance("HmacSHA256");
-                mac.init(new SecretKeySpec(key, "HmacSHA256"));
-                nextAuthorization = Base64.getEncoder().encodeToString(mac.doFinal(nextVersion.getBytes(StandardCharsets.UTF_8)));
-            } catch (GeneralSecurityException error) { throw new IOException("Native authorization unavailable", error); }
-            if (isRoads) {
-                // style 20 carries its own version, so its own HMAC (same token, same key derivation)
-                roadSet = new Tileset(20, url, nextVersion, nextAuthorization, zooms, recordIdentity);
-                continue;
-            }
-            if (isSurface) { surfaceSet = new Tileset(58, url, nextVersion, nextAuthorization, zooms, recordIdentity); continue; }
-            if (isBuildings) { buildingSet = new Tileset(73, url, nextVersion, nextAuthorization, zooms, recordIdentity); continue; }
-            if (isElevated) { elevatedSet = new Tileset(66, url, nextVersion, nextAuthorization, zooms, recordIdentity); continue; }
-            baseSet = new Tileset(1, url, nextVersion, nextAuthorization, zooms, recordIdentity);
-            baseFound = true;
+            for (String z : parsed[i + 5].split(",")) zooms.add(Integer.parseInt(z));
+            String recordIdentity = "engine style=" + style + " scale=" + scale + " version=" + parsed[i + 3];
+            Tileset set = new Tileset(style, parsed[i + 2], parsed[i + 3], parsed[i + 4], zooms, recordIdentity);
+            if (style == 1) baseSet = set;
+            else if (style == 20) roadSet = set;
+            else if (style == 58) surfaceSet = set;
+            else if (style == 73) buildingSet = set;
+            else if (style == 66) elevatedSet = set;
+            else if (style == 7) satelliteSets.put(scale, set);
         }
-        if (!baseFound) throw new IOException("No supported native vector tileset");
+        if (baseSet == null) throw new IOException("No supported native vector tileset");
         Manifest next = new Manifest(baseSet, roadSet, surfaceSet, buildingSet,
                 "manifestFp=" + diagnosticHash(manifestBytes) + " tokenFp="
                         + diagnosticHash(token.getBytes(StandardCharsets.UTF_8)) + " generation=" + (generation + 1), token, diagnosticFetchedAt);
