@@ -324,7 +324,8 @@ public final class NativeTileClient {
         if (decodedWrites.incrementAndGet() % 32 == 0) trimDisk(file.getParentFile(), ".nmg", DECODED_BUDGET);
     }
 
-    /** Purpose: retain a selected tileset and its exact manifest-record fingerprint for refusal diagnostics.
+    /** Purpose: retain a selected tileset and its identity (style, scale, version from the native manifest parse;
+     * the raw-record fingerprint ended with W2 because Java no longer sees the record bytes) for refusal diagnostics.
      * Invocation: refresh selects records, request workers read them. Contract: diagnosticIdentity contains
      * no credentials and never participates in selection/cache keys. Verification: source/parse checks. */
     private static final class Tileset {

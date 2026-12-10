@@ -213,7 +213,11 @@ std::uint32_t baseColour(const Sheet& sheet, int variant, int zoom, std::uint32_
 // TreeAssets.firstTexture
 std::vector<std::uint8_t> firstTexture(const std::uint8_t* data, std::size_t size) {
     try {
-        const Sheet sheet = parse(data, size);
+        return firstTexture(parse(data, size), data, size);
+    } catch (const Error&) { return {}; }
+}
+std::vector<std::uint8_t> firstTexture(const Sheet& sheet, const std::uint8_t* data, std::size_t size) {
+    try {
         Reader in{data, size, sheet.end};
         if (in.p >= in.n) return {};
         const int textures = in.u8();

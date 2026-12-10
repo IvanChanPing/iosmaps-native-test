@@ -21,22 +21,59 @@ void throwIo(JNIEnv* env, const char* message) {
     auto type = env->FindClass("java/io/IOException");
     if (type != nullptr) env->ThrowNew(type, message);
 }
+// Strings cross JNI as UTF-16 (NewString / GetStringRegion), never through the "UTF" JNI calls: those use modified
+// UTF-8 (no raw NUL, supplementary characters as two 3-byte surrogates), which would change a token or URL that
+// standard UTF-8 allows (Astra W2 review findings 1-3; Oracle JNI spec "Modified UTF-8 Strings").
+// Java -> C++: UTF-16 -> standard UTF-8. A valid surrogate pair becomes one 4-byte sequence; a lone surrogate becomes
+// its 3-byte form, so the CDN ASCII step still makes exactly one '?' per Java code point, like getBytes(US_ASCII).
 std::string utf(JNIEnv* env, jstring value) {
     if (value == nullptr) throw std::invalid_argument("null string");
-    const char* chars = env->GetStringUTFChars(value, nullptr);
-    if (chars == nullptr) throw std::runtime_error("string unavailable");
-    std::string out(chars);
-    env->ReleaseStringUTFChars(value, chars);
+    const jsize n = env->GetStringLength(value);
+    std::vector<jchar> units(static_cast<std::size_t>(n));
+    env->GetStringRegion(value, 0, n, units.data());
+    if (env->ExceptionCheck()) throw std::runtime_error("string unreadable");
+    std::string out;
+    out.reserve(units.size());
+    for (std::size_t i = 0; i < units.size(); ++i) {
+        std::uint32_t c = units[i];
+        if (c >= 0xd800 && c <= 0xdbff && i + 1 < units.size() && units[i + 1] >= 0xdc00 && units[i + 1] <= 0xdfff)
+            c = 0x10000 + ((c - 0xd800) << 10) + (units[++i] - 0xdc00);
+        if (c < 0x80) out += static_cast<char>(c);
+        else if (c < 0x800) { out += static_cast<char>(0xc0 | c >> 6); out += static_cast<char>(0x80 | (c & 63)); }
+        else if (c < 0x10000) { out += static_cast<char>(0xe0 | c >> 12); out += static_cast<char>(0x80 | (c >> 6 & 63));
+                                out += static_cast<char>(0x80 | (c & 63)); }
+        else { out += static_cast<char>(0xf0 | c >> 18); out += static_cast<char>(0x80 | (c >> 12 & 63));
+               out += static_cast<char>(0x80 | (c >> 6 & 63)); out += static_cast<char>(0x80 | (c & 63)); }
+    }
     return out;
 }
-// Purpose: one Java string per field. Contract: values are ASCII/valid UTF-8 (parseManifest validated them).
+// C++ -> Java: standard UTF-8 (parseManifest / the signers produce valid UTF-8) -> UTF-16, NUL kept.
+jstring javaString(JNIEnv* env, const std::string& s) {
+    std::vector<jchar> units;
+    units.reserve(s.size());
+    for (std::size_t i = 0; i < s.size();) {
+        const auto b = static_cast<unsigned char>(s[i]);
+        const std::size_t extra = b < 0x80 ? 0 : b >= 0xf0 ? 3 : b >= 0xe0 ? 2 : b >= 0xc0 ? 1 : 4;
+        if (extra == 4 || extra >= s.size() - i) {
+            if (extra != 0) throw std::invalid_argument("invalid UTF-8 for Java");
+        }
+        std::uint32_t c = extra == 0 ? b : b & (0x3fu >> extra);
+        for (std::size_t k = 1; k <= extra; ++k) c = c << 6 | (static_cast<unsigned char>(s[i + k]) & 63u);
+        i += extra + 1;
+        if (c >= 0x10000) { c -= 0x10000; units.push_back(static_cast<jchar>(0xd800 + (c >> 10)));
+                            units.push_back(static_cast<jchar>(0xdc00 + (c & 0x3ff))); }
+        else units.push_back(static_cast<jchar>(c));
+    }
+    return env->NewString(units.data(), static_cast<jsize>(units.size()));
+}
+// Purpose: one Java string per field. Contract: values are valid UTF-8 (parseManifest validated them).
 jobjectArray strings(JNIEnv* env, const std::vector<std::string>& values) {
     auto type = env->FindClass("java/lang/String");
     if (type == nullptr) return nullptr;
     auto array = env->NewObjectArray(static_cast<jsize>(values.size()), type, nullptr);
     if (array == nullptr) return nullptr;
     for (std::size_t i = 0; i < values.size(); ++i) {
-        auto item = env->NewStringUTF(values[i].c_str());
+        auto item = javaString(env, values[i]);
         if (item == nullptr) return nullptr;
         env->SetObjectArrayElement(array, static_cast<jsize>(i), item);
         env->DeleteLocalRef(item);
@@ -103,7 +140,7 @@ Java_com_iosmaps_renderer_demo_NativeTileClient_engineSatelliteUrl(JNIEnv* env, 
         t.version = utf(env, version);
         m.satellite.emplace(scale, t);
         const auto request = iosmaps::apple::buildSatelliteRequest(m, scale, z, x, y);
-        return env->NewStringUTF(request.url.c_str());
+        return javaString(env, request.url);
     } catch (const std::exception& error) {
         throwIo(env, error.what());
         return nullptr;
@@ -125,7 +162,7 @@ Java_com_iosmaps_renderer_demo_TreeAssets_engineAssetUrl(JNIEnv* env, jclass, ji
         static const iosmaps::apple::AssetSigner signer;
         const auto assetKind = kind == 0 ? iosmaps::apple::AssetKind::Model : iosmaps::apple::AssetKind::Material;
         const auto url = iosmaps::apple::assetUrl(assetKind, static_cast<std::uint64_t>(id), utf(env, version));
-        return env->NewStringUTF(signer.sign(url, utf(env, token)).c_str());
+        return javaString(env, signer.sign(url, utf(env, token)));
     } catch (const std::exception& error) { throwIo(env, error.what()); return nullptr; }
 }
 
@@ -182,10 +219,10 @@ Java_com_iosmaps_renderer_demo_TreeAssets_engineTreeMaterials(JNIEnv* env, jclas
             auto item = static_cast<jbyteArray>(env->GetObjectArrayElement(materials, i));
             const auto bytes = bytesOf(env, item);
             env->DeleteLocalRef(item);
-            textures[i] = iosmaps::dvmt::firstTexture(bytes.data(), bytes.size());
+            const auto sheet = iosmaps::dvmt::parse(bytes.data(), bytes.size());   // one parse feeds both questions
+            textures[i] = iosmaps::dvmt::firstTexture(sheet, bytes.data(), bytes.size());
             const std::uint32_t fallback = textures[i].empty() ? 0xff808080u : 0xffffffffu;
-            argb[i] = static_cast<std::int32_t>(iosmaps::dvmt::baseColour(
-                iosmaps::dvmt::parse(bytes.data(), bytes.size()), variant, zoom, fallback));
+            argb[i] = static_cast<std::int32_t>(iosmaps::dvmt::baseColour(sheet, variant, zoom, fallback));
         }
         const auto atlas = iosmaps::dvmt::atlas(textures);
         env->SetIntArrayRegion(argbOut, 0, n, reinterpret_cast<const jint*>(argb.data()));

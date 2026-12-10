@@ -50,6 +50,8 @@ std::uint32_t baseColour(const Sheet& sheet, int variant, int zoom, std::uint32_
 
 // Texture table entry 0 if it is an ASTC 8x8x1 file (magic 13 AB A1 5C), else empty. Never throws.
 std::vector<std::uint8_t> firstTexture(const std::uint8_t* data, std::size_t size);
+// Same answer from an already parsed sheet of exactly these bytes (no second parse; Astra W3 note 7).
+std::vector<std::uint8_t> firstTexture(const Sheet& sheet, const std::uint8_t* data, std::size_t size);
 
 // Stacks ASTC 8x8 textures top to bottom into one .astc file. Empty input entries = no texture. Entries that are
 // invalid (bad size/dimensions, under 16 bytes, or past 8192 px total) are cleared, like the Java nulls them.
