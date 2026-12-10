@@ -92,6 +92,31 @@ def check(log_text, instrument_text):
     print("frame-time lines (emulator, llvmpipe):")
     for t in stats:
         print("  " + t)
+    # Build-once change (2026-12-10): every tile is built at most once per process; revisits load the built file from disk.
+    builds = {}
+    for _, t in app:
+        m = re.search(r"tile scene \[(\S+ \S+)\]", t)
+        if m:
+            builds[m[1]] = builds.get(m[1], 0) + 1
+    twice = {k: v for k, v in builds.items() if v > 1}
+    assert not twice, f"tiles built more than once (must load from the disk cache instead): {twice}"
+    totals = {}
+    maxima = {}
+    for _, t in app:
+        if t.startswith("loading ") or t.startswith("pipeline "):
+            for key, value in re.findall(r"([a-z][a-z ]*?)=([0-9.]+)", t):
+                key = key.strip()
+                totals[key] = totals.get(key, 0) + float(value)
+                maxima[key] = max(maxima.get(key, 0), float(value))
+    drops = [t for _, t in app if t.startswith("tile drop ")]
+    print(f"build-once: {len(builds)} tiles built once each; disk hits {totals.get('disk hit', 0):.0f}, "
+          f"loads {totals.get('loads', 0):.0f}, restyles {totals.get('restyles', 0):.0f}, uploads {totals.get('uploads', 0):.0f}, "
+          f"evicted {totals.get('evicted', 0):.0f}")
+    print(f"screen: tile drops {totals.get('drops', 0):.0f} (while still {totals.get('still', 0):.0f}), blank pieces max "
+          f"{maxima.get('blank max', 0):.0f}, slowest tile on screen after {maxima.get('wait max ms', 0):.0f} ms, "
+          f"gpu MB max base {maxima.get('gpu MB base', 0):.2f} roads {maxima.get('roads', 0):.2f}")
+    for t in drops[:20]:
+        print("  " + t)
     del start_end
     return len(stats)
 

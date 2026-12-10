@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 
 namespace iosmaps::core {
@@ -322,8 +323,10 @@ bool VkRenderer::createPipelines(std::string& error) {
         stages[i].stage = i ? VK_SHADER_STAGE_FRAGMENT_BIT : VK_SHADER_STAGE_VERTEX_BIT;
         stages[i].module = modules.m[i]; stages[i].pName = "main";
     }
-    VkVertexInputBindingDescription binding{0, 4 * sizeof(float), VK_VERTEX_INPUT_RATE_VERTEX};
-    VkVertexInputAttributeDescription attrs[2] = {{0, 0, VK_FORMAT_R32G32_SFLOAT, 0}, {1, 0, VK_FORMAT_R32G32_SFLOAT, 2 * sizeof(float)}};
+    // MeshVertex (mesh.hpp): 8 bytes = position + direction, each two 16-bit signed normalized integers. R16G16_SNORM must
+    // support VERTEX_BUFFER on every Vulkan device (spec "Mandatory Format Support: 16-bit Components").
+    VkVertexInputBindingDescription binding{0, sizeof(MeshVertex), VK_VERTEX_INPUT_RATE_VERTEX};
+    VkVertexInputAttributeDescription attrs[2] = {{0, 0, VK_FORMAT_R16G16_SNORM, 0}, {1, 0, VK_FORMAT_R16G16_SNORM, 4}};
     VkPipelineVertexInputStateCreateInfo vin{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
     vin.vertexBindingDescriptionCount = 1; vin.pVertexBindingDescriptions = &binding;
     vin.vertexAttributeDescriptionCount = 2; vin.pVertexAttributeDescriptions = attrs;
@@ -407,21 +410,49 @@ void VkRenderer::destroyRetired(bool all) {
     retired_.resize(kept);
 }
 
-int VkRenderer::tileStyleZoom(const TileId& id) const {
+bool VkRenderer::hasStyle(const TileId& id, int styleZoom) const {
     const auto it = tiles_.find(id);
-    return it == tiles_.end() ? -1 : it->second.styleZoom;
+    return it != tiles_.end() && it->second.styled.count(styleZoom) != 0;
 }
 
-bool VkRenderer::uploadTile(const TileId& id, int styleZoom, std::shared_ptr<const SceneGeometry> geometry, std::string& error) {
+std::shared_ptr<const MeshStyle> VkRenderer::styleOf(const TileId& id) const {
+    const auto it = tiles_.find(id);
+    return it == tiles_.end() ? nullptr : it->second.style;
+}
+
+bool VkRenderer::setStyle(const TileId& id, const MeshStyle* owner, int styleZoom, std::vector<DrawBatch> batches) {
+    const auto it = tiles_.find(id);
+    if (it == tiles_.end() || it->second.style.get() != owner) return false;
+    auto& styled = it->second.styled;
+    styled[styleZoom] = std::move(batches);
+    while (styled.size() > 4) {   // keep the 4 style zooms nearest this one
+        auto far = styled.begin();
+        for (auto s = styled.begin(); s != styled.end(); ++s)
+            if (std::abs(s->first - styleZoom) > std::abs(far->first - styleZoom)) far = s;
+        styled.erase(far);
+    }
+    return true;
+}
+
+bool VkRenderer::uploadTile(const TileId& id, std::shared_ptr<TileMesh> mesh, int styleZoom, std::vector<DrawBatch> batches,
+                            const char* source, std::string& error) {
     const auto uploadStart = std::chrono::steady_clock::now();
     GpuTile t;
-    t.styleZoom = styleZoom;
-    t.vertexCount = geometry->vertices.size() / 4;
-    t.batches = geometry->batches;
-    const VkDeviceSize bytes = geometry->vertices.size() * sizeof(float);
+    t.vertexCount = mesh->vertices.size();
+    t.indexCount = mesh->indices.size();
+    t.style = mesh->style;
+    std::memcpy(t.quant, mesh->quant, sizeof t.quant);
+    t.styled[styleZoom] = std::move(batches);
+    t.indexType = mesh->smallIndices() ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
+    const VkDeviceSize vertexBytes = mesh->vertices.size() * sizeof(MeshVertex);   // multiple of 8: indices stay aligned
+    t.indexOffset = vertexBytes;
+    const VkDeviceSize bytes = vertexBytes + mesh->indices.size() * (mesh->smallIndices() ? 2 : 4);
+    std::size_t batchCount = 0;
+    for (const auto& [z, b] : t.styled) batchCount += b.size();
     if (bytes > 0) {
         VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-        bi.size = bytes; bi.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT; bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        bi.size = bytes; bi.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
+        bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
         VkResult r = vkCreateBuffer(device_, &bi, nullptr, &t.buffer);
         if (r != VK_SUCCESS) { error = vkError("vertex buffer", r); return false; }
         VkMemoryRequirements req; vkGetBufferMemoryRequirements(device_, t.buffer, &req);
@@ -437,35 +468,55 @@ bool VkRenderer::uploadTile(const TileId& id, int styleZoom, std::shared_ptr<con
             vkDestroyBuffer(device_, t.buffer, nullptr); vkFreeMemory(device_, t.memory, nullptr);
             error = vkError("bind/map vertex memory", r); return false;
         }
-        std::memcpy(mapped, geometry->vertices.data(), bytes);
+        auto* out = static_cast<std::uint8_t*>(mapped);
+        std::memcpy(out, mesh->vertices.data(), vertexBytes);
+        if (t.indexType == VK_INDEX_TYPE_UINT16) {
+            auto* idx = reinterpret_cast<std::uint16_t*>(out + vertexBytes);
+            for (std::size_t i = 0; i < mesh->indices.size(); ++i) idx[i] = static_cast<std::uint16_t>(mesh->indices[i]);
+        } else {
+            std::memcpy(out + vertexBytes, mesh->indices.data(), mesh->indices.size() * 4);
+        }
         vkUnmapMemory(device_, t.memory);
+        t.allocBytes = req.size;
     }
     // Charter rule 1: CPU vertices are freed once on the GPU. 0 = this was the last reference (nothing else holds them).
-    const std::size_t heldAfter = geometry.use_count() == 1 ? 0 : static_cast<std::size_t>(bytes);
-    geometry.reset();
+    const std::size_t heldAfter = mesh.use_count() == 1 ? 0 : static_cast<std::size_t>(bytes);
+    mesh.reset();
     const auto old = tiles_.find(id);
-    if (old != tiles_.end()) { retire(old->second.buffer, old->second.memory, old->second.lastFrame); tiles_.erase(old); }
-    diag::log("vk upload tile %d/%u/%u %s style zoom=%d vertices=%zu bytes=%llu batches=%zu buffers=%d ms=%.2f "
-              "cpu vertex bytes held after upload=%zu", id.key.z, id.key.x, id.key.y, id.layer == 0 ? "base" : "roads", styleZoom,
-              t.vertexCount, static_cast<unsigned long long>(bytes), t.batches.size(), bytes > 0 ? 1 : 0,
-              std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - uploadStart).count(), heldAfter);
+    if (old != tiles_.end()) {
+        layerBytes_[id.layer & 1] -= std::min<std::size_t>(layerBytes_[id.layer & 1], old->second.allocBytes);
+        retire(old->second.buffer, old->second.memory, old->second.lastFrame);
+        tiles_.erase(old);
+    }
+    diag::log("vk upload tile %d/%u/%u %s style zoom=%d vertices=%zu indices=%zu bytes=%llu batches=%zu buffers=%d ms=%.2f "
+              "cpu vertex bytes held after upload=%zu source=%s", id.key.z, id.key.x, id.key.y, id.layer == 0 ? "base" : "roads",
+              styleZoom, t.vertexCount, t.indexCount, static_cast<unsigned long long>(bytes), batchCount, bytes > 0 ? 1 : 0,
+              std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - uploadStart).count(), heldAfter, source);
+    t.lastFrame = frameNumber_;   // a new upload is not evictable for 2 frames (Sol review: lastFrame 0 made it first in line)
+    layerBytes_[id.layer & 1] += t.allocBytes;
     tiles_.emplace(id, std::move(t));
     newTileSincePresent_ = true;
     return true;
 }
 
-void VkRenderer::evict(std::size_t keep) {
-    if (tiles_.size() <= keep) return;
+std::vector<VkRenderer::Evicted> VkRenderer::evict(std::size_t keep, const std::size_t budget[2]) {
+    std::vector<Evicted> out;
+    const auto over = [&](std::uint8_t layer) { return tiles_.size() > keep || layerBytes_[layer] > budget[layer]; };
+    if (!over(0) && !over(1)) return out;
     std::vector<std::pair<std::uint64_t, TileId>> order;
     for (const auto& [id, t] : tiles_)
         if (t.lastFrame + 2 <= frameNumber_) order.push_back({t.lastFrame, id});   // not drawn in the last 2 frames
     std::sort(order.begin(), order.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
     for (const auto& [frame, id] : order) {
-        if (tiles_.size() <= keep) break;
+        if (!over(0) && !over(1)) break;
+        if (!over(id.layer & 1)) continue;   // this layer is within count and bytes: keep its tiles
         auto it = tiles_.find(id);
+        layerBytes_[id.layer & 1] -= std::min<std::size_t>(layerBytes_[id.layer & 1], it->second.allocBytes);
+        out.push_back({id, static_cast<std::size_t>(it->second.allocBytes)});
         retire(it->second.buffer, it->second.memory, it->second.lastFrame);
         tiles_.erase(it);
     }
+    return out;
 }
 
 // Logical-pixel rectangle -> framebuffer scissor, through the same pre-rotation the vertex shader applies.
@@ -488,8 +539,8 @@ bool VkRenderer::physicalScissor(const float rect[4], VkRect2D& out) const {
     return out.extent.width > 0 && out.extent.height > 0;
 }
 
-VkRenderer::Result VkRenderer::drawTiles(const std::vector<DrawItem>& items, std::uint32_t background, std::string& error,
-                                         double& cpuMs, FrameStats& stats) {
+VkRenderer::Result VkRenderer::drawTiles(const std::vector<DrawItem>& items, int styleZoom, std::uint32_t background,
+                                         std::string& error, double& cpuMs, FrameStats& stats) {
     const auto start = std::chrono::steady_clock::now();
     stats = {};
     Frame& f = frames_[frame_];
@@ -526,15 +577,24 @@ VkRenderer::Result VkRenderer::drawTiles(const std::vector<DrawItem>& items, std
         push.line[0] = 2.f / w; push.line[1] = 2.f / h;
         VkPipeline bound = VK_NULL_HANDLE;
         // Resolve each item to its GPU tile once; items whose tile is not on the GPU (or whose clip is empty) are skipped.
-        struct Live { const GpuTile* tile; const DrawItem* item; VkRect2D scissor; };
+        // Each item uses its tile's batches for this style zoom, or the nearest style zoom it has (restyle still on its way):
+        // a tile never disappears because its colours for the new zoom are not computed yet.
+        struct Live { const GpuTile* tile; const DrawItem* item; VkRect2D scissor; const std::vector<DrawBatch>* batches; };
         std::vector<Live> live;
         for (const auto& item : items) {
             auto it = tiles_.find(item.id);
-            if (it == tiles_.end() || !it->second.buffer) continue;
+            if (it == tiles_.end() || !it->second.buffer || it->second.styled.empty()) continue;
             VkRect2D sc = full;
             if (item.clip && !physicalScissor(item.rect, sc)) continue;
+            const auto& styled = it->second.styled;
+            auto pick = styled.find(styleZoom);
+            if (pick == styled.end()) {
+                pick = styled.begin();
+                for (auto s = styled.begin(); s != styled.end(); ++s)
+                    if (std::abs(s->first - styleZoom) < std::abs(pick->first - styleZoom)) pick = s;
+            }
             it->second.lastFrame = frameNumber_;
-            live.push_back({&it->second, &item, sc});
+            live.push_back({&it->second, &item, sc, &pick->second});
             ++stats.tiles;
         }
         const Live* current = nullptr;
@@ -543,8 +603,13 @@ VkRenderer::Result VkRenderer::drawTiles(const std::vector<DrawItem>& items, std
             current = &l;
             VkDeviceSize offset = 0;
             vkCmdBindVertexBuffers(f.cmd, 0, 1, &l.tile->buffer, &offset);
+            vkCmdBindIndexBuffer(f.cmd, l.tile->buffer, l.tile->indexOffset, l.tile->indexType);
             vkCmdSetScissor(f.cmd, 0, 1, &l.scissor);
-            std::memcpy(push.transform, l.item->transform, sizeof push.transform);
+            // Mesh positions are q in [-1, 1] per axis: tile = q * quant.xy + quant.zw, clip = tile * t.xy + t.zw.
+            const float* t = l.item->transform;
+            const float* q = l.tile->quant;
+            push.transform[0] = t[0] * q[0]; push.transform[1] = t[1] * q[1];
+            push.transform[2] = t[0] * q[2] + t[2]; push.transform[3] = t[1] * q[3] + t[3];
         };
         const auto drawBatch = [&](const DrawBatch& b) {
             const VkPipeline pipe = b.kind == DrawBatch::Kind::Stencil ? stencilPipe_ :
@@ -555,21 +620,21 @@ VkRenderer::Result VkRenderer::drawTiles(const std::vector<DrawItem>& items, std
             const bool line = b.kind == DrawBatch::Kind::Line || b.kind == DrawBatch::Kind::LineMask || b.kind == DrawBatch::Kind::LineCover;
             push.line[2] = line ? b.halfWidthPt * density_ : 0.f;   // points -> pixels, identical mask and cover coverage
             vkCmdPushConstants(f.cmd, layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof push, &push);
-            vkCmdDraw(f.cmd, b.count, 1, b.first, 0);
+            vkCmdDrawIndexed(f.cmd, b.count, 1, b.first, 0, 0);   // first/count are index ranges (mesh.hpp)
             ++stats.batches; stats.vertices += b.count;
         };
         // Pass 0: areas, tile by tile in item order (tiles do not overlap; a fallback ancestor comes first so the tiles it
         // stands in for are not hidden - core puts ancestors before real tiles).
         for (const auto& l : live) {
             if (l.item->id.layer != 0) continue;
-            for (const auto& b : l.tile->batches) if (b.pass == 0) { use(l); drawBatch(b); }
+            for (const auto& b : *l.batches) if (b.pass == 0) { use(l); drawBatch(b); }
         }
         // Passes 1 and 2: road casing then fill, each stable-sorted by Apple order over all road tiles.
         for (std::uint8_t pass = 1; pass <= 2; ++pass) {
             std::vector<std::pair<const Live*, const DrawBatch*>> run;
             for (const auto& l : live) {
                 if (l.item->id.layer != 1) continue;
-                for (const auto& b : l.tile->batches) if (b.pass == pass) run.push_back({&l, &b});
+                for (const auto& b : *l.batches) if (b.pass == pass) run.push_back({&l, &b});
             }
             std::stable_sort(run.begin(), run.end(), [](const auto& a, const auto& b) { return a.second->order < b.second->order; });
             for (const auto& [l, b] : run) { use(*l); drawBatch(*b); }

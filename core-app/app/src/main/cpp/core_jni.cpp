@@ -18,9 +18,10 @@ jobject assetsRef = nullptr;   // keeps the Java AssetManager alive for AAssetMa
 }  // namespace
 
 extern "C" JNIEXPORT void JNICALL Java_com_iosmaps_core_NativeCore_start(JNIEnv* env, jobject, jobject assets, jstring device,
-                                                                          jstring diagUrl, jstring buildId) {
+                                                                          jstring diagUrl, jstring buildId, jstring tileCacheDir) {
     if (!assetsRef) assetsRef = env->NewGlobalRef(assets);
-    iosmaps::core::start(AAssetManager_fromJava(env, assetsRef), text(env, device), text(env, diagUrl), text(env, buildId));
+    iosmaps::core::start(AAssetManager_fromJava(env, assetsRef), text(env, device), text(env, diagUrl), text(env, buildId),
+                         text(env, tileCacheDir));
 }
 
 extern "C" JNIEXPORT void JNICALL Java_com_iosmaps_core_NativeCore_surface(JNIEnv* env, jobject, jobject surface, jint width, jint height) {

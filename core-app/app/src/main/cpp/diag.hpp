@@ -7,4 +7,8 @@
 namespace iosmaps::core::diag {
 void start(const std::string& url, const std::string& device, const std::string& build);   // once; url empty = logcat only
 void log(const char* format, ...) __attribute__((format(printf, 1, 2)));
+// Delivery losses since start (2026-12-10): lines dropped because the queue was full, and POSTs that failed (their lines are
+// lost; no retry). The core logs both once a second so a gap in the uploaded log is visible as a gap, not as "nothing happened".
+unsigned long long dropped();
+unsigned long long failedPosts();
 }

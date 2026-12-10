@@ -7,8 +7,9 @@ import android.view.Surface
 object NativeCore {
     init { System.loadLibrary("iosmapscore") }
 
-    /** Starts the core once per process: log upload, CA bundle from assets, then the tile load on a native thread. */
-    external fun start(assets: AssetManager, device: String, diagUrl: String, buildId: String)
+    /** Starts the core once per process: log upload, CA bundle from assets, then the tile load on a native thread.
+     *  [tileCacheDir]: folder where built tiles are stored so they are never built twice (the app's cache folder). */
+    external fun start(assets: AssetManager, device: String, diagUrl: String, buildId: String, tileCacheDir: String)
     /** Surface created or resized (SurfaceHolder.surfaceChanged). */
     external fun surface(surface: Surface, width: Int, height: Int)
     /** Surface going away; returns after the render thread released it. */

@@ -6,6 +6,7 @@
 // image extent swapped for 90/270), minImageCount + 1 images. Everything else is new and minimal.
 // Threading: every method is called on the core's render thread only.
 #include "camera.hpp"
+#include "mesh.hpp"
 #include "scene.hpp"
 #include <android/native_window.h>
 #include <volk.h>
@@ -40,13 +41,23 @@ public:
         bool operator<(const TileId& o) const { return layer != o.layer ? layer < o.layer : key < o.key; }
         bool operator==(const TileId& o) const { return layer == o.layer && key == o.key; }
     };
-    // Copies the geometry into a new vertex buffer and frees the CPU copy (charter rule 1); an older upload of the same tile
-    // is destroyed once no frame in flight uses it. Logs one "vk upload tile" line.
-    bool uploadTile(const TileId& id, int styleZoom, std::shared_ptr<const SceneGeometry> geometry, std::string& error);
-    int tileStyleZoom(const TileId& id) const;   // style zoom of the tile's GPU geometry, -1 = not on the GPU
+    // Build-once change (2026-12-10): copies the compact mesh (8-byte vertices, then 16- or 32-bit indices) into ONE buffer
+    // and frees the CPU copy (charter rule 1); `batches` are the mesh styled for `styleZoom`. The tile keeps its small
+    // MeshStyle so later zooms are restyled without rebuilding or re-uploading geometry. Logs one "vk upload tile" line.
+    bool uploadTile(const TileId& id, std::shared_ptr<TileMesh> mesh, int styleZoom, std::vector<DrawBatch> batches,
+                    const char* source, std::string& error);
+    bool hasTile(const TileId& id) const { return tiles_.count(id) != 0; }
+    bool hasStyle(const TileId& id, int styleZoom) const;   // batches for exactly this style zoom exist
+    std::shared_ptr<const MeshStyle> styleOf(const TileId& id) const;
+    // Stores batches for another style zoom; ignored (false) when the tile is gone or was replaced by a different mesh.
+    bool setStyle(const TileId& id, const MeshStyle* owner, int styleZoom, std::vector<DrawBatch> batches);
     std::size_t tileCount() const { return tiles_.size(); }
-    // Drops least recently drawn tiles beyond `keep` (never ones drawn in the last 2 frames); destroyed after their fence.
-    void evict(std::size_t keep);
+    std::size_t layerBytes(std::uint8_t layer) const { return layerBytes_[layer & 1]; }
+    // Called AFTER drawTiles: drops least recently drawn tiles while the count exceeds `keep` or a layer exceeds its byte
+    // budget. Never a tile drawn in the frame just recorded or uploaded in the last 2 frames; buffers are destroyed after
+    // their fence. Returns what it dropped (core logs it).
+    struct Evicted { TileId id; std::size_t bytes; };
+    std::vector<Evicted> evict(std::size_t keep, const std::size_t budget[2]);
     struct DrawItem {
         TileId id;
         float transform[4];   // tile -> logical clip (camera.cpp tileTransform)
@@ -55,8 +66,9 @@ public:
     };
     struct FrameStats { std::size_t tiles = 0, batches = 0, vertices = 0; };
     // Areas tile by tile, then road casing and road fill, each pass stable-sorted by Apple order over all drawn tiles.
-    Result drawTiles(const std::vector<DrawItem>& items, std::uint32_t background, std::string& error, double& cpuMs,
-                     FrameStats& stats);
+    // Each tile draws with its batches for `styleZoom`, or the nearest style zoom it has until the restyle arrives.
+    Result drawTiles(const std::vector<DrawItem>& items, int styleZoom, std::uint32_t background, std::string& error,
+                     double& cpuMs, FrameStats& stats);
 
 private:
     bool createSwapchain(std::string& error);
@@ -94,14 +106,18 @@ private:
     Frame frames_[2];
     std::uint32_t frame_ = 0;
     struct GpuTile {
-        VkBuffer buffer = VK_NULL_HANDLE;
+        VkBuffer buffer = VK_NULL_HANDLE;           // vertices at 0, indices at indexOffset
         VkDeviceMemory memory = VK_NULL_HANDLE;
-        std::vector<DrawBatch> batches;   // what frames need after upload: the small batch list
-        std::size_t vertexCount = 0;
-        int styleZoom = -1;
-        std::uint64_t lastFrame = 0;      // frame number that last drew it (0 = never)
+        VkDeviceSize allocBytes = 0, indexOffset = 0;
+        VkIndexType indexType = VK_INDEX_TYPE_UINT16;
+        float quant[4] = {1, 1, 0, 0};              // mesh quantisation, folded into the tile transform per draw
+        std::shared_ptr<const MeshStyle> style;     // per-feature table for restyling (small)
+        std::map<int, std::vector<DrawBatch>> styled;   // style zoom -> batches (index ranges); at most 4 kept
+        std::size_t vertexCount = 0, indexCount = 0;
+        std::uint64_t lastFrame = 0;                // frame number that last drew it (set at upload: protected 2 frames)
     };
     std::map<TileId, GpuTile> tiles_;
+    std::size_t layerBytes_[2] = {0, 0};            // allocation bytes per layer (base, roads)
     struct Retired { VkBuffer buffer; VkDeviceMemory memory; std::uint64_t lastFrame; };
     std::vector<Retired> retired_;
     std::uint64_t frameNumber_ = 0;       // frames submitted so far; frame N's fence is waited before frame N+2 records

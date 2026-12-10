@@ -89,7 +89,7 @@ jobs:
           # batch boundaries. These commands run on GitHub only; they are not a local-build instruction.
           python3 .github/scripts/core_style_fixture.py "$H/style-fixture.styl"
           python3 .github/scripts/test_core_style_check.py
-          g++ $FLAGS -I"$C" core-app/hostcheck/style_check.cpp "$C/style.cpp" "$C/scene.cpp" -lz -o "$H/style_check"
+          g++ $FLAGS -I"$C" core-app/hostcheck/style_check.cpp "$C/style.cpp" "$C/scene.cpp" "$C/mesh.cpp" -lz -o "$H/style_check"
           "$H/style_check" "$H/style-fixture.styl"
           # The tile workers' job picker (job_queue.hpp): empty / all-stale / mixed stale / ties.
           g++ $FLAGS -I"$C" core-app/hostcheck/job_queue_check.cpp -o "$H/job_queue_check"
@@ -104,7 +104,7 @@ jobs:
           for f in style.hpp style.cpp scene.hpp scene.cpp; do git show "$PREV:$C/$f" > "$H/prev/$f"; done
           BENCH_SRC="$C/vmp4.cpp $C/vertex_pool.cpp"
           g++ $FLAGS -I"$H/prev" -I"$C" core-app/hostcheck/scene_bench.cpp "$H/prev/style.cpp" "$H/prev/scene.cpp" $BENCH_SRC -lz -o "$H/bench_prev"
-          g++ $FLAGS -I"$C" core-app/hostcheck/scene_bench.cpp "$C/style.cpp" "$C/scene.cpp" $BENCH_SRC -lz -o "$H/bench_now"
+          g++ $FLAGS -I"$C" core-app/hostcheck/scene_bench.cpp "$C/style.cpp" "$C/scene.cpp" "$C/mesh.cpp" $BENCH_SRC -lz -o "$H/bench_now"
           T="capture/hostcheck/tile-s1-14-4823-6158.vmp4 capture/hostcheck/tile-s20-14-4823-6158.vmp4 14 15"
           { echo "a71475c: $("$H/bench_prev" "$H/sheet.styl" $T)"; echo "current: $("$H/bench_now" "$H/sheet.styl" $T)"; } | tee capture/hostcheck/scene-bench.txt
 

@@ -18,6 +18,7 @@ std::condition_variable wake;
 std::deque<std::string> queue;
 std::string url, device, build;
 bool started = false;
+unsigned long long droppedLines = 0, failedPostCount = 0;   // guarded by mutex
 
 void uploader() {
     for (;;) {
@@ -31,8 +32,10 @@ void uploader() {
         }
         if (body.empty()) continue;
         const auto r = net::post(url, body, {{"Content-Type", "text/plain; charset=utf-8"}, {"X-Device", device}});
-        if (r.status < 200 || r.status >= 300)
+        if (r.status < 200 || r.status >= 300) {
+            { std::lock_guard<std::mutex> lock(mutex); ++failedPostCount; }
             __android_log_print(ANDROID_LOG_WARN, "iosmapscore", "log upload failed status=%ld %s", r.status, r.error.c_str());
+        }
     }
 }
 }  // namespace
@@ -55,7 +58,10 @@ void log(const char* format, ...) {
         std::chrono::steady_clock::now().time_since_epoch()).count();
     std::lock_guard<std::mutex> lock(mutex);
     if (url.empty()) return;
-    if (queue.size() >= MAX_LINES) queue.pop_front();
+    if (queue.size() >= MAX_LINES) { queue.pop_front(); ++droppedLines; }
     queue.push_back("core " + build + " t=" + std::to_string(ms) + " " + text);
 }
+
+unsigned long long dropped() { std::lock_guard<std::mutex> lock(mutex); return droppedLines; }
+unsigned long long failedPosts() { std::lock_guard<std::mutex> lock(mutex); return failedPostCount; }
 }  // namespace iosmaps::core::diag

@@ -11,7 +11,9 @@ layout(location = 0) in vec2 position;
 layout(location = 1) in vec2 normal;
 void main() {
     vec2 p = position * pc.transform.xy + pc.transform.zw;
-    // Tile y is up, clip y is down: a tile-space normal points (n.x, -n.y) on screen.
-    p += vec2(normal.x, -normal.y) * pc.line.z * pc.line.xy;
+    // Tile y is up, clip y is down: a tile-space normal points (n.x, -n.y) on screen. Build-once mesh (mesh.hpp): position
+    // and normal arrive as 16-bit normalized integers; the position's per-tile scale is folded into pc.transform, and the
+    // normal is the miter direction stored at half length (miter <= 2), hence * 2.
+    p += vec2(normal.x, -normal.y) * 2.0 * pc.line.z * pc.line.xy;
     gl_Position = vec4(pc.rotation.x * p.x + pc.rotation.y * p.y, pc.rotation.z * p.x + pc.rotation.w * p.y, 0.0, 1.0);
 }

@@ -1,0 +1,79 @@
+#pragma once
+// mesh — build-once tile geometry for iOS Maps Core (2026-12-10, user: "build the tile once and store it so it never has to
+// be built again"; "never convert it into anything more than" iOS's compact form).
+//
+// What it is: one decoded Apple tile (style 1 areas or style 20 roads) turned ONCE into a compact GPU form that never depends
+// on the zoom it is shown at:
+//  - 8-byte vertex: position as two signed 16-bit normalized integers (R16G16_SNORM, mandatory vertex format in Vulkan,
+//    spec "Mandatory Format Support: 16-bit Components") over the tile's own bounding box, plus a 16-bit normalized
+//    direction for road width (zero for areas). iOS road vertices are 16 bytes with 2-byte positions (REA 24B156, DaVinci
+//    RibbonVbo / ggl::Ribbon::DefaultVbo); this flat map needs no texture or elevation fields, so 8 bytes.
+//  - roads: exactly 2 vertices per road point (left/right), shared through an index list, 6 indices per segment
+//    (the iOS DaVinci ribbon contract); joins use the miter direction stored per point (limit 2 = scale 1/cos <= 2).
+//  - areas: each ring's points once, triangle-fan indices for the nonzero stencil fill (unchanged drawing method).
+//  - EVERY feature the stylesheet matches is kept, visible at the build zoom or not, so a later zoom can show it.
+// What changes with zoom (colour, width, casing, order, visibility) is NOT in the geometry: styleMesh() turns the small
+// per-feature table into a draw-batch list for one style zoom. iOS does the same kind of split: VectorKit updates styles on
+// tile data it already holds (md::PolygonRenderLayer<...>::updateStyles(PolygonTileData const*, ...), REA 2026-12-10).
+// Disk: writeMesh/readMesh store the built tile so a revisit, a zoom back or a new surface never decodes or builds again.
+#include "scene.hpp"
+#include "style.hpp"
+#include "vmp4.hpp"
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace iosmaps::core {
+struct MeshVertex { std::int16_t x, y, nx, ny; };
+static_assert(sizeof(MeshVertex) == 8, "8-byte vertex");
+
+struct MeshFeature {
+    std::uint32_t firstIndex = 0, indexCount = 0;   // range in the index list
+    std::int32_t style = -1;                        // matched style index in MeshStyle::sheet
+    std::uint32_t attrs = 0;                        // index into MeshStyle::attrs
+    std::uint32_t source = 0;                       // feature number in the decoded tile (logs)
+    std::uint32_t rings = 0;                        // areas: rings drawn for this feature
+};
+// The zoom-independent description styleMesh needs. Small (KB); kept with the GPU tile after the vertices are uploaded.
+struct MeshStyle {
+    std::uint8_t kind = 0;                          // 0 = areas (style-1 tile), 1 = roads (style-20 tile)
+    std::shared_ptr<const style::Sheet> sheet;      // the sheet the style indices belong to
+    std::vector<MeshFeature> features;              // in index-list order
+    std::vector<style::Attrs> attrs;                // distinct attribute lists, client attributes merged
+    std::vector<std::uint32_t> roadClass;           // per attrs entry: value of attribute 1 (0 = none); for logs
+};
+struct TileMesh {
+    std::shared_ptr<const MeshStyle> style;
+    float quant[4] = {1, 1, 0, 0};                  // tile unit = q * quant[0|1] + quant[2|3], q = int16 / 32767
+    std::vector<MeshVertex> vertices;
+    std::vector<std::uint32_t> indices;             // GPU gets 16-bit indices when vertices <= 65536
+    // Build evidence (logged once; stored on disk).
+    std::uint32_t featuresIn = 0, unmatched = 0, rings = 0, segments = 0;
+    std::vector<std::string> unmatchedAttrs;        // per unmatched feature "k:v,k:v" (not stored on disk)
+    bool smallIndices() const { return vertices.size() <= 65536; }
+    std::size_t gpuBytes() const { return vertices.size() * sizeof(MeshVertex) + indices.size() * (smallIndices() ? 2 : 4); }
+};
+
+// orderZoom: the zoom whose Apple draw order (PID 104) sorts the index list, so equal-looking neighbours stay adjacent and
+// merge into one draw (the tile's own z). Throws style::StyleError like the stylesheet does.
+TileMesh buildAreaMesh(const VectorTile& base, std::shared_ptr<const style::Sheet> sheet, int orderZoom);
+TileMesh buildRoadMesh(const VectorTile& roads, std::shared_ptr<const style::Sheet> sheet, int orderZoom);
+
+struct StyledTile {
+    std::vector<DrawBatch> batches;                 // first/count are INDEX ranges
+    std::size_t features = 0, invisible = 0;
+    std::vector<std::string> roadClasses;           // "class=<attr 1> features=<n> fill=#.. casing=#.. z16 fill=#.. casing=#.."
+};
+// Areas: per visible feature a Stencil batch (its fans) + a Cover batch (indices 0..5 = tile quad), stable-sorted by order.
+// Roads: casing pass then fill pass; opaque features with the same look and adjacent index ranges share one batch;
+// translucent ones get LineMask + LineCover over the same range.
+StyledTile styleMesh(const MeshStyle& mesh, int zoom);
+
+// Disk form ("IMC1", little-endian, version 1). writeMesh writes <path>.tmp then renames it (a crash never leaves half a
+// file under the real name). readMesh validates every count and range against the file size and the sheet; any mismatch
+// returns false with a reason (the caller deletes the file and fetches again). "missing" = no such file.
+bool writeMesh(const std::string& path, const TileMesh& mesh, std::string& error);
+bool readMesh(const std::string& path, std::uint8_t kind, std::shared_ptr<const style::Sheet> sheet, TileMesh& out,
+              std::string& error);
+}  // namespace iosmaps::core
