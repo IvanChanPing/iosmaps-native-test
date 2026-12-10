@@ -128,6 +128,9 @@ jobs:
             adb shell log -t DBG/ci "phase vulkan-3d start"; adb shell input tap 539 2759
             sleep 20; adb shell input tap 143 2925; sleep 4; adb shell input tap 143 2925; sleep 4; adb shell input tap 143 2925
             sleep 60; adb exec-out screencap -p > capture/vulkan-3d-60s.png
+            # Satellite phase (native engine W2: style-7 URLs are CDN-signed in C++): tap "Satellite" (bottom mode row).
+            adb shell log -t DBG/ci "phase vulkan-satellite start"; adb shell input tap 1258 2759
+            sleep 45; adb exec-out screencap -p > capture/vulkan-satellite-45s.png
             adb logcat -d > capture/logcat.txt
 
       - name: Keep the screenshots
