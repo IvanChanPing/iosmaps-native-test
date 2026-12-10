@@ -90,13 +90,12 @@ add_custom_target(iosmaps_core_shaders DEPENDS ${IOSMAPS_SHADERS})
 
 # --- the app library --------------------------------------------------------------------------------------------------
 add_library(iosmapscore SHARED
-    core_jni.cpp core.cpp diag.cpp net.cpp vmp4.cpp scene.cpp vk_renderer.cpp native_tile.cpp
-    engine/apple_client.cpp engine/apple_crypto.cpp engine/apple_url.cpp
+    core_jni.cpp core.cpp diag.cpp net.cpp vmp4.cpp scene.cpp vk_renderer.cpp vertex_pool.cpp apple_tiles.cpp
     third_party/volk/volk.c)
 add_dependencies(iosmapscore iosmaps_core_shaders)
 target_compile_features(iosmapscore PRIVATE cxx_std_17)
 target_compile_options(iosmapscore PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -ffp-contract=off>)
 target_compile_definitions(iosmapscore PRIVATE VK_NO_PROTOTYPES VK_USE_PLATFORM_ANDROID_KHR)
-target_include_directories(iosmapscore PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/engine"
+target_include_directories(iosmapscore PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}"
     "${CMAKE_CURRENT_SOURCE_DIR}/third_party/volk" "${IOSMAPS_SHADER_OUT}" "${iosmaps_curl_SOURCE_DIR}/include")
 target_link_libraries(iosmapscore PRIVATE CURL::libcurl_static ssl crypto z android log dl)

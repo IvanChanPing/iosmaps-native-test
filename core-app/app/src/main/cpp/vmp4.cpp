@@ -6,9 +6,6 @@
 #include <zlib.h>
 
 namespace iosmaps::core {
-using iosmaps::ChapterReader;
-using iosmaps::DecodeError;
-
 const std::uint32_t* attrValue(const AttrList& attrs, std::uint32_t key) {
     const auto it = std::lower_bound(attrs.begin(), attrs.end(), key,
                                      [](const auto& kv, std::uint32_t k) { return kv.first < k; });
@@ -58,28 +55,26 @@ void remove(AttrList& attrs, std::uint32_t key) {
     auto it = std::lower_bound(attrs.begin(), attrs.end(), key, [](const auto& kv, std::uint32_t k) { return kv.first < k; });
     if (it != attrs.end() && it->first == key) attrs.erase(it);
 }
-void readAttributeChanges(ChapterReader& r, AttrList& running) {
-    const auto adds = r.varuint32();
+void readAttributeChanges(BitReader& r, AttrList& running) {
+    const auto adds = r.varuint();
     for (std::uint32_t k = 0; k < adds; ++k) {
-        const auto key = r.varuint32();
-        const auto value = r.varuint32();
+        const auto key = r.varuint();
+        const auto value = r.varuint();
         addOrUpdate(running, key, value);
     }
-    const auto removes = r.varuint32();
-    for (std::uint32_t k = 0; k < removes; ++k) remove(running, r.varuint32());
+    const auto removes = r.varuint();
+    for (std::uint32_t k = 0; k < removes; ++k) remove(running, r.varuint());
 }
 
 // Shape geometry of one feature chapter: its first varuint names the tag-20 vertex chapter (by ordinal).
 void readPool(const std::uint8_t* tile, std::size_t size, const std::vector<Chapter>& chapters,
               const std::vector<std::uint8_t>& feature, unsigned zoom, ShapeLayer& out) {
-    ChapterReader r(feature.data(), feature.size());
-    const auto index = r.varuint32();
+    BitReader r(feature.data(), feature.size());
+    const auto index = r.varuint();
     if (index >= chapters.size() || chapters[index].tag != 20) throw DecodeError("feature references invalid vertex chapter");
     const auto bytes = payload(tile, size, chapters[index]);
-    auto pool = iosmaps::decode_xy_pool(bytes.data(), bytes.size());
-    if (pool.curves) pool = iosmaps::flatten_curve_pool(pool, zoom > 14);
-    out.xy.reserve(pool.vertices.size() * 2);
-    for (const auto& v : pool.vertices) { out.xy.push_back(v.x); out.xy.push_back(v.y); }
+    auto pool = readVertexChapter(bytes.data(), bytes.size(), zoom > 14);
+    out.xy = std::move(pool.xy);
     out.shapes = std::move(pool.shapes);
     out.shapeAttrs.assign(out.shapes.size(), 0);
     out.attrs.assign(1, AttrList{});
@@ -96,19 +91,19 @@ void assign(ShapeLayer& layer, std::uint32_t start, std::uint32_t n, const AttrL
 // tag 32 (_readPolygonsofType): header vertex chapter, initial shape, label capacity, feature count; per feature labels
 // (2 varuints each), flags byte: 0x80 shape count, 0x40 8 bytes, 0x20 varuint, 0x10 4 bytes, 0x08 attribute changes.
 void readPolygonFeatures(const std::vector<std::uint8_t>& bytes, ShapeLayer& layer) {
-    ChapterReader r(bytes.data(), bytes.size());
-    r.varuint32();
-    std::uint32_t start = r.varuint32();
-    r.varuint32();
-    const auto count = r.varuint32();
+    BitReader r(bytes.data(), bytes.size());
+    r.varuint();
+    std::uint32_t start = r.varuint();
+    r.varuint();
+    const auto count = r.varuint();
     AttrList running{{5, 2}};
     for (std::uint32_t i = 0; i < count; ++i) {
-        const auto labels = r.varuint32();
-        for (std::uint32_t l = 0; l < labels; ++l) { r.varuint32(); r.varuint32(); }
+        const auto labels = r.varuint();
+        for (std::uint32_t l = 0; l < labels; ++l) { r.varuint(); r.varuint(); }
         const auto flags = r.bits(8);
-        const std::uint32_t n = (flags & 0x80) ? r.varuint32() : 1;
+        const std::uint32_t n = (flags & 0x80) ? r.varuint() : 1;
         if (flags & 0x40) { r.bits(32); r.bits(32); }
-        if (flags & 0x20) r.varuint32();
+        if (flags & 0x20) r.varuint();
         if (flags & 0x10) r.bits(32);
         if (flags & 0x08) readAttributeChanges(r, running);
         assign(layer, start, n, running);
@@ -120,21 +115,21 @@ void readPolygonFeatures(const std::vector<std::uint8_t>& bytes, ShapeLayer& lay
 // feature one byte (labels high nibble, shields low nibble), labels 2 varuints, shields 2 varuints, flags byte: 0x80 shape
 // count, 0x40 8 bytes, 0x20 2 bytes, 0x10 varuint, 0x08 4 bytes, 0x04 24 bytes lane geometry, 0x02 attribute changes.
 void readLineFeatures(const std::vector<std::uint8_t>& bytes, ShapeLayer& layer) {
-    ChapterReader r(bytes.data(), bytes.size());
-    r.varuint32();
-    std::uint32_t start = r.varuint32();
-    r.varuint32(); r.varuint32(); r.varuint32();
-    const auto count = r.varuint32();
+    BitReader r(bytes.data(), bytes.size());
+    r.varuint();
+    std::uint32_t start = r.varuint();
+    r.varuint(); r.varuint(); r.varuint();
+    const auto count = r.varuint();
     AttrList running{{5, 1}};
     for (std::uint32_t i = 0; i < count; ++i) {
         const auto nibbles = r.bits(8);
-        for (std::uint32_t l = 0; l < (nibbles >> 4); ++l) { r.varuint32(); r.varuint32(); }
-        for (std::uint32_t s = 0; s < (nibbles & 15); ++s) { r.varuint32(); r.varuint32(); }
+        for (std::uint32_t l = 0; l < (nibbles >> 4); ++l) { r.varuint(); r.varuint(); }
+        for (std::uint32_t s = 0; s < (nibbles & 15); ++s) { r.varuint(); r.varuint(); }
         const auto flags = r.bits(8);
-        const std::uint32_t n = (flags & 0x80) ? r.varuint32() : 1;
+        const std::uint32_t n = (flags & 0x80) ? r.varuint() : 1;
         if (flags & 0x40) { r.bits(32); r.bits(32); }
         if (flags & 0x20) r.bits(16);
-        if (flags & 0x10) r.varuint32();
+        if (flags & 0x10) r.varuint();
         if (flags & 0x08) r.bits(32);
         if (flags & 0x04) for (int k = 0; k < 6; ++k) r.bits(32);
         if (flags & 0x02) readAttributeChanges(r, running);

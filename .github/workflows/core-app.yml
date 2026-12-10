@@ -63,6 +63,28 @@ jobs:
             -storepass android > "$RUNNER_TEMP/native-test-cert.der"
           echo "546d860da2ea86704965aedc65fdf95a2e5cdbf6c0ff8aa365a8cbd006910154  $RUNNER_TEMP/native-test-cert.der" | sha256sum --check -
 
+      # Fresh tile code (apple_tiles.cpp, vertex_pool.cpp) checked on the runner before the app is built: the request must
+      # equal the one core_host_check.py builds from the documented facts, and the decoder must print byte-identical
+      # results to slice 1's earlier copy (commit ceeb5a3, fetched here only) on real Apple tiles and on a synthetic
+      # curve tile. Output kept in capture/hostcheck.
+      - name: Check the fresh tile code against the facts and slice 1
+        run: |
+          set -euo pipefail
+          NEED=""
+          for p in libssl-dev zlib1g-dev; do dpkg -s "$p" >/dev/null 2>&1 || NEED="$NEED $p"; done
+          if [ -n "$NEED" ]; then sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends $NEED; fi
+          C=core-app/app/src/main/cpp
+          H="$RUNNER_TEMP/hostcheck"
+          OLD=ceeb5a3640716df273dcef53c8700d5c8b44813d
+          mkdir -p "$H/old" capture
+          git fetch --no-tags --depth=1 origin "$OLD"
+          for f in vmp4.hpp vmp4.cpp native_tile.hpp native_tile.cpp; do git show "$OLD:$C/$f" > "$H/old/$f"; done
+          FLAGS="-std=c++17 -O2 -ffp-contract=off -Wall -Wextra"
+          g++ $FLAGS -DCORE_REQUEST -I"$C" core-app/hostcheck/tile_dump.cpp "$C/vmp4.cpp" "$C/vertex_pool.cpp" \
+            "$C/apple_tiles.cpp" -lz -lcrypto -o "$H/new_dump"
+          g++ $FLAGS -I"$H/old" core-app/hostcheck/tile_dump.cpp "$H/old/vmp4.cpp" "$H/old/native_tile.cpp" -lz -o "$H/old_dump"
+          python3 .github/scripts/core_host_check.py capture/hostcheck --new "$H/new_dump" --old "$H/old_dump"
+
       - name: Build the app
         run: |
           set -euo pipefail

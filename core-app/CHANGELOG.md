@@ -1,0 +1,22 @@
+# iOS Maps Core (core-app/) — changelog
+
+Fresh C++ + Compose map app (applicationId com.iosmaps.core). Branch codex/native-map-build2-vulkan. Task journal:
+projects/iosmaps-core/JOURNAL.md on the build box. Times UTC.
+
+## 2026-12-10
+- 16:30 — Slice 1's copied files rewritten fresh (user rule: old app = facts only, never code). `engine/apple_client|crypto|url`
+  and `native_tile` removed; `apple_tiles.cpp` (manifest -> base tileset, auth, tile request; BoringSSL for SHA-512/HMAC/Base64)
+  and `vertex_pool.cpp` (tag-20 vertex chapter + Apple's curve flattening) written from the journal's FACTS SPEC. Dropped
+  because no slice uses them yet: satellite signing, per-style server pause, disk-cache naming, Java URL/UTF-8 parity.
+  New CI step "Check the fresh tile code against the facts and slice 1": Python rebuilds the request from the facts and
+  compares; the new decoder must match slice 1's copy (ceeb5a3, fetched only inside the check) byte for byte on 9 real
+  Apple tiles (styles 1 and 20) and on a synthetic curve tile (no real tile carries curves today).
+- 15:52 bc1387f — CI also runs when `.github/scripts/core_*.py` changes.
+- 15:40 ceeb5a3 / 5cd0a78 — single admission gate for network retries (resumed + ordered seq in the log); CI recovery
+  scenario (Airplane mode via Settings UI, screen off, back to app); wait for first-boot setup before pressing Home.
+- 15:29 d6c62d4 — retries only while the activity is resumed (onResume/onPause).
+- 15:26 18f9d17 / 9f0e61a — transient failures retried until they succeed (back-off 1,2,4,8,15 s, woken by network
+  changes); typed retryable curl errors.
+- 15:10 62f91c8 — CI acceptance check from the app's own log (tile frame before and after resume, no errors).
+- 15:05 a2d7041..b16e57a — slice 1: one Apple tile (14/4823/6158) fetched with libcurl/BoringSSL, decoded, drawn with Vulkan
+  in a Compose SurfaceView; logs auto-upload to the box.

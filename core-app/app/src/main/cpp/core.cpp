@@ -1,6 +1,6 @@
 // core.cpp — see core.hpp.
 #include "core.hpp"
-#include "apple_client.hpp"
+#include "apple_tiles.hpp"
 #include "diag.hpp"
 #include "net.hpp"
 #include "scene.hpp"
@@ -101,18 +101,17 @@ void load() {
         setStage("manifest");
         const auto m = getWithRetry(MANIFEST_URL, {}, "manifest");
         if (m.status != 200) { fail("manifest HTTP " + std::to_string(m.status) + " " + m.error); return; }
-        const auto manifest = apple::parseManifest(m.body.data(), m.body.size());
+        const auto manifest = apple::readManifest(m.body.data(), m.body.size());
         const auto& base = manifest.base;
-        diag::log("manifest parsed style=%d version=%s zooms=%zu tokenBytes=%zu", base.style, base.version.c_str(), base.zooms.size(),
-                  manifest.token.size());
-        if (base.style < 0) { fail("manifest has no style-1 base tileset"); return; }
-        if (!base.zooms.count(TILE_Z)) diag::log("note: base zoom list lacks z%d; requesting anyway", TILE_Z);
+        diag::log("manifest parsed style=%d version=%s zooms=%d tokenBytes=%zu", base.style, base.version.c_str(),
+                  __builtin_popcount(base.zooms), manifest.tokenBytes);
+        if (!base.covers(TILE_Z)) diag::log("note: base zoom list lacks z%d; requesting anyway", TILE_Z);
         {
             std::lock_guard<std::mutex> l(mutex);
             loadLine = "manifest " + std::to_string(m.body.size()) + " B in " + std::to_string(static_cast<int>(m.seconds * 1000)) + " ms";
         }
         setStage("tile");
-        const auto request = apple::buildTileRequest(base, TILE_Z, TILE_X, TILE_Y);
+        const auto request = apple::tileRequest(base, TILE_Z, TILE_X, TILE_Y);
         const auto t = getWithRetry(request.url, request.headers, "tile 14/4823/6158 style 1");
         if (t.status != 200) { fail("tile HTTP " + std::to_string(t.status) + " " + t.error); return; }
         {
