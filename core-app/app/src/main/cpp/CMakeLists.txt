@@ -61,7 +61,10 @@ if(NOT iosmaps_curl_POPULATED)
     set(${option} OFF CACHE BOOL "" FORCE)
   endforeach()
   set(BUILD_STATIC_LIBS ON CACHE BOOL "" FORCE)
-  foreach(option CURL_ZLIB CURL_BROTLI CURL_ZSTD)
+  # zlib ON: Apple's edge sometimes sends tiles gzip-encoded even when not asked (CI run 48589646118, z12 tile, US runner);
+  # curl decodes gzip/deflate only when built with zlib (CURLOPT_ACCEPT_ENCODING man page). NDK sysroot provides zlib.
+  set(CURL_ZLIB ON CACHE STRING "" FORCE)
+  foreach(option CURL_BROTLI CURL_ZSTD)
     set(${option} OFF CACHE STRING "" FORCE)
   endforeach()
   set(CURL_CA_BUNDLE "none" CACHE STRING "" FORCE)     # CA certificates come from the app asset (CURLOPT_CAINFO_BLOB)

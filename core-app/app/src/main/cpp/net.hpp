@@ -3,7 +3,8 @@
 // cacert.pem (curl.se/docs/caextract.html, MPL 2.0) passed with CURLOPT_CAINFO_BLOB; peer and host are always verified.
 // One curl handle per calling thread is kept, so connections are reused (keep-alive) by each worker.
 // HTTPS only, redirects are not followed (a 3xx comes back as the status; custom auth headers never leave the origin).
-// Limits: 15 s connect, 30 s total, 32 MiB body. No HTTP/2 yet (nghttp2 not built), no content-encoding (identity bodies).
+// Limits: 15 s connect, 30 s total, 32 MiB decoded body. No HTTP/2 yet (nghttp2 not built). gzip/deflate bodies are decoded
+// (Apple's edge can send gzip even unasked, CI run 48589646118).
 #include <cstdint>
 #include <string>
 #include <utility>

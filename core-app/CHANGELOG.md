@@ -4,6 +4,8 @@ Fresh C++ + Compose map app (applicationId com.iosmaps.core). Branch codex/nativ
 projects/iosmaps-core/JOURNAL.md on the build box. Times UTC.
 
 ## 2026-12-10
+- 17:00 — Network requests now ask for and decode gzip: an Apple map server sent a tile compressed without being asked
+  (CI run 48589646118), which the app could not have read. The CI tile check decodes the same way and counts such responses.
 - 16:30 — Slice 1's copied files rewritten fresh (user rule: old app = facts only, never code). `engine/apple_client|crypto|url`
   and `native_tile` removed; `apple_tiles.cpp` (manifest -> base tileset, auth, tile request; BoringSSL for SHA-512/HMAC/Base64)
   and `vertex_pool.cpp` (tag-20 vertex chapter + Apple's curve flattening) written from the journal's FACTS SPEC. Dropped

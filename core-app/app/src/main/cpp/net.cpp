@@ -60,6 +60,9 @@ Response perform(const std::string& url, const Headers& headers, const std::stri
         curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, error),
         curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, append),
         curl_easy_setopt(curl, CURLOPT_WRITEDATA, &r.body),
+        // Advertise and decode gzip/deflate (iOS asks for compressed bodies too). Without this curl ignores a
+        // Content-Encoding the server applies unasked and hands back compressed bytes. MAX_BODY counts decoded bytes.
+        curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, ""),
     };
     if (postBody) {
         options.push_back(curl_easy_setopt(curl, CURLOPT_POSTFIELDS, postBody->data()));

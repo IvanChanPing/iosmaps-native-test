@@ -17,6 +17,7 @@ projects/iosmaps-core/JOURNAL.md "FACTS SPEC":
 Exit 1 on any mismatch or fetch failure.
 """
 import base64
+import gzip
 import hashlib
 import hmac
 import math
@@ -46,13 +47,24 @@ TILES = [
 ]
 
 
+ENCODED = []   # URLs whose response came Content-Encoding: gzip (Apple's edge can do this unasked, run 48589646118)
+
+
 def get(url, headers, tries=4):
+    """GET asking for gzip like the app and iOS do; the body is decoded according to Content-Encoding."""
     last = None
     for attempt in range(tries):
         try:
-            req = urllib.request.Request(url, headers=headers)
+            req = urllib.request.Request(url, headers=dict(headers, **{"Accept-Encoding": "gzip"}))
             with urllib.request.urlopen(req, timeout=30) as r:
-                return r.status, r.read()
+                body = r.read()
+                encoding = (r.headers.get("Content-Encoding") or "identity").strip().lower()
+                if encoding == "gzip":
+                    ENCODED.append(url)
+                    body = gzip.decompress(body)
+                elif encoding != "identity":
+                    raise SystemExit("unexpected Content-Encoding %r from %s" % (encoding, url))
+                return r.status, body
         except urllib.error.HTTPError as e:
             last = "HTTP %d" % e.code
             if e.code not in (403, 429) and e.code < 500:
@@ -336,7 +348,7 @@ def main():
                 line += "; new == old byte for byte (%d B text; %s)" % (len(runs[0].stdout), "; ".join(layers))
         say(line)
 
-    say("real tiles: curve pools read %d (fine-flatten zooms: %d)" % (curved, fine_curved))
+    say("real tiles: curve pools read %d (fine-flatten zooms: %d); responses that came gzip-encoded: %d" % (curved, fine_curved, len(ENCODED)))
     synth, raw_points = synthetic_curve_tile()
     for z in (14, 15):
         path = os.path.join(outdir, "synthetic-curves-z%d.vmp4" % z)
