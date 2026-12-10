@@ -138,6 +138,7 @@ std::shared_ptr<const SceneGeometry> buildScene(const std::vector<std::uint8_t>&
               "base lines replaced=%zu", TILE_Z, stats.polygonFeatures, stats.polygonUnmatched, stats.polygonInvisible,
               stats.roadFeatures, stats.roadUnmatched, stats.roadInvisible, stats.baseLinesSkipped);
     for (const auto& line : stats.roadClasses) diag::log("style road %s", line.c_str());
+    for (const auto& attrs : stats.unmatchedPolygons) diag::log("style unmatched polygon attrs=%s", attrs.c_str());
     diag::log("scene ms=%.1f vertices=%zu batches=%zu rings=%zu segments=%zu raw tile bytes kept=%zu since start ms=%.0f",
               sceneMs, built->vertices.size() / 4, built->batches.size(), built->polygonRings, built->lineSegments,
               baseRaw.size() + roadsRaw.size(), msSince(startClock));

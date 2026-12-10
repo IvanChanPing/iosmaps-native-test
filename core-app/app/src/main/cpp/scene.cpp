@@ -81,7 +81,13 @@ SceneGeometry buildStyledScene(const VectorTile& base, const VectorTile& roads, 
         ++stats.polygonFeatures;
         const auto attrs = withClient(base.polygons.attrs[f]);
         const int s = sheet.match(attrs);
-        if (s < 0) { ++stats.polygonUnmatched; continue; }
+        if (s < 0) {   // Apple's sheet has no style for it: not drawn, but reported (iOS draws only matched features)
+            ++stats.polygonUnmatched;
+            std::string list;
+            for (const auto& kv : base.polygons.attrs[f]) list += (list.empty() ? "" : ",") + std::to_string(kv.first) + ":" + std::to_string(kv.second);
+            stats.unmatchedPolygons.push_back(list);
+            continue;
+        }
         const auto v = sheet.resolve(s, attrs, zoom);
         std::uint32_t argb = 0;
         if (!v.colour(style::kFillColour, argb) || !visible(argb)) { ++stats.polygonInvisible; continue; }
@@ -105,6 +111,7 @@ SceneGeometry buildStyledScene(const VectorTile& base, const VectorTile& roads, 
     struct Road { std::uint32_t order, fill, casing; float fillHalf, casingHalf; std::uint32_t feature, first, count; };
     std::vector<Road> list;
     std::map<std::uint32_t, std::map<std::pair<std::uint32_t, std::uint32_t>, std::size_t>> classes;
+    std::map<std::pair<std::uint32_t, std::pair<std::uint32_t, std::uint32_t>>, std::pair<int, std::uint32_t>> example;   // -> style, feature
     const auto roadShapes = shapesByFeature(roads.lines);
     for (std::uint32_t f = 1; f < roads.lines.attrs.size(); ++f) {
         ++stats.roadFeatures;
@@ -122,7 +129,12 @@ SceneGeometry buildStyledScene(const VectorTile& base, const VectorTile& roads, 
         if ((!hasFill || !(width > 0)) && (!hasCasing || !(casingWidth > 0))) { ++stats.roadInvisible; continue; }
         list.push_back({v.integer(style::kOrder), hasFill ? fill : 0u, hasCasing ? casing : 0u, width / 2, casingWidth / 2, f, 0, 0});
         for (const auto& kv : roads.lines.attrs[f]) {
-            if (kv.first == 1) { ++classes[kv.second][{hasFill ? fill : 0u, hasCasing ? casing : 0u}]; break; }
+            if (kv.first == 1) {
+                const std::pair<std::uint32_t, std::uint32_t> look{hasFill ? fill : 0u, hasCasing ? casing : 0u};
+                ++classes[kv.second][look];
+                example.emplace(std::make_pair(kv.second, look), std::make_pair(s, f));
+                break;
+            }
         }
     }
     std::stable_sort(list.begin(), list.end(), [](const Road& a, const Road& b) { return a.order < b.order; });
@@ -147,8 +159,15 @@ SceneGeometry buildStyledScene(const VectorTile& base, const VectorTile& roads, 
         std::size_t n = 0, best = 0;
         std::pair<std::uint32_t, std::uint32_t> top{};
         for (const auto& [pair, count] : pairs) { n += count; if (count > best) { best = count; top = pair; } }
+        // The same feature resolved at zoom 16 too: the independently decoded table (JOURNAL) is a zoom-16 table, and Apple's
+        // values change with zoom (pedestrian paths differ between z14 and z15), so CI compares this column.
+        const auto& ex = example.at({cls, top});
+        const auto z16 = sheet.resolve(ex.first, withClient(roads.lines.attrs[ex.second]), 16);
+        std::uint32_t fill16 = 0, casing16 = 0;
+        z16.colour(style::kFillColour, fill16);
+        z16.colour(style::kCasingColour, casing16);
         stats.roadClasses.push_back("class=" + std::to_string(cls) + " features=" + std::to_string(n) + " fill=#" + hex(top.first) +
-                                    " casing=#" + hex(top.second));
+                                    " casing=#" + hex(top.second) + " z16 fill=#" + hex(fill16) + " casing=#" + hex(casing16));
     }
     return out;
 }
