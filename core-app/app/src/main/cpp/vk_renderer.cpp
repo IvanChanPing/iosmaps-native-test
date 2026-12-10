@@ -67,7 +67,7 @@ VkRenderer::~VkRenderer() {
         destroySwapchain();
         if (vertexBuffer_) vkDestroyBuffer(device_, vertexBuffer_, nullptr);
         if (vertexMemory_) vkFreeMemory(device_, vertexMemory_, nullptr);
-        for (VkPipeline p : {stencilPipe_, coverPipe_, linePipe_}) if (p) vkDestroyPipeline(device_, p, nullptr);
+        for (VkPipeline p : {stencilPipe_, coverPipe_, linePipe_, lineMaskPipe_}) if (p) vkDestroyPipeline(device_, p, nullptr);
         if (layout_) vkDestroyPipelineLayout(device_, layout_, nullptr);
         if (renderPass_) vkDestroyRenderPass(device_, renderPass_, nullptr);
         for (auto& f : frames_) {
@@ -334,8 +334,10 @@ bool VkRenderer::createPipelines(std::string& error) {
     VkDynamicState dyn[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
     VkPipelineDynamicStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO}; ds.dynamicStateCount = 2; ds.pDynamicStates = dyn;
 
-    // Three pipelines: stencil-winding pass (no colour; front faces +1, back faces -1, wrapping), cover (colour where the
-    // stencil is non-zero, resetting it to 0) and plain lines (no stencil).
+    // Purpose: winding areas, stencil cover, opaque lines, and translucent-line union masks.
+    // Invocation: init -> createPipelines; draw selects the batch's pipeline. Contract: mask mode 3 replaces with 1 on
+    // both faces (no colour); mode 1 consumes coverage once and resets it. LineCover reuses mode 1 with line extrusion.
+    // Visual: translucent stroke bends no longer darken from segment overlap. Verification: Vulkan execution in CI.
     auto make = [&](int mode, VkPipeline* out) {
         VkPipelineDepthStencilStateCreateInfo dss{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
         VkStencilOpState s{}; s.compareMask = 0xff; s.writeMask = 0xff; s.reference = 0;
@@ -349,13 +351,17 @@ bool VkRenderer::createPipelines(std::string& error) {
             dss.stencilTestEnable = VK_TRUE;
             s.compareOp = VK_COMPARE_OP_NOT_EQUAL; s.passOp = VK_STENCIL_OP_ZERO;
             dss.front = dss.back = s;
+        } else if (mode == 3) {
+            dss.stencilTestEnable = VK_TRUE;
+            s.compareOp = VK_COMPARE_OP_ALWAYS; s.passOp = VK_STENCIL_OP_REPLACE; s.reference = 1;
+            dss.front = dss.back = s;
         }
         VkPipelineColorBlendAttachmentState blend{};
-        blend.colorWriteMask = mode == 0 ? 0 : (VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT);
+        blend.colorWriteMask = mode == 0 || mode == 3 ? 0 : (VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT);
         // Apple's style colours carry alpha (state borders #b3009e at 70 %, casing 35 %): standard "over" blending.
         // Without it Vulkan writes the colour unmodified (run 48599350941: opaque magenta border). UNORM swapchain = blend in
-        // encoded sRGB values. Known gap: overlapping segment quads of one translucent line double the alpha at joins.
-        if (mode != 0) {
+        // encoded sRGB values. Shader output is straight RGBA; alpha itself uses ONE, preserving opaque destination alpha.
+        if (mode == 1 || mode == 2) {
             blend.blendEnable = VK_TRUE;
             blend.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
             blend.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
@@ -374,6 +380,7 @@ bool VkRenderer::createPipelines(std::string& error) {
     r = make(0, &stencilPipe_);
     if (r == VK_SUCCESS) r = make(1, &coverPipe_);
     if (r == VK_SUCCESS) r = make(2, &linePipe_);
+    if (r == VK_SUCCESS) r = make(3, &lineMaskPipe_);
     if (r != VK_SUCCESS) { error = vkError("vkCreateGraphicsPipelines", r); return false; }
     return true;
 }
@@ -458,10 +465,13 @@ VkRenderer::Result VkRenderer::draw(std::string& error, double& cpuMs) {
         push.line[0] = 2.f / w; push.line[1] = 2.f / h;
         VkPipeline bound = VK_NULL_HANDLE;
         for (const auto& b : batches_) {
-            const VkPipeline pipe = b.kind == DrawBatch::Kind::Stencil ? stencilPipe_ : b.kind == DrawBatch::Kind::Cover ? coverPipe_ : linePipe_;
+            const VkPipeline pipe = b.kind == DrawBatch::Kind::Stencil ? stencilPipe_ :
+                b.kind == DrawBatch::Kind::Cover || b.kind == DrawBatch::Kind::LineCover ? coverPipe_ :
+                b.kind == DrawBatch::Kind::LineMask ? lineMaskPipe_ : linePipe_;
             if (pipe != bound) { vkCmdBindPipeline(f.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe); bound = pipe; }
             colorOf(b.argb, push.color);
-            push.line[2] = b.kind == DrawBatch::Kind::Line ? b.halfWidthPt * density_ : 0.f;   // points -> pixels
+            const bool line = b.kind == DrawBatch::Kind::Line || b.kind == DrawBatch::Kind::LineMask || b.kind == DrawBatch::Kind::LineCover;
+            push.line[2] = line ? b.halfWidthPt * density_ : 0.f;   // points -> pixels, identical mask and cover coverage
             vkCmdPushConstants(f.cmd, layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof push, &push);
             vkCmdDraw(f.cmd, b.count, 1, b.first, 0);
         }

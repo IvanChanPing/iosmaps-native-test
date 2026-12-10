@@ -1,12 +1,23 @@
 // style.cpp — see style.hpp. Bit layout and field order: JOURNAL.md "SLICE 2 FACTS" (VectorKit 24B156 decodeStyl).
 #include "style.hpp"
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <map>
+#include <set>
 #include <zlib.h>
 
 namespace iosmaps::core::style {
 namespace {
+// Purpose: bound untrusted sheet allocation and repeated DAG expansion, independently of recursion depth.
+// Invocation: parse counts/chapters and each public match/resolve call. Contract: OUR safety limits, not Apple style
+// tunables; 64 MiB total inflated bytes, 2^20 entries per chapter and 2^20 work units per evaluation. Exhaustion throws
+// StyleError through core's existing diagnostic path. Verification: CI parses the real sheet and runs host style checks.
+constexpr std::size_t kMaxSheetBytes = 64u * 1024u * 1024u, kMaxWork = 1u << 20;
+void spend(std::size_t& left, std::size_t amount = 1) {
+    if (amount > left) throw StyleError("stylesheet: work budget exceeded");
+    left -= amount;
+}
 // Chapter-1 property index -> PropertyID (VectorKit table 0x1b773b2a0, 497 entries; 516 = not a known property).
 constexpr std::uint16_t kPropertyIds[] = {
     91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114,
@@ -39,8 +50,18 @@ public:
     Bits(const std::vector<std::uint8_t>& data) : d_(data.data()), n_(data.size()) {}
     std::size_t pos() const { return pos_; }
     std::size_t total() const { return n_ * 8; }
-    void seek(std::size_t bit) { pos_ = bit; }
-    void align() { if (pos_ & 7) pos_ = (pos_ | 7) + 1; }
+    void seek(std::size_t bit) {
+        if (bit > total()) throw StyleError("stylesheet: seek past chapter end");
+        pos_ = bit;
+    }
+    void align() { if (pos_ & 7) seek((pos_ | 7) + 1); }
+    // Validate collection counts BEFORE resize/iteration; every encoded entry needs at least minBits bits.
+    std::uint32_t count(unsigned width, unsigned minBits = 1) {
+        const auto n = uint(width);
+        if (n > (total() - pos_) / minBits) throw StyleError("stylesheet: count exceeds chapter");
+        spend(entriesLeft_, n);
+        return n;
+    }
     std::uint32_t bitsMsb(unsigned count) {
         std::uint32_t v = 0;
         for (unsigned i = 0; i < count; ++i, ++pos_) {
@@ -51,7 +72,7 @@ public:
     }
     std::uint32_t byte() {
         const std::size_t i = pos_ >> 3, o = pos_ & 7;
-        if (i >= n_) throw StyleError("stylesheet: read past chapter end");
+        if (i >= n_ || (o && i + 1 >= n_)) throw StyleError("stylesheet: read past chapter end");
         std::uint32_t b = d_[i];
         if (o) b = ((b << o) & 0xFFu) | ((i + 1 < n_ ? d_[i + 1] : 0u) >> (8 - o));
         pos_ += 8;
@@ -69,6 +90,7 @@ public:
         std::uint64_t v = 0;
         for (unsigned i = 0, shift = 0; i < 10; ++i, shift += 7) {
             const std::uint32_t b = byte();
+            if (shift == 63 && b > 1) throw StyleError("stylesheet: varint overflow");
             if (shift < 64) v |= std::uint64_t{b & 0x7Fu} << shift;
             if (b < 0x80) return v;
         }
@@ -80,20 +102,24 @@ private:
     const std::uint8_t* d_;
     std::size_t n_;
     std::size_t pos_ = 0;
+    std::size_t entriesLeft_ = kMaxWork;
 };
 
 std::uint32_t le32(const std::uint8_t* p) { return p[0] | (p[1] << 8) | (p[2] << 16) | (std::uint32_t{p[3]} << 24); }
 
 // Container: "STYL", u16 chapter count, 14-byte entries (u16 id, u32 start, u32 end, u32 uncompressed size); zlib chapters.
 std::map<std::uint32_t, std::vector<std::uint8_t>> chapters(const std::uint8_t* d, std::size_t size) {
-    if (size < 6 || std::memcmp(d, "STYL", 4) != 0) throw StyleError("stylesheet: not STYL");
+    if (size < 6 || size > kMaxSheetBytes || std::memcmp(d, "STYL", 4) != 0) throw StyleError("stylesheet: not STYL or too large");
     const std::uint32_t count = d[4] | (d[5] << 8);
     if (6 + std::size_t{count} * 14 > size) throw StyleError("stylesheet: chapter table truncated");
     std::map<std::uint32_t, std::vector<std::uint8_t>> out;
+    std::size_t remaining = kMaxSheetBytes;
     for (std::uint32_t i = 0; i < count; ++i) {
         const std::uint8_t* e = d + 6 + 14 * std::size_t{i};
         const std::uint32_t id = e[0] | (e[1] << 8), start = le32(e + 2), end = le32(e + 6), length = le32(e + 10);
-        if (start > end || end > size || length > 64u * 1024u * 1024u) throw StyleError("stylesheet: bad chapter extent");
+        if (start < 6 + std::size_t{count} * 14 || start > end || end > size || length > remaining || out.count(id))
+            throw StyleError("stylesheet: bad or duplicate chapter extent");
+        remaining -= length;
         std::vector<std::uint8_t> body(length);
         uLongf produced = length;
         if (uncompress(body.data(), &produced, d + start, end - start) != Z_OK || produced != length)
@@ -116,8 +142,9 @@ const std::uint32_t* attrValue(const Attrs& attrs, std::uint32_t key) {
     const auto it = std::lower_bound(attrs.begin(), attrs.end(), key, [](const auto& kv, std::uint32_t k) { return kv.first < k; });
     return it != attrs.end() && it->first == key ? &it->second : nullptr;
 }
-bool conditionHolds(const std::vector<Sheet::Condition>& conditions, const Attrs& attrs) {
+bool conditionHolds(const std::vector<Sheet::Condition>& conditions, const Attrs& attrs, std::size_t& work) {
     for (const auto& c : conditions) {
+        spend(work, 1 + c.values.size());
         const auto* v = attrValue(attrs, c.attr);
         if (!v || std::find(c.values.begin(), c.values.end(), *v) == c.values.end()) return false;
     }
@@ -136,7 +163,7 @@ std::unique_ptr<Sheet> Sheet::parse(const std::uint8_t* data, std::size_t size) 
     std::unique_ptr<Sheet> sheet(new Sheet());
     std::string summary;
     auto consumed = [&](const char* name, const Bits& b) {
-        if (b.total() - b.pos() >= 8) throw StyleError(std::string("stylesheet: ") + name + " not fully consumed");
+        if (b.pos() > b.total() || b.total() - b.pos() >= 8) throw StyleError(std::string("stylesheet: ") + name + " not fully consumed");
         summary += std::string(name) + " " + std::to_string(b.pos()) + "/" + std::to_string(b.total()) + " ";
     };
 
@@ -144,11 +171,16 @@ std::unique_ptr<Sheet> Sheet::parse(const std::uint8_t* data, std::size_t size) 
     Bits h(ch[1]);
     h.varint();                                   // version
     const bool debug = h.bitsMsb(1) != 0;
-    for (std::uint32_t i = 0, n = h.uint(8); i < n; ++i) h.bitsMsb(1);   // modes
+    for (std::uint32_t i = 0, n = h.count(8); i < n; ++i) h.bitsMsb(1);   // modes
     const std::uint32_t attrCount = h.uint(16);
     const unsigned featureBits = h.bitsMsb(5) + 1, clientBits = h.uint(5) + 1;
     std::map<std::uint32_t, unsigned> valueBits;
-    auto readAttr = [&](Bits& b) { return b.bitsMsb(1) ? b.uint(featureBits) : b.uint(clientBits) + 0x10000u; };
+    auto readAttr = [&](Bits& b) {
+        if (b.bitsMsb(1)) return b.uint(featureBits);
+        const auto value = b.uint(clientBits);
+        if (value > UINT32_MAX - 0x10000u) throw StyleError("stylesheet: client attribute overflow");
+        return value + 0x10000u;
+    };
     for (std::uint32_t i = 0; i < attrCount; ++i) {
         const std::uint32_t a = readAttr(h);
         valueBits[a] = h.bitsMsb(5) + 1;
@@ -156,7 +188,7 @@ std::unique_ptr<Sheet> Sheet::parse(const std::uint8_t* data, std::size_t size) 
     const unsigned propBits = h.uint(5) + 1;
     struct Prop { std::uint32_t kind; std::uint64_t size; };
     std::map<std::uint32_t, Prop> props;
-    for (std::uint32_t i = 0, n = h.uint(propBits); i < n; ++i) {
+    for (std::uint32_t i = 0, n = h.count(propBits, propBits + 2); i < n; ++i) {
         const std::uint32_t index = h.uint(propBits), kind = h.uint(2);
         props[index] = {kind, kind < 2 ? h.varint() : 0};
     }
@@ -171,16 +203,18 @@ std::unique_ptr<Sheet> Sheet::parse(const std::uint8_t* data, std::size_t size) 
     sheet->sets20_ = std::move(ch[20]);
     Bits s(sheet->sets20_);
     const unsigned setBits = s.bitsMsb(5) + 1;
-    sheet->sets_.resize(s.uint(setBits));
+    sheet->sets_.resize(s.count(setBits, propBits));
     for (auto& set : sheet->sets_) {
-        for (std::uint32_t i = 0, n = s.uint(propBits); i < n; ++i) {
+        for (std::uint32_t i = 0, n = s.count(propBits, propBits); i < n; ++i) {
             const std::uint32_t index = s.uint(propBits);
             const auto p = props.find(index);
             if (p == props.end()) throw StyleError("stylesheet: property set names an unknown property");
             if (index >= sizeof kPropertyIds / sizeof kPropertyIds[0]) throw StyleError("stylesheet: property index outside table");
-            std::uint64_t bits = p->second.kind == 0 ? p->second.size : p->second.kind == 1 ? p->second.size * 8
-                               : p->second.kind == 2 ? 1 : s.varint() * 8;
-            if (bits > 1u << 24) throw StyleError("stylesheet: property value too large");
+            const auto kind = p->second.kind;
+            const std::uint64_t units = kind < 2 ? p->second.size : kind == 2 ? 1 : s.varint();
+            const unsigned unitBits = kind == 1 || kind == 3 ? 8 : 1;
+            if (units > (1u << 24) / unitBits) throw StyleError("stylesheet: property value too large");
+            const std::uint64_t bits = units * unitBits;
             set.push_back({kPropertyIds[index], s.pos(), static_cast<std::uint32_t>(bits), static_cast<std::uint8_t>(p->second.kind)});
             s.seek(s.pos() + bits);
             if (s.pos() > s.total()) throw StyleError("stylesheet: property value past chapter end");
@@ -193,25 +227,25 @@ std::unique_ptr<Sheet> Sheet::parse(const std::uint8_t* data, std::size_t size) 
     const unsigned inhBits = t.bitsMsb(5) + 1, zoomCountBits = t.bitsMsb(5) + 1, condStyleBits = t.bitsMsb(5) + 1,
                    condBits = t.bitsMsb(5) + 1, condValueBits = t.uint(5) + 1, styleBits = t.uint(5) + 1;
     auto zooms = [&]() {
-        std::vector<ZoomEntry> out(t.uint(zoomCountBits));
+        std::vector<ZoomEntry> out(t.count(zoomCountBits, 16 + setBits));
         for (auto& z : out) { z.minZoom8 = t.uint(8); z.maxZoom8 = t.uint(8); z.set = t.uint(setBits); }
         return out;
     };
-    sheet->styles_.resize(t.uint(styleBits));
+    sheet->styles_.resize(t.count(styleBits, 8 + inhBits + setBits + zoomCountBits + condStyleBits));
     for (auto& st : sheet->styles_) {
         if (debug) t.skipString();
         st.score = t.varint();
-        st.inherits.resize(t.uint(inhBits));
+        st.inherits.resize(t.count(inhBits, styleBits));
         for (auto& i : st.inherits) i = t.uint(styleBits);
         st.set = t.uint(setBits);
         st.zooms = zooms();
-        st.conditionals.resize(t.uint(condStyleBits));
+        st.conditionals.resize(t.count(condStyleBits, condBits + setBits + zoomCountBits));
         for (auto& c : st.conditionals) {
-            c.conditions.resize(t.uint(condBits));
+            c.conditions.resize(t.count(condBits));
             for (auto& cond : c.conditions) {
                 cond.attr = readAttr(t);
                 const unsigned vb = bitsOf(cond.attr);
-                cond.values.resize(t.uint(condValueBits));
+                cond.values.resize(t.count(condValueBits, vb));
                 for (auto& v : cond.values) v = t.uint(vb);
             }
             c.set = t.uint(setBits);
@@ -226,21 +260,21 @@ std::unique_ptr<Sheet> Sheet::parse(const std::uint8_t* data, std::size_t size) 
                    nodeBits = g.bitsMsb(5) + 1, childBits = g.uint(5) + 1, chunkBits = g.uint(5) + 1;
     g.uint(chunkBits);                            // chain chunk length
     g.align();
-    sheet->chains_.resize(g.uint(endChainBits));
+    sheet->chains_.resize(g.count(endChainBits, chainLenBits));
     for (auto& chain : sheet->chains_) {
-        chain.resize(g.uint(chainLenBits));
+        chain.resize(g.count(chainLenBits));
         for (auto& cond : chain) {
             cond.attr = readAttr(g);
             const unsigned vb = bitsOf(cond.attr);
-            cond.values.resize(g.uint(valCountBits));
+            cond.values.resize(g.count(valCountBits, vb));
             for (auto& v : cond.values) v = g.uint(vb);
         }
     }
     g.align();
-    const std::uint32_t declaredNodes = g.uint(nodeBits), chunkCount = g.uint(nodeBits);
+    const std::uint32_t declaredNodes = g.uint(nodeBits), chunkCount = g.count(nodeBits, chunkBits + nodeBits);
     for (std::uint32_t c = 0; c < chunkCount; ++c) {
         g.uint(chunkBits);                        // chunk length
-        for (std::uint32_t i = 0, n = g.uint(nodeBits); i < n; ++i) {
+        for (std::uint32_t i = 0, n = g.count(nodeBits); i < n; ++i) {
             Node node;
             if (g.bitsMsb(1)) {
                 node.terminal = true;
@@ -250,7 +284,7 @@ std::unique_ptr<Sheet> Sheet::parse(const std::uint8_t* data, std::size_t size) 
                 node.attr = readAttr(g);
                 if (g.bitsMsb(1)) node.undefinedChild = g.uint(nodeBits);
                 const unsigned vb = bitsOf(node.attr);
-                node.children.resize(g.uint(childBits));
+                node.children.resize(g.count(childBits, vb + nodeBits));
                 for (auto& kid : node.children) { kid.first = g.uint(vb); kid.second = g.uint(nodeBits); }
             }
             sheet->nodes_.push_back(std::move(node));
@@ -276,18 +310,19 @@ std::unique_ptr<Sheet> Sheet::parse(const std::uint8_t* data, std::size_t size) 
         }
         if (bad) throw StyleError("stylesheet: style index out of range");
     }
-    if (nodeCount == 0) throw StyleError("stylesheet: empty matching graph");
+    if (nodeCount == 0 || nodeCount != declaredNodes) throw StyleError("stylesheet: matching graph count mismatch");
     summary += "nodes " + std::to_string(nodeCount) + "/" + std::to_string(declaredNodes);
     sheet->summary_ = summary;
     return sheet;
 }
 
-std::pair<int, std::uint64_t> Sheet::matchFrom(const Attrs& attrs, std::uint32_t index, int depth) const {
+std::pair<int, std::uint64_t> Sheet::matchFrom(const Attrs& attrs, std::uint32_t index, int depth, std::size_t& work) const {
     if (depth > 256) throw StyleError("stylesheet: matching graph too deep");
     for (int steps = 0; steps < 1 << 20; ++steps) {
+        spend(work);
         const Node& n = nodes_[index];
         if (n.terminal) {
-            if (!conditionHolds(chains_[n.endChain], attrs)) return {-1, 0};
+            if (!conditionHolds(chains_[n.endChain], attrs, work)) return {-1, 0};
             return {static_cast<int>(n.style), styles_[n.style].score};
         }
         const auto* v = attrValue(attrs, n.attr);
@@ -296,6 +331,7 @@ std::pair<int, std::uint64_t> Sheet::matchFrom(const Attrs& attrs, std::uint32_t
             index = static_cast<std::uint32_t>(n.undefinedChild);
             continue;
         }
+        spend(work, n.children.size());
         const auto kid = std::find_if(n.children.begin(), n.children.end(), [&](const auto& k) { return k.first == *v; });
         if (n.undefinedChild < 0) {
             if (kid == n.children.end()) return {-1, 0};
@@ -303,18 +339,19 @@ std::pair<int, std::uint64_t> Sheet::matchFrom(const Attrs& attrs, std::uint32_t
             continue;
         }
         if (kid == n.children.end()) { index = static_cast<std::uint32_t>(n.undefinedChild); continue; }
-        const auto a = matchFrom(attrs, kid->second, depth + 1);
-        const auto b = matchFrom(attrs, static_cast<std::uint32_t>(n.undefinedChild), depth + 1);
+        const auto a = matchFrom(attrs, kid->second, depth + 1, work);
+        const auto b = matchFrom(attrs, static_cast<std::uint32_t>(n.undefinedChild), depth + 1, work);
         return b.second <= a.second ? a : b;   // equal scores: the value branch wins
     }
     throw StyleError("stylesheet: matching graph has a cycle");
 }
 
-int Sheet::match(const Attrs& attrs) const { return matchFrom(attrs, 0, 0).first; }
+int Sheet::match(const Attrs& attrs) const { std::size_t work = kMaxWork; return matchFrom(attrs, 0, 0, work).first; }
 
-void Sheet::applySet(std::uint32_t set, RawMap& out) const {
+void Sheet::applySet(std::uint32_t set, RawMap& out, std::size_t& work) const {
     Bits b(sets20_);
     for (const auto& e : sets_[set]) {
+        spend(work, 1 + out.size() + (e.bits + 7) / 8);
         b.seek(e.bitStart);
         std::vector<std::uint8_t> value;
         if (e.kind == 2) {
@@ -330,36 +367,45 @@ void Sheet::applySet(std::uint32_t set, RawMap& out) const {
     }
 }
 
-void Sheet::applyStyle(std::uint32_t style, int zoom, RawMap& out, int depth) const {
+void Sheet::applyStyle(std::uint32_t style, int zoom, RawMap& out, int depth, std::size_t& work) const {
+    spend(work);
     if (depth > 64) throw StyleError("stylesheet: inheritance too deep");
     const Style& st = styles_[style];
-    for (auto parent : st.inherits) applyStyle(parent, zoom, out, depth + 1);
-    applySet(st.set, out);
-    for (const auto& z : st.zooms) if (inZoom(z, zoom)) applySet(z.set, out);
+    for (auto parent : st.inherits) applyStyle(parent, zoom, out, depth + 1, work);
+    applySet(st.set, out, work);
+    spend(work, st.zooms.size());
+    for (const auto& z : st.zooms) if (inZoom(z, zoom)) applySet(z.set, out, work);
 }
 
-void Sheet::flatConditionals(std::uint32_t style, std::vector<std::pair<std::uint32_t, std::uint32_t>>& out, int depth) const {
+void Sheet::flatConditionals(std::uint32_t style, std::vector<std::pair<std::uint32_t, std::uint32_t>>& out, int depth,
+                             std::size_t& work) const {
+    spend(work);
     if (depth > 64) throw StyleError("stylesheet: inheritance too deep");
     std::vector<std::pair<std::uint32_t, std::uint32_t>> inherited;
-    for (auto parent : styles_[style].inherits) flatConditionals(parent, inherited, depth + 1);
-    for (std::size_t i = 0; i < inherited.size(); ++i) {   // keep the LAST occurrence of each conditional
-        if (std::find(inherited.begin() + static_cast<std::ptrdiff_t>(i) + 1, inherited.end(), inherited[i]) == inherited.end())
-            out.push_back(inherited[i]);
+    for (auto parent : styles_[style].inherits) flatConditionals(parent, inherited, depth + 1, work);
+    spend(work, inherited.size() + styles_[style].conditionals.size());
+    std::set<std::pair<std::uint32_t, std::uint32_t>> seen;
+    const auto start = out.size();
+    for (auto i = inherited.rbegin(); i != inherited.rend(); ++i) {   // keep LAST occurrence, without quadratic scanning
+        if (seen.insert(*i).second) out.push_back(*i);
     }
+    std::reverse(out.begin() + static_cast<std::ptrdiff_t>(start), out.end());
     for (std::uint32_t j = 0; j < styles_[style].conditionals.size(); ++j) out.emplace_back(style, j);
 }
 
 Sheet::Values Sheet::resolve(int style, const Attrs& attrs, int zoom) const {
     Values v;
     if (style < 0 || static_cast<std::size_t>(style) >= styles_.size()) return v;
-    applyStyle(static_cast<std::uint32_t>(style), zoom, v.raw, 0);
+    std::size_t work = kMaxWork;
+    applyStyle(static_cast<std::uint32_t>(style), zoom, v.raw, 0, work);
     std::vector<std::pair<std::uint32_t, std::uint32_t>> conditionals;
-    flatConditionals(static_cast<std::uint32_t>(style), conditionals, 0);
+    flatConditionals(static_cast<std::uint32_t>(style), conditionals, 0, work);
     for (const auto& [owner, index] : conditionals) {
         const Conditional& c = styles_[owner].conditionals[index];
-        if (!conditionHolds(c.conditions, attrs)) continue;
-        applySet(c.set, v.raw);
-        for (const auto& z : c.zooms) if (inZoom(z, zoom)) applySet(z.set, v.raw);
+        if (!conditionHolds(c.conditions, attrs, work)) continue;
+        applySet(c.set, v.raw, work);
+        spend(work, c.zooms.size());
+        for (const auto& z : c.zooms) if (inZoom(z, zoom)) applySet(z.set, v.raw, work);
     }
     return v;
 }
@@ -379,6 +425,7 @@ bool Sheet::Values::number(std::uint32_t pid, float& value) const {
     if (!v || v->size() != 4) return false;
     const std::uint32_t bits = le32(v->data());
     std::memcpy(&value, &bits, sizeof value);
+    if (!std::isfinite(value)) throw StyleError("stylesheet: non-finite numeric property");
     return true;
 }
 

@@ -12,11 +12,11 @@
 
 namespace iosmaps::core {
 struct DrawBatch {
-    enum class Kind : std::uint8_t { Stencil, Cover, Line };
+    enum class Kind : std::uint8_t { Stencil, Cover, Line, LineMask, LineCover };
     Kind kind;
     std::uint32_t first, count;   // vertices
     std::uint32_t argb;           // Cover / Line colour
-    float halfWidthPt;            // Line only: half width in points (the renderer multiplies by the screen density)
+    float halfWidthPt;            // Line / LineMask / LineCover: half width in points, multiplied by screen density
 };
 struct SceneGeometry {
     std::vector<float> vertices;

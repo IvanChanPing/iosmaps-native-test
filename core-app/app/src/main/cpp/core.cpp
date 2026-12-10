@@ -155,6 +155,7 @@ bool refusedStatus(long status) { return status == 401 || status == 403 || statu
 void load() {
     try {
         net::Response baseTile, roadTile;
+        std::array<std::uint8_t, SHA_DIGEST_LENGTH> sheetDigest{};   // digest of the parsed sheet owned by this load
         for (int round = 1;; ++round) {
             setStage("manifest");
             const auto m = getWithRetry(MANIFEST_URL, {}, "manifest");
@@ -169,8 +170,10 @@ void load() {
                 std::lock_guard<std::mutex> l(mutex);
                 loadLine = "manifest " + std::to_string(m.body.size()) + " B in " + std::to_string(static_cast<int>(m.seconds * 1000)) + " ms";
             }
-            // The stylesheet: unsigned resource GET, body must match the manifest's SHA-1 (JOURNAL "SLICE 2 FACTS").
-            if (!sheet) {
+            // Purpose: keep the stylesheet paired with the current manifest, including credential-refresh rounds.
+            // Contract: reuse only an identical manifest digest; unsigned GET and verify decoded body before replacement.
+            // Invocation: load() on its worker, never the render thread. Verification: CI SHA-1/load log and source review.
+            if (!sheet || sheetDigest != manifest.stylesheetSha1) {
                 setStage("stylesheet");
                 const auto st = getWithRetry(manifest.stylesheetUrl, {}, "stylesheet");
                 if (st.status != 200) { fail("stylesheet HTTP " + std::to_string(st.status) + " " + st.error); return; }
@@ -182,6 +185,7 @@ void load() {
                 }
                 const auto p0 = Clock::now();
                 sheet = style::Sheet::parse(st.body.data(), st.body.size());
+                sheetDigest = manifest.stylesheetSha1;
                 diag::log("stylesheet %s bytes=%zu sha1=ok styles=%zu nodes=%zu chains=%zu parse ms=%.1f (%s)",
                           manifest.stylesheetName.c_str(), st.body.size(), sheet->styleCount(), sheet->nodeCount(),
                           sheet->chainCount(), msSince(p0), sheet->checkSummary().c_str());

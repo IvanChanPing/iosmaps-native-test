@@ -19,8 +19,12 @@ std::uint32_t vertexCount(const std::vector<float>& v) { return static_cast<std:
 
 style::Attrs withClient(const AttrList& feature) {
     style::Attrs out(feature.begin(), feature.end());
-    for (const auto& kv : kClient) out.push_back(kv);
-    std::sort(out.begin(), out.end());
+    // Client state overrides an identically numbered tile attribute; Sheet requires unique sorted keys.
+    for (const auto& kv : kClient) {
+        const auto i = std::lower_bound(out.begin(), out.end(), kv.first, [](const auto& a, auto key) { return a.first < key; });
+        if (i != out.end() && i->first == kv.first) i->second = kv.second;
+        else out.insert(i, kv);
+    }
     return out;
 }
 
@@ -73,7 +77,10 @@ SceneGeometry buildStyledScene(const VectorTile& base, const VectorTile& roads, 
     const float quad[12] = {0, 0, 1, 0, 1, 1, 0, 0, 1, 1, 0, 1};   // cover quad = the tile square, vertices 0..5
     for (int i = 0; i < 6; ++i) push(out.vertices, quad[2 * i], quad[2 * i + 1], 0, 0);
 
-    // Areas: one stencil + cover pair per run of features with the same colour in PID 104 order.
+    // Purpose: preserve each area's winding and compositing boundary in PID 104 order.
+    // Invocation: buildScene on the load thread. Contract: only rings of ONE feature share a winding stencil; merging
+    // independent features can cancel opposite windings and blend overlapping translucent areas only once.
+    // Visual: land/water areas retain holes and individual opacity. Verification: CI host scene checks; GPU check in CI.
     struct Area { std::uint32_t order, argb, feature; };
     std::vector<Area> areas;
     const auto areaShapes = shapesByFeature(base.polygons);
@@ -94,16 +101,14 @@ SceneGeometry buildStyledScene(const VectorTile& base, const VectorTile& roads, 
         areas.push_back({v.integer(style::kOrder), argb, f});
     }
     std::stable_sort(areas.begin(), areas.end(), [](const Area& a, const Area& b) { return a.order < b.order; });
-    for (std::size_t i = 0; i < areas.size();) {
-        std::size_t j = i;
+    for (const auto& area : areas) {
         const auto first = vertexCount(out.vertices);
-        for (; j < areas.size() && areas[j].argb == areas[i].argb; ++j) ringFans(base.polygons, areaShapes[areas[j].feature], out);
+        ringFans(base.polygons, areaShapes[area.feature], out);
         const auto count = vertexCount(out.vertices) - first;
         if (count) {
             out.batches.push_back({DrawBatch::Kind::Stencil, first, count, 0, 0});
-            out.batches.push_back({DrawBatch::Kind::Cover, 0, 6, areas[i].argb, 0});
+            out.batches.push_back({DrawBatch::Kind::Cover, 0, 6, area.argb, 0});
         }
-        i = j;
     }
     stats.baseLinesSkipped = base.lines.shapes.size();
 
@@ -125,7 +130,8 @@ SceneGeometry buildStyledScene(const VectorTile& base, const VectorTile& roads, 
         const bool hasCasing = v.colour(style::kCasingColour, casing) && visible(casing);
         v.number(style::kWidth, width);
         v.number(style::kCasingWidth, casingExtra);
-        const float casingWidth = casingExtra > 0 ? width + 2 * casingExtra : 0;
+        const float casingWidth = width + 2 * casingExtra;
+        if (!std::isfinite(casingWidth)) throw style::StyleError("stylesheet: casing width overflow");
         if ((!hasFill || !(width > 0)) && (!hasCasing || !(casingWidth > 0))) { ++stats.roadInvisible; continue; }
         list.push_back({v.integer(style::kOrder), hasFill ? fill : 0u, hasCasing ? casing : 0u, width / 2, casingWidth / 2, f, 0, 0});
         for (const auto& kv : roads.lines.attrs[f]) {
@@ -144,14 +150,22 @@ SceneGeometry buildStyledScene(const VectorTile& base, const VectorTile& roads, 
         r.count = vertexCount(out.vertices) - r.first;
     }
     for (const bool casingPass : {true, false}) {
+        // Purpose: blend a translucent stroke once per feature, including overlapping segment quads at bends.
+        // Contract: opaque runs keep their batching; translucent features emit mask then cover over the SAME extruded
+        // triangles, so stencil clears even outside the tile square. No extra buffer or CPU geometry cache.
+        // Verification: host checks batch pairs; Vulkan CI must render bends and independent overlapping strokes.
         for (std::size_t i = 0; i < list.size();) {
             const auto colour = [&](const Road& r) { return casingPass ? r.casing : r.fill; };
             const auto half = [&](const Road& r) { return casingPass ? r.casingHalf : r.fillHalf; };
             std::size_t j = i + 1;
-            while (j < list.size() && colour(list[j]) == colour(list[i]) && half(list[j]) == half(list[i])) ++j;
+            const bool opaque = (colour(list[i]) >> 24) == 255;
+            while (opaque && j < list.size() && colour(list[j]) == colour(list[i]) && half(list[j]) == half(list[i])) ++j;
             const std::uint32_t first = list[i].first, count = list[j - 1].first + list[j - 1].count - first;
-            if (visible(colour(list[i])) && half(list[i]) > 0 && count)
-                out.batches.push_back({DrawBatch::Kind::Line, first, count, colour(list[i]), half(list[i])});
+            if (visible(colour(list[i])) && half(list[i]) > 0 && count) {
+                if (!opaque) out.batches.push_back({DrawBatch::Kind::LineMask, first, count, 0, half(list[i])});
+                out.batches.push_back({opaque ? DrawBatch::Kind::Line : DrawBatch::Kind::LineCover,
+                                       first, count, colour(list[i]), half(list[i])});
+            }
             i = j;
         }
     }

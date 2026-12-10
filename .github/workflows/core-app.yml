@@ -84,6 +84,12 @@ jobs:
             "$C/apple_tiles.cpp" -lz -lcrypto -o "$H/new_dump"
           g++ $FLAGS -I"$H/old" core-app/hostcheck/tile_dump.cpp "$H/old/vmp4.cpp" "$H/old/native_tile.cpp" -lz -o "$H/old_dump"
           python3 .github/scripts/core_host_check.py capture/hostcheck --new "$H/new_dump" --old "$H/old_dump"
+          # Small fresh fixture tests the ACTUAL style/scene C++ owners, including diamond inheritance and translucent
+          # batch boundaries. These commands run on GitHub only; they are not a local-build instruction.
+          python3 .github/scripts/core_style_fixture.py "$H/style-fixture.styl"
+          python3 .github/scripts/test_core_style_check.py
+          g++ $FLAGS -I"$C" core-app/hostcheck/style_check.cpp "$C/style.cpp" "$C/scene.cpp" -lz -o "$H/style_check"
+          "$H/style_check" "$H/style-fixture.styl"
 
       - name: Build the app
         run: |
@@ -165,29 +171,11 @@ jobs:
           grep -qE 'vk upload vertices=[1-9].* buffers=1 ms=[0-9.]+ cpu vertex bytes held after upload=0([^0-9]|$)' capture/core-lines.txt || { echo 'upload line lacks buffers=1 / CPU bytes held 0'; exit 1; }
           if grep -E 'cpu vertex bytes held after upload=[1-9]' capture/core-lines.txt; then echo 'CPU vertices kept after upload'; exit 1; fi
           grep -qE 'tile frame ms since start=[0-9]+' capture/core-lines.txt
-          # Slice 2 (Apple stylesheet): sheet fetched + SHA-1 verified + fully parsed, roads tile fetched, every area and road
-          # matched a style, and road colours per class equal the independently decoded table (JOURNAL "SLICE 2 design").
+          # Slice 2: sheet and roads fetched; reconcile each scene's features, unmatched details and representative z16
+          # colour samples. This proves logged resolver samples and nonempty geometry, not GPU pixels or every style.
           grep -qE 'stylesheet default-[0-9]+\.styl bytes=[0-9]+ sha1=ok styles=[1-9]' capture/core-lines.txt || { echo 'stylesheet not loaded'; exit 1; }
           grep -qE 'tile 14/4823/6158 style 20 attempt=[0-9]+ status=200' capture/core-lines.txt || { echo 'roads tile not fetched'; exit 1; }
-          # Areas Apple's sheet has no style for are not drawn (run 48599350941: 5 of 29, attr 3 = 19/59/67; the independent
-          # Python decoder finds the same 5) but each must be logged with its attributes. Roads must all match.
-          grep -qE 'style zoom=14 polygons features=[1-9][0-9]* unmatched=[0-9]+ .* roads features=[1-9][0-9]* unmatched=0 ' capture/core-lines.txt || { echo 'unmatched roads or no features'; exit 1; }
-          UNM=$(sed -nE 's/.*style zoom=14 polygons features=[0-9]+ unmatched=([0-9]+) .*/\1/p' capture/core-lines.txt | head -1)
-          LOGGED=$(grep -cE 'style unmatched polygon attrs=[0-9]' capture/core-lines.txt || true)
-          [ "$LOGGED" -ge "$UNM" ] || { echo "unmatched areas $UNM but only $LOGGED logged"; exit 1; }
-          declare -A WANT=([9]="b3b5ba 909194" [7]="d5d7d7 969c9c" [5]="ffffff dadbdc" [4]="ffffff dadcdc" [1]="e5e5e1 c1c1b8")
-          # The table is a zoom-16 table: compare the z16 column (drawn colours are sampled at the tile zoom).
-          sed -nE 's/.*style road class=([0-9]+) features=[0-9]+ .* z16 fill=#([0-9a-f]{6}) casing=#([0-9a-f]{6}).*/\1 \2 \3/p' capture/core-lines.txt | sort -u > capture/style-classes.txt
-          cat capture/style-classes.txt
-          CHECKED=0; BAD=0
-          while read -r CLS FILL CAS; do
-            WANTED="${WANT[$CLS]:-}"
-            [ -z "$WANTED" ] && continue
-            CHECKED=$((CHECKED + 1))
-            [ "$WANTED" = "$FILL $CAS" ] || { echo "road class $CLS: fill/casing $FILL $CAS, decoded table says $WANTED"; BAD=1; }
-          done < capture/style-classes.txt
-          [ "$BAD" = 0 ] || exit 1
-          [ "$CHECKED" -ge 2 ] || { echo "only $CHECKED road classes with a known colour in this tile"; exit 1; }
+          python3 .github/scripts/core_style_check.py capture/core-lines.txt
           # Before HOME: a frame carrying the tile. After the PHASE_RESUME_START marker: a NEW one (new surface, new upload).
           # Single awk calls, no pipes: `awk | grep -q` under pipefail can fail on SIGPIPE when grep exits early.
           M=$(awk '/coreci *: PHASE_RESUME_START/ { print NR; exit }' "$L")

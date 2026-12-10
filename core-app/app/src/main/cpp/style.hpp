@@ -73,10 +73,11 @@ private:
     std::vector<Node> nodes_;
     std::string summary_;
 
-    std::pair<int, std::uint64_t> matchFrom(const Attrs& attrs, std::uint32_t node, int depth) const;
-    void applySet(std::uint32_t set, std::vector<std::pair<std::uint32_t, std::vector<std::uint8_t>>>& out) const;
+    std::pair<int, std::uint64_t> matchFrom(const Attrs& attrs, std::uint32_t node, int depth, std::size_t& work) const;
+    void applySet(std::uint32_t set, std::vector<std::pair<std::uint32_t, std::vector<std::uint8_t>>>& out, std::size_t& work) const;
     void applyStyle(std::uint32_t style, int zoom, std::vector<std::pair<std::uint32_t, std::vector<std::uint8_t>>>& out,
-                    int depth) const;
-    void flatConditionals(std::uint32_t style, std::vector<std::pair<std::uint32_t, std::uint32_t>>& out, int depth) const;
+                    int depth, std::size_t& work) const;
+    void flatConditionals(std::uint32_t style, std::vector<std::pair<std::uint32_t, std::uint32_t>>& out, int depth,
+                          std::size_t& work) const;
 };
 }  // namespace iosmaps::core::style

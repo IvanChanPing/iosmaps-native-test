@@ -4,6 +4,13 @@ Fresh C++ + Compose map app (applicationId com.iosmaps.core). Branch codex/nativ
 projects/iosmaps-core/JOURNAL.md on the build box. Times UTC.
 
 ## 2026-12-10
+- 17:58 — Astra stage review #3 fixes for slice 2: see-through roads and borders no longer get darker where their
+  segments overlap (each one is masked first, then coloured once); separate areas are no longer merged into one fill, so
+  overlapping areas keep their own holes and transparency; Apple's client attributes replace the tile's own values
+  instead of being added twice; a road with no extra casing width still gets its casing; a new manifest that names a
+  different stylesheet loads that stylesheet; the stylesheet reader now has size and work limits so a broken file is
+  rejected instead of exhausting memory. CI now runs a small hand-built stylesheet through the real style and scene code
+  and checks every built scene's style log separately.
 - 18:10 — Slice 2: the map takes its look from Apple's own stylesheet. The app downloads the stylesheet the manifest names
   (SHA-1 checked), matches every area and road to Apple's style for it, and draws Apple's fill colours, road casing and widths
   in Apple's order. Roads now come from Apple's road tiles (style 20). Still flat, one tile, no camera yet.
