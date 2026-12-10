@@ -17,6 +17,11 @@ struct DrawBatch {
     std::uint32_t first, count;   // vertices
     std::uint32_t argb;           // Cover / Line colour
     float halfWidthPt;            // Line / LineMask / LineCover: half width in points, multiplied by screen density
+    // Slice 3: draw order across tiles. pass 0 = areas, 1 = road casing, 2 = road fill; order = Apple's PID 104 of the
+    // batch's first feature. The renderer stable-sorts each road pass over ALL drawn tiles by order (iOS sorts render items
+    // per pass, ggl::CommandBuffer::stableSortRenderItems); areas never overlap across tiles so they draw tile by tile.
+    std::uint32_t order = 0;
+    std::uint8_t pass = 0;
 };
 struct SceneGeometry {
     std::vector<float> vertices;
@@ -36,4 +41,8 @@ struct SceneStats {
 // fill pass (PID 92, width 94), both in PID 104 order; widths are points (JOURNAL "SLICE 2 design", assumption labelled).
 SceneGeometry buildStyledScene(const VectorTile& base, const VectorTile& roads, const style::Sheet& sheet, int zoom,
                                SceneStats& stats);
+// Slice 3: one tile per layer, because the base (style 1) and road (style 20) tiles of a view can be different levels
+// (style 1 has no z13: a z13 view draws the z12 base tile and z13 road tiles). Same rules as buildStyledScene's halves.
+SceneGeometry buildAreaTile(const VectorTile& base, const style::Sheet& sheet, int zoom, SceneStats& stats);
+SceneGeometry buildRoadTile(const VectorTile& roads, const style::Sheet& sheet, int zoom, SceneStats& stats);
 }  // namespace iosmaps::core

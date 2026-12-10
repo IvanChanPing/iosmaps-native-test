@@ -4,6 +4,11 @@ Fresh C++ + Compose map app (applicationId com.iosmaps.core). Branch codex/nativ
 projects/iosmaps-core/JOURNAL.md on the build box. Times UTC.
 
 ## 2026-12-10
+- 19:40 — Slice 3a: the map moves. Drag with one finger to pan and pinch with two to zoom; the app works out which
+  Apple tiles cover the screen (Apple's own tile size, zoom and coverage rules), fetches them on three background
+  workers, and draws every visible tile, showing a nearby bigger or smaller tile until the right one arrives. Frame
+  times are logged once a second. CI now runs a real pan and pinch on the emulator and checks the camera, the new tiles
+  and the frame-time lines. Not yet: rotation, tilt, fling, fractional style zoom, prefetching.
 - 18:25 — CI times stylesheet parsing and scene building for the previous (a71475c) and current style/scene code on the same runner, to tell a real slowdown from a slow emulator.
 - 17:58 — Astra stage review #3 fixes for slice 2: see-through roads and borders no longer get darker where their
   segments overlap (each one is masked first, then coloured once); separate areas are no longer merged into one fill, so

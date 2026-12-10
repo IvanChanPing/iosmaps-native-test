@@ -1,0 +1,90 @@
+#!/usr/bin/env python3
+"""Purpose: CI scenario 3 acceptance (slice 3a) from the app's own log: real pan / pinch gestures (GestureTest via
+UiAutomator) moved the native camera, the new view's tiles were fetched, uploaded and drawn, and frame times were logged.
+Invocation: core_gesture_check.py <logcat -v threadtime dump> <am instrument output>. Phases come from GestureTest's
+logcat markers (tag coreci): PHASE3_LOADED, PHASE3_PANNED, PHASE3_ZOOMED_IN, PHASE3_ZOOMED_OUT; the app process is
+the one whose "session start" follows the adb marker PHASE3_START (am instrument restarts it).
+Proves log-level behaviour on the emulator only (llvmpipe): not phone frame times, not pixel correctness.
+"""
+import re
+import sys
+from pathlib import Path
+
+MARKERS = ["PHASE3_START", "PHASE3_LOADED", "PHASE3_PANNED", "PHASE3_ZOOMED_IN", "PHASE3_ZOOMED_OUT"]
+
+
+def check(log_text, instrument_text):
+    assert "OK (1 test)" in instrument_text, "GestureTest did not pass:\n" + instrument_text[-2000:]
+    lines = log_text.splitlines()
+    marks = {}
+    for i, line in enumerate(lines):
+        for m in MARKERS:
+            if m not in marks and re.search(r"coreci *: " + m + r"\b", line):
+                marks[m] = i
+    missing = [m for m in MARKERS if m not in marks]
+    assert not missing, f"phase markers missing: {missing}"
+    order = [marks[m] for m in MARKERS]
+    assert order == sorted(order), f"phase markers out of order: {marks}"
+    pid = None
+    for line in lines[marks["PHASE3_START"]:]:
+        if re.search(r" iosmapscore *: session start", line):
+            pid = line.split()[2]
+            break
+    assert pid, "no app session start after PHASE3_START"
+    app = [(i, l.split(": ", 1)[1] if ": " in l else l) for i, l in enumerate(lines)
+           if i > marks["PHASE3_START"] and len(l.split()) > 5 and l.split()[2] == pid and " iosmapscore" in l]
+    assert app, "no app lines"
+    for i, l in enumerate(lines[marks["PHASE3_START"]:]):
+        assert "FATAL EXCEPTION" not in l and "Fatal signal" not in l, f"crash: {l}"
+    errors = [t for _, t in app if t.startswith("ERROR")]
+    assert not errors, f"native ERROR lines: {errors[:3]}"
+
+    def window(a, b):
+        return [t for i, t in app if marks[a] < i < marks[b]]
+
+    def gesture_ends(texts):
+        out = []
+        for t in texts:
+            m = re.search(r"gesture end events=(\d+) pointers max=(\d+) camera zoom=([0-9.]+) centre=([0-9.]+),([0-9.]+) data z=(-?\d+)", t)
+            if m:
+                out.append((int(m[2]), float(m[3]), float(m[4]), float(m[5]), int(m[6])))
+        return out
+
+    def uploads(texts):
+        return [tuple(map(int, m.group(1, 2, 3))) + (m[4],) for t in texts
+                for m in [re.search(r"vk upload tile (\d+)/(\d+)/(\d+) (base|roads) ", t)] if m]
+
+    loaded = window("PHASE3_START", "PHASE3_LOADED")
+    assert any("frame presented with scene vertices=" in t for t in loaded), "no tile frame before the gestures"
+    before = set(uploads(loaded))
+    start_end = None
+    pan = window("PHASE3_LOADED", "PHASE3_PANNED")
+    pan_ends = gesture_ends(pan)
+    assert pan_ends and pan_ends[-1][0] == 1, f"pan gesture not seen as one finger: {pan_ends}"
+    pan_new = [u for u in uploads(pan) if u not in before]
+    assert pan_new, "pan: no new tile uploaded for the new view"
+    assert any("frame presented with scene vertices=" in t for t in pan), "pan: no frame with new tiles"
+    zoom_after_pan = pan_ends[-1][1]
+    zin = window("PHASE3_PANNED", "PHASE3_ZOOMED_IN")
+    zin_ends = gesture_ends(zin)
+    assert zin_ends and max(e[0] for e in zin_ends) >= 2, f"pinch open not seen with two fingers: {zin_ends}"
+    assert zin_ends[-1][1] >= zoom_after_pan + 0.5, f"pinch open did not zoom in: {zoom_after_pan} -> {zin_ends[-1][1]}"
+    assert any(u[0] > 14 for u in uploads(zin)), "zoom in: no deeper tile (z > 14) uploaded"
+    zout = window("PHASE3_ZOOMED_IN", "PHASE3_ZOOMED_OUT")
+    zout_ends = gesture_ends(zout)
+    assert zout_ends and zout_ends[-1][1] <= zin_ends[-1][1] - 0.5, f"pinch close did not zoom out: {zout_ends}"
+    assert any(u[0] < zout_ends[-1][4] + 1 and u[0] <= 13 for u in uploads(zout)), "zoom out: no coarser tile uploaded"
+    stats = [t for _, t in app if t.startswith("frames n=")]
+    assert len(stats) >= 3, f"too few frame-time lines: {len(stats)}"
+    for t in stats:
+        assert re.search(r"cpu ms p50=[0-9.]+ max=[0-9.]+", t), f"bad frame line: {t}"
+    print(f"gestures: pan +{len(pan_new)} tiles, zoom {zoom_after_pan:.2f} -> {zin_ends[-1][1]:.2f} -> {zout_ends[-1][1]:.2f}")
+    print("frame-time lines (emulator, llvmpipe):")
+    for t in stats:
+        print("  " + t)
+    del start_end
+    return len(stats)
+
+
+if __name__ == "__main__":
+    check(Path(sys.argv[1]).read_text(errors="replace"), Path(sys.argv[2]).read_text(errors="replace"))

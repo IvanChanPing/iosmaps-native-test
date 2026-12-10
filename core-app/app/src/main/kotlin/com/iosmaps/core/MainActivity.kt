@@ -5,6 +5,7 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.Bundle
+import android.view.MotionEvent
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import androidx.activity.ComponentActivity
@@ -81,15 +82,33 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+// forwardTouch — the pointers that are still down after this event (the one lifted by ACTION_POINTER_UP is left out; UP and
+// CANCEL send none), in raw view pixels, with the masked action. Nothing else happens on the UI thread.
+private fun forwardTouch(event: MotionEvent) {
+    val action = event.actionMasked
+    val lifted = if (action == MotionEvent.ACTION_POINTER_UP) event.actionIndex else -1
+    val keep = if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) 0
+               else event.pointerCount - (if (lifted >= 0) 1 else 0)
+    val ids = IntArray(keep); val xs = FloatArray(keep); val ys = FloatArray(keep)
+    var n = 0
+    if (keep > 0) for (i in 0 until event.pointerCount) {
+        if (i == lifted) continue
+        ids[n] = event.getPointerId(i); xs[n] = event.getX(i); ys[n] = event.getY(i); n++
+    }
+    NativeCore.touch(action, ids, xs, ys)
+}
+
 @Composable
 private fun CoreScreen() {
     var status by remember { mutableStateOf("") }
     // Status text refresh: twice a second from the native core (stage, timings). Not per frame.
     LaunchedEffect(Unit) { while (true) { status = NativeCore.status(); delay(500) } }
     Box(Modifier.fillMaxSize()) {
-        // mapSurface — full-screen SurfaceView; native Vulkan draws into it (render thread in core.cpp).
+        // mapSurface — full-screen SurfaceView; native Vulkan draws into it (render thread in core.cpp). Its touch listener
+        // only forwards raw pointers (pan / pinch are recognised natively, camera.cpp).
         AndroidView(modifier = Modifier.fillMaxSize(), factory = { context ->
             SurfaceView(context).apply {
+                setOnTouchListener { view, event -> forwardTouch(event); if (event.actionMasked == MotionEvent.ACTION_UP) view.performClick(); true }
                 holder.addCallback(object : SurfaceHolder.Callback {
                     override fun surfaceCreated(holder: SurfaceHolder) {}
                     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) =

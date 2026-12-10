@@ -4,12 +4,19 @@ agp = "9.2.0"
 kotlin = "2.4.0"
 activityCompose = "1.13.0"
 composeBom = "2026.11.01"
+# Slice 3a CI gesture test (UiAutomator pinch/swipe); latest stable on Google Maven 2026-12-10.
+testRunner = "1.7.0"
+testExtJunit = "1.3.0"
+uiautomator = "2.4.1"
 
 [libraries]
 androidx-activity-compose = { group = "androidx.activity", name = "activity-compose", version.ref = "activityCompose" }
 androidx-compose-bom = { group = "androidx.compose", name = "compose-bom", version.ref = "composeBom" }
 androidx-ui = { group = "androidx.compose.ui", name = "ui" }
 androidx-foundation = { group = "androidx.compose.foundation", name = "foundation" }
+androidx-test-runner = { group = "androidx.test", name = "runner", version.ref = "testRunner" }
+androidx-test-ext-junit = { group = "androidx.test.ext", name = "junit", version.ref = "testExtJunit" }
+androidx-test-uiautomator = { group = "androidx.test.uiautomator", name = "uiautomator", version.ref = "uiautomator" }
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }

@@ -37,6 +37,19 @@ extern "C" JNIEXPORT void JNICALL Java_com_iosmaps_core_NativeCore_setResumed(JN
     iosmaps::core::setResumed(resumed == JNI_TRUE);
 }
 
+// touch(action, ids, xs, ys): equal-length arrays (checked; at most 10 pointers used).
+extern "C" JNIEXPORT void JNICALL Java_com_iosmaps_core_NativeCore_touch(JNIEnv* env, jobject, jint action, jintArray ids,
+                                                                          jfloatArray xs, jfloatArray ys) {
+    const jsize n = env->GetArrayLength(ids);
+    if (n != env->GetArrayLength(xs) || n != env->GetArrayLength(ys)) return;
+    jint id[10]; jfloat x[10], y[10];
+    const jsize count = n < 10 ? n : 10;
+    env->GetIntArrayRegion(ids, 0, count, id);
+    env->GetFloatArrayRegion(xs, 0, count, x);
+    env->GetFloatArrayRegion(ys, 0, count, y);
+    iosmaps::core::touch(action, count, id, x, y);
+}
+
 extern "C" JNIEXPORT jstring JNICALL Java_com_iosmaps_core_NativeCore_status(JNIEnv* env, jobject) {
     return env->NewStringUTF(iosmaps::core::status().c_str());
 }

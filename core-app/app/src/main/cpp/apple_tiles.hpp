@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace iosmaps::core::apple {
 struct ServiceError : std::runtime_error { using std::runtime_error::runtime_error; };
@@ -24,7 +25,17 @@ struct Tileset {
     std::string auth;          // Maps-Auth-Token value for this tileset
     std::uint32_t zooms = 0;   // bit z set = the tileset covers zoom z
     bool covers(int z) const { return z >= 0 && z < 32 && ((zooms >> z) & 1u) != 0; }
+    // Coverage entries of the first version record (manifest region: 5 = min zoom, 6 = max zoom, 1..4 = tile bounds at the
+    // min zoom). Order of 1..4 ASSUMED minX, minY, maxX, maxY: the live manifest only has whole-world squares (1:0, 2:0,
+    // 3:2^z-1, 4:2^z-1, checked 2026-12-10), so the data cannot tell x from y. JOURNAL "SLICE 3 FACTS".
+    struct Coverage { int minZ, maxZ; std::uint32_t minX, minY, maxX, maxY; };
+    std::vector<Coverage> coverage;
 };
+
+// The tile the tileset really serves for a wanted tile: iOS md::TiledGEOResourceFetcher::resourceTileForTile (VectorKit
+// 24B156, 0x1b65b97a4): clamp to the deepest covered level, then walk up one parent at a time until a coverage entry holds
+// that level and that tile. Style 1 (levels 1-8, 10, 12, 14) answers z13 with its z12 parent. false = nothing covers it.
+bool resourceTile(const Tileset& set, int z, std::uint32_t x, std::uint32_t y, int& rz, std::uint32_t& rx, std::uint32_t& ry);
 
 struct Manifest {
     Tileset base;               // style 1, request style 1, scale 0, size 2 (first such record)

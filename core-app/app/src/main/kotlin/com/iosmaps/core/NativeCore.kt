@@ -19,4 +19,6 @@ object NativeCore {
     external fun setResumed(resumed: Boolean)
     /** Short multi-line status for the on-screen text. */
     external fun status(): String
+    /** Map-surface touch: MotionEvent.actionMasked + the pointers still down after it (raw pixels). Gestures are native. */
+    external fun touch(action: Int, ids: IntArray, xs: FloatArray, ys: FloatArray)
 }

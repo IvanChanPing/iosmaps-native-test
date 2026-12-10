@@ -1,39 +1,48 @@
 #!/usr/bin/env python3
-"""Exercise the acceptance gate itself: missing evidence must fail instead of borrowing another scene's records."""
+"""Exercise the acceptance gate itself: missing evidence must fail instead of borrowing another tile's records."""
 import unittest
 from core_style_check import WANT, check
 
 
-def evidence():
+def evidence(key="14/4823/6158"):
     sheet = "stylesheet default-1.styl sha1=ok ch1 9/16 ch20 10/16 ch21 11/16 ch30 16/16 nodes 1/1\n"
-    scene = ("style zoom=14 polygons features=2 unmatched=1 invisible=0 roads features=4 unmatched=0 invisible=0 "
-             "base lines replaced=1\nstyle unmatched polygon attrs=3:19,5:2\n")
+    base = (f"style [{key} base] zoom=14 polygons features=2 unmatched=1 invisible=0\n"
+            f"style [{key} base] unmatched polygon attrs=3:19,5:2\n"
+            f"tile scene [{key} base] ms=1 vertices=30 batches=4 rings=1 segments=0\n")
+    roads = f"style [{key} roads] zoom=14 roads features=4 unmatched=0 invisible=0\n"
     for cls in (1, 4, 5):
         fill, casing = WANT[cls]
-        scene += (f"style road class={cls} features=1 fill=#ffffff casing=#ffffff "
+        roads += (f"style [{key} roads] road class={cls} features=1 fill=#ffffff casing=#ffffff "
                   f"z16 fill=#{fill} casing=#{casing}\n")
-    return sheet, scene + "scene ms=1 vertices=30 batches=4 rings=1 segments=3\n"
+    roads += f"tile scene [{key} roads] ms=1 vertices=24 batches=4 rings=0 segments=3\n"
+    return sheet, base, roads
 
 
 class EvidenceCheck(unittest.TestCase):
-    def test_complete_scenes_and_classless_line(self):
-        sheet, scene = evidence()
-        self.assertEqual(check(sheet + scene), 1)
-        self.assertEqual(check(sheet + scene + scene), 2)
+    def test_complete_tiles_interleaved(self):
+        sheet, base, roads = evidence()
+        self.assertEqual(check(sheet + base + roads), 2)
+        # two workers interleaving line by line must still pass
+        b, r = base.splitlines(True), roads.splitlines(True)
+        mixed = "".join(x for pair in zip(b + [""] * (len(r) - len(b)), r) for x in pair)
+        self.assertEqual(check(sheet + mixed), 2)
 
     def test_reject_incomplete_or_contradictory_evidence(self):
-        sheet, scene = evidence()
-        invalid = ["", sheet, sheet + scene.replace("rings=1", "rings=0"),
-                   sheet + scene.replace("attrs=3:19,5:2", "attrs="),
-                   sheet + scene.replace("unmatched=0 invisible=0", "unmatched=1 invisible=0"),
-                   sheet + scene + scene.replace("style unmatched polygon attrs=3:19,5:2\n", ""),
-                   sheet + scene.replace("z16 fill=#ffffff casing=#dadcdc", "z16 fill=#ffffff casing=#000000"),
-                   sheet + scene.replace("class=1 features=1", "class=1 features=5"),
-                   sheet + scene.replace("class=1", "class=9"),
-                   sheet.replace("ch20 10/16", "ch20 1/16") + scene]
+        sheet, base, roads = evidence()
+        good = sheet + base + roads
+        invalid = ["", sheet, sheet + base, sheet + roads,
+                   good.replace("rings=1", "rings=0"),
+                   good.replace("attrs=3:19,5:2", "attrs="),
+                   good.replace("roads features=4 unmatched=0", "roads features=4 unmatched=1"),
+                   good.replace("style [14/4823/6158 base] unmatched polygon attrs=3:19,5:2\n", ""),
+                   good.replace("z16 fill=#ffffff casing=#dadcdc", "z16 fill=#ffffff casing=#000000"),
+                   good.replace("class=1 features=1", "class=1 features=5"),
+                   good.replace("class=1 ", "class=9 "),
+                   good.replace("ch20 10/16", "ch20 1/16"),
+                   good.replace("tile scene [14/4823/6158 roads]", "tile scene [14/4823/6159 roads]")]
         for text in invalid:
-            self.assertNotEqual(text, sheet + scene, "negative fixture did not change its target")
-            with self.subTest(text=text), self.assertRaises(AssertionError):
+            self.assertNotEqual(text, good, "negative fixture did not change its target")
+            with self.subTest(text=text[:80]), self.assertRaises(AssertionError):
                 check(text)
 
 

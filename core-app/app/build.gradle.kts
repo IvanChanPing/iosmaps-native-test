@@ -31,6 +31,8 @@ android {
         versionName = "0.1"
         buildConfigField("String", "DIAG_URL", "\"$diagUrl\"")
         buildConfigField("String", "BUILD_ID", "\"$buildId\"")
+        // CI scenario 3 drives real pan / pinch gestures through UiAutomator (adb input has no multi-touch).
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         externalNativeBuild { cmake { arguments += "-DANDROID_STL=c++_static" } }
         if (nativeAbis.isNotEmpty()) ndk { abiFilters += nativeAbis }
     }
@@ -50,4 +52,7 @@ dependencies {
     implementation(platform(libs.androidx.compose.bom))
     implementation(libs.androidx.ui)
     implementation(libs.androidx.foundation)
+    androidTestImplementation(libs.androidx.test.runner)
+    androidTestImplementation(libs.androidx.test.ext.junit)
+    androidTestImplementation(libs.androidx.test.uiautomator)
 }

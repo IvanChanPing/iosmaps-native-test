@@ -3,6 +3,7 @@
 #include "diag.hpp"
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 
 namespace iosmaps::core {
@@ -65,8 +66,9 @@ VkRenderer::~VkRenderer() {
     if (device_) {
         vkDeviceWaitIdle(device_);
         destroySwapchain();
-        if (vertexBuffer_) vkDestroyBuffer(device_, vertexBuffer_, nullptr);
-        if (vertexMemory_) vkFreeMemory(device_, vertexMemory_, nullptr);
+        for (auto& [id, t] : tiles_) retire(t.buffer, t.memory, 0);
+        tiles_.clear();
+        destroyRetired(true);   // after vkDeviceWaitIdle: nothing is in flight
         for (VkPipeline p : {stencilPipe_, coverPipe_, linePipe_, lineMaskPipe_}) if (p) vkDestroyPipeline(device_, p, nullptr);
         if (layout_) vkDestroyPipelineLayout(device_, layout_, nullptr);
         if (renderPass_) vkDestroyRenderPass(device_, renderPass_, nullptr);
@@ -385,51 +387,117 @@ bool VkRenderer::createPipelines(std::string& error) {
     return true;
 }
 
-void VkRenderer::setScene(std::shared_ptr<const SceneGeometry> scene) { scene_ = std::move(scene); uploaded_ = false; }
+// Buffers of replaced / evicted tiles wait here until the frame that last drew them has finished: frame N's fence is
+// waited before frame N+2 is recorded (two frames in flight), so a buffer last drawn in frame N is free once
+// frameNumber_ >= N + 2. No vkDeviceWaitIdle per tile (the old app's per-upload stall).
+void VkRenderer::retire(VkBuffer buffer, VkDeviceMemory memory, std::uint64_t lastFrame) {
+    if (buffer || memory) retired_.push_back({buffer, memory, lastFrame});
+}
 
-bool VkRenderer::uploadScene(std::string& error) {
+void VkRenderer::destroyRetired(bool all) {
+    std::size_t kept = 0;
+    for (auto& r : retired_) {
+        if (all || r.lastFrame + 2 <= frameNumber_) {
+            if (r.buffer) vkDestroyBuffer(device_, r.buffer, nullptr);
+            if (r.memory) vkFreeMemory(device_, r.memory, nullptr);
+        } else {
+            retired_[kept++] = r;
+        }
+    }
+    retired_.resize(kept);
+}
+
+int VkRenderer::tileStyleZoom(const TileId& id) const {
+    const auto it = tiles_.find(id);
+    return it == tiles_.end() ? -1 : it->second.styleZoom;
+}
+
+bool VkRenderer::uploadTile(const TileId& id, int styleZoom, std::shared_ptr<const SceneGeometry> geometry, std::string& error) {
     const auto uploadStart = std::chrono::steady_clock::now();
-    if (const VkResult idle = vkDeviceWaitIdle(device_); idle != VK_SUCCESS) { error = vkError("vkDeviceWaitIdle", idle); return false; }
-    if (vertexBuffer_) vkDestroyBuffer(device_, vertexBuffer_, nullptr);
-    if (vertexMemory_) vkFreeMemory(device_, vertexMemory_, nullptr);
-    vertexBuffer_ = VK_NULL_HANDLE; vertexMemory_ = VK_NULL_HANDLE;
-    const VkDeviceSize bytes = scene_->vertices.size() * sizeof(float);
-    VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-    bi.size = bytes; bi.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT; bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    VkResult r = vkCreateBuffer(device_, &bi, nullptr, &vertexBuffer_);
-    if (r != VK_SUCCESS) { error = vkError("vertex buffer", r); return false; }
-    VkMemoryRequirements req; vkGetBufferMemoryRequirements(device_, vertexBuffer_, &req);
-    const auto type = memoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-    if (type == UINT32_MAX) { error = "no host-visible coherent memory"; return false; }
-    VkMemoryAllocateInfo mi{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO}; mi.allocationSize = req.size; mi.memoryTypeIndex = type;
-    if ((r = vkAllocateMemory(device_, &mi, nullptr, &vertexMemory_)) != VK_SUCCESS) { error = vkError("vertex memory", r); return false; }
-    if ((r = vkBindBufferMemory(device_, vertexBuffer_, vertexMemory_, 0)) != VK_SUCCESS) { error = vkError("bind vertex memory", r); return false; }
-    void* mapped = nullptr;
-    if ((r = vkMapMemory(device_, vertexMemory_, 0, bytes, 0, &mapped)) != VK_SUCCESS) { error = vkError("map vertex memory", r); return false; }
-    std::memcpy(mapped, scene_->vertices.data(), bytes);
-    vkUnmapMemory(device_, vertexMemory_);
-    uploaded_ = true;
-    scenePresented_ = false;
-    batches_ = scene_->batches;
-    background_ = scene_->background;
-    vertexCount_ = scene_->vertices.size() / 4;
+    GpuTile t;
+    t.styleZoom = styleZoom;
+    t.vertexCount = geometry->vertices.size() / 4;
+    t.batches = geometry->batches;
+    const VkDeviceSize bytes = geometry->vertices.size() * sizeof(float);
+    if (bytes > 0) {
+        VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        bi.size = bytes; bi.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT; bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        VkResult r = vkCreateBuffer(device_, &bi, nullptr, &t.buffer);
+        if (r != VK_SUCCESS) { error = vkError("vertex buffer", r); return false; }
+        VkMemoryRequirements req; vkGetBufferMemoryRequirements(device_, t.buffer, &req);
+        const auto type = memoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        if (type == UINT32_MAX) { vkDestroyBuffer(device_, t.buffer, nullptr); error = "no host-visible coherent memory"; return false; }
+        VkMemoryAllocateInfo mi{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO}; mi.allocationSize = req.size; mi.memoryTypeIndex = type;
+        if ((r = vkAllocateMemory(device_, &mi, nullptr, &t.memory)) != VK_SUCCESS) {
+            vkDestroyBuffer(device_, t.buffer, nullptr); error = vkError("vertex memory", r); return false;
+        }
+        void* mapped = nullptr;
+        if ((r = vkBindBufferMemory(device_, t.buffer, t.memory, 0)) != VK_SUCCESS ||
+            (r = vkMapMemory(device_, t.memory, 0, bytes, 0, &mapped)) != VK_SUCCESS) {
+            vkDestroyBuffer(device_, t.buffer, nullptr); vkFreeMemory(device_, t.memory, nullptr);
+            error = vkError("bind/map vertex memory", r); return false;
+        }
+        std::memcpy(mapped, geometry->vertices.data(), bytes);
+        vkUnmapMemory(device_, t.memory);
+    }
     // Charter rule 1: CPU vertices are freed once on the GPU. 0 = this was the last reference (nothing else holds them).
-    const std::size_t heldAfter = scene_.use_count() == 1 ? 0 : static_cast<std::size_t>(bytes);
-    scene_.reset();
-    diag::log("vk upload vertices=%zu bytes=%llu batches=%zu buffers=1 ms=%.2f cpu vertex bytes held after upload=%zu",
-              vertexCount_, static_cast<unsigned long long>(bytes), batches_.size(),
+    const std::size_t heldAfter = geometry.use_count() == 1 ? 0 : static_cast<std::size_t>(bytes);
+    geometry.reset();
+    const auto old = tiles_.find(id);
+    if (old != tiles_.end()) { retire(old->second.buffer, old->second.memory, old->second.lastFrame); tiles_.erase(old); }
+    diag::log("vk upload tile %d/%u/%u %s style zoom=%d vertices=%zu bytes=%llu batches=%zu buffers=%d ms=%.2f "
+              "cpu vertex bytes held after upload=%zu", id.key.z, id.key.x, id.key.y, id.layer == 0 ? "base" : "roads", styleZoom,
+              t.vertexCount, static_cast<unsigned long long>(bytes), t.batches.size(), bytes > 0 ? 1 : 0,
               std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - uploadStart).count(), heldAfter);
+    tiles_.emplace(id, std::move(t));
+    newTileSincePresent_ = true;
     return true;
 }
 
-VkRenderer::Result VkRenderer::draw(std::string& error, double& cpuMs) {
+void VkRenderer::evict(std::size_t keep) {
+    if (tiles_.size() <= keep) return;
+    std::vector<std::pair<std::uint64_t, TileId>> order;
+    for (const auto& [id, t] : tiles_)
+        if (t.lastFrame + 2 <= frameNumber_) order.push_back({t.lastFrame, id});   // not drawn in the last 2 frames
+    std::sort(order.begin(), order.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    for (const auto& [frame, id] : order) {
+        if (tiles_.size() <= keep) break;
+        auto it = tiles_.find(id);
+        retire(it->second.buffer, it->second.memory, it->second.lastFrame);
+        tiles_.erase(it);
+    }
+}
+
+// Logical-pixel rectangle -> framebuffer scissor, through the same pre-rotation the vertex shader applies.
+bool VkRenderer::physicalScissor(const float rect[4], VkRect2D& out) const {
+    float rot[4];
+    if (!rotationFor(transform_, rot) || logical_.width == 0 || logical_.height == 0) return false;
+    float minX = 1e30f, minY = 1e30f, maxX = -1e30f, maxY = -1e30f;
+    for (int i = 0; i < 4; ++i) {
+        const float lx = 2.f * rect[i & 1 ? 2 : 0] / logical_.width - 1.f, ly = 2.f * rect[i & 2 ? 3 : 1] / logical_.height - 1.f;
+        const float px = (rot[0] * lx + rot[1] * ly + 1.f) * 0.5f * extent_.width;
+        const float py = (rot[2] * lx + rot[3] * ly + 1.f) * 0.5f * extent_.height;
+        minX = std::min(minX, px); maxX = std::max(maxX, px); minY = std::min(minY, py); maxY = std::max(maxY, py);
+    }
+    const float x0 = std::clamp(std::floor(minX), 0.f, static_cast<float>(extent_.width));
+    const float y0 = std::clamp(std::floor(minY), 0.f, static_cast<float>(extent_.height));
+    const float x1 = std::clamp(std::ceil(maxX), 0.f, static_cast<float>(extent_.width));
+    const float y1 = std::clamp(std::ceil(maxY), 0.f, static_cast<float>(extent_.height));
+    out.offset = {static_cast<std::int32_t>(x0), static_cast<std::int32_t>(y0)};
+    out.extent = {static_cast<std::uint32_t>(x1 - x0), static_cast<std::uint32_t>(y1 - y0)};
+    return out.extent.width > 0 && out.extent.height > 0;
+}
+
+VkRenderer::Result VkRenderer::drawTiles(const std::vector<DrawItem>& items, std::uint32_t background, std::string& error,
+                                         double& cpuMs, FrameStats& stats) {
     const auto start = std::chrono::steady_clock::now();
-    if (scene_ && !uploaded_ && !scene_->vertices.empty() && !uploadScene(error)) return Result::Failed;
+    stats = {};
     Frame& f = frames_[frame_];
     // Every call whose failure invalidates the next step is checked; a failure ends the renderer (the core recreates it on
     // the next surface event) instead of submitting a half-recorded or invalid command buffer.
     VkResult r = vkWaitForFences(device_, 1, &f.fence, VK_TRUE, UINT64_MAX);
     if (r != VK_SUCCESS) { error = vkError("vkWaitForFences", r); return Result::Failed; }
+    destroyRetired(false);   // this slot's previous frame (frameNumber_ - 2) is done: its retired buffers can go
     std::uint32_t index = 0;
     r = vkAcquireNextImageKHR(device_, swapchain_, 1000000000ull, f.acquired, VK_NULL_HANDLE, &index);   // 1 s, never forever
     if (r == VK_TIMEOUT || r == VK_NOT_READY) return Result::Retry;
@@ -441,30 +509,44 @@ VkRenderer::Result VkRenderer::draw(std::string& error, double& cpuMs) {
     VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO}; begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     if ((r = vkBeginCommandBuffer(f.cmd, &begin)) != VK_SUCCESS) { error = vkError("vkBeginCommandBuffer", r); return Result::Failed; }
     VkClearValue clears[2]{};
-    float bg[4]; colorOf(uploaded_ ? background_ : scene_ ? scene_->background : 0xFF202124u, bg);
+    float bg[4]; colorOf(background, bg);
     std::memcpy(clears[0].color.float32, bg, sizeof bg);
     clears[1].depthStencil = {1.f, 0};
     VkRenderPassBeginInfo rb{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
     rb.renderPass = renderPass_; rb.framebuffer = framebuffers_[index]; rb.renderArea = {{0, 0}, extent_};
     rb.clearValueCount = 2; rb.pClearValues = clears;
     vkCmdBeginRenderPass(f.cmd, &rb, VK_SUBPASS_CONTENTS_INLINE);
-    if (uploaded_) {
+    {
         VkViewport viewport{0, 0, static_cast<float>(extent_.width), static_cast<float>(extent_.height), 0, 1};
-        VkRect2D scissor{{0, 0}, extent_};
+        const VkRect2D full{{0, 0}, extent_};
         vkCmdSetViewport(f.cmd, 0, 1, &viewport);
-        vkCmdSetScissor(f.cmd, 0, 1, &scissor);
-        VkDeviceSize offset = 0;
-        vkCmdBindVertexBuffers(f.cmd, 0, 1, &vertexBuffer_, &offset);
-        // Fit the tile square into the logical (window) rectangle, 92% of the short side, centred; tile y up.
         Push push{};
         const float w = static_cast<float>(logical_.width), h = static_cast<float>(logical_.height);
-        const float side = 0.92f * std::min(w, h);
-        push.transform[0] = 2.f * side / w; push.transform[1] = -2.f * side / h;
-        push.transform[2] = -0.5f * push.transform[0]; push.transform[3] = -0.5f * push.transform[1];
         rotationFor(transform_, push.rotation);
         push.line[0] = 2.f / w; push.line[1] = 2.f / h;
         VkPipeline bound = VK_NULL_HANDLE;
-        for (const auto& b : batches_) {
+        // Resolve each item to its GPU tile once; items whose tile is not on the GPU (or whose clip is empty) are skipped.
+        struct Live { const GpuTile* tile; const DrawItem* item; VkRect2D scissor; };
+        std::vector<Live> live;
+        for (const auto& item : items) {
+            auto it = tiles_.find(item.id);
+            if (it == tiles_.end() || !it->second.buffer) continue;
+            VkRect2D sc = full;
+            if (item.clip && !physicalScissor(item.rect, sc)) continue;
+            it->second.lastFrame = frameNumber_;
+            live.push_back({&it->second, &item, sc});
+            ++stats.tiles;
+        }
+        const Live* current = nullptr;
+        const auto use = [&](const Live& l) {
+            if (current == &l) return;
+            current = &l;
+            VkDeviceSize offset = 0;
+            vkCmdBindVertexBuffers(f.cmd, 0, 1, &l.tile->buffer, &offset);
+            vkCmdSetScissor(f.cmd, 0, 1, &l.scissor);
+            std::memcpy(push.transform, l.item->transform, sizeof push.transform);
+        };
+        const auto drawBatch = [&](const DrawBatch& b) {
             const VkPipeline pipe = b.kind == DrawBatch::Kind::Stencil ? stencilPipe_ :
                 b.kind == DrawBatch::Kind::Cover || b.kind == DrawBatch::Kind::LineCover ? coverPipe_ :
                 b.kind == DrawBatch::Kind::LineMask ? lineMaskPipe_ : linePipe_;
@@ -474,6 +556,23 @@ VkRenderer::Result VkRenderer::draw(std::string& error, double& cpuMs) {
             push.line[2] = line ? b.halfWidthPt * density_ : 0.f;   // points -> pixels, identical mask and cover coverage
             vkCmdPushConstants(f.cmd, layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof push, &push);
             vkCmdDraw(f.cmd, b.count, 1, b.first, 0);
+            ++stats.batches; stats.vertices += b.count;
+        };
+        // Pass 0: areas, tile by tile in item order (tiles do not overlap; a fallback ancestor comes first so the tiles it
+        // stands in for are not hidden - core puts ancestors before real tiles).
+        for (const auto& l : live) {
+            if (l.item->id.layer != 0) continue;
+            for (const auto& b : l.tile->batches) if (b.pass == 0) { use(l); drawBatch(b); }
+        }
+        // Passes 1 and 2: road casing then fill, each stable-sorted by Apple order over all road tiles.
+        for (std::uint8_t pass = 1; pass <= 2; ++pass) {
+            std::vector<std::pair<const Live*, const DrawBatch*>> run;
+            for (const auto& l : live) {
+                if (l.item->id.layer != 1) continue;
+                for (const auto& b : l.tile->batches) if (b.pass == pass) run.push_back({&l, &b});
+            }
+            std::stable_sort(run.begin(), run.end(), [](const auto& a, const auto& b) { return a.second->order < b.second->order; });
+            for (const auto& [l, b] : run) { use(*l); drawBatch(*b); }
         }
     }
     vkCmdEndRenderPass(f.cmd);
@@ -487,14 +586,18 @@ VkRenderer::Result VkRenderer::draw(std::string& error, double& cpuMs) {
     pi.waitSemaphoreCount = 1; pi.pWaitSemaphores = &rendered_[index]; pi.swapchainCount = 1; pi.pSwapchains = &swapchain_; pi.pImageIndices = &index;
     r = vkQueuePresentKHR(queue_, &pi);
     frame_ = (frame_ + 1) % 2;
+    ++frameNumber_;
     cpuMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR || suboptimal) return Result::Recreate;
     if (r != VK_SUCCESS) { error = vkError("vkQueuePresentKHR", r); return Result::Failed; }
-    if (uploaded_ && !scenePresented_) {   // CI checks for this line (core-app.yml): the tile itself reached the screen
-        scenePresented_ = true;
+    // CI checks for this line (core-app.yml): newly uploaded tiles reached the screen. At most once per second.
+    const auto now = std::chrono::steady_clock::now();
+    if (newTileSincePresent_ && stats.vertices > 0 && now - lastPresentLog_ >= std::chrono::seconds(1)) {
+        newTileSincePresent_ = false;
+        lastPresentLog_ = now;
         justPresentedScene_ = true;
-        diag::log("frame presented with scene vertices=%zu batches=%zu extent=%ux%u", vertexCount_,
-                  batches_.size(), extent_.width, extent_.height);
+        diag::log("frame presented with scene vertices=%zu batches=%zu tiles=%zu extent=%ux%u", stats.vertices, stats.batches,
+                  stats.tiles, extent_.width, extent_.height);
     }
     return Result::Presented;
 }

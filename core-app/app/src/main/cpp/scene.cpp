@@ -68,15 +68,13 @@ void segments(const ShapeLayer& layer, const std::vector<std::uint32_t>& shapes,
 
 bool visible(std::uint32_t argb) { return (argb >> 24) != 0; }
 std::string hex(std::uint32_t argb) { char t[8]; std::snprintf(t, sizeof t, "%06x", argb & 0xFFFFFFu); return t; }
-}  // namespace
-
-SceneGeometry buildStyledScene(const VectorTile& base, const VectorTile& roads, const style::Sheet& sheet, int zoom,
-                               SceneStats& stats) {
-    SceneGeometry out;
-    out.background = kLand;
+void coverQuad(SceneGeometry& out) {
     const float quad[12] = {0, 0, 1, 0, 1, 1, 0, 0, 1, 1, 0, 1};   // cover quad = the tile square, vertices 0..5
     for (int i = 0; i < 6; ++i) push(out.vertices, quad[2 * i], quad[2 * i + 1], 0, 0);
+}
 
+// Areas of a style-1 tile; needs the cover quad at vertices 0..5 of `out`.
+void appendAreas(const VectorTile& base, const style::Sheet& sheet, int zoom, SceneGeometry& out, SceneStats& stats) {
     // Purpose: preserve each area's winding and compositing boundary in PID 104 order.
     // Invocation: buildScene on the load thread. Contract: only rings of ONE feature share a winding stencil; merging
     // independent features can cancel opposite windings and blend overlapping translucent areas only once.
@@ -106,12 +104,15 @@ SceneGeometry buildStyledScene(const VectorTile& base, const VectorTile& roads, 
         ringFans(base.polygons, areaShapes[area.feature], out);
         const auto count = vertexCount(out.vertices) - first;
         if (count) {
-            out.batches.push_back({DrawBatch::Kind::Stencil, first, count, 0, 0});
-            out.batches.push_back({DrawBatch::Kind::Cover, 0, 6, area.argb, 0});
+            out.batches.push_back({DrawBatch::Kind::Stencil, first, count, 0, 0, area.order, 0});
+            out.batches.push_back({DrawBatch::Kind::Cover, 0, 6, area.argb, 0, area.order, 0});
         }
     }
     stats.baseLinesSkipped = base.lines.shapes.size();
+}
 
+// Road casing then fill of a style-20 tile.
+void appendRoads(const VectorTile& roads, const style::Sheet& sheet, int zoom, SceneGeometry& out, SceneStats& stats) {
     // Roads (style-20 tile): vertices emitted in PID 104 order so runs with equal looks share one batch.
     struct Road { std::uint32_t order, fill, casing; float fillHalf, casingHalf; std::uint32_t feature, first, count; };
     std::vector<Road> list;
@@ -162,9 +163,10 @@ SceneGeometry buildStyledScene(const VectorTile& base, const VectorTile& roads, 
             while (opaque && j < list.size() && colour(list[j]) == colour(list[i]) && half(list[j]) == half(list[i])) ++j;
             const std::uint32_t first = list[i].first, count = list[j - 1].first + list[j - 1].count - first;
             if (visible(colour(list[i])) && half(list[i]) > 0 && count) {
-                if (!opaque) out.batches.push_back({DrawBatch::Kind::LineMask, first, count, 0, half(list[i])});
+                const std::uint8_t pass = casingPass ? 1 : 2;
+                if (!opaque) out.batches.push_back({DrawBatch::Kind::LineMask, first, count, 0, half(list[i]), list[i].order, pass});
                 out.batches.push_back({opaque ? DrawBatch::Kind::Line : DrawBatch::Kind::LineCover,
-                                       first, count, colour(list[i]), half(list[i])});
+                                       first, count, colour(list[i]), half(list[i]), list[i].order, pass});
             }
             i = j;
         }
@@ -183,6 +185,31 @@ SceneGeometry buildStyledScene(const VectorTile& base, const VectorTile& roads, 
         stats.roadClasses.push_back("class=" + std::to_string(cls) + " features=" + std::to_string(n) + " fill=#" + hex(top.first) +
                                     " casing=#" + hex(top.second) + " z16 fill=#" + hex(fill16) + " casing=#" + hex(casing16));
     }
+}
+}  // namespace
+
+SceneGeometry buildStyledScene(const VectorTile& base, const VectorTile& roads, const style::Sheet& sheet, int zoom,
+                               SceneStats& stats) {
+    SceneGeometry out;
+    out.background = kLand;
+    coverQuad(out);
+    appendAreas(base, sheet, zoom, out, stats);
+    appendRoads(roads, sheet, zoom, out, stats);
+    return out;
+}
+
+SceneGeometry buildAreaTile(const VectorTile& base, const style::Sheet& sheet, int zoom, SceneStats& stats) {
+    SceneGeometry out;
+    out.background = kLand;
+    coverQuad(out);
+    appendAreas(base, sheet, zoom, out, stats);
+    return out;
+}
+
+SceneGeometry buildRoadTile(const VectorTile& roads, const style::Sheet& sheet, int zoom, SceneStats& stats) {
+    SceneGeometry out;
+    out.background = kLand;
+    appendRoads(roads, sheet, zoom, out, stats);
     return out;
 }
 }  // namespace iosmaps::core

@@ -128,8 +128,9 @@ std::string tileAuth(const std::string& token, const std::string& version) {
     return text;
 }
 
-// Zoom levels of the first version record: union of its coverage regions (field 2: 5 = min zoom, 6 = max zoom).
-std::uint32_t coveredZooms(const Field& versionRecord, std::uint64_t& id, bool& haveId) {
+// Zoom levels of the first version record: union of its coverage regions (field 2: 5 = min zoom, 6 = max zoom), and each
+// region as a coverage entry (1..4 = tile bounds at the min zoom, see Tileset::Coverage).
+std::uint32_t coveredZooms(const Field& versionRecord, std::uint64_t& id, bool& haveId, std::vector<Tileset::Coverage>& coverage) {
     std::uint32_t zooms = 0;
     Message version(versionRecord);
     Field f;
@@ -139,14 +140,24 @@ std::uint32_t coveredZooms(const Field& versionRecord, std::uint64_t& id, bool& 
         Message region(f);
         Field r;
         bool haveMin = false, haveMax = false;
-        std::uint64_t minZoom = 0, maxZoom = 0;
+        std::uint64_t minZoom = 0, maxZoom = 0, bound[5] = {0, 0, 0, 0, 0};
+        bool haveBound[5] = {false, false, false, false, false};
         while (region.next(r)) {
             if (r.wire != 0) continue;
             if (r.number == 5) { minZoom = r.value; haveMin = true; }
             if (r.number == 6) { maxZoom = r.value; haveMax = true; }
+            if (r.number >= 1 && r.number <= 4) { bound[r.number] = r.value; haveBound[r.number] = true; }
         }
-        if (haveMin && haveMax && minZoom <= maxZoom && maxZoom <= 30)
+        if (haveMin && haveMax && minZoom <= maxZoom && maxZoom <= 30) {
             for (std::uint64_t z = minZoom; z <= maxZoom; ++z) zooms |= 1u << z;
+            // Missing bounds = the whole level (proto3 leaves zero values out; the max of a whole level is 2^z - 1).
+            const std::uint64_t last = (1ull << minZoom) - 1;
+            const std::uint64_t minX = haveBound[1] ? bound[1] : 0, minY = haveBound[2] ? bound[2] : 0;
+            const std::uint64_t maxX = haveBound[3] ? bound[3] : last, maxY = haveBound[4] ? bound[4] : last;
+            if (minX <= maxX && minY <= maxY && maxX <= last && maxY <= last)
+                coverage.push_back({static_cast<int>(minZoom), static_cast<int>(maxZoom), static_cast<std::uint32_t>(minX),
+                                    static_cast<std::uint32_t>(minY), static_cast<std::uint32_t>(maxX), static_cast<std::uint32_t>(maxY)});
+        }
     }
     return zooms;
 }
@@ -184,7 +195,7 @@ Tileset tilesetFrom(const Record& rec, int style, const std::string& token) {
     splitTilesetUrl(rec.url, t);
     std::uint64_t id = 0;
     bool haveId = false;
-    t.zooms = coveredZooms(rec.firstVersion, id, haveId);
+    t.zooms = coveredZooms(rec.firstVersion, id, haveId, t.coverage);
     if (!haveId || id > 0xFFFFFFFFu) throw ServiceError("manifest: style-" + std::to_string(style) + " tileset has no version id");
     if (t.zooms == 0) throw ServiceError("manifest: style-" + std::to_string(style) + " tileset covers no zoom");
     t.version = std::to_string(id);
@@ -276,5 +287,23 @@ Request tileRequest(const Tileset& set, int z, int x, int y) {
                        {"Maps-Tile-Style", style},
                        {"Maps-Auth-Token", set.auth}};
     return request;
+}
+
+// Same steps as TiledGEOResourceFetcher::resourceTileForTile (JOURNAL "SLICE 3 FACTS"): min/max level = over all entries;
+// a level above the max takes the ancestor at the max; then each level, from there up to the min, is tried against every
+// entry (level within [minZ, maxZ] and the tile, shifted to the entry's minZ, inside its bounds); level 0 ends the walk.
+bool resourceTile(const Tileset& set, int z, std::uint32_t x, std::uint32_t y, int& rz, std::uint32_t& rx, std::uint32_t& ry) {
+    if (set.coverage.empty() || z < 0 || z > 30) return false;
+    int minLevel = 31, maxLevel = -1;
+    for (const auto& c : set.coverage) { minLevel = std::min(minLevel, c.minZ); maxLevel = std::max(maxLevel, c.maxZ); }
+    if (z > maxLevel) { x >>= (z - maxLevel); y >>= (z - maxLevel); z = maxLevel; }
+    for (; z >= minLevel && z > 0; --z, x >>= 1, y >>= 1) {
+        for (const auto& c : set.coverage) {
+            if (z < c.minZ || z > c.maxZ) continue;
+            const std::uint32_t sx = x >> (z - c.minZ), sy = y >> (z - c.minZ);
+            if (sx >= c.minX && sx <= c.maxX && sy >= c.minY && sy <= c.maxY) { rz = z; rx = x; ry = y; return true; }
+        }
+    }
+    return false;
 }
 }  // namespace iosmaps::core::apple

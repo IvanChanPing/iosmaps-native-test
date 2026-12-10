@@ -111,8 +111,9 @@ jobs:
             -Dorg.gradle.jvmargs=-Xmx4g \
             -Pkotlin.compiler.execution.strategy=in-process \
             -PnativeAbis=arm64-v8a,x86_64 \
-            -p core-app :app:assembleDebug
+            -p core-app :app:assembleDebug :app:assembleDebugAndroidTest
           cp core-app/app/build/outputs/apk/debug/app-debug.apk iosmaps-core-debug.apk
+          cp core-app/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk iosmaps-core-gesture-test.apk
           mkdir -p capture
           "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs iosmaps-core-debug.apk > capture/signature.txt
           grep 'certificate SHA-256 digest: 546d860da2ea86704965aedc65fdf95a2e5cdbf6c0ff8aa365a8cbd006910154' capture/signature.txt
@@ -159,6 +160,10 @@ jobs:
             sleep 25; adb shell log -t coreci PHASE_BACK; adb shell am start -W -n com.iosmaps.core/.MainActivity > capture/s2-am-back.txt; sleep 30; adb exec-out screencap -p > capture/s2-recovered.png
             adb shell pidof com.iosmaps.core > capture/s2-pid.txt || echo none > capture/s2-pid.txt
             adb logcat -d -v threadtime > capture/logcat2.txt
+            adb install -r iosmaps-core-gesture-test.apk
+            adb shell log -t coreci PHASE3_START; adb shell am instrument -w -e class com.iosmaps.core.GestureTest com.iosmaps.core.test/androidx.test.runner.AndroidJUnitRunner > capture/s3-instrument.txt 2>&1 || true
+            adb logcat -d -v threadtime > capture/logcat3.txt
+            for p in LOADED PANNED ZOOMED_IN ZOOMED_OUT; do adb pull /sdcard/Download/s3-PHASE3_$p.png capture/s3-$p.png || true; done
 
       # The run only passes if the app's own log (tag iosmapscore) shows the whole first-tile path, after launch AND after
       # resume: manifest + tile HTTP 200, decoded geometry, GPU upload, and a presented frame containing that geometry.
@@ -178,10 +183,11 @@ jobs:
           grep -qE 'manifest attempt=[0-9]+ status=200' capture/core-lines.txt
           grep -qE 'tile 14/4823/6158 style 1 attempt=[0-9]+ status=200' capture/core-lines.txt
           grep -qE 'decode ms=.*polygons shapes=[1-9]' capture/core-lines.txt
-          grep -qE 'vk upload vertices=[1-9]' capture/core-lines.txt
-          # Charter numbers (journal DESIGN CHARTER rules 1, 3, 5): one buffer per upload, CPU vertices freed after upload,
-          # time from start to the tile's first frame logged.
-          grep -qE 'vk upload vertices=[1-9].* buffers=1 ms=[0-9.]+ cpu vertex bytes held after upload=0([^0-9]|$)' capture/core-lines.txt || { echo 'upload line lacks buffers=1 / CPU bytes held 0'; exit 1; }
+          grep -qE 'vk upload tile 14/4823/6158 base style zoom=[0-9]+ vertices=[1-9]' capture/core-lines.txt
+          # Charter numbers (journal DESIGN CHARTER rules 1, 3, 5): one buffer per tile upload, CPU vertices freed after upload,
+          # time from start to the first tile frame logged.
+          grep -qE 'vk upload tile [0-9/]+ (base|roads) .*vertices=[1-9].* buffers=1 ms=[0-9.]+ cpu vertex bytes held after upload=0([^0-9]|$)' capture/core-lines.txt || { echo 'upload line lacks buffers=1 / CPU bytes held 0'; exit 1; }
+          if grep -E 'vk upload tile .* buffers=([02-9]|[1-9][0-9])' capture/core-lines.txt; then echo 'a tile used other than one buffer'; exit 1; fi
           if grep -E 'cpu vertex bytes held after upload=[1-9]' capture/core-lines.txt; then echo 'CPU vertices kept after upload'; exit 1; fi
           grep -qE 'tile frame ms since start=[0-9]+' capture/core-lines.txt
           # Slice 2: sheet and roads fetched; reconcile each scene's features, unmatched details and representative z16
@@ -244,6 +250,16 @@ jobs:
           test "$(count "$M1" "$END" 'iosmapscore *: ERROR')" -eq 0 || { echo 'scenario 2: native ERROR line'; exit 1; }
           test "$(awk -v a="$M1" 'NR > a && /FATAL EXCEPTION|Fatal signal/ { n++ } END { print n + 0 }' "$L2")" -eq 0 || { echo 'scenario 2: crash'; exit 1; }
 
+      # Scenario 3 (slice 3a): real pan and pinch gestures (GestureTest, UiAutomator injects MotionEvents into the map
+      # window); the app's log must show the camera moving, new tiles fetched + uploaded + drawn for each new view, and
+      # per-second frame times. Emulator (llvmpipe) numbers only: phone frame times come from the phone diagnostics build.
+      - name: Check pan and pinch on the map
+        run: |
+          set -euo pipefail
+          test -s capture/logcat3.txt
+          cat capture/s3-instrument.txt
+          python3 .github/scripts/core_gesture_check.py capture/logcat3.txt capture/s3-instrument.txt
+
       - name: Keep the results
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -252,5 +268,6 @@ jobs:
           path: |
             capture/
             iosmaps-core-debug.apk
+            iosmaps-core-gesture-test.apk
           if-no-files-found: warn
           retention-days: 7

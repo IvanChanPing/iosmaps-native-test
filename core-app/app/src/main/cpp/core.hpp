@@ -15,4 +15,6 @@ void surfaceGone();
 std::string status();
 void networkChanged();   // the default network became usable: a load waiting to retry tries again now
 void setResumed(bool resumed);   // activity onResume/onPause: network retries only start while resumed
+// Slice 3a: map-surface touches (MotionEvent action masked; pointers still down after the event). Moves the camera.
+void touch(int action, int count, const int* ids, const float* xs, const float* ys);
 }
