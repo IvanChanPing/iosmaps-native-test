@@ -64,8 +64,14 @@ int main(int argc, char** argv) {
             std::printf("\n");
             const auto r = iosmaps::core::apple::tileRequest(base, std::stoi(argv[3]), std::stoi(argv[4]), std::stoi(argv[5]));
             std::printf("url %s\n", r.url.c_str());
-            std::printf("stylesheet %s\n", manifest.stylesheetUrl.c_str());   // for scene_bench in core-app.yml
             for (const auto& h : r.headers) std::printf("header %s: %s\n", h.first.c_str(), h.second.c_str());
+            return 0;
+        }
+        // stylesheet <manifest.pb>: the stylesheet URL the app downloads (for scene_bench; kept out of "request", whose
+        // output core_host_check.py compares line for line with its own).
+        if (argc == 3 && std::strcmp(argv[1], "stylesheet") == 0) {
+            const auto bytes = readFile(argv[2]);
+            std::printf("%s\n", iosmaps::core::apple::readManifest(bytes.data(), bytes.size()).stylesheetUrl.c_str());
             return 0;
         }
 #endif
