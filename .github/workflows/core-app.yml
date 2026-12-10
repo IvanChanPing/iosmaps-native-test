@@ -44,8 +44,8 @@ jobs:
       - name: Install the app toolchain
         run: |
           set -euo pipefail
-          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
-            "platforms;android-37.2" "build-tools;36.0.0" "cmake;3.22.1" "ndk;28.2.13676358" > /dev/null
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-37.2" "build-tools;36.0.0" "cmake;3.22.1" "ndk;28.2.13676358"
 
       - name: Prepare fixed signing keystore
         env:
