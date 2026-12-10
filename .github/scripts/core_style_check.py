@@ -16,7 +16,7 @@ START = "14/4823/6158"
 NAME = r"\[(\d+/\d+/\d+) (base|roads)\]"
 BASE = re.compile(r"style " + NAME + r" zoom=(\d+) polygons features=(\d+) unmatched=(\d+) invisible=(\d+)")
 ROADS = re.compile(r"style " + NAME + r" zoom=(\d+) roads features=(\d+) unmatched=(\d+) invisible=(\d+)")
-UNMATCHED = re.compile(r"style " + NAME + r" unmatched polygon attrs=(.*)$")
+UNMATCHED = re.compile(r"style " + NAME + r" unmatched polygon attrs=(\S*) count=(\d+)$")
 ROAD = re.compile(r"style " + NAME + r" road class=(\d+) features=(\d+) fill=#[0-9a-f]{6} casing=#[0-9a-f]{6} "
                   r"z16 fill=#([0-9a-f]{6}) casing=#([0-9a-f]{6})")
 SCENE = re.compile(r"tile scene " + NAME + r" ms=[0-9.]+ vertices=(\d+) batches=(\d+) rings=(\d+) segments=(\d+)")
@@ -46,8 +46,10 @@ def check(text):
         if m:
             key = (m[1], m[2])
             assert key in open_builds and m[2] == "base", f"{key}: orphan unmatched detail"
-            assert re.fullmatch(r"\d+:\d+(,\d+:\d+)*", m[3].strip()), "invalid unmatched attributes"
-            open_builds[key]["unmatched"].append(m[3].strip())
+            assert re.fullmatch(r"\d+:\d+(,\d+:\d+)*", m[3]), "invalid unmatched attributes"
+            assert int(m[4]) > 0, f"{key}: unmatched count must be positive"
+            assert m[3] not in dict(open_builds[key]["unmatched"]), f"{key}: unmatched attributes repeated"
+            open_builds[key]["unmatched"].append((m[3], int(m[4])))
             continue
         m = ROAD.search(line)
         if m:
@@ -66,7 +68,7 @@ def check(text):
             assert key in open_builds, f"{key}: scene without style evidence"
             b = open_builds.pop(key)
             vertices, batches, rings, segments = map(int, m.group(3, 4, 5, 6))
-            assert len(b["unmatched"]) == b["missing"], f"{key}: unmatched detail count differs"
+            assert sum(c for _, c in b["unmatched"]) == b["missing"], f"{key}: unmatched detail count differs"
             if m[2] == "base":
                 if b["features"] > b["missing"] + b["invisible"]:
                     assert rings > 0 and batches > 0 and vertices > 6, f"{key}: visible areas but empty geometry"

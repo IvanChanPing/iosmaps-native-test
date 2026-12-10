@@ -1,10 +1,13 @@
 package com.iosmaps.core
 
+import android.app.ActivityManager
+import android.app.ApplicationExitInfo
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.Bundle
+import android.util.Base64
 import android.view.MotionEvent
 import android.view.SurfaceHolder
 import android.view.SurfaceView
@@ -29,6 +32,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import kotlinx.coroutines.delay
+import java.io.File
 
 /**
  * MainActivity — the only screen of "iOS Maps Core" (launcher label). Compose shell only: all map work (network, decode,
@@ -60,6 +64,8 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         NativeCore.start(assets, Build.MODEL, BuildConfig.DIAG_URL, BuildConfig.BUILD_ID)
+        installJavaCrashNote()
+        if (savedInstanceState == null) Thread({ reportPreviousExits() }, "exit-report").start()
         getSystemService(ConnectivityManager::class.java).registerDefaultNetworkCallback(networkWatch)
         setContent { CoreScreen() }
     }
@@ -79,6 +85,57 @@ class MainActivity : ComponentActivity() {
     override fun onDestroy() {
         getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(networkWatch)
         super.onDestroy()
+    }
+
+    // crashReport — on launch (background thread "exit-report"), uploads why the app's earlier runs ended, so a crash on the
+    // phone reaches the developer with no user action: Android's ApplicationExitInfo (API 30+) reason/status/memory/description,
+    // for a native crash (API 31+) the system crash report = tombstone protobuf, base64 in 480-char parts (decode on the box with
+    // protoc + AOSP debuggerd tombstone.proto, symbolise with the release's iosmaps-core-arm64-symbols.so), for other reasons
+    // the trace text (e.g. ANR thread dump), plus the Java stack saved by javaCrashNote. Each exit is reported once (newest
+    // reported timestamp kept in SharedPreferences "exitinfo").
+    private fun reportPreviousExits() {
+        File(filesDir, JAVA_CRASH_FILE).takeIf { it.exists() }?.let { note ->
+            note.readLines().take(80).forEach { NativeCore.log("javacrash $it") }
+            note.delete()
+        }
+        if (Build.VERSION.SDK_INT < 30) return
+        val prefs = getSharedPreferences("exitinfo", MODE_PRIVATE)
+        val seen = prefs.getLong("lastTimestamp", 0L)
+        val exits = getSystemService(ActivityManager::class.java).getHistoricalProcessExitReasons(null, 0, 5)
+        for (exit in exits.sortedBy { it.timestamp }) {
+            if (exit.timestamp <= seen) continue
+            NativeCore.log("exitinfo time=${exit.timestamp} reason=${exit.reason} status=${exit.status} importance=${exit.importance} " +
+                "pss=${exit.pss}kB rss=${exit.rss}kB desc=${exit.description}")
+            val trace = try { exit.traceInputStream?.use { it.readBytes() } } catch (e: Exception) {
+                NativeCore.log("exitinfo time=${exit.timestamp} trace unreadable: $e"); null
+            } ?: continue
+            if (exit.reason == ApplicationExitInfo.REASON_CRASH_NATIVE) {
+                val parts = Base64.encodeToString(trace, Base64.NO_WRAP).chunked(480)
+                parts.forEachIndexed { i, part -> NativeCore.log("exitinfo tombstone time=${exit.timestamp} part=${i + 1}/${parts.size} $part") }
+            } else {
+                String(trace).lineSequence().take(400).forEach { NativeCore.log("exitinfo trace $it") }
+            }
+        }
+        exits.maxOfOrNull { it.timestamp }?.let { if (it > seen) prefs.edit().putLong("lastTimestamp", it).apply() }
+    }
+
+    // javaCrashNote — an uncaught Java/Kotlin exception's stack is written to files/java-crash.txt before the process dies
+    // (the log upload thread cannot flush in time); reportPreviousExits uploads it on the next launch. Installed once per
+    // process and chained to the previous handler, so the normal crash behaviour is unchanged.
+    private fun installJavaCrashNote() {
+        if (crashNoteInstalled) return
+        crashNoteInstalled = true
+        val dir = filesDir
+        val previous = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, error ->
+            runCatching { File(dir, JAVA_CRASH_FILE).writeText("thread=${thread.name}\n" + error.stackTraceToString()) }
+            previous?.uncaughtException(thread, error)
+        }
+    }
+
+    private companion object {
+        const val JAVA_CRASH_FILE = "java-crash.txt"
+        @Volatile var crashNoteInstalled = false
     }
 }
 

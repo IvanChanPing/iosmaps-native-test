@@ -1,5 +1,6 @@
 // core_jni.cpp — JNI entry points of NativeCore.kt (iOS Maps Core). Thin: converts arguments and calls core.hpp.
 #include "core.hpp"
+#include "diag.hpp"
 #include <android/asset_manager_jni.h>
 #include <android/native_window_jni.h>
 #include <jni.h>
@@ -48,6 +49,11 @@ extern "C" JNIEXPORT void JNICALL Java_com_iosmaps_core_NativeCore_touch(JNIEnv*
     env->GetFloatArrayRegion(xs, 0, count, x);
     env->GetFloatArrayRegion(ys, 0, count, y);
     iosmaps::core::touch(action, count, id, x, y);
+}
+
+// log(line): one line into the uploaded log (crash reports read by MainActivity on the next launch).
+extern "C" JNIEXPORT void JNICALL Java_com_iosmaps_core_NativeCore_log(JNIEnv* env, jobject, jstring line) {
+    iosmaps::core::diag::log("%s", text(env, line).c_str());
 }
 
 extern "C" JNIEXPORT jstring JNICALL Java_com_iosmaps_core_NativeCore_status(JNIEnv* env, jobject) {

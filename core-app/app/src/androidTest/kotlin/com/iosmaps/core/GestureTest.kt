@@ -59,5 +59,17 @@ class GestureTest {
         map.pinchClose(0.8f, 1500)              // zoom out
         map.pinchClose(0.8f, 1500)
         phase("PHASE3_ZOOMED_OUT", 15_000)
+        // Stress (user 2026-12-10: the phone build died "when I pushed it too hard"): 12 rounds of fast full pinches, flings
+        // and fast swipes in all four directions, back to back, then the app must still be running and showing the map.
+        val directions = arrayOf(Direction.LEFT, Direction.UP, Direction.RIGHT, Direction.DOWN)
+        for (round in 0 until 12) {
+            map.pinchOpen(1f, 6000)
+            map.fling(directions[round % 4], 8000)
+            map.pinchClose(1f, 6000)
+            map.swipe(directions[(round + 2) % 4], 0.8f, 8000)
+        }
+        phase("PHASE3_STRESSED", 10_000)
+        check(device.executeShellCommand("pidof ${context.packageName}").isNotBlank()) { "app process gone after the stress gestures" }
+        checkNotNull(device.findObject(By.desc("Map").pkg(context.packageName))) { "map gone after the stress gestures" }
     }
 }

@@ -120,6 +120,11 @@ jobs:
           grep 'certificate SHA-256 digest: 546d860da2ea86704965aedc65fdf95a2e5cdbf6c0ff8aa365a8cbd006910154' capture/signature.txt
           sha256sum iosmaps-core-debug.apk > capture/apk.sha256
           git rev-parse HEAD > capture/source-commit.txt
+          # Symbols: the arm64 libiosmapscore.so before Gradle strips it, so a crash report from the phone (pc offsets +
+          # build id) can be turned into function names and lines (llvm-addr2line / ndk-stack). Published with the release.
+          SYM=$(find core-app/app/build/intermediates -path '*merged_native_libs*' -path '*arm64-v8a/libiosmapscore.so' | head -1)
+          if [ -n "$SYM" ]; then cp "$SYM" iosmaps-core-arm64-symbols.so; file iosmaps-core-arm64-symbols.so | tee capture/symbols.txt
+          else echo 'unstripped arm64 libiosmapscore.so not found' | tee capture/symbols.txt; fi
           unzip -l iosmaps-core-debug.apk | grep -E 'lib/|\.dex|assets/' > capture/apk-contents.txt
 
       # Every build of the new app gets its OWN GitHub release (user 2026-12-10: never replace or delete one). Tag
@@ -161,7 +166,9 @@ jobs:
           sha256sum iosmaps-core-debug.apk > iosmaps-core-debug.apk.sha256
           TAG="core-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${GITHUB_SHA::7}"
           if git show-ref --verify --quiet "refs/tags/$TAG"; then echo "Refusing to reuse tag $TAG"; exit 1; fi
-          gh release create "$TAG" iosmaps-core-debug.apk iosmaps-core-debug.apk.sha256 \
+          ASSETS=(iosmaps-core-debug.apk iosmaps-core-debug.apk.sha256)
+          if [ -f iosmaps-core-arm64-symbols.so ]; then ASSETS+=(iosmaps-core-arm64-symbols.so); fi
+          gh release create "$TAG" "${ASSETS[@]}" \
             --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest=false \
             --title "iOS Maps Core (new app) build ${GITHUB_RUN_NUMBER} (${GITHUB_SHA::7})" --notes-file "$RUNNER_TEMP/notes.md"
           echo "Published $TAG: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$TAG" >> "$GITHUB_STEP_SUMMARY"
@@ -316,5 +323,6 @@ jobs:
             capture/
             iosmaps-core-debug.apk
             iosmaps-core-gesture-test.apk
+            iosmaps-core-arm64-symbols.so
           if-no-files-found: warn
           retention-days: 7

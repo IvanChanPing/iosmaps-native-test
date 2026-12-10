@@ -222,7 +222,12 @@ std::shared_ptr<const SceneGeometry> buildTile(const TileId& id, const std::vect
     if (id.layer == 0) {
         diag::log("style [%s] zoom=%d polygons features=%zu unmatched=%zu invisible=%zu", name.c_str(), zoom, stats.polygonFeatures,
                   stats.polygonUnmatched, stats.polygonInvisible);
-        for (const auto& attrs : stats.unmatchedPolygons) diag::log("style [%s] unmatched polygon attrs=%s", name.c_str(), attrs.c_str());
+        // One line per distinct attribute list with its feature count (a tile can have hundreds of identical ones; one line
+        // each flooded the 3000-line upload queue and pushed out the lines that matter). core_style_check.py sums the counts.
+        std::map<std::string, std::size_t> unmatchedCounts;
+        for (const auto& attrs : stats.unmatchedPolygons) ++unmatchedCounts[attrs];
+        for (const auto& [attrs, count] : unmatchedCounts)
+            diag::log("style [%s] unmatched polygon attrs=%s count=%zu", name.c_str(), attrs.c_str(), count);
     } else {
         diag::log("style [%s] zoom=%d roads features=%zu unmatched=%zu invisible=%zu", name.c_str(), zoom, stats.roadFeatures,
                   stats.roadUnmatched, stats.roadInvisible);

@@ -10,12 +10,18 @@ import re
 import sys
 from pathlib import Path
 
-MARKERS = ["PHASE3_START", "PHASE3_LOADED", "PHASE3_PANNED", "PHASE3_ZOOMED_IN", "PHASE3_ZOOMED_OUT"]
+MARKERS = ["PHASE3_START", "PHASE3_LOADED", "PHASE3_PANNED", "PHASE3_ZOOMED_IN", "PHASE3_ZOOMED_OUT", "PHASE3_STRESSED"]
 
 
 def check(log_text, instrument_text):
-    assert "OK (1 test)" in instrument_text, "GestureTest did not pass:\n" + instrument_text[-2000:]
     lines = log_text.splitlines()
+    # A native crash first: print the system crash report (debuggerd "DEBUG" lines: signal, abort message, backtrace).
+    start = next((i for i, l in enumerate(lines) if re.search(r"coreci *: PHASE3_START\b", l)), 0)
+    crash = next((i for i in range(start, len(lines)) if "Fatal signal" in lines[i] or "FATAL EXCEPTION" in lines[i]), None)
+    if crash is not None:
+        report = [l for l in lines[crash:] if " DEBUG " in l or "crash_dump" in l or "AndroidRuntime" in l][:120]
+        raise AssertionError("app crashed during the gestures:\n" + lines[crash] + "\n" + "\n".join(report))
+    assert "OK (1 test)" in instrument_text, "GestureTest did not pass:\n" + instrument_text[-2000:]
     marks = {}
     for i, line in enumerate(lines):
         for m in MARKERS:
@@ -74,6 +80,10 @@ def check(log_text, instrument_text):
     zout_ends = gesture_ends(zout)
     assert zout_ends and zout_ends[-1][1] <= zin_ends[-1][1] - 0.5, f"pinch close did not zoom out: {zout_ends}"
     assert any(u[0] < zout_ends[-1][4] + 1 and u[0] <= 13 for u in uploads(zout)), "zoom out: no coarser tile uploaded"
+    stress = window("PHASE3_ZOOMED_OUT", "PHASE3_STRESSED")
+    stress_ends = gesture_ends(stress)
+    assert len(stress_ends) >= 24, f"stress: too few gestures reached the core: {len(stress_ends)}"
+    print(f"stress: {len(stress_ends)} gestures, zoom range {min(e[1] for e in stress_ends):.2f}-{max(e[1] for e in stress_ends):.2f}")
     stats = [t for _, t in app if t.startswith("frames n=")]
     assert len(stats) >= 3, f"too few frame-time lines: {len(stats)}"
     for t in stats:
