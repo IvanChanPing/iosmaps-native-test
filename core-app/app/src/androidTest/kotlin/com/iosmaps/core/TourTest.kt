@@ -1,0 +1,136 @@
+package com.iosmaps.core
+
+import android.content.Intent
+import android.graphics.Point
+import android.os.Process
+import android.os.SystemClock
+import android.system.Os
+import android.system.OsConstants
+import android.util.Log
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import androidx.test.uiautomator.By
+import androidx.test.uiautomator.Direction
+import androidx.test.uiautomator.UiDevice
+import androidx.test.uiautomator.UiSelector
+import androidx.test.uiautomator.Until
+import java.io.File
+import kotlin.math.abs
+import kotlin.math.pow
+import org.junit.Test
+import org.junit.runner.RunWith
+
+/**
+ * Purpose: measure a long map session through real touches, including quiet observation and revisits.
+ * Invocation: core_collect.py runs TourTest separately from GestureTest; core_session_report.py reads its markers.
+ * Contract: test-thread only, no native hooks or app state changes; camera feedback comes from this PID's logcat.
+ * Screenshots and /proc CPU samples reach the runner automatically. Failed injection/feedback fails this test.
+ * Visual: drives the full-screen Map at zoom 12 through 19 and back; saves immediate and still map pictures.
+ * Verification: core-app.yml compiles and exercises this on the x86_64 software-Vulkan emulator only.
+ */
+@RunWith(AndroidJUnit4::class)
+class TourTest {
+    private val instrumentation = InstrumentationRegistry.getInstrumentation()
+    private val device = UiDevice.getInstance(instrumentation)
+    private val context = instrumentation.targetContext
+    private val pid = Process.myPid()
+    private val gesture = Regex("gesture end .*camera zoom=([0-9.]+) centre=([0-9.]+),([0-9.]+)")
+
+    // Purpose: observe actual native camera feedback after synchronous system input, excluding old app processes.
+    // Invocation: zoom and phase boundaries. Contract: missing feedback is a harness failure, never an assumed zoom.
+    // Verification: reporter also requires measured 12/19/12 endpoints and nonempty gesture evidence.
+    private fun camera(): List<Double> {
+        val lines = device.executeShellCommand("logcat -d -t 4000 -v threadtime -s iosmapscore:I")
+        val line = lines.lineSequence().filter { it.trim().split(Regex("\\s+")).getOrNull(2) == pid.toString() }
+            .mapNotNull { gesture.find(it) }.lastOrNull()
+        checkNotNull(line) { "no native camera feedback for pid=$pid" }
+        return (1..3).map { line.groupValues[it].toDouble() }
+    }
+
+    // Purpose: reach a named zoom using canonical two-pointer injection and the camera's measured log2 ratio.
+    // Invocation: each tour zoom transition. Contract: <=12 bounded corrections; no app configuration backdoor.
+    // Verification: each resulting native camera zoom is checked within 0.08 and included in phase markers.
+    private fun zoomTo(target: Double) {
+        repeat(12) {
+            val delta = target - camera()[0]
+            if (abs(delta) < 0.08) return
+            val bounds = checkNotNull(device.findObject(By.desc("Map").pkg(context.packageName))).visibleBounds
+            val change = delta.coerceIn(-1.0, 1.0)
+            val start = bounds.width() * if (change > 0) 0.12 else 0.24
+            val end = start * 2.0.pow(change)
+            val cx = bounds.centerX()
+            val cy = bounds.centerY()
+            val map = device.findObject(UiSelector().description("Map").packageName(context.packageName))
+            check(map.performTwoPointerGesture(Point(cx - start.toInt(), cy), Point(cx + start.toInt(), cy),
+                Point(cx - end.toInt(), cy), Point(cx + end.toInt(), cy), 60)) { "pinch injection failed" }
+        }
+        error("zoom $target not reached; actual=${camera()}")
+    }
+
+    // Purpose: capture every thread, including the main TID omitted by native top-eight CPU summaries.
+    // Invocation: phase boundaries and each two-second still observation. Contract: raw ticks plus monotonic time/hz;
+    // reporter computes deltas per PID/TID, so disappearing/new threads and first samples are not false zeroes.
+    // Verification: reporter fixtures check exact main-thread deltas; raw samples remain in logcat artifacts.
+    private fun cpu() {
+        val hz = Os.sysconf(OsConstants._SC_CLK_TCK)
+        val elapsed = SystemClock.elapsedRealtime()
+        File("/proc/self/task").listFiles()?.forEach { task ->
+            try {
+                val stat = File(task, "stat").readText()
+                val end = stat.lastIndexOf(')')
+                val fields = stat.substring(end + 2).trim().split(Regex("\\s+"))
+                val ticks = fields[11].toLong() + fields[12].toLong()
+                val name = stat.substring(stat.indexOf('(') + 1, end).replace(' ', '_')
+                Log.i("coreci", "TOUR_CPU pid=$pid tid=${task.name} name=$name ticks=$ticks hz=$hz elapsed=$elapsed")
+            } catch (failure: java.io.IOException) {
+                Log.i("coreci", "TOUR_CPU_GONE tid=${task.name} reason=${failure.javaClass.simpleName}")
+            }
+        }
+    }
+
+    // Purpose: collect input, immediate image, and eight seconds of truly still measurements as distinct intervals.
+    // Invocation: every named tour phase. Contract: observation duration is a measurement window, not a readiness guess;
+    // map bounds and crop margin exclude the top status overlay/system edges. Both images exported even on later failure.
+    // Verification: reporter requires both images and complete phase ordering, and measures their background fraction.
+    private fun phase(name: String, revisit: Boolean = false, action: () -> Unit) {
+        val map = checkNotNull(device.findObject(By.desc("Map").pkg(context.packageName)))
+        val b = map.visibleBounds
+        Log.i("coreci", "TOUR_BEGIN $name revisit=${if (revisit) 1 else 0} rect=${b.left},${b.top},${b.right},${b.bottom}")
+        cpu()
+        action()
+        check(device.takeScreenshot(File(context.filesDir, "tour-$name-moving.png"))) { "screenshot failed" }
+        Log.i("coreci", "TOUR_STILL $name camera=${camera().joinToString(",")}")
+        repeat(4) {
+            SystemClock.sleep(2_000) // exactly eight seconds of still observation, with four CPU samples
+            cpu()
+        }
+        check(device.takeScreenshot(File(context.filesDir, "tour-$name-still.png"))) { "screenshot failed" }
+        Log.i("coreci", "TOUR_END $name camera=${camera().joinToString(",")}")
+    }
+
+    @Test
+    fun manhattanTour() {
+        context.startActivity(Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        val map = checkNotNull(device.wait(Until.findObject(By.desc("Map").pkg(context.packageName)), 30_000))
+        map.setGestureMarginPercentage(0.15f)
+        // A tiny real pan obtains the initial native camera receipt without assuming the app's start zoom.
+        map.swipe(Direction.LEFT, 0.02f, 1500)
+        phase("z12-start") { zoomTo(12.0) }
+        for ((zoom, direction) in listOf(14.0 to Direction.LEFT, 16.0 to Direction.UP, 19.0 to Direction.LEFT)) {
+            phase("z${zoom.toInt()}-anchor") { zoomTo(zoom) }
+            val reverse = if (direction == Direction.LEFT) Direction.RIGHT else Direction.DOWN
+            for ((leg, dir) in listOf("out" to direction, "back" to reverse)) {
+                for (block in 0 until 4) {
+                    phase("z${zoom.toInt()}-$leg-$block", leg == "back") {
+                        repeat(4) { map.swipe(dir, 0.8f, 8000) }
+                        map.fling(dir, 8000)
+                    }
+                }
+            }
+        }
+        phase("z12-return", true) { zoomTo(12.0) }
+        phase("z19-revisit", true) { zoomTo(19.0) }
+        phase("z12-finish", true) { zoomTo(12.0) }
+        Log.i("coreci", "TOUR_DONE pid=$pid")
+    }
+}
