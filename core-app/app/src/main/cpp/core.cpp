@@ -110,22 +110,26 @@ void renderLoop() {
     bool redraw = false;
     for (;;) {
         ANativeWindow* newWindow = nullptr;
+        ANativeWindow* oldWindow = nullptr;   // replaced window; released after the renderer that used it is gone
         bool takeResize = false, takeGone = false;
         std::shared_ptr<const SceneGeometry> newScene;
         {
             std::unique_lock<std::mutex> l(mutex);
             changed.wait(l, [&] { return pendingWindow || resized || goneRequested || sceneChanged || redraw; });
             newWindow = pendingWindow; pendingWindow = nullptr;
+            // Handed over in the same locked step: at every moment the window this thread may use is currentWindow, so
+            // surfaceGone() can never see "no window" while a renderer is being built on one.
+            if (newWindow) { oldWindow = currentWindow; currentWindow = newWindow; }
             takeResize = resized; resized = false;
             takeGone = goneRequested; goneRequested = false;
             if (sceneChanged) { newScene = scene; sceneChanged = false; }
         }
         if (takeGone) {
             renderer.reset();
+            if (oldWindow) ANativeWindow_release(oldWindow);
             std::lock_guard<std::mutex> l(mutex);
             if (currentWindow) ANativeWindow_release(currentWindow);
             currentWindow = nullptr;
-            if (newWindow) { ANativeWindow_release(newWindow); newWindow = nullptr; }
             goneDone = true;
             released.notify_all();
             diag::log("render surface released");
@@ -134,11 +138,7 @@ void renderLoop() {
         }
         if (newWindow) {
             renderer.reset();
-            {
-                std::lock_guard<std::mutex> l(mutex);
-                if (currentWindow) ANativeWindow_release(currentWindow);
-                currentWindow = newWindow;
-            }
+            if (oldWindow) ANativeWindow_release(oldWindow);
             auto r = std::make_unique<VkRenderer>(newWindow);
             std::string error;
             const auto t0 = Clock::now();
@@ -218,8 +218,10 @@ void surfaceGone() {
     if (!currentWindow && !pendingWindow) return;
     goneRequested = true; goneDone = false;
     changed.notify_all();
-    if (!released.wait_for(l, std::chrono::seconds(3), [] { return goneDone; }))
-        diag::log("ERROR render thread did not release the surface within 3 s");
+    // Android: after surfaceDestroyed returns the surface must not be touched, so this waits for the real release (no
+    // give-up timeout). Render-thread work is bounded (acquire waits at most 1 s); a slow release is logged every second.
+    for (int seconds = 1; !released.wait_for(l, std::chrono::seconds(1), [] { return goneDone; }); ++seconds)
+        diag::log("surfaceGone still waiting for the render thread (%d s)", seconds);
 }
 
 std::string status() {
