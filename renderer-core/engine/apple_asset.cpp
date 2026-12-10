@@ -77,6 +77,11 @@ std::vector<std::uint8_t> unwrapAssetBody(const std::uint8_t* data, std::size_t 
         if (rc == Z_STREAM_END) {
             // Another member follows only if the next bytes are a gzip header; otherwise stop (single member normal).
             if (z.avail_in > 2 && z.next_in[0] == 0x1f && z.next_in[1] == 0x8b) {
+                // A complete deflate member header with reserved FLG bits is an error here too, not trailing data
+                // (zlib would stop with done == 0 and the member would be dropped silently; Astra W1 finding 1).
+                if (z.avail_in >= 4 && z.next_in[2] == 8 && (z.next_in[3] & 0xe0) != 0) {
+                    inflateEnd(&z); throw std::runtime_error("gzip reserved header flags");
+                }
                 head = gz_header{};
                 if (inflateReset(&z) != Z_OK || inflateGetHeader(&z, &head) != Z_OK) {
                     inflateEnd(&z); throw std::runtime_error("gzip reset failed");
