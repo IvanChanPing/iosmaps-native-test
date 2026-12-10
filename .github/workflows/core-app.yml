@@ -12,6 +12,7 @@ on:
       - codex/native-map-build2-vulkan
     paths:
       - .github/workflows/core-app.yml
+      - '.github/scripts/core_*.py'
       - 'core-app/**'
   workflow_dispatch:
 
