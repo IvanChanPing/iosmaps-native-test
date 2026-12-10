@@ -106,8 +106,12 @@ private fun CoreScreen() {
     Box(Modifier.fillMaxSize()) {
         // mapSurface — full-screen SurfaceView; native Vulkan draws into it (render thread in core.cpp). Its touch listener
         // only forwards raw pointers (pan / pinch are recognised natively, camera.cpp).
+        // Purpose: expose the map by content description; SurfaceView inherits the accessibility class android.view.View.
+        // Invocation: GestureTest selects "Map" through UiAutomator. Contract: identity only; touch/surface ownership unchanged.
+        // Visual: full-screen map below the status text; no visible label added. Verification: scenario 3 in core-app.yml (CI).
         AndroidView(modifier = Modifier.fillMaxSize(), factory = { context ->
             SurfaceView(context).apply {
+                contentDescription = "Map"
                 setOnTouchListener { view, event -> forwardTouch(event); if (event.actionMasked == MotionEvent.ACTION_UP) view.performClick(); true }
                 holder.addCallback(object : SurfaceHolder.Callback {
                     override fun surfaceCreated(holder: SurfaceHolder) {}

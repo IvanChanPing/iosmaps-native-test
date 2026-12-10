@@ -9,6 +9,8 @@ import androidx.test.uiautomator.By
 import androidx.test.uiautomator.Direction
 import androidx.test.uiautomator.UiDevice
 import androidx.test.uiautomator.Until
+import java.io.File
+import java.io.IOException
 import org.junit.Test
 import org.junit.runner.RunWith
 
@@ -30,12 +32,24 @@ class GestureTest {
         device.executeShellCommand("screencap -p /sdcard/Download/s3-$name.png")
     }
 
+    // Purpose: target the map's accessibility identity, independent of its reported View class.
+    // Invocation: CI scenario 3. Contract: on lookup failure dump before instrumentation exits, in app-private storage;
+    // core-app.yml exports it to capture/. Preserve the lookup failure if dumping fails (attach the I/O error).
+    // Verification: CI checks native gesture/zoom/tile logs; local compilation and emulator execution are excluded.
     @Test
     fun panAndPinch() {
         val context = instrumentation.targetContext
         context.startActivity(Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-        val map = device.wait(Until.findObject(By.clazz("android.view.SurfaceView")), 30_000)
-            ?: error("map surface not found")
+        val map = device.wait(Until.findObject(By.desc("Map").pkg(context.packageName)), 30_000)
+            ?: run {
+                val failure = IllegalStateException("map surface not found (content description: Map)")
+                try {
+                    device.dumpWindowHierarchy(File(context.filesDir, "s3-map-missing.xml"))
+                } catch (dumpFailure: IOException) {
+                    failure.addSuppressed(dumpFailure)
+                }
+                throw failure
+            }
         map.setGestureMarginPercentage(0.15f)   // keep fingers off the system gesture edges
         phase("PHASE3_LOADED", 30_000)
         map.swipe(Direction.LEFT, 0.6f, 1500)   // pan: content moves left, the camera moves east

@@ -4,6 +4,7 @@ Fresh C++ + Compose map app (applicationId com.iosmaps.core). Branch codex/nativ
 projects/iosmaps-core/JOURNAL.md on the build box. Times UTC.
 
 ## 2026-12-10
+- 19:30 — Every new build of the new app now shows up on the GitHub Releases page as its own download ("iOS Maps Core (new app) build N"), next to the old test app's releases.
 - 19:40 — Slice 3a: the map moves. Drag with one finger to pan and pinch with two to zoom; the app works out which
   Apple tiles cover the screen (Apple's own tile size, zoom and coverage rules), fetches them on three background
   workers, and draws every visible tile, showing a nearby bigger or smaller tile until the right one arrives. Frame
