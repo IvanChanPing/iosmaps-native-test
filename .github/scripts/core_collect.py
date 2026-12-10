@@ -26,7 +26,8 @@ def command(text, output=None, timeout=180):
 def collect():
     """Purpose: isolate startup, recovery, gestures and tour collection failures.
     Invocation: main. Contract: same baseline command sequence; later scenarios launch independently, airplane recovery
-    uses the existing UI helper; no app cache clear. Logcat snapshots and per-step outcomes survive partial failures.
+    uses the existing UI helper; no app cache clear. Cache filename snapshots identify version/style-hash changes,
+    without publishing cache contents. Logcat snapshots and per-step outcomes survive partial failures.
     Verification: CI scenario checks plus aggregate reporter; timeout/cancel keeps completed runner artifacts.
     """
     Path("capture").mkdir(exist_ok=True)
@@ -39,9 +40,11 @@ def collect():
         "startup": [
             ("adb shell am start -W -n com.iosmaps.core/.MainActivity", "capture/am-start.txt"),
             ("sleep 40; adb shell am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS; adb exec-out screencap -p > capture/core-40s.png", None),
+            ("adb shell run-as com.iosmaps.core ls cache/tiles", "capture/s1-warm-cache.txt"),
             ("adb shell log -t coreci PHASE_RESUME_START; python3 .github/scripts/core_background.py capture/s1-home", None),
             ("sleep 5; adb shell am start -W -n com.iosmaps.core/.MainActivity", "capture/am-resume.txt"),
             ("sleep 15; adb exec-out screencap -p > capture/core-resumed.png; adb shell pidof com.iosmaps.core > capture/pid.txt", None),
+            ("adb shell run-as com.iosmaps.core ls cache/tiles", "capture/s1-resume-cache.txt"),
         ],
         "recovery": [
             ("adb shell am force-stop com.iosmaps.core; adb shell input keyevent KEYCODE_HOME; python3 .github/scripts/core_airplane.py on capture/s2-airplane-on", None),
@@ -49,6 +52,7 @@ def collect():
             ("adb shell log -t coreci PHASE_SLEEP; adb shell input keyevent KEYCODE_SLEEP; sleep 20; adb shell log -t coreci PHASE_WAKE; adb shell input keyevent KEYCODE_WAKEUP; sleep 2; adb shell input swipe 720 2600 720 800 300; sleep 10", None),
             ("adb shell log -t coreci PHASE_SETTINGS; python3 .github/scripts/core_airplane.py off capture/s2-airplane-off", None),
             ("sleep 25; adb shell log -t coreci PHASE_BACK; adb shell am start -W -n com.iosmaps.core/.MainActivity; sleep 30; adb exec-out screencap -p > capture/s2-recovered.png; adb shell pidof com.iosmaps.core > capture/s2-pid.txt", None),
+            ("adb shell run-as com.iosmaps.core ls cache/tiles", "capture/s2-recovered-cache.txt"),
         ],
         "gestures": [
             ("python3 .github/scripts/core_airplane.py off capture/s3-airplane-off; adb shell input keyevent KEYCODE_WAKEUP; adb install -r iosmaps-core-gesture-test.apk", None),

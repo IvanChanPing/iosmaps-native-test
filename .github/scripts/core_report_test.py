@@ -7,11 +7,24 @@ import tempfile
 import unittest
 from pathlib import Path
 from PIL import Image
-from core_session_report import analyze, image_fraction, metrics
+from core_session_report import analyze, cache_check, image_fraction, metrics
 from core_collect import command
 
 
 class ReportTest(unittest.TestCase):
+    def test_cache_identity_change_and_reuse(self):
+        manifest = "manifest parsed style=1 version=100 roads version=100 stylesheet=sheet.styl"
+        warm = [manifest]
+        disk = [f"vk upload tile 14/4823/6158 {layer} source=disk" for layer in ("base", "roads")]
+        self.assertEqual(cache_check(warm, disk)["status"], "success")
+        network = [t.replace("source=disk", "source=net") for t in disk]
+        self.assertEqual(cache_check(warm, network)["status"], "failure")
+        changed = cache_check(warm, [manifest.replace("100", "101"), *network])
+        self.assertTrue(changed["generation_changed"])
+        self.assertEqual(changed["status"], "success")
+        renamed = cache_check(warm, network, "base-14-4823-6158-a.imc", "base-14-4823-6158-b.imc")
+        self.assertTrue(renamed["generation_changed"])
+
     def test_optional_fields(self):
         values = metrics(["pipeline future=9 blank max=7 still=0", "frames n=3 cpu ms p50=2.5 max=4.5 gap max ms=91"])
         self.assertEqual(values["blank_max"], 7)

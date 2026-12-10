@@ -247,6 +247,8 @@ jobs:
           RS=$(awk -v pid="$PID" -v m="$M" 'NR > m && $3 == pid && /iosmapscore *: render surface released/ { print NR; exit }' "$L")
           [[ -n "$RS" ]] || { echo 'surface not released after HOME'; exit 1; }
           awk -v pid="$PID" -v m="$RS" 'NR > m && $3 == pid && /iosmapscore *: frame presented with scene vertices=[1-9]/ { f = 1 } END { exit !f }' "$L" || { echo 'no tile frame after resume'; exit 1; }
+          # Same-source HOME/resume must load built meshes, never fetch/build them again.
+          python3 .github/scripts/core_session_report.py --cache startup capture
 
       # Scenario 2 (recovery path, the CI run 48576626394 failure), all through user-level actions: Airplane mode is toggled
       # in the Settings screen (.github/scripts/core_airplane.py taps the row; user's UI-first rule), power key to sleep,
@@ -254,7 +256,8 @@ jobs:
       # Required: an offline failure before sleep; NO request ADMITTED (logged "<what> attempt=N start") while the last
       # lifecycle state is paused. Admission is what is ordered; a transfer admitted just before a pause may begin after it
       # (core.cpp admit, Astra review F3); one finishing in flight is allowed;
-      # after the final resume manifest 200, built start-tile disk uploads without fetch/rebuild, a tile-bearing frame;
+      # after the final resume manifest 200, a tile-bearing frame and cache-aware start-tile uploads;
+      # changed Apple versions/SHA1 cache keys require new data, unchanged keys require disk reuse without rebuild/fetch.
       # no native ERROR, no crash. This explicitly tests build-once recovery rather than demanding a new download.
       - name: Check recovery after offline start, screen-off and Settings
         id: recovery
@@ -291,11 +294,7 @@ jobs:
           test "$(count "$M1" "$MS" 'iosmapscore *: manifest attempt=[0-9]+ status=0 bytes')" -ge 1 || { echo 'scenario 2: no offline failure before sleep'; exit 1; }
           END=$(( $(wc -l < "$L2") + 1 ))
           test "$(count "$RB" "$END" 'iosmapscore *: manifest attempt=[0-9]+ status=200')" -ge 1 || { echo 'scenario 2: manifest not loaded after return'; exit 1; }
-          for LAYER in base roads; do
-            test "$(count "$RB" "$END" "iosmapscore *: vk upload tile 14/4823/6158 $LAYER .*source=disk")" -ge 1 || { echo "scenario 2: start $LAYER tile did not load from disk"; exit 1; }
-          done
-          test "$(count "$RB" "$END" 'iosmapscore *: tile 14/4823/6158 style (1|20) attempt=[0-9]+ start')" -eq 0 || { echo 'scenario 2: cached start tile downloaded again'; exit 1; }
-          test "$(count "$RB" "$END" 'iosmapscore *: tile scene \[14/4823/6158 (base|roads)\]')" -eq 0 || { echo 'scenario 2: cached start tile rebuilt'; exit 1; }
+          python3 .github/scripts/core_session_report.py --cache recovery capture
           test "$(count "$RB" "$END" 'iosmapscore *: frame presented with scene vertices=[1-9]')" -ge 1 || { echo 'scenario 2: no tile frame after return'; exit 1; }
           test "$(count "$M1" "$END" 'iosmapscore *: ERROR')" -eq 0 || { echo 'scenario 2: native ERROR line'; exit 1; }
           test "$(awk -v a="$M1" 'NR > a && /FATAL EXCEPTION|Fatal signal/ { n++ } END { print n + 0 }' "$L2")" -eq 0 || { echo 'scenario 2: crash'; exit 1; }

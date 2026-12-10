@@ -49,6 +49,8 @@ class TourTest {
 
     // Purpose: reach a named zoom using canonical two-pointer injection and the camera's measured log2 ratio.
     // Invocation: each tour zoom transition. Contract: <=12 bounded corrections; no app configuration backdoor.
+    // UiObject divides integer coordinate distances by steps before converting to float. One pixel per step ensures
+    // the final MOVE reaches the endpoint; its terminal UP coordinates do not drive this app's MOVE-only camera.
     // Verification: each resulting native camera zoom is checked within 0.08 and included in phase markers.
     private fun zoomTo(target: Double) {
         repeat(12) {
@@ -61,8 +63,9 @@ class TourTest {
             val cx = bounds.centerX()
             val cy = bounds.centerY()
             val map = device.findObject(UiSelector().description("Map").packageName(context.packageName))
+            val steps = abs(end.toInt() - start.toInt()).coerceAtLeast(1)
             check(map.performTwoPointerGesture(Point(cx - start.toInt(), cy), Point(cx + start.toInt(), cy),
-                Point(cx - end.toInt(), cy), Point(cx + end.toInt(), cy), 60)) { "pinch injection failed" }
+                Point(cx - end.toInt(), cy), Point(cx + end.toInt(), cy), steps)) { "pinch injection failed" }
         }
         error("zoom $target not reached; actual=${camera()}")
     }

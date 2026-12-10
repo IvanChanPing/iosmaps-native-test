@@ -36,6 +36,62 @@ METRICS = {
 }
 
 
+def cache_check(warm, after, warm_files="", after_files=""):
+    """Purpose: require build-once reuse for the same resource identity, while allowing a new Apple generation.
+    Invocation: --cache startup|recovery capture; fixtures. Contract: core.cpp meshPath includes tileset version,
+    style and stylesheet SHA1. Compare manifest receipts and start-tile filename hashes; preserve real same-generation
+    failures. New generation must still upload both start layers. Verification: changed/same-version CI fixtures.
+    """
+    pattern = r"manifest parsed style=1 version=(\S+).*roads version=(\S+).*stylesheet=(\S+)"
+    before_gen = [m.groups() for t in warm for m in [re.search(pattern, t)] if m]
+    after_gen = [m.groups() for t in after for m in [re.search(pattern, t)] if m]
+    old = before_gen[-1] if before_gen else None
+    new = after_gen[-1] if after_gen else old
+    names = r"(?:base|roads)-14-4823-6158-[0-9a-f]+\.imc"
+    old_keys = set(re.findall(names, warm_files))
+    added_keys = set(re.findall(names, after_files)) - old_keys
+    changed = (old is not None and new is not None and old != new) or bool(old_keys and added_keys)
+    errors = []
+    uploads = [t for t in after if "vk upload tile 14/4823/6158 " in t]
+    for layer in ("base", "roads"):
+        present = [t for t in uploads if f"6158 {layer} " in t]
+        if not present or (not changed and not any("source=disk" in t for t in present)):
+            errors.append(f"start {layer}: expected {'new-generation upload' if changed else 'disk reuse'}")
+    if not changed:
+        errors.extend(t for t in after if re.search(r"^tile 14/4823/6158 style (1|20) attempt=\d+ start", t)
+                      or re.search(r"tile scene \[14/4823/6158 (base|roads)\]", t))
+    return {"generation_before": old, "generation_after": new, "generation_changed": changed,
+            "new_cache_keys": sorted(added_keys), "errors": errors,
+            "status": "failure" if errors else "success"}
+
+
+def cache_main():
+    """Purpose: bind cache checks to real startup/recovery PIDs and phase boundaries, retaining a JSON receipt.
+    Invocation: workflow after the existing screen/lifecycle assertions. Contract: warm evidence from before HOME;
+    recovery after PHASE_BACK; no app mutation. Verification: actual Actions run and cache_check regression fixtures.
+    """
+    mode, directory = sys.argv[2], Path(sys.argv[3])
+    text = (directory / "logcat.txt").read_text(errors="replace")
+    pid = (directory / "pid.txt").read_text().strip()
+    boundary = next(i for i, t in enumerate(text.splitlines()) if "coreci" in t and "PHASE_RESUME_START" in t)
+    def app(lines, wanted):
+        return [m[4] for t in lines for m in [LINE.match(t)] if m and m[1] == wanted and m[3] == "iosmapscore"]
+    warm = app(text.splitlines()[:boundary], pid)
+    if mode == "startup":
+        after = app(text.splitlines()[boundary:], pid)
+        files = "s1-resume-cache.txt"
+    else:
+        lines = (directory / "logcat2.txt").read_text(errors="replace").splitlines()
+        boundary = next(i for i, t in enumerate(lines) if "coreci" in t and "PHASE_BACK" in t)
+        after = app(lines[boundary:], (directory / "s2-pid.txt").read_text().strip())
+        files = "s2-recovered-cache.txt"
+    result = cache_check(warm, after, (directory / "s1-warm-cache.txt").read_text(),
+                         (directory / files).read_text())
+    (directory / f"cache-{mode}.json").write_text(json.dumps(result, indent=2) + "\n")
+    print(json.dumps(result, indent=2))
+    return int(bool(result["errors"]))
+
+
 def metrics(messages):
     """Purpose: read known numeric fields tolerantly. Invocation: every phase and still interval.
     Contract: no samples => None, preserving distinction from measured zero; names specify max versus sum.
@@ -239,6 +295,9 @@ def render(report, directory):
                   "## Scenario checks", ""])
     for name, value in report.get("scenarios", {}).items():
         lines.append(f"- {name}: {value}")
+    for name, value in report.get("cache_checks", {}).items():
+        lines.append(f"- {name} cache: {value['status']}; generation changed={value['generation_changed']}; "
+                     f"{value['generation_before']} -> {value['generation_after']}")
     lines.extend(["", "## Findings", ""] + [f"- {error}" for error in report["errors"]])
     body = "\n".join(lines) + "\n"
     (directory / "results.md").write_text(body)
@@ -264,6 +323,8 @@ def main():
     report["run_id"] = os.environ.get("GITHUB_RUN_ID")
     report["scenarios"] = {name: os.environ.get(f"CHECK_{name.upper()}", "absent")
                            for name in ("startup", "recovery", "gestures")}
+    report["cache_checks"] = {name: json.loads(path.read_text()) for name in ("startup", "recovery")
+                              for path in [directory / f"cache-{name}.json"] if path.exists()}
     collection = directory / "collection.json"
     report["collection"] = json.loads(collection.read_text()) if collection.exists() else {}
     for name in ("startup", "recovery", "gestures", "tour"):
@@ -276,4 +337,4 @@ def main():
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(cache_main() if sys.argv[1:2] == ["--cache"] else main())

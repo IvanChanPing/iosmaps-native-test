@@ -4,6 +4,7 @@ Fresh C++ + Compose map app (applicationId com.iosmaps.core). Branch codex/nativ
 projects/iosmaps-core/JOURNAL.md on the build box. Times UTC.
 
 ## 2026-12-10
+- 2026-12-10 22:13 UTC — CI now reaches exact tour zooms and distinguishes new Apple tile generations from unnecessary same-version downloads; Home/resume also checks built-tile reuse.
 - 2026-12-10 21:38 UTC — CI now measures long map sessions and keeps all scenario results even when one fails.
 - 21:30 — Each map tile is now built once and kept: it is stored on the phone in a compact form, about a third of the
   previous size, so coming back to an area or zooming back out shows it again straight from storage, with no new download
