@@ -61,6 +61,7 @@ private:
     std::uint32_t frame_ = 0;
     std::shared_ptr<const SceneGeometry> scene_;
     bool uploaded_ = false;
+    bool scenePresented_ = false;   // logged once per upload: proof a frame with the tile geometry was presented
     VkBuffer vertexBuffer_ = VK_NULL_HANDLE;
     VkDeviceMemory vertexMemory_ = VK_NULL_HANDLE;
     std::string description_;

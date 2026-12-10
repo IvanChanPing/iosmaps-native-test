@@ -104,10 +104,36 @@ jobs:
             adb shell settings put global hide_error_dialogs 1
             adb shell am start -W -n com.iosmaps.core/.MainActivity > capture/am-start.txt
             sleep 40; adb shell am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS > /dev/null; adb exec-out screencap -p > capture/core-40s.png
-            adb shell input keyevent KEYCODE_HOME; sleep 5; adb shell am start -W -n com.iosmaps.core/.MainActivity > capture/am-resume.txt
+            adb shell log -t coreci PHASE_RESUME_START; adb shell input keyevent KEYCODE_HOME; sleep 5; adb shell am start -W -n com.iosmaps.core/.MainActivity > capture/am-resume.txt
             sleep 15; adb exec-out screencap -p > capture/core-resumed.png
             adb shell pidof com.iosmaps.core > capture/pid.txt || echo none > capture/pid.txt
-            adb logcat -d > capture/logcat.txt
+            adb logcat -d -v threadtime > capture/logcat.txt
+
+      # The run only passes if the app's own log (tag iosmapscore) shows the whole first-tile path, after launch AND after
+      # resume: manifest + tile HTTP 200, decoded geometry, GPU upload, and a presented frame containing that geometry.
+      # Screenshots are still kept and looked at; this step makes a background-only or crashed app fail the run.
+      - name: Check the app reached the screen with the tile
+        run: |
+          set -euo pipefail
+          L=capture/logcat.txt
+          test -s "$L"
+          PID=$(tr -d '[:space:]' < capture/pid.txt)
+          [[ "$PID" =~ ^[0-9]+$ ]] || { echo "app process not running at the end (pid.txt='$PID')"; exit 1; }
+          if grep -E 'FATAL EXCEPTION|Fatal signal' "$L"; then echo 'crash'; exit 1; fi
+          # threadtime columns: date time PID TID level tag: message. Keep only this launch's process, tag iosmapscore.
+          awk -v pid="$PID" '$3==pid && / iosmapscore *:/' "$L" > capture/core-lines.txt
+          cat capture/core-lines.txt
+          if grep -E 'iosmapscore *: ERROR' capture/core-lines.txt; then echo 'native ERROR line'; exit 1; fi
+          grep -qE 'manifest attempt=[0-9]+ status=200' capture/core-lines.txt
+          grep -qE 'tile 14/4823/6158 style 1 attempt=[0-9]+ status=200' capture/core-lines.txt
+          grep -qE 'decode ms=.*polygons shapes=[1-9]' capture/core-lines.txt
+          grep -qE 'vk upload vertices=[1-9]' capture/core-lines.txt
+          # Before HOME: a frame carrying the tile. After the PHASE_RESUME_START marker: a NEW one (new surface, new upload).
+          # Single awk calls, no pipes: `awk | grep -q` under pipefail can fail on SIGPIPE when grep exits early.
+          M=$(awk '/coreci *: PHASE_RESUME_START/ { print NR; exit }' "$L")
+          [[ -n "$M" ]] || { echo 'resume marker missing'; exit 1; }
+          awk -v pid="$PID" -v m="$M" 'NR < m && $3 == pid && /iosmapscore *: frame presented with scene vertices=[1-9]/ { f = 1 } END { exit !f }' "$L" || { echo 'no tile frame before HOME'; exit 1; }
+          awk -v pid="$PID" -v m="$M" 'NR > m && $3 == pid && /iosmapscore *: frame presented with scene vertices=[1-9]/ { f = 1 } END { exit !f }' "$L" || { echo 'no tile frame after resume'; exit 1; }
 
       - name: Keep the results
         if: always()

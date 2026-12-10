@@ -389,6 +389,7 @@ bool VkRenderer::uploadScene(std::string& error) {
     std::memcpy(mapped, scene_->vertices.data(), bytes);
     vkUnmapMemory(device_, vertexMemory_);
     uploaded_ = true;
+    scenePresented_ = false;
     diag::log("vk upload vertices=%zu bytes=%llu batches=%zu", scene_->vertices.size() / 4,
               static_cast<unsigned long long>(bytes), scene_->batches.size());
     return true;
@@ -459,6 +460,11 @@ VkRenderer::Result VkRenderer::draw(std::string& error, double& cpuMs) {
     cpuMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR || suboptimal) return Result::Recreate;
     if (r != VK_SUCCESS) { error = vkError("vkQueuePresentKHR", r); return Result::Failed; }
+    if (uploaded_ && !scenePresented_) {   // CI checks for this line (core-app.yml): the tile itself reached the screen
+        scenePresented_ = true;
+        diag::log("frame presented with scene vertices=%zu batches=%zu extent=%ux%u", scene_->vertices.size() / 4,
+                  scene_->batches.size(), extent_.width, extent_.height);
+    }
     return Result::Presented;
 }
 }  // namespace iosmaps::core
