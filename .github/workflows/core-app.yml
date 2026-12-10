@@ -90,6 +90,20 @@ jobs:
           python3 .github/scripts/test_core_style_check.py
           g++ $FLAGS -I"$C" core-app/hostcheck/style_check.cpp "$C/style.cpp" "$C/scene.cpp" -lz -o "$H/style_check"
           "$H/style_check" "$H/style-fixture.styl"
+          # Timing A/B on THIS runner (emulator timings vary several-fold per run): style.cpp/scene.cpp of a71475c (before
+          # Astra review #3) vs the current ones, same real sheet and tiles. Informational: printed, kept in capture.
+          SHEET_URL=$(sed -n 's/^stylesheet //p' capture/hostcheck/request.txt 2>/dev/null || true)
+          [ -n "$SHEET_URL" ] || SHEET_URL=$("$H/new_dump" request capture/hostcheck/manifest.pb 14 4823 6158 | sed -n 's/^stylesheet //p')
+          curl -fsS --compressed -o "$H/sheet.styl" "$SHEET_URL"
+          PREV=a71475cd8677bb6fd7a572f5a8d6bb400faa54c2
+          mkdir -p "$H/prev"
+          git fetch --no-tags --depth=1 origin "$PREV"
+          for f in style.hpp style.cpp scene.hpp scene.cpp; do git show "$PREV:$C/$f" > "$H/prev/$f"; done
+          BENCH_SRC="$C/vmp4.cpp $C/vertex_pool.cpp"
+          g++ $FLAGS -I"$H/prev" -I"$C" core-app/hostcheck/scene_bench.cpp "$H/prev/style.cpp" "$H/prev/scene.cpp" $BENCH_SRC -lz -o "$H/bench_prev"
+          g++ $FLAGS -I"$C" core-app/hostcheck/scene_bench.cpp "$C/style.cpp" "$C/scene.cpp" $BENCH_SRC -lz -o "$H/bench_now"
+          T="capture/hostcheck/tile-s1-14-4823-6158.vmp4 capture/hostcheck/tile-s20-14-4823-6158.vmp4 14 15"
+          { echo "a71475c: $("$H/bench_prev" "$H/sheet.styl" $T)"; echo "current: $("$H/bench_now" "$H/sheet.styl" $T)"; } | tee capture/hostcheck/scene-bench.txt
 
       - name: Build the app
         run: |

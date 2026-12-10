@@ -64,6 +64,7 @@ int main(int argc, char** argv) {
             std::printf("\n");
             const auto r = iosmaps::core::apple::tileRequest(base, std::stoi(argv[3]), std::stoi(argv[4]), std::stoi(argv[5]));
             std::printf("url %s\n", r.url.c_str());
+            std::printf("stylesheet %s\n", manifest.stylesheetUrl.c_str());   // for scene_bench in core-app.yml
             for (const auto& h : r.headers) std::printf("header %s: %s\n", h.first.c_str(), h.second.c_str());
             return 0;
         }

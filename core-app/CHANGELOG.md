@@ -4,6 +4,7 @@ Fresh C++ + Compose map app (applicationId com.iosmaps.core). Branch codex/nativ
 projects/iosmaps-core/JOURNAL.md on the build box. Times UTC.
 
 ## 2026-12-10
+- 18:25 — CI times stylesheet parsing and scene building for the previous (a71475c) and current style/scene code on the same runner, to tell a real slowdown from a slow emulator.
 - 17:58 — Astra stage review #3 fixes for slice 2: see-through roads and borders no longer get darker where their
   segments overlap (each one is masked first, then coloured once); separate areas are no longer merged into one fill, so
   overlapping areas keep their own holes and transparency; Apple's client attributes replace the tile's own values
