@@ -33,6 +33,10 @@ extern "C" JNIEXPORT void JNICALL Java_com_iosmaps_core_NativeCore_networkChange
     iosmaps::core::networkChanged();
 }
 
+extern "C" JNIEXPORT void JNICALL Java_com_iosmaps_core_NativeCore_setResumed(JNIEnv*, jobject, jboolean resumed) {
+    iosmaps::core::setResumed(resumed == JNI_TRUE);
+}
+
 extern "C" JNIEXPORT jstring JNICALL Java_com_iosmaps_core_NativeCore_status(JNIEnv* env, jobject) {
     return env->NewStringUTF(iosmaps::core::status().c_str());
 }

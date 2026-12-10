@@ -15,6 +15,8 @@ object NativeCore {
     external fun surfaceGone()
     /** The default network became usable (MainActivity's network callback): a load waiting in its retry back-off tries now. */
     external fun networkChanged()
+    /** MainActivity onResume (true) / onPause (false): network retries only start while the activity is resumed. */
+    external fun setResumed(resumed: Boolean)
     /** Short multi-line status for the on-screen text. */
     external fun status(): String
 }

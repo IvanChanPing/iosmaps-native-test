@@ -38,6 +38,7 @@ bool resized = false, goneRequested = false, goneDone = false;
 std::shared_ptr<const SceneGeometry> scene;
 bool sceneChanged = false;
 std::uint64_t networkEpoch = 0;   // bumped by networkChanged(); wakes getWithRetry's back-off (guarded by mutex)
+bool resumed = false;             // MainActivity between onResume and onPause; retries only start while true (guarded by mutex)
 
 void setStage(const std::string& s) { std::lock_guard<std::mutex> l(mutex); stage = s; }
 void fail(const std::string& what) {
@@ -51,7 +52,9 @@ void fail(const std::string& what) {
 // failure (net::Response::retryable: DNS, connect, timeout, send/receive), 403 / 429 (CDN refusals seen from Apple's Fastly
 // edge) and 5xx. Anything else (certificate, URL, other HTTP status) goes back to the caller and fails visibly.
 // Back-off 1, 2, 4, 8, then 15 s; a default-network change reported by MainActivity (networkChanged, deduplicated there)
-// ends the wait at once. Foreground only: while the app has no surface (backgrounded) it waits for one before retrying.
+// ends the wait at once. Foreground only: a retry starts only while the activity is resumed (setResumed from
+// MainActivity.onResume/onPause). Surface existence is not used for this: screen-off can pause the activity while its
+// surface stays alive.
 // Ends when the request succeeds or fails permanently; the process owns the thread. Log: attempts 1-10, then every 10th.
 net::Response getWithRetry(const std::string& url, const net::Headers& headers, const char* what) {
     net::Response r;
@@ -69,7 +72,7 @@ net::Response getWithRetry(const std::string& url, const net::Headers& headers, 
         std::unique_lock<std::mutex> l(mutex);
         stage = std::string(what) + ": retry " + std::to_string(attempt) + " (" + r.error.substr(0, 60) + ")";
         changed.wait_for(l, std::chrono::seconds(waitS), [&] { return networkEpoch != epoch; });
-        changed.wait(l, [] { return currentWindow != nullptr || pendingWindow != nullptr; });   // foreground only
+        changed.wait(l, [] { return resumed; });   // foreground only
     }
 }
 
@@ -267,6 +270,14 @@ std::string status() {
     for (const auto* line : {&loadLine, &tileLine, &decodeLine, &gpuLine, &frameLine, &errorLine})
         if (!line->empty()) s += "\n" + *line;
     return s;
+}
+
+void setResumed(bool value) {
+    {
+        std::lock_guard<std::mutex> l(mutex);
+        resumed = value;
+    }
+    changed.notify_all();
 }
 
 // Called on ConnectivityManager's callback thread, possibly often (capability updates); logs the first 20 only.

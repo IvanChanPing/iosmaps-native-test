@@ -63,6 +63,18 @@ class MainActivity : ComponentActivity() {
         setContent { CoreScreen() }
     }
 
+    // Retry admission follows the activity lifecycle (resumed = in front of the user), not the surface: screen-off can
+    // pause the activity while its surface stays alive.
+    override fun onResume() {
+        super.onResume()
+        NativeCore.setResumed(true)
+    }
+
+    override fun onPause() {
+        NativeCore.setResumed(false)
+        super.onPause()
+    }
+
     override fun onDestroy() {
         getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(networkWatch)
         super.onDestroy()

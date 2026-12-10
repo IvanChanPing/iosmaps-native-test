@@ -14,4 +14,5 @@ void surface(ANativeWindow* window, int width, int height);   // takes ownership
 void surfaceGone();
 std::string status();
 void networkChanged();   // the default network became usable: a load waiting to retry tries again now
+void setResumed(bool resumed);   // activity onResume/onPause: network retries only start while resumed
 }
