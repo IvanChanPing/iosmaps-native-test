@@ -1,23 +1,38 @@
-// scene.cpp — see scene.hpp.
+// scene.cpp — see scene.hpp. Slice 2 (2026-12-10): every colour, width and order comes from Apple's stylesheet.
 #include "scene.hpp"
+#include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <map>
 
 namespace iosmaps::core {
 namespace {
-// FIRST-TILE PLACEHOLDER colours (ours, ARGB). Water = attribute 3 == 18 (old app NativeMapGeometry.ATTR3_WATER).
-constexpr std::uint32_t BACKGROUND = 0xFFF2EFE9, LAND_COVER = 0xFFDDE5D3, WATER = 0xFF9CC3EE;
-constexpr std::uint32_t ROAD_CASING = 0xFFBFB9AF, ROAD_FILL = 0xFFFFFFFF;
-constexpr float CASING_HALF_PX = 3.5f, FILL_HALF_PX = 2.5f;
+// Land under everything: dominant colour of Apple's land texture (palette.json of the SHA-1-verified texture downloads,
+// 2026-11-30). The stylesheet has no "land" fill for the tile background.
+constexpr std::uint32_t kLand = 0xFFF9F5ED;
+// Client attributes for style matching: the values the earlier verified stylesheet test used (light map, standard, GroundMode
+// 0 = not the DaVinci detail mode, normal). Meanings inferred from style names (JOURNAL "SLICE 2 FACTS").
+constexpr std::pair<std::uint32_t, std::uint32_t> kClient[] = {{65536, 0}, {65537, 0}, {65605, 2}, {65617, 0}};
 
 void push(std::vector<float>& v, float x, float y, float nx, float ny) { v.push_back(x); v.push_back(y); v.push_back(nx); v.push_back(ny); }
 std::uint32_t vertexCount(const std::vector<float>& v) { return static_cast<std::uint32_t>(v.size() / 4); }
 
-// Triangle fan of every selected ring (first vertex as hub); with nonzero stencil winding the union is filled and holes
-// (opposite rings of the same feature) cancel.
-void ringFans(const ShapeLayer& layer, bool water, SceneGeometry& out) {
-    for (std::size_t s = 0; s < layer.shapes.size(); ++s) {
-        const auto* a3 = attrValue(layer.attrs[layer.shapeAttrs[s]], 3);
-        if ((a3 && *a3 == 18) != water) continue;
+style::Attrs withClient(const AttrList& feature) {
+    style::Attrs out(feature.begin(), feature.end());
+    for (const auto& kv : kClient) out.push_back(kv);
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+std::vector<std::vector<std::uint32_t>> shapesByFeature(const ShapeLayer& layer) {
+    std::vector<std::vector<std::uint32_t>> out(layer.attrs.size());
+    for (std::uint32_t s = 0; s < layer.shapes.size(); ++s) out[layer.shapeAttrs[s]].push_back(s);
+    return out;
+}
+
+// Triangle fan per ring (first vertex as hub); nonzero stencil winding fills the union, opposite rings cancel.
+void ringFans(const ShapeLayer& layer, const std::vector<std::uint32_t>& shapes, SceneGeometry& out) {
+    for (const auto s : shapes) {
         const auto& r = layer.shapes[s];
         if (r.count < 3) continue;
         const float* p = layer.xy.data() + 2 * std::size_t{r.start};
@@ -29,29 +44,12 @@ void ringFans(const ShapeLayer& layer, bool water, SceneGeometry& out) {
         ++out.polygonRings;
     }
 }
-void fill(const ShapeLayer& layer, bool water, std::uint32_t argb, SceneGeometry& out) {
-    const auto first = vertexCount(out.vertices);
-    ringFans(layer, water, out);
-    const auto count = vertexCount(out.vertices) - first;
-    if (!count) return;
-    out.batches.push_back({DrawBatch::Kind::Stencil, first, count, 0, 0});
-    out.batches.push_back({DrawBatch::Kind::Cover, 0, 6, argb, 0});
-}
-}  // namespace
 
-SceneGeometry buildFirstTileScene(const VectorTile& tile) {
-    SceneGeometry out;
-    out.background = BACKGROUND;
-    // Cover quad = the tile square, vertices 0..5.
-    const float quad[12] = {0, 0, 1, 0, 1, 1, 0, 0, 1, 1, 0, 1};
-    for (int i = 0; i < 6; ++i) push(out.vertices, quad[2 * i], quad[2 * i + 1], 0, 0);
-    fill(tile.polygons, false, LAND_COVER, out);
-    fill(tile.polygons, true, WATER, out);
-    // Lines: one quad (2 triangles) per segment, normal = left of the direction.
-    const auto linesFirst = vertexCount(out.vertices);
-    const auto& L = tile.lines;
-    for (const auto& r : L.shapes) {
-        const float* p = L.xy.data() + 2 * std::size_t{r.start};
+// One quad (two triangles) per segment, normal = left of the direction.
+void segments(const ShapeLayer& layer, const std::vector<std::uint32_t>& shapes, SceneGeometry& out) {
+    for (const auto s : shapes) {
+        const auto& r = layer.shapes[s];
+        const float* p = layer.xy.data() + 2 * std::size_t{r.start};
         for (std::uint32_t i = 0; i + 1 < r.count; ++i) {
             const float x0 = p[2 * i], y0 = p[2 * i + 1], x1 = p[2 * i + 2], y1 = p[2 * i + 3];
             const float dx = x1 - x0, dy = y1 - y0, len = std::sqrt(dx * dx + dy * dy);
@@ -62,10 +60,95 @@ SceneGeometry buildFirstTileScene(const VectorTile& tile) {
             ++out.lineSegments;
         }
     }
-    const auto lineCount = vertexCount(out.vertices) - linesFirst;
-    if (lineCount) {
-        out.batches.push_back({DrawBatch::Kind::Line, linesFirst, lineCount, ROAD_CASING, CASING_HALF_PX});
-        out.batches.push_back({DrawBatch::Kind::Line, linesFirst, lineCount, ROAD_FILL, FILL_HALF_PX});
+}
+
+bool visible(std::uint32_t argb) { return (argb >> 24) != 0; }
+std::string hex(std::uint32_t argb) { char t[8]; std::snprintf(t, sizeof t, "%06x", argb & 0xFFFFFFu); return t; }
+}  // namespace
+
+SceneGeometry buildStyledScene(const VectorTile& base, const VectorTile& roads, const style::Sheet& sheet, int zoom,
+                               SceneStats& stats) {
+    SceneGeometry out;
+    out.background = kLand;
+    const float quad[12] = {0, 0, 1, 0, 1, 1, 0, 0, 1, 1, 0, 1};   // cover quad = the tile square, vertices 0..5
+    for (int i = 0; i < 6; ++i) push(out.vertices, quad[2 * i], quad[2 * i + 1], 0, 0);
+
+    // Areas: one stencil + cover pair per run of features with the same colour in PID 104 order.
+    struct Area { std::uint32_t order, argb, feature; };
+    std::vector<Area> areas;
+    const auto areaShapes = shapesByFeature(base.polygons);
+    for (std::uint32_t f = 1; f < base.polygons.attrs.size(); ++f) {
+        ++stats.polygonFeatures;
+        const auto attrs = withClient(base.polygons.attrs[f]);
+        const int s = sheet.match(attrs);
+        if (s < 0) { ++stats.polygonUnmatched; continue; }
+        const auto v = sheet.resolve(s, attrs, zoom);
+        std::uint32_t argb = 0;
+        if (!v.colour(style::kFillColour, argb) || !visible(argb)) { ++stats.polygonInvisible; continue; }
+        areas.push_back({v.integer(style::kOrder), argb, f});
+    }
+    std::stable_sort(areas.begin(), areas.end(), [](const Area& a, const Area& b) { return a.order < b.order; });
+    for (std::size_t i = 0; i < areas.size();) {
+        std::size_t j = i;
+        const auto first = vertexCount(out.vertices);
+        for (; j < areas.size() && areas[j].argb == areas[i].argb; ++j) ringFans(base.polygons, areaShapes[areas[j].feature], out);
+        const auto count = vertexCount(out.vertices) - first;
+        if (count) {
+            out.batches.push_back({DrawBatch::Kind::Stencil, first, count, 0, 0});
+            out.batches.push_back({DrawBatch::Kind::Cover, 0, 6, areas[i].argb, 0});
+        }
+        i = j;
+    }
+    stats.baseLinesSkipped = base.lines.shapes.size();
+
+    // Roads (style-20 tile): vertices emitted in PID 104 order so runs with equal looks share one batch.
+    struct Road { std::uint32_t order, fill, casing; float fillHalf, casingHalf; std::uint32_t feature, first, count; };
+    std::vector<Road> list;
+    std::map<std::uint32_t, std::map<std::pair<std::uint32_t, std::uint32_t>, std::size_t>> classes;
+    const auto roadShapes = shapesByFeature(roads.lines);
+    for (std::uint32_t f = 1; f < roads.lines.attrs.size(); ++f) {
+        ++stats.roadFeatures;
+        const auto attrs = withClient(roads.lines.attrs[f]);
+        const int s = sheet.match(attrs);
+        if (s < 0) { ++stats.roadUnmatched; continue; }
+        const auto v = sheet.resolve(s, attrs, zoom);
+        std::uint32_t fill = 0, casing = 0;
+        float width = 0, casingExtra = 0;
+        const bool hasFill = v.colour(style::kFillColour, fill) && visible(fill);
+        const bool hasCasing = v.colour(style::kCasingColour, casing) && visible(casing);
+        v.number(style::kWidth, width);
+        v.number(style::kCasingWidth, casingExtra);
+        const float casingWidth = casingExtra > 0 ? width + 2 * casingExtra : 0;
+        if ((!hasFill || !(width > 0)) && (!hasCasing || !(casingWidth > 0))) { ++stats.roadInvisible; continue; }
+        list.push_back({v.integer(style::kOrder), hasFill ? fill : 0u, hasCasing ? casing : 0u, width / 2, casingWidth / 2, f, 0, 0});
+        for (const auto& kv : roads.lines.attrs[f]) {
+            if (kv.first == 1) { ++classes[kv.second][{hasFill ? fill : 0u, hasCasing ? casing : 0u}]; break; }
+        }
+    }
+    std::stable_sort(list.begin(), list.end(), [](const Road& a, const Road& b) { return a.order < b.order; });
+    for (auto& r : list) {
+        r.first = vertexCount(out.vertices);
+        segments(roads.lines, roadShapes[r.feature], out);
+        r.count = vertexCount(out.vertices) - r.first;
+    }
+    for (const bool casingPass : {true, false}) {
+        for (std::size_t i = 0; i < list.size();) {
+            const auto colour = [&](const Road& r) { return casingPass ? r.casing : r.fill; };
+            const auto half = [&](const Road& r) { return casingPass ? r.casingHalf : r.fillHalf; };
+            std::size_t j = i + 1;
+            while (j < list.size() && colour(list[j]) == colour(list[i]) && half(list[j]) == half(list[i])) ++j;
+            const std::uint32_t first = list[i].first, count = list[j - 1].first + list[j - 1].count - first;
+            if (visible(colour(list[i])) && half(list[i]) > 0 && count)
+                out.batches.push_back({DrawBatch::Kind::Line, first, count, colour(list[i]), half(list[i])});
+            i = j;
+        }
+    }
+    for (const auto& [cls, pairs] : classes) {
+        std::size_t n = 0, best = 0;
+        std::pair<std::uint32_t, std::uint32_t> top{};
+        for (const auto& [pair, count] : pairs) { n += count; if (count > best) { best = count; top = pair; } }
+        stats.roadClasses.push_back("class=" + std::to_string(cls) + " features=" + std::to_string(n) + " fill=#" + hex(top.first) +
+                                    " casing=#" + hex(top.second));
     }
     return out;
 }

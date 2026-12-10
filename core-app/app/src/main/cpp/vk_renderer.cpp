@@ -449,7 +449,7 @@ VkRenderer::Result VkRenderer::draw(std::string& error, double& cpuMs) {
             const VkPipeline pipe = b.kind == DrawBatch::Kind::Stencil ? stencilPipe_ : b.kind == DrawBatch::Kind::Cover ? coverPipe_ : linePipe_;
             if (pipe != bound) { vkCmdBindPipeline(f.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe); bound = pipe; }
             colorOf(b.argb, push.color);
-            push.line[2] = b.kind == DrawBatch::Kind::Line ? b.halfWidthPx : 0.f;
+            push.line[2] = b.kind == DrawBatch::Kind::Line ? b.halfWidthPt * density_ : 0.f;   // points -> pixels
             vkCmdPushConstants(f.cmd, layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof push, &push);
             vkCmdDraw(f.cmd, b.count, 1, b.first, 0);
         }

@@ -6,6 +6,7 @@
 // Verification: the CI host check (.github/scripts/core_host_check.py) builds the same request in Python from the facts
 // and compares it with tileRequest's output, then fetches real tiles with it.
 #include "net.hpp"
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
@@ -27,7 +28,12 @@ struct Tileset {
 
 struct Manifest {
     Tileset base;               // style 1, request style 1, scale 0, size 2 (first such record)
+    Tileset roads;              // style 20, scale 0, size 2 (first such record); replaces the base tile's road lines
     std::size_t tokenBytes = 0;
+    // Standard-map stylesheet (resource type 0, "default-<n>.styl", scale 1): <resource base>stylesheet/<name>, unsigned GET,
+    // body must match the manifest SHA-1. Verified live 2026-12-10 (JOURNAL "SLICE 2 FACTS").
+    std::string resourceBase, stylesheetName, stylesheetUrl;
+    std::array<std::uint8_t, 20> stylesheetSha1{};
 };
 
 // Throws ServiceError when the manifest is malformed or has no usable base tileset.

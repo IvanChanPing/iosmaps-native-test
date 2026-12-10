@@ -4,9 +4,13 @@
 #include "diag.hpp"
 #include "net.hpp"
 #include "scene.hpp"
+#include "style.hpp"
 #include "vk_renderer.hpp"
 #include "vmp4.hpp"
+#include <android/configuration.h>
+#include <openssl/sha.h>
 #include <algorithm>
+#include <cstring>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -39,7 +43,10 @@ std::shared_ptr<const SceneGeometry> scene;   // built scene waiting for the ren
 bool sceneChanged = false;
 // Charter rule 1: the cache keeps RAW tile bytes; decoded CPU geometry lives only until the renderer has uploaded it.
 // A new surface asks for the scene again (sceneWanted) and the load thread rebuilds it from these bytes.
-std::shared_ptr<const std::vector<std::uint8_t>> rawTile;
+using Raw = std::shared_ptr<const std::vector<std::uint8_t>>;
+Raw rawBase, rawRoads;                                  // style-1 and style-20 tile bytes (guarded by mutex)
+std::shared_ptr<const style::Sheet> sheet;              // parsed stylesheet, kept for rebuilds (load thread only)
+float density = 1.f;                                    // screen pixels per point (AConfiguration dpi / 160), set in start()
 bool sceneWanted = false;
 Clock::time_point startClock = Clock::now();   // set again in start(); "tile frame ms since start" (charter rule 5)
 // OURS (no iOS source for the count): after this many refusals in a row (401/403/429/5xx) the tile request stops reusing
@@ -110,65 +117,99 @@ net::Response getWithRetry(const std::string& url, const net::Headers& headers, 
     }   // the next admit() holds the request while the activity is paused (foreground only)
 }
 
-// Decodes the raw tile and builds the draw-ready scene (load thread only). The decoded tile is freed on return; the scene
-// lives until the renderer has uploaded it (vk_renderer frees it there and logs the CPU bytes still held, which must be 0).
-std::shared_ptr<const SceneGeometry> buildScene(const std::vector<std::uint8_t>& raw, const char* why) {
+// Decodes both raw tiles and builds the styled scene (load thread only). Decoded tiles are freed on return; the scene lives
+// until the renderer has uploaded it (vk_renderer frees it there and logs the CPU bytes still held, which must be 0).
+std::shared_ptr<const SceneGeometry> buildScene(const std::vector<std::uint8_t>& baseRaw, const std::vector<std::uint8_t>& roadsRaw,
+                                                const style::Sheet& styles, const char* why) {
     const auto d0 = Clock::now();
-    const auto tile = decodeVectorTile(raw.data(), raw.size(), TILE_Z);
+    const auto baseTile = decodeVectorTile(baseRaw.data(), baseRaw.size(), TILE_Z);
+    const auto roadTile = decodeVectorTile(roadsRaw.data(), roadsRaw.size(), TILE_Z);
     const double decodeMs = msSince(d0);
     const auto s0 = Clock::now();
-    auto built = std::make_shared<SceneGeometry>(buildFirstTileScene(tile));
+    SceneStats stats;
+    auto built = std::make_shared<SceneGeometry>(buildStyledScene(baseTile, roadTile, styles, TILE_Z, stats));
     const double sceneMs = msSince(s0);
     diag::log("decode ms=%.1f lines shapes=%zu points=%zu features=%zu polygons shapes=%zu points=%zu features=%zu (%s)",
-              decodeMs, tile.lines.shapes.size(), tile.lines.xy.size() / 2, tile.lines.attrs.size() - 1,
-              tile.polygons.shapes.size(), tile.polygons.xy.size() / 2, tile.polygons.attrs.size() - 1, why);
+              decodeMs, baseTile.lines.shapes.size(), baseTile.lines.xy.size() / 2, baseTile.lines.attrs.size() - 1,
+              baseTile.polygons.shapes.size(), baseTile.polygons.xy.size() / 2, baseTile.polygons.attrs.size() - 1, why);
+    diag::log("decode roads lines shapes=%zu points=%zu features=%zu", roadTile.lines.shapes.size(), roadTile.lines.xy.size() / 2,
+              roadTile.lines.attrs.size() - 1);
+    diag::log("style zoom=%d polygons features=%zu unmatched=%zu invisible=%zu roads features=%zu unmatched=%zu invisible=%zu "
+              "base lines replaced=%zu", TILE_Z, stats.polygonFeatures, stats.polygonUnmatched, stats.polygonInvisible,
+              stats.roadFeatures, stats.roadUnmatched, stats.roadInvisible, stats.baseLinesSkipped);
+    for (const auto& line : stats.roadClasses) diag::log("style road %s", line.c_str());
     diag::log("scene ms=%.1f vertices=%zu batches=%zu rings=%zu segments=%zu raw tile bytes kept=%zu since start ms=%.0f",
               sceneMs, built->vertices.size() / 4, built->batches.size(), built->polygonRings, built->lineSegments,
-              raw.size(), msSince(startClock));
+              baseRaw.size() + roadsRaw.size(), msSince(startClock));
     char text[200];
-    std::snprintf(text, sizeof text, "decode %.1f ms: %zu lines, %zu polygons; scene %.1f ms, %zu vertices", decodeMs,
-                  tile.lines.shapes.size(), tile.polygons.shapes.size(), sceneMs, built->vertices.size() / 4);
+    std::snprintf(text, sizeof text, "decode %.1f ms: %zu areas, %zu roads; scene %.1f ms, %zu vertices", decodeMs,
+                  stats.polygonFeatures, stats.roadFeatures, sceneMs, built->vertices.size() / 4);
     std::lock_guard<std::mutex> l(mutex);
     decodeLine = text;
     return built;
 }
 
+bool refusedStatus(long status) { return status == 401 || status == 403 || status == 429 || status >= 500; }
+
 void load() {
     try {
-        net::Response t;
+        net::Response baseTile, roadTile;
         for (int round = 1;; ++round) {
             setStage("manifest");
             const auto m = getWithRetry(MANIFEST_URL, {}, "manifest");
             if (m.status != 200) { fail("manifest HTTP " + std::to_string(m.status) + " " + m.error); return; }
             const auto manifest = apple::readManifest(m.body.data(), m.body.size());
             const auto& base = manifest.base;
-            diag::log("manifest parsed style=%d version=%s zooms=%d tokenBytes=%zu", base.style, base.version.c_str(),
-                      __builtin_popcount(base.zooms), manifest.tokenBytes);
+            diag::log("manifest parsed style=%d version=%s zooms=%d tokenBytes=%zu roads version=%s stylesheet=%s", base.style,
+                      base.version.c_str(), __builtin_popcount(base.zooms), manifest.tokenBytes, manifest.roads.version.c_str(),
+                      manifest.stylesheetName.c_str());
             if (!base.covers(TILE_Z)) diag::log("note: base zoom list lacks z%d; requesting anyway", TILE_Z);
             {
                 std::lock_guard<std::mutex> l(mutex);
                 loadLine = "manifest " + std::to_string(m.body.size()) + " B in " + std::to_string(static_cast<int>(m.seconds * 1000)) + " ms";
             }
-            setStage("tile");
-            const auto request = apple::tileRequest(base, TILE_Z, TILE_X, TILE_Y);
-            t = getWithRetry(request.url, request.headers, "tile 14/4823/6158 style 1", kTileRefusalsBeforeNewManifest);
-            if (t.status == 200) break;
-            const bool refused = t.status == 401 || t.status == 403 || t.status == 429 || t.status >= 500;
-            if (!refused) { fail("tile HTTP " + std::to_string(t.status) + " " + t.error); return; }
+            // The stylesheet: unsigned resource GET, body must match the manifest's SHA-1 (JOURNAL "SLICE 2 FACTS").
+            if (!sheet) {
+                setStage("stylesheet");
+                const auto st = getWithRetry(manifest.stylesheetUrl, {}, "stylesheet");
+                if (st.status != 200) { fail("stylesheet HTTP " + std::to_string(st.status) + " " + st.error); return; }
+                std::uint8_t digest[SHA_DIGEST_LENGTH];
+                SHA1(st.body.data(), st.body.size(), digest);
+                if (std::memcmp(digest, manifest.stylesheetSha1.data(), sizeof digest) != 0) {
+                    fail("stylesheet " + manifest.stylesheetName + " does not match the manifest SHA-1");
+                    return;
+                }
+                const auto p0 = Clock::now();
+                sheet = style::Sheet::parse(st.body.data(), st.body.size());
+                diag::log("stylesheet %s bytes=%zu sha1=ok styles=%zu nodes=%zu chains=%zu parse ms=%.1f (%s)",
+                          manifest.stylesheetName.c_str(), st.body.size(), sheet->styleCount(), sheet->nodeCount(),
+                          sheet->chainCount(), msSince(p0), sheet->checkSummary().c_str());
+            }
+            setStage("tiles");
+            const auto baseRequest = apple::tileRequest(base, TILE_Z, TILE_X, TILE_Y);
+            baseTile = getWithRetry(baseRequest.url, baseRequest.headers, "tile 14/4823/6158 style 1", kTileRefusalsBeforeNewManifest);
+            if (baseTile.status == 200) {
+                const auto roadsRequest = apple::tileRequest(manifest.roads, TILE_Z, TILE_X, TILE_Y);
+                roadTile = getWithRetry(roadsRequest.url, roadsRequest.headers, "tile 14/4823/6158 style 20", kTileRefusalsBeforeNewManifest);
+                if (roadTile.status == 200) break;
+            }
+            const auto& bad = baseTile.status != 200 ? baseTile : roadTile;
+            if (!refusedStatus(bad.status)) { fail("tile HTTP " + std::to_string(bad.status) + " " + bad.error); return; }
             diag::log("tile refused %d times in a row (last HTTP %ld); fetching a fresh manifest and token (round %d)",
-                      kTileRefusalsBeforeNewManifest, t.status, round + 1);
+                      kTileRefusalsBeforeNewManifest, bad.status, round + 1);
         }
         {
             std::lock_guard<std::mutex> l(mutex);
-            tileLine = "tile " + std::to_string(TILE_Z) + "/" + std::to_string(TILE_X) + "/" + std::to_string(TILE_Y) + " " +
-                       std::to_string(t.body.size()) + " B in " + std::to_string(static_cast<int>(t.seconds * 1000)) + " ms";
+            tileLine = "tiles 14/4823/6158 base " + std::to_string(baseTile.body.size()) + " B, roads " +
+                       std::to_string(roadTile.body.size()) + " B";
         }
         setStage("decode");
-        const auto raw = std::make_shared<const std::vector<std::uint8_t>>(std::move(t.body));
-        auto first = buildScene(*raw, "first");
+        const Raw base = std::make_shared<const std::vector<std::uint8_t>>(std::move(baseTile.body));
+        const Raw roads = std::make_shared<const std::vector<std::uint8_t>>(std::move(roadTile.body));
+        auto first = buildScene(*base, *roads, *sheet, "first");
         {
             std::lock_guard<std::mutex> l(mutex);
-            rawTile = raw;
+            rawBase = base; rawRoads = roads;
             scene = std::move(first); sceneChanged = true; stage = "drawing";
         }
         changed.notify_all();
@@ -179,7 +220,7 @@ void load() {
                 changed.wait(l, [] { return sceneWanted; });
                 sceneWanted = false;
             }
-            auto again = buildScene(*raw, "rebuilt from the raw tile for a new surface");
+            auto again = buildScene(*base, *roads, *sheet, "rebuilt from the raw tiles for a new surface");
             {
                 std::lock_guard<std::mutex> l(mutex);
                 scene = std::move(again); sceneChanged = true;
@@ -231,9 +272,10 @@ void renderLoop() {
             const auto t0 = Clock::now();
             if (!r->init(error)) { fail("vulkan: " + error); continue; }
             renderer = std::move(r);
+            renderer->setDensity(density);
             std::lock_guard<std::mutex> l(mutex);
             gpuLine = renderer->describe() + " init " + std::to_string(static_cast<int>(msSince(t0))) + " ms";
-            if (!newScene && rawTile) { sceneWanted = true; changed.notify_all(); }   // load thread rebuilds it from raw bytes
+            if (!newScene && rawBase) { sceneWanted = true; changed.notify_all(); }   // load thread rebuilds it from raw bytes
             takeResize = false;
             redraw = true;
         }
@@ -273,6 +315,13 @@ void start(AAssetManager* assets, const std::string& device, const std::string& 
         if (started) return;
         started = true;
         startClock = Clock::now();
+        // Screen density for line widths (points -> pixels): dpi / 160, Android's definition of one density-independent point.
+        if (AConfiguration* config = AConfiguration_new()) {
+            AConfiguration_fromAssetManager(config, assets);
+            const int dpi = AConfiguration_getDensity(config);
+            AConfiguration_delete(config);
+            if (dpi > 0 && dpi < 0xfffe) density = static_cast<float>(dpi) / 160.f;
+        }
     }
     std::string pem;
     if (AAsset* a = AAssetManager_open(assets, "cacert.pem", AASSET_MODE_BUFFER)) {
@@ -282,7 +331,7 @@ void start(AAssetManager* assets, const std::string& device, const std::string& 
     }
     const bool netReady = net::init(pem);
     diag::start(diagUrl, device, buildId);
-    diag::log("session start device=%s build=%s caBytes=%zu upload=%s", device.c_str(), buildId.c_str(), net::caBytes(),
+    diag::log("session start device=%s build=%s caBytes=%zu density=%.2f upload=%s", device.c_str(), buildId.c_str(), net::caBytes(), density,
               diagUrl.empty() ? "off" : "on");
     if (pem.empty()) { fail("CA bundle asset missing"); return; }
     if (!netReady) { fail("curl_global_init failed"); return; }

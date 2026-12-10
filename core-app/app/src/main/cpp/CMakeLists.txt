@@ -93,7 +93,7 @@ add_custom_target(iosmaps_core_shaders DEPENDS ${IOSMAPS_SHADERS})
 
 # --- the app library --------------------------------------------------------------------------------------------------
 add_library(iosmapscore SHARED
-    core_jni.cpp core.cpp diag.cpp net.cpp vmp4.cpp scene.cpp vk_renderer.cpp vertex_pool.cpp apple_tiles.cpp
+    core_jni.cpp core.cpp diag.cpp net.cpp vmp4.cpp scene.cpp vk_renderer.cpp vertex_pool.cpp apple_tiles.cpp style.cpp
     third_party/volk/volk.c)
 add_dependencies(iosmapscore iosmaps_core_shaders)
 target_compile_features(iosmapscore PRIVATE cxx_std_17)

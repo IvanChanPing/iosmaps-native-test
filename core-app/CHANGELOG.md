@@ -4,6 +4,9 @@ Fresh C++ + Compose map app (applicationId com.iosmaps.core). Branch codex/nativ
 projects/iosmaps-core/JOURNAL.md on the build box. Times UTC.
 
 ## 2026-12-10
+- 18:10 — Slice 2: the map takes its look from Apple's own stylesheet. The app downloads the stylesheet the manifest names
+  (SHA-1 checked), matches every area and road to Apple's style for it, and draws Apple's fill colours, road casing and widths
+  in Apple's order. Roads now come from Apple's road tiles (style 20). Still flat, one tile, no camera yet.
 - 17:20 — Astra stage review #2 fixes: decoded vertices are freed once on the GPU (only the raw tile bytes are kept; a new
   screen surface rebuilds them); repeated server refusals fetch a fresh manifest and token instead of retrying forever;
   curve expansion has a point budget; a broken first base-tileset record is an error; upload time, buffer count, memory kept

@@ -3,6 +3,7 @@
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
 #include <openssl/sha.h>
+#include <algorithm>
 #include <vector>
 
 namespace iosmaps::core::apple {
@@ -151,55 +152,117 @@ std::uint32_t coveredZooms(const Field& versionRecord, std::uint64_t& id, bool& 
 }
 }  // namespace
 
+namespace {
+struct Record {
+    std::string url;
+    bool haveUrl = false, haveVersion = false;
+    std::uint64_t style = ~0ull, scale = ~0ull, tileSize = ~0ull, requestStyle = ~0ull;
+    Field firstVersion;
+};
+Record readRecord(const Field& record) {
+    Record rec;
+    Message fields(record);
+    Field r;
+    while (fields.next(r)) {
+        if (r.number == 1 && r.wire == 2) { rec.url.assign(reinterpret_cast<const char*>(r.data), r.size); rec.haveUrl = true; }
+        else if (r.number == 5 && r.wire == 2 && !rec.haveVersion) { rec.firstVersion = r; rec.haveVersion = true; }
+        else if (r.wire == 0) {
+            if (r.number == 3) rec.style = r.value;
+            else if (r.number == 6) rec.scale = r.value;
+            else if (r.number == 7) rec.tileSize = r.value;
+            else if (r.number == 16) rec.requestStyle = r.value;
+        }
+    }
+    return rec;
+}
+// The first record that matches is THE tileset; a broken one is an error, never skipped for the next.
+Tileset tilesetFrom(const Record& rec, int style, const std::string& token) {
+    if (!rec.haveUrl || !rec.haveVersion)
+        throw ServiceError("manifest: first style-" + std::to_string(style) + " tileset record has no URL or version");
+    Tileset t;
+    t.style = style;
+    splitTilesetUrl(rec.url, t);
+    std::uint64_t id = 0;
+    bool haveId = false;
+    t.zooms = coveredZooms(rec.firstVersion, id, haveId);
+    if (!haveId || id > 0xFFFFFFFFu) throw ServiceError("manifest: style-" + std::to_string(style) + " tileset has no version id");
+    if (t.zooms == 0) throw ServiceError("manifest: style-" + std::to_string(style) + " tileset covers no zoom");
+    t.version = std::to_string(id);
+    t.auth = tileAuth(token, t.version);
+    return t;
+}
+// "default-<digits>.styl": the standard map's scale-1 stylesheet (not car/search/snapshotter/@2x/@3x variants).
+bool isStandardStylesheet(const std::string& name) {
+    static const std::string head = "default-", tail = ".styl";
+    if (name.size() <= head.size() + tail.size() || name.compare(0, head.size(), head) != 0 ||
+        name.compare(name.size() - tail.size(), tail.size(), tail) != 0) return false;
+    for (std::size_t i = head.size(); i < name.size() - tail.size(); ++i) if (name[i] < '0' || name[i] > '9') return false;
+    return true;
+}
+}  // namespace
+
 Manifest readManifest(const std::uint8_t* data, std::size_t size) {
     if (data == nullptr && size != 0) throw ServiceError("manifest: no data");
     std::string token;
     std::vector<Field> records;
+    Manifest m;
+    bool haveSheet = false;
     Message top(data, size);
     Field f;
     while (top.next(f)) {
         if (f.wire != 2) continue;
         if (f.number == 30) token.assign(reinterpret_cast<const char*>(f.data), f.size);
         else if (f.number == 2) records.push_back(f);
-    }
-    if (token.empty()) throw ServiceError("manifest: no access token");
-
-    for (const Field& record : records) {
-        std::string url;
-        bool haveUrl = false, haveVersion = false;
-        std::uint64_t style = ~0ull, scale = ~0ull, tileSize = ~0ull, requestStyle = ~0ull;
-        Field firstVersion;
-        Message fields(record);
-        Field r;
-        while (fields.next(r)) {
-            if (r.number == 1 && r.wire == 2) { url.assign(reinterpret_cast<const char*>(r.data), r.size); haveUrl = true; }
-            else if (r.number == 5 && r.wire == 2 && !haveVersion) { firstVersion = r; haveVersion = true; }
-            else if (r.wire == 0) {
-                if (r.number == 3) style = r.value;
-                else if (r.number == 6) scale = r.value;
-                else if (r.number == 7) tileSize = r.value;
-                else if (r.number == 16) requestStyle = r.value;
+        else if (f.number == 72 && !haveSheet) {        // resource: 1 type, 2 name, 3 SHA-1, 5 {1 scale}
+            std::uint64_t type = ~0ull, scale = ~0ull;
+            std::string name, sha1;
+            Message res(f);
+            Field r;
+            while (res.next(r)) {
+                if (r.number == 1 && r.wire == 0) type = r.value;
+                else if (r.number == 2 && r.wire == 2) name.assign(reinterpret_cast<const char*>(r.data), r.size);
+                else if (r.number == 3 && r.wire == 2) sha1.assign(reinterpret_cast<const char*>(r.data), r.size);
+                else if (r.number == 5 && r.wire == 2) {
+                    Message sc(r);
+                    Field q;
+                    while (sc.next(q)) if (q.number == 1 && q.wire == 0) scale = q.value;
+                }
+            }
+            if (type == 0 && scale == 1 && isStandardStylesheet(name)) {
+                if (sha1.size() != 20) throw ServiceError("manifest: stylesheet resource has no SHA-1");
+                m.stylesheetName = name;
+                std::copy(sha1.begin(), sha1.end(), m.stylesheetSha1.begin());
+                haveSheet = true;
+            }
+        } else if (f.number == 92) {                     // service URLs: 2 {1 resource base URL}
+            Message urls(f);
+            Field u;
+            while (urls.next(u)) {
+                if (u.number != 2 || u.wire != 2) continue;
+                Message entry(u);
+                Field e;
+                while (entry.next(e)) if (e.number == 1 && e.wire == 2) m.resourceBase.assign(reinterpret_cast<const char*>(e.data), e.size);
             }
         }
-        if (style != 1 || requestStyle != 1 || scale != 0 || tileSize != 2) continue;
-        if (!haveUrl || !haveVersion) throw ServiceError("manifest: first base tileset record has no URL or version");
-
-        // The first matching record is the base tileset; a broken one is an error, never skipped for the next.
-        Manifest m;
-        m.tokenBytes = token.size();
-        Tileset& base = m.base;
-        base.style = 1;
-        splitTilesetUrl(url, base);
-        std::uint64_t id = 0;
-        bool haveId = false;
-        base.zooms = coveredZooms(firstVersion, id, haveId);
-        if (!haveId || id > 0xFFFFFFFFu) throw ServiceError("manifest: base tileset has no version id");
-        if (base.zooms == 0) throw ServiceError("manifest: base tileset covers no zoom");
-        base.version = std::to_string(id);
-        base.auth = tileAuth(token, base.version);
-        return m;
     }
-    throw ServiceError("manifest: no style-1 base tileset");
+    if (token.empty()) throw ServiceError("manifest: no access token");
+    m.tokenBytes = token.size();
+    if (!haveSheet) throw ServiceError("manifest: no standard stylesheet resource");
+    Tileset check;
+    splitTilesetUrl(m.resourceBase + "stylesheet/" + m.stylesheetName, check);   // https + Apple host + printable ASCII
+    if (m.resourceBase.empty() || m.resourceBase.back() != '/') throw ServiceError("manifest: resource base URL missing");
+    m.stylesheetUrl = check.endpoint;
+
+    bool haveBase = false, haveRoads = false;
+    for (const Field& field : records) {
+        const Record rec = readRecord(field);
+        if (rec.scale != 0 || rec.tileSize != 2) continue;
+        if (!haveBase && rec.style == 1 && rec.requestStyle == 1) { m.base = tilesetFrom(rec, 1, token); haveBase = true; }
+        else if (!haveRoads && rec.style == 20) { m.roads = tilesetFrom(rec, 20, token); haveRoads = true; }
+    }
+    if (!haveBase) throw ServiceError("manifest: no style-1 base tileset");
+    if (!haveRoads) throw ServiceError("manifest: no style-20 roads tileset");
+    return m;
 }
 
 Request tileRequest(const Tileset& set, int z, int x, int y) {

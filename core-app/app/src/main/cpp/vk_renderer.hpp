@@ -26,6 +26,7 @@ public:
     enum class Result { Presented, Retry, Recreate, Failed };
     Result draw(std::string& error, double& cpuMs);
     const std::string& describe() const { return description_; }
+    void setDensity(float density) { density_ = density > 0 ? density : 1.f; }   // pixels per point (Android dpi / 160)
     // True once after the first presented frame that carries a newly uploaded scene (core logs time since start).
     bool takeJustPresentedScene() { const bool v = justPresentedScene_; justPresentedScene_ = false; return v; }
 
@@ -66,6 +67,7 @@ private:
     std::uint32_t background_ = 0;
     std::size_t vertexCount_ = 0;
     bool justPresentedScene_ = false;
+    float density_ = 1.f;
     bool uploaded_ = false;
     bool scenePresented_ = false;   // logged once per upload: proof a frame with the tile geometry was presented
     VkBuffer vertexBuffer_ = VK_NULL_HANDLE;
