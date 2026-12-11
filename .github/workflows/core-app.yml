@@ -89,7 +89,7 @@ jobs:
           TESS_OBJECTS=""
           for src in "$C"/third_party/libtess2/Source/*.c; do
             obj="$H/$(basename "$src" .c).o"
-            cc -std=c99 -O2 -c "$src" -o "$obj"
+            cc -std=c99 -O2 -I"$C/third_party/libtess2/Include" -c "$src" -o "$obj"
             TESS_OBJECTS="$TESS_OBJECTS $obj"
           done
           MESHOPT="$MESHOPT $C/solid_mesh.cpp $TESS_OBJECTS"
@@ -104,6 +104,7 @@ jobs:
           python3 .github/scripts/core_style_fixture.py "$H/style-fixture.styl"
           python3 .github/scripts/test_core_style_check.py
           python3 .github/scripts/core_report_test.py
+          python3 .github/scripts/core_artwork_check.py | tee capture/hostcheck/artwork-check.txt
           g++ $FLAGS -I"$C" core-app/hostcheck/style_check.cpp "$C/style.cpp" "$C/scene.cpp" "$C/mesh.cpp" $MESH_DECODE $MESHOPT -lz -o "$H/style_check"
           "$H/style_check" "$H/style-fixture.styl"
           # The tile workers' job picker (job_queue.hpp): empty / all-stale / mixed stale / ties.
@@ -127,7 +128,7 @@ jobs:
           g++ $FLAGS -I"$C" core-app/hostcheck/content_check.cpp "$C/style.cpp" "$C/mesh.cpp" $MESH_DECODE $MESHOPT \
             renderer-core/bldg142.cpp -lz -o "$H/content_check"
           "$H/content_check" "$H/sheet.styl" capture/hostcheck/tile-s73-15-9651-12312.vmp4 "$H/content.imc" \
-            capture/hostcheck/tile-s20-15-9651-12311.vmp4 | tee capture/hostcheck/content-check.txt
+            capture/hostcheck/tile-s20-15-9651-12311.vmp4 capture/hostcheck/tile-s13-15-9649-12314.vmp4 capture/hostcheck/tile-s20-12-1206-1539.vmp4 | tee capture/hostcheck/content-check.txt
           # Same Apple decoder and compact builder as the app: lanes, stripes, UInt16 domains and persistent metadata.
           g++ $FLAGS -I"$C" core-app/hostcheck/detail_check.cpp "$C/style.cpp" "$C/mesh.cpp" "$C/vmp4.cpp" \
             "$C/vertex_pool.cpp" renderer-core/dv3d.cpp renderer-core/tmesh.cpp renderer-core/bldg142.cpp $MESHOPT -lz -o "$H/detail_check"

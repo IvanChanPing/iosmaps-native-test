@@ -8,7 +8,7 @@
 #include "camera.hpp"
 #include "mesh.hpp"
 #include "scene.hpp"
-#include "vk_labels.hpp"
+#include "label_gpu.hpp"
 #include <android/native_window.h>
 #include <volk.h>
 #include <chrono>

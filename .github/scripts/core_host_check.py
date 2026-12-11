@@ -342,7 +342,7 @@ def main():
     if status != 200:
         raise SystemExit("manifest HTTP %d" % status)
     open(os.path.join(outdir, "manifest.pb"), "wb").write(manifest)
-    sets = {s: tileset(manifest, s) for s in (1, 20, 58, 73)}
+    sets = {s: tileset(manifest, s) for s in (1, 13, 20, 58, 73)}
     token, url, version, zooms = sets[1]
     for s, (_, u, v, zs) in sorted(sets.items()):
         say("manifest %d B; style %d %s version %s zooms %s" % (len(manifest), s, u, v, " ".join(map(str, zs))))
@@ -397,6 +397,25 @@ def main():
     with open(path, "wb") as target:
         target.write(body)
     say(f"building tile15/9651/12312: {len(body)} B sha256={hashlib.sha256(body).hexdigest()}")
+    # Purpose: retain the real point source used by the app's artwork pipeline, with the same signed request owner.
+    # Invocation: Actions host step. Contract: source13 advertisedz15, exact request equality and HTTP200 required.
+    # Verification: content_check preserves every actual named/unnamed point and its cache identity.
+    poi_token, poi_url, poi_version, poi_zooms = sets[13]
+    z, x, y = 15, 9649, 12314
+    if z not in poi_zooms:
+        raise SystemExit("POI fixture outside advertised coverage")
+    endpoint, headers = expected_request(poi_token, poi_url, poi_version, z, x, y, 13)
+    if not fetch_only:
+        want = ["version " + poi_version, "zooms " + " ".join(map(str, poi_zooms)), "url " + endpoint] + ["header %s: %s" % h for h in headers]
+        got = subprocess.run([new_bin, "request", os.path.join(outdir, "manifest.pb"), str(z), str(x), str(y), "13"], capture_output=True, text=True)
+        if got.returncode != 0 or got.stdout.splitlines() != want:
+            raise SystemExit(f"POI request mismatch: {got.stderr}")
+    status, body = get(endpoint, dict(headers))
+    if status != 200:
+        raise SystemExit(f"POI fixture HTTP{status}")
+    with open(os.path.join(outdir, "tile-s13-15-9649-12314.vmp4"), "wb") as target:
+        target.write(body)
+    say(f"POI tile15/9649/12314: {len(body)} B sha256={hashlib.sha256(body).hexdigest()}")
 
     curved = fine_curved = compared = 0
     real_roads = real_places = 0

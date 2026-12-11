@@ -3,6 +3,8 @@
 // no mocked renderer, unchanged packed geometry across zoom/cache reload. Verification: assertions below, pixels by tour.
 #include "mesh.hpp"
 #include "label_layout.hpp"
+#include <algorithm>
+#include <limits>
 #include <cmath>
 #include <cstring>
 #include <fstream>
@@ -29,7 +31,7 @@ void roundtrip(const TileMesh& m,const char* path){
 }
 }
 int main(int argc,char** argv){try{
-    require(argc==5,"usage: content_check live.styl style73 output style20");
+    require(argc==7,"usage: content_check live.styl style73 output style20 style13 shield-style20");
     const auto sheetBytes=bytes(argv[1]);std::shared_ptr<const style::Sheet> sheet=style::Sheet::parse(sheetBytes.data(),sheetBytes.size());
     iosmaps::BuildingTopology source;source.xyScaleBits=15;source.zScaleBits=8;source.zMin=0;source.zMax=128;
     source.stream={1,0,0,0,0,0, 1,0,100,0, 4,0,0,10,16384,0,10,16384,16384,10,0,16384,10,
@@ -64,9 +66,40 @@ int main(int argc,char** argv){try{
     // Actual source roads must pass the native absent=true/interval/component-rank owner used by label workers.
     const auto roadBytes=bytes(argv[4]);const auto roadSource=decodeVectorTile(roadBytes.data(),roadBytes.size(),15);
     const auto roadMesh=buildRoadMesh(roadSource,sheet,15);unsigned eligible=0;
-    for(const auto& label:roadMesh.style->labels){const auto bounds=sheet->labelBounds(label.style,roadMesh.style->attrs[label.attrs]);
+    for(const auto& label:roadMesh.style->labels){if(label.isShield)continue;const auto bounds=sheet->labelBounds(label.style,roadMesh.style->attrs[label.attrs]);
         if(label.language<=1&&bounds[0]<=15&&15<bounds[1])++eligible;}
     require(eligible>0,"all real road names hidden by native eligibility");
+    // Real Apple point source exercises metadata-only tile allocation and the exact durable label extension.
+    // Invocation: this runner's source13 fixture; no hand-seeded POIs or alternate category art.
+    const auto poiBytes=bytes(argv[5]);const auto poiSource=decodeVectorTile(poiBytes.data(),poiBytes.size(),15);
+    const auto poiMesh=buildPointMesh(poiSource,sheet);require(!poiMesh.style->labels.empty(),"real POI source lost");
+    require(poiMesh.gpuBytes()==0&&poiMesh.style->kind==4,"per-point tile GPU expansion");
+    std::string poiError;TileMesh poiCache;
+    require(writeMesh(argv[3],poiMesh,poiError)&&readMesh(argv[3],4,sheet,poiCache,poiError),"POI cache reload");
+    require(poiCache.style->labels.size()==poiMesh.style->labels.size()&&poiCache.style->labelPoints.size()==poiMesh.style->labelPoints.size(),"POI source cache count");
+    for(std::size_t i=0;i<poiMesh.style->labels.size();++i){const auto& a=poiMesh.style->labels[i];const auto& b=poiCache.style->labels[i];
+        require(a.type==b.type&&a.text==b.text&&a.attrs==b.attrs&&a.path.start==b.path.start,"POI mapping/cache changed");}
+    // Real tag31 references preserve full kind/presence/caption/path through the production disk extension.
+    const auto shieldBytes=bytes(argv[6]);const auto shieldSource=decodeVectorTile(shieldBytes.data(),shieldBytes.size(),12);
+    const auto shieldMesh=buildRoadMesh(shieldSource,sheet,12);TileMesh shieldCache;unsigned shields=0;
+    require(writeMesh(argv[3],shieldMesh,poiError)&&readMesh(argv[3],1,sheet,shieldCache,poiError),"shield cache reload");
+    require(shieldMesh.style->labels.size()==shieldCache.style->labels.size(),"shield cache count");
+    for(std::size_t i=0;i<shieldMesh.style->labels.size();++i){const auto& a=shieldMesh.style->labels[i];const auto& b=shieldCache.style->labels[i];
+        if(a.isShield){++shields;require(a.shield==b.shield&&b.isShield&&a.text==b.text&&a.path.start==b.path.start&&a.path.count==b.path.count,"shield source identity lost");}}
+    require(shields>0,"real shield references absent");
+    // Distinguish an explicit numerical kind0 reference from ordinary names, and preserve every uint64 bit.
+    auto edge=shieldMesh;auto edgeStyle=std::make_shared<MeshStyle>(*shieldMesh.style);edge.style=edgeStyle;
+    auto reference=std::find_if(edgeStyle->labels.begin(),edgeStyle->labels.end(),[](const auto& label){return label.isShield;});
+    require(reference!=edgeStyle->labels.end(),"edge fixture has no shield");
+    const auto index=std::size_t(reference-edgeStyle->labels.begin());
+    for(auto kind:{std::uint64_t{0},std::numeric_limits<std::uint64_t>::max()}){
+        reference->shield=kind;reference->text.clear();
+        require(writeMesh(argv[3],edge,poiError)&&readMesh(argv[3],1,sheet,shieldCache,poiError),"full-width shield cache");
+        require(shieldCache.style->labels[index].isShield&&shieldCache.style->labels[index].shield==kind,"zero/full-width kind lost");
+    }
+    const std::uint8_t maximum[]={255,255,255,255,255,255,255,255,255,1};
+    BitReader reader(maximum,sizeof maximum);require(reader.varuint64()==std::numeric_limits<std::uint64_t>::max(),"shield ULEB64 truncated");
+
     // Connected same-name blocks join through the straightest branch, reverse endpoints and share languages' XY.
     // Invocation: production builder; contract: the perpendicular branch stays separate and survives disk reload.
     VectorTile roads;roads.lines.attrs={{},{{1,2}}};

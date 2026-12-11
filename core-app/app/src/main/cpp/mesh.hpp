@@ -30,8 +30,8 @@
 
 namespace iosmaps::core {
 struct LabelData;
-inline constexpr std::size_t kMeshLayers = 4;
-inline constexpr const char* kMeshLayerNames[kMeshLayers] = {"base", "roads", "detail", "buildings"};
+inline constexpr std::size_t kMeshLayers = 5;
+inline constexpr const char* kMeshLayerNames[kMeshLayers] = {"base", "roads", "detail", "buildings", "pois"};
 struct MeshVertex { std::int16_t x, y, nx, ny; };
 static_assert(sizeof(MeshVertex) == 8, "8-byte vertex");
 
@@ -52,11 +52,13 @@ struct MeshLabel {
     std::string text;
     std::uint32_t language = 0, attrs = 0, type = 0, rank = 99, minZoom = 0, point = 0;
     std::int32_t style = -1;
+    std::uint64_t shield = 0; // original tag31 kind; isShield alone distinguishes references, including numerical kind0
+    bool isShield = false; // source reference presence is distinct from the numerical kind, including0
     ShapeRange path;  // range in MeshStyle::labelPoints; multilingual refs share the same source shape
 };
 // The zoom-independent description styleMesh needs. Kept with the GPU tile after the vertices are uploaded.
 struct MeshStyle {
-    std::uint8_t kind = 0;                          // 0 = base, 1 = roads, 2 = flat style-58 detail, 3 = footprints
+    std::uint8_t kind = 0;                          // 0 = base, 1 = roads, 2 = flat style-58 detail, 3 = footprints, 4 = source13 points
     std::shared_ptr<const style::Sheet> sheet;      // the sheet the style indices belong to
     std::vector<MeshFeature> features;              // in index-list order
     std::vector<style::Attrs> attrs;                // distinct attribute lists, client attributes merged
@@ -117,6 +119,10 @@ SolidMesh buildSolidMesh(const iosmaps::BuildingTopology&,const float quant[4]);
 // merge into one draw (the tile's own z). Throws style::StyleError like the stylesheet does.
 TileMesh buildAreaMesh(const VectorTile& base, std::shared_ptr<const style::Sheet> sheet, int orderZoom);
 TileMesh buildRoadMesh(const VectorTile& roads, std::shared_ptr<const style::Sheet> sheet, int orderZoom);
+// Purpose: retain source13 point anchors/attrs/names once, including unnamed POIs, without a per-tile GPU allocation.
+// Invocation: local worker/cache; contract:4-byte XY and shared source metadata, colored artwork is a shared atlas.
+// Verification: Actions real source13/cache fixture and actual POI submission counters/screenshots.
+TileMesh buildPointMesh(const VectorTile& points,std::shared_ptr<const style::Sheet> sheet);
 TileMesh buildDetailMesh(const std::vector<iosmaps::SurfaceMesh>& surfaces, std::shared_ptr<const style::Sheet> sheet,
                          int orderZoom, double tileMetres);
 // Purpose: project existing Apple building topology into compact roof fills/courtyard-aware outlines, once per tile.

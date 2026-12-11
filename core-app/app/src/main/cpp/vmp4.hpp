@@ -30,7 +30,7 @@ struct VectorTile {
     // Invocation: decodeVectorTile -> mesh builders on local workers. Contract: text is tag-10 UTF-8;
     // first/count address the corresponding pool, attrs stay inherited exactly as in tile_wire.cpp.
     // Verification: Actions mesh and real-tile label checks; no UI work occurs in this decoder.
-    struct Label { std::uint32_t first, count, language; std::string text; };
+    struct Label { std::uint32_t first, count, language; std::string text; std::uint64_t shield=0; bool isShield=false; };
     ShapeLayer lines;      // tag 31
     ShapeLayer polygons;   // tag 32 (each shape is one ring; holes are separate rings of the same feature)
     ShapeLayer points;     // tag 30

@@ -101,7 +101,7 @@ add_custom_target(iosmaps_core_shaders DEPENDS ${IOSMAPS_SHADERS})
 # Verification: detail_check uses these same sources before the Android build.
 set(IOSMAPS_RENDERER "${CMAKE_CURRENT_SOURCE_DIR}/../../../../../renderer-core")
 add_library(iosmapscore SHARED
-    core_jni.cpp core.cpp camera.cpp diag.cpp net.cpp vmp4.cpp scene.cpp mesh.cpp solid_mesh.cpp vk_renderer.cpp vertex_pool.cpp apple_tiles.cpp style.cpp labels.cpp vk_labels.cpp
+    core_jni.cpp core.cpp camera.cpp diag.cpp net.cpp vmp4.cpp scene.cpp mesh.cpp solid_mesh.cpp vk_renderer.cpp vertex_pool.cpp apple_tiles.cpp style.cpp text_engine.cpp label_gpu.cpp
     third_party/libtess2/Source/bucketalloc.c third_party/libtess2/Source/dict.c third_party/libtess2/Source/geom.c
     third_party/libtess2/Source/mesh.c third_party/libtess2/Source/priorityq.c third_party/libtess2/Source/sweep.c third_party/libtess2/Source/tess.c
     third_party/volk/volk.c third_party/meshoptimizer/indexgenerator.cpp third_party/meshoptimizer/allocator.cpp
@@ -111,5 +111,6 @@ target_compile_features(iosmapscore PRIVATE cxx_std_17)
 target_compile_options(iosmapscore PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -ffp-contract=off>)
 target_compile_definitions(iosmapscore PRIVATE VK_NO_PROTOTYPES VK_USE_PLATFORM_ANDROID_KHR)
 target_include_directories(iosmapscore PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/libtess2/Include"
     "${CMAKE_CURRENT_SOURCE_DIR}/third_party/volk" "${IOSMAPS_SHADER_OUT}" "${iosmaps_curl_SOURCE_DIR}/include")
 target_link_libraries(iosmapscore PRIVATE CURL::libcurl_static ssl crypto z android log dl)

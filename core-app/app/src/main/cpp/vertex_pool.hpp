@@ -18,6 +18,7 @@ public:
     BitReader(const std::uint8_t* data, std::size_t size);
     std::uint32_t bits(unsigned width);   // 0..32 bits
     std::uint32_t varuint();              // byte-aligned, at most 10 bytes, low 32 bits kept
+    std::uint64_t varuint64();            // full tag31 shield kind, checked unsigned LEB128 representation
 private:
     const std::uint8_t* data_;
     std::size_t bitCount_;

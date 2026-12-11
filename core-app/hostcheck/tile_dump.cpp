@@ -76,8 +76,8 @@ int main(int argc, char** argv) {
             // Invocation: Actions request fixture, optional final style ID; unsupported IDs fail explicitly.
             // Contract: same manifest owner/request signer, never a second request implementation.
             const int style = argc == 7 ? std::stoi(argv[6]) : 1;
-            if (style != 1 && style != 20 && style != 58 && style != 73) throw std::runtime_error("unsupported request style");
-            const auto& base = style == 1 ? manifest.base : style == 20 ? manifest.roads : style == 58 ? manifest.detail : manifest.buildings;
+            if (style != 1 && style != 13 && style != 20 && style != 58 && style != 73) throw std::runtime_error("unsupported request style");
+            const auto& base = style == 1 ? manifest.base : style == 13 ? manifest.pois : style == 20 ? manifest.roads : style == 58 ? manifest.detail : manifest.buildings;
             std::printf("version %s\nzooms", base.version.c_str());
             for (int z = 0; z < 32; ++z) if (base.covers(z)) std::printf(" %d", z);
             std::printf("\n");

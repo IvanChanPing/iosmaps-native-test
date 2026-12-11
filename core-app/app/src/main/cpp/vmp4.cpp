@@ -139,12 +139,15 @@ void readLineFeatures(const std::vector<std::uint8_t>& bytes, ShapeLayer& layer,
     for (std::uint32_t i = 0; i < count; ++i) {
         const auto nibbles = r.bits(8);
         std::vector<std::pair<std::uint32_t, std::uint32_t>> refs;
+        std::vector<std::pair<std::uint32_t,std::uint64_t>> shields;
         for (std::uint32_t l = 0; l < (nibbles >> 4); ++l) {
             const auto offset = r.varuint();
             const auto language = r.varuint();
             refs.emplace_back(offset, language);
         }
-        for (std::uint32_t s = 0; s < (nibbles & 15); ++s) { r.varuint(); r.varuint(); }
+        for (std::uint32_t s = 0; s < (nibbles & 15); ++s) {
+            const auto offset=r.varuint();const auto kind=r.varuint64();shields.emplace_back(offset,kind);
+        }
         const auto flags = r.bits(8);
         const std::uint32_t n = (flags & 0x80) ? r.varuint() : 1;
         if (flags & 0x40) { r.bits(32); r.bits(32); }
@@ -155,6 +158,7 @@ void readLineFeatures(const std::vector<std::uint8_t>& bytes, ShapeLayer& layer,
         if (flags & 0x02) readAttributeChanges(r, running);
         assign(layer, start, n, running);
         for (const auto& ref : refs) labels.push_back({start, n, ref.second, labelText(strings, ref.first)});
+        for(const auto& ref:shields)labels.push_back({start,n,0,labelText(strings,ref.first),ref.second,true});
         start += n;
     }
 }
@@ -189,6 +193,9 @@ void readPointFeatures(const std::vector<std::uint8_t>& bytes, ShapeLayer& layer
         if (flags & 0x08) r.varuint();
         if (flags & 0x04) readAttributeChanges(r, running);
         assign(layer, first + i, 1, running);
+        // Source unnamed points still own an icon; retain their anchor/attrs without manufacturing a caption.
+        // Invocation: tag30 worker decode; verification: Actions real POI counts and compact cache roundtrip.
+        if(refs.empty())labels.push_back({first+i,1,0,{}});
         for (const auto& ref : refs) labels.push_back({first + i, 1, ref.second, labelText(strings, ref.first)});
     }
 }

@@ -819,6 +819,8 @@ VkRenderer::Result VkRenderer::drawTiles(const std::vector<DrawItem>& items, int
     cpuMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR || suboptimal) return Result::Recreate;
     if (r != VK_SUCCESS) { error = vkError("vkQueuePresentKHR", r); return Result::Failed; }
+    // First-visible label cost receipts are emitted only after the actual successful presentation.
+    labels_->presented();
     // Purpose: prove same-generation HOME/resume reused the actual presented GPU resources, without an upload.
     // Invocation: once per attached Surface after a successful frame. Contract: deduplicated IDs, existing auto-upload,
     // no per-frame/per-tile logging. Verification: startup cache checks require both exact start-source identities.

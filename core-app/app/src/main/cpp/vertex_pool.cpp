@@ -111,6 +111,17 @@ std::uint32_t BitReader::varuint() {
     throw DecodeError("chapter: varuint longer than 10 bytes");
 }
 
+// Purpose: retain the complete original shield-kind word, not the low32 bits used by geometry counts.
+// Invocation: tag31 feature reader; contract: byte alignment/64-bit overflow checked, original bits preserved.
+// Verification: Actions actual road refs and durable shield roundtrip.
+std::uint64_t BitReader::varuint64() {
+    if((at_&7)!=0)throw DecodeError("chapter: varuint64 not byte aligned");
+    std::uint64_t value=0;
+    for(unsigned i=0;i<10;++i){const auto byte=bits(8);if(i==9&&byte>1)throw DecodeError("chapter: varuint64 overflow");
+        value|=std::uint64_t{byte&127}<<(7*i);if(byte<128)return value;}
+    throw DecodeError("chapter: varuint64 longer than 10 bytes");
+}
+
 ShapePool readVertexChapter(const std::uint8_t* data, std::size_t size, bool fine) {
     BitReader in(data, size);
     const std::uint32_t shapeCount = in.varuint();

@@ -56,6 +56,8 @@ def collect():
         ],
         "gestures": [
             ("python3 .github/scripts/core_airplane.py off capture/s3-airplane-off; adb shell input keyevent KEYCODE_WAKEUP; adb install -r iosmaps-core-gesture-test.apk", None),
+            # Real platform mask/appearance/shield contract; separate process/receipt preserves gesture test count.
+            ("adb shell am instrument -w -e class com.iosmaps.core.TextContractTest com.iosmaps.core.test/androidx.test.runner.AndroidJUnitRunner", "capture/text-contract-instrument.txt"),
             ("adb shell log -t coreci PHASE3_START; adb shell am instrument -w -e class com.iosmaps.core.GestureTest com.iosmaps.core.test/androidx.test.runner.AndroidJUnitRunner", "capture/s3-instrument.txt"),
         ],
         "tour": [

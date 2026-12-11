@@ -43,6 +43,7 @@ struct Manifest {
     // Optional style 58, same scale/size selection: absent coverage leaves the base independently usable.
     Tileset detail;
     Tileset buildings; // optional style73 BUILDINGS_V2; retain its own coverage/version/auth
+    Tileset pois; // optional Apple style13 point features, independently versioned/covered like other sources
     std::size_t tokenBytes = 0;
     // Standard-map stylesheet (resource type 0, "default-<n>.styl", scale 1): <resource base>stylesheet/<name>, unsigned GET,
     // body must match the manifest SHA-1. Verified live 2026-12-10 (JOURNAL "SLICE 2 FACTS").

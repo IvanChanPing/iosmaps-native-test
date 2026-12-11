@@ -14,7 +14,7 @@ from pathlib import Path
 from PIL import Image, ImageDraw
 
 LINE = re.compile(r"^\S+\s+\S+\s+(\d+)\s+(\d+)\s+\S\s+(\S+)\s*:\s?(.*)$")
-TILE = r"(\d+/\d+/\d+) (base|roads|detail|buildings)"
+TILE = r"(\d+/\d+/\d+) (base|roads|detail|buildings|pois)"
 METRICS = {
     "frame_cpu_p50_max_ms": ("frames ", r"cpu ms p50=([\d.]+)", max),
     "frame_cpu_max_ms": ("frames ", r"cpu ms p50=[\d.]+ max=([\d.]+)", max),
@@ -33,6 +33,15 @@ METRICS = {
     "gpu_text_mb_max": ("pipeline ", r"text MB=([\d.]+)", max),
     "labels_roads_drawn_max": ("labels draw ", r"roads=(\d+)", max),
     "labels_places_drawn_max": ("labels draw ", r"places=(\d+)", max),
+    "road_shields_drawn_max": ("labels draw ", r"shields=(\d+)", max),
+    "label_uploaded_bytes_max": ("labels draw ", r"uploadedBytes=(\d+)", max),
+    "label_words_shaped": ("text tile ", r"shaped=(\d+)", sum),
+    "label_words_rasterised": ("text tile ", r"rasterised=(\d+)", sum),
+    "label_native_bytes": ("text tile ", r"nativeBytes=(\d+)", sum),
+    "label_cache_words_max": ("text tile ", r"cacheWords=(\d+)", max),
+    "label_cache_looks_max": ("text tile ", r"cacheLooks=(\d+)", max),
+    "label_cache_bytes_max": ("text tile ", r"cacheBytes=(\d+)", max),
+    "poi_icons_drawn_max": ("labels draw ", r"pois=(\d+)", max),
     "footprints_drawn_max": ("footprints draw ", r"parts=(\d+)", max),
     "oblique_presented_last": ("buildings presented ", r"oblique=(\d+)", lambda values: values[-1]),
     "solid_triangles_max": ("buildings presented ", r"triangles=(\d+)", max),
@@ -316,6 +325,13 @@ def render(report, directory):
             draw.text((x + 5, y + 5), name.replace("tour-", "").replace(".png", ""), fill="black")
             sheet.paste(thumb, (x + 5, y + 30))
         sheet.save(directory / "contact.png")
+    lines.extend(["", "## Label costs", "", "| Phase | Shaped/rasterised words | New native bytes | Uploaded bytes (cumulative) | Cached words/looks | Cached bytes | Shields |",
+                  "|---|---:|---:|---:|---:|---:|---:|"])
+    for row in report["phases"]:
+        lines.append(f"| {row['name']} | {show(row.get('label_words_shaped'))}/{show(row.get('label_words_rasterised'))} | "
+                     f"{show(row.get('label_native_bytes'))} | {show(row.get('label_uploaded_bytes_max'))} | "
+                     f"{show(row.get('label_cache_words_max'))}/{show(row.get('label_cache_looks_max'))} | "
+                     f"{show(row.get('label_cache_bytes_max'))} | {show(row.get('road_shields_drawn_max'))} |")
     lines.extend(["", "Background-colour pixels include legitimate land; compare the images with logged blanks.",
                   "Per-second counter attribution can cross phase boundaries by up to one second; raw events are separate.",
                   "Missing optional metrics are n/a and listed in JSON. Full per-thread samples are in JSON/logcat.", "",
@@ -355,9 +371,14 @@ def main():
     # Invocation: core-app.yml explicitly enables this gate. Contract: source decode/upload alone cannot pass;
     # all original coverage, gesture, cache, image and tour checks stay required. Verification: content screenshots.
     if os.environ.get("REQUIRE_CORE_CONTENT") == "1":
-        for field in ("labels_roads_drawn_max", "labels_places_drawn_max", "footprints_drawn_max"):
+        for field in ("labels_roads_drawn_max", "labels_places_drawn_max", "footprints_drawn_max", "poi_icons_drawn_max", "road_shields_drawn_max"):
             if not any((row.get(field) or 0) > 0 for row in report["phases"]):
                 report["errors"].append(f"no visible content submissions: {field}")
+        platform = directory / "text-contract-instrument.txt"
+        if not platform.exists() or "OK (1 test)" not in platform.read_text(errors="replace"):
+            report["errors"].append("platform text mask/appearance/shield contract failed or absent")
+        if not any((row.get("label_uploaded_bytes_max") or 0) > 0 for row in report["phases"]):
+            report["errors"].append("text upload cost counters absent")
     if os.environ.get("REQUIRE_MARKINGS") == "1":
         phases = {row["name"]: row for row in report["phases"]}
         off, on = phases.get("markings-off", {}), phases.get("markings-on", {})
