@@ -7,6 +7,7 @@ layout(push_constant) uniform Push {
     vec4 color;       // fragment colour (also read by map.frag)
     vec4 line;        // xy = 2/logical width, 2/logical height; z = half line width in pixels; w unused
     vec4 stripe;      // source affine crosswalk mapping, transformed to packed position coordinates
+    vec4 view;        // cos/sin oblique pitch, solid-only height/depth scale
 } pc;
 layout(location = 0) in vec2 position;
 layout(location = 1) in vec2 normal;
@@ -21,5 +22,6 @@ void main() {
     // and normal arrive as 16-bit normalized integers; the position's per-tile scale is folded into pc.transform, and the
     // normal is the miter direction stored at half length (miter <= 2), hence * 2.
     p += vec2(normal.x, -normal.y) * 2.0 * pc.line.z * pc.line.xy;
+    p.y *= pc.view.x;
     gl_Position = vec4(pc.rotation.x * p.x + pc.rotation.y * p.y, pc.rotation.z * p.x + pc.rotation.w * p.y, 0.0, 1.0);
 }

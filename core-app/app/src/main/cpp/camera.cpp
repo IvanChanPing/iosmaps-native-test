@@ -26,10 +26,15 @@ void Camera::clamp() {
     state_.cy = std::clamp(state_.cy, 0.0, 1.0);
 }
 
+bool Camera::setOblique(bool enabled) {
+    std::lock_guard<std::mutex> l(mutex_);if(state_.oblique==enabled)return false;
+    state_.oblique=enabled;previous_.clear();return true;
+}
+
 bool Camera::touch(int action, int count, const int* ids, const float* xs, const float* ys) {
     std::lock_guard<std::mutex> l(mutex_);
     std::vector<Pointer> now;
-    for (int i = 0; i < count; ++i) now.push_back({ids[i], xs[i], ys[i]});
+    for (int i = 0; i < count; ++i) now.push_back({ids[i], xs[i], (ys[i]-state_.heightPx/2)/state_.groundCos()+state_.heightPx/2});
     std::sort(now.begin(), now.end(), [](const Pointer& a, const Pointer& b) { return a.id < b.id; });
     bool sameSet = now.size() == previous_.size() && !now.empty();
     for (std::size_t i = 0; sameSet && i < now.size(); ++i) sameSet = now[i].id == previous_[i].id;
@@ -73,7 +78,7 @@ std::vector<TileKey> dataTiles(const CameraState& c) {
     if (!(c.widthPx > 0) || !(c.heightPx > 0)) return out;
     const int z = std::max(0, selectorLevel(c.zoom) - 1);
     const double n = std::exp2(z), s = c.pixelsPerWorld();
-    const double hx = c.widthPx / 2 / s, hy = c.heightPx / 2 / s;
+    const double hx = c.widthPx / 2 / s, hy = c.groundHeight() / 2 / s;
     const double maxIndex = n - 1;
     const auto index = [&](double w) { return static_cast<std::uint32_t>(std::clamp(std::floor(w * n), 0.0, maxIndex)); };
     const std::uint32_t x0 = index(c.cx - hx), x1 = index(c.cx + hx), y0 = index(c.cy - hy), y1 = index(c.cy + hy);

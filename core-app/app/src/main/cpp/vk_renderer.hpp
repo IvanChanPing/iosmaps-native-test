@@ -28,6 +28,14 @@ public:
 
     bool init(std::string& error);
     bool recreateSwapchain(std::string& error);
+    // Purpose: keep immutable GPU tiles/atlas through Android Surface loss instead of reloading layer by layer.
+    // Invocation: core's SurfaceHolder lifecycle, render thread only. Contract: idle before detaching, no retained
+    // ANativeWindow ownership; attach checks the existing device/format. Verification: Actions HOME/resume uploads.
+    bool detachSurface(std::string& error);
+    bool attachSurface(ANativeWindow* window, std::string& error);
+    bool hasSurface() const { return swapchain_ != VK_NULL_HANDLE; }
+    void setMarkingsVisible(bool visible) { markingsVisible_ = visible; }
+    void setCamera(const CameraState& camera) { camera_=camera; }
     enum class Result { Presented, Retry, Recreate, Failed };
     const std::string& describe() const { return description_; }
     void setDensity(float density) { density_ = density > 0 ? density : 1.f; }   // pixels per point (Android dpi / 160)
@@ -78,7 +86,7 @@ public:
         // Verification: Actions frame diagnostics and unchanged tour; reported maxima need not belong to one frame.
         std::array<double, 5> wallStages{};
         VkLabels::Stats labels;
-        std::size_t footprints=0;
+        std::size_t footprints=0,solidTriangles=0;
         // Actual colour submissions, not decoded features or stencil masks; reported at the existing summary cadence.
         std::size_t detailSurfaces = 0, detailLanes = 0, detailCrosswalks = 0;
     };
@@ -97,6 +105,8 @@ private:
     bool physicalScissor(const float rect[4], VkRect2D& out) const;
 
     ANativeWindow* window_;
+    CameraState camera_;
+    bool markingsVisible_ = true; // render-owned display option; skips only style58 lane/crosswalk passes
     VkInstance instance_ = VK_NULL_HANDLE;
     VkSurfaceKHR surface_ = VK_NULL_HANDLE;
     VkPhysicalDevice physical_ = VK_NULL_HANDLE;
@@ -118,7 +128,7 @@ private:
     VkRenderPass renderPass_ = VK_NULL_HANDLE;
     VkPipelineLayout layout_ = VK_NULL_HANDLE;
     VkPipeline stencilPipe_ = VK_NULL_HANDLE, coverPipe_ = VK_NULL_HANDLE, linePipe_ = VK_NULL_HANDLE,
-               lineMaskPipe_ = VK_NULL_HANDLE;
+               lineMaskPipe_ = VK_NULL_HANDLE,solidPipe_ = VK_NULL_HANDLE;
     std::unique_ptr<VkLabels> labels_;
     struct Frame { VkCommandPool pool = VK_NULL_HANDLE; VkCommandBuffer cmd = VK_NULL_HANDLE; VkSemaphore acquired = VK_NULL_HANDLE; VkFence fence = VK_NULL_HANDLE; };
     Frame frames_[2];
@@ -131,6 +141,10 @@ private:
         float quant[4] = {1, 1, 0, 0};              // mesh quantisation, folded into the tile transform per draw
         std::shared_ptr<const MeshStyle> style;     // per-feature table for restyling (small)
         std::vector<MeshChunk> chunks;             // immutable UInt16 index domains, shared by every style
+        std::vector<MeshChunk> solidChunks;
+        VkDeviceSize solidVertexOffset=0,solidIndexOffset=0;
+        std::size_t solidIndexCount=0;
+        float heightScale=1;
         std::map<int, std::vector<DrawBatch>> styled;   // style zoom -> batches (index ranges); at most 4 kept
         std::size_t vertexCount = 0, indexCount = 0;
         std::uint64_t lastFrame = 0;                // frame number that last drew it (set at upload: protected 2 frames)
@@ -142,6 +156,7 @@ private:
     std::vector<Retired> retired_;
     std::uint64_t frameNumber_ = 0;       // frames submitted so far; frame N's fence is waited before frame N+2 records
     bool newTileSincePresent_ = false;
+    bool retainedPresentation_ = false; // report actual reused resources only after their first new-surface presentation
     std::chrono::steady_clock::time_point lastPresentLog_{};
     bool justPresentedScene_ = false;
     float density_ = 1.f;

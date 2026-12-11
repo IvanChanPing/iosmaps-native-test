@@ -29,9 +29,9 @@ def main():
     target = {"on": "enabled", "off": "disabled"}[want]
     before = state()
     run("adb", "shell", "am", "start", "-W", "-a", "android.settings.AIRPLANE_MODE_SETTINGS")
-    time.sleep(2)
     tapped = None
-    for _ in range(5):
+    ui_deadline = time.monotonic() + 15  # preserve the full existing UI-settlement window before reporting a failure
+    while time.monotonic() < ui_deadline:
         run("adb", "shell", "uiautomator", "dump", "/sdcard/core-ui.xml")
         xml = run("adb", "exec-out", "cat", "/sdcard/core-ui.xml", binary=True)
         with open(prefix + "-ui.xml", "wb") as f:
@@ -39,12 +39,10 @@ def main():
         try:
             root = ET.fromstring(xml)
         except ET.ParseError:
-            time.sleep(1)
             continue
         parent = {child: p for p in root.iter() for child in p}
         node = next((n for n in root.iter("node") if n.get("text", "").strip().lower() == "airplane mode"), None)
         if node is None:
-            time.sleep(1)
             continue
         hit = node
         while hit is not None and hit.get("clickable") != "true":
@@ -55,21 +53,35 @@ def main():
         if before != target:
             run("adb", "shell", "input", "tap", str(tapped[0]), str(tapped[1]))
         break
+    # Purpose: the requested airplane flag is not completed radio teardown. CI48845612260 admitted HTTP200 before
+    # CELLULAR101 disconnected. Invocation: after the real UI tap. Contract: read-only authoritative default-network
+    # dumps, two separate settled observations, full15s window; no command changes a radio or bypasses its UI.
+    # Verification: saved connectivity dump plus the unchanged required offline failure before sleep.
     after = before
-    for _ in range(15):
+    deadline = time.monotonic() + 15
+    confirmed = 0
+    network = "unknown"
+    while time.monotonic() < deadline:
         after = state()
-        if after == target:
+        dump = run("adb", "shell", "dumpsys", "connectivity")
+        with open(prefix + "-connectivity.txt", "w") as f:
+            f.write(dump)
+        match = re.search(r"Active default network:\s*(none|\d+)", dump)
+        if match is None:
+            raise RuntimeError("ConnectivityService default-network receipt missing")
+        network = match[1]
+        confirmed = confirmed + 1 if after == target and (want == "off" or network == "none") else 0
+        if confirmed >= 2:
             break
-        time.sleep(1)
     with open(prefix + ".png", "wb") as f:
         f.write(run("adb", "exec-out", "screencap", "-p", binary=True))
     with open(prefix + ".txt", "w") as f:
-        f.write(f"want={target} before={before} after={after} tapped={tapped}\n")
+        f.write(f"want={target} before={before} after={after} tapped={tapped} default_network={network} settled={confirmed}\n")
     print(f"airplane {want}: before={before} after={after} tapped={tapped}")
     if tapped is None:
         print("Airplane mode row not found in the Settings screen dump")
         return 1
-    return 0 if after == target else 1
+    return 0 if after == target and confirmed >= 2 else 1
 
 
 if __name__ == "__main__":

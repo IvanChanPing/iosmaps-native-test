@@ -410,6 +410,27 @@ Sheet::Values Sheet::resolve(int style, const Attrs& attrs, int zoom) const {
     return v;
 }
 
+std::array<float,2> Sheet::labelBounds(int style,const Attrs& attrs) const {
+    if(style<0)return {252,252};
+    std::uint32_t visible=0,text=0;
+    for(int z=0;z<24;++z){const auto v=resolve(style,attrs,z);
+        if(!v.has(91)||v.integer(91))visible|=1u<<z;
+        if(!v.has(123)||v.integer(123))text|=1u<<z;
+    }
+    const auto first=[](std::uint32_t mask){for(int z=0;z<24;++z)if(mask&(1u<<z))return float(z);return 252.f;};
+    const auto end=[](std::uint32_t mask){if(!mask||(mask&(1u<<23)))return 252.f;for(int z=22;z>=0;--z)if(mask&(1u<<z))return float(z+1);return 252.f;};
+    Attrs line=attrs;
+    const auto set=[&](std::uint32_t key,bool onlyAbsent){
+        auto i=std::lower_bound(line.begin(),line.end(),key,[](const auto& a,auto b){return a.first<b;});
+        if(i==line.end()||i->first!=key)line.insert(i,{key,0});else if(!onlyAbsent)i->second=0;
+    };
+    set(65612,true);set(65594,false);
+    const int lineStyle=match(line);float rank=0;
+    if(lineStyle>=0)resolve(lineStyle,line,0).number(120,rank);
+    if(rank<0||rank>252)throw StyleError("invalid road label rank");
+    return {std::max(rank,std::max(first(visible),first(text))),std::min(end(visible),end(text))};
+}
+
 bool Sheet::Values::has(std::uint32_t pid) const { return find(raw, pid) != nullptr; }
 
 bool Sheet::Values::colour(std::uint32_t pid, std::uint32_t& argb) const {

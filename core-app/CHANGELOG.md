@@ -4,6 +4,10 @@ Fresh C++ + Compose map app (applicationId com.iosmaps.core). Branch codex/nativ
 projects/iosmaps-core/JOURNAL.md on the build box. Times UTC.
 
 ## 2026-12-11
+- 2026-12-11 20:07 UTC — Candidate after fd9215b: present complete place layers together, retain GPU tiles through Surface recreation, and measure visible-demand waits through actual presentation.
+- 2026-12-11 20:07 UTC — Add a remembered Kotlin “Lanes & crosswalks” switch that changes draw visibility immediately; port app text helpers to Kotlin and correct road-name visibility and per-building raster bounds.
+- 2026-12-11 20:07 UTC — Add source73 compact3D roofs, courtyard walls and upper tiers with a remembered3D view control; reuse libtess2 and meshoptimizer, keeping flat and solid geometry in one cached tile buffer.
+- 2026-12-11 20:07 UTC — Extend Actions with real option/recreation/3D captures and submitted-content gates; correct valid-empty buffers, asynchronous offline setup and stale gesture nodes. Candidate awaits compilation and tour acceptance; CI32 failed runtime checks after publishing build32.
 - 2026-12-11 17:28 UTC — Candidate retains source road/place labels, text/locales/attributes/rank/minimum zoom with shared compact paths and atomic cache persistence; adds source/CI fixtures and corrects the tour's scroll-event wait while preserving the exact physical gestures, phases, still checks and thresholds. Adds bounded native wall-stage timing through the existing uploader. Candidate awaits Actions; visible label drawing and2D/3D buildings remain unfinished. The preceding build30 CI failed at the900s tour timeout; no new candidate release or green CI is claimed.
 
 ## 2026-12-10
@@ -57,3 +61,6 @@ projects/iosmaps-core/JOURNAL.md on the build box. Times UTC.
 - 15:10 62f91c8 — CI acceptance check from the app's own log (tile frame before and after resume, no errors).
 - 15:05 a2d7041..b16e57a — slice 1: one Apple tile (14/4823/6158) fetched with libcurl/BoringSSL, decoded, drawn with Vulkan
   in a Compose SurfaceView; logs auto-upload to the box.
+
+- 2026-12-11 18:17 UTC — Candidate draws road names and place labels using the maintained Android text platform and reused Apple-specific appearance, road-chain and collision helpers. Shared bounded text storage keeps shaping off the UI thread; new Actions compilation and rendered acceptance are pending.
+- 2026-12-11 18:17 UTC — Candidate adds Apple2D building roofs and outlines from existing topology, preserving courtyard holes with compact geometry and independent source/cache coverage. Prior build31 passed CI; these candidate changes are not a released or rendered result.

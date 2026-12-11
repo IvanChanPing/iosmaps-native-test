@@ -15,8 +15,17 @@ const std::uint32_t kVertexShader[] =
 const std::uint32_t kFragmentShader[] =
 #include "map.frag.inc"
 ;
-struct Push { float transform[4], rotation[4], color[4], line[4], stripe[4]; };
-static_assert(sizeof(Push) == 80, "push block layout within guaranteed 128 bytes");
+const std::uint32_t kSolidVertexShader[] =
+#include "solid.vert.inc"
+;
+const std::uint32_t kSolidFragmentShader[] =
+#include "solid.frag.inc"
+;
+// Purpose: share one96-byte orthographic view ABI across flat and solid pipelines, below Vulkan's128-byte floor.
+// Invocation: demanded frame only. Contract: view={cosPitch,sinPitch,heightPixelScale,inverseDepthRange}.
+// Verification: Actions shader compile, fixed vertex formats and actual 2D/3D capture phases.
+struct Push { float transform[4], rotation[4], color[4], line[4], stripe[4],view[4]; };
+static_assert(sizeof(Push) == 96, "push block layout within guaranteed 128 bytes");
 
 std::string vkError(const char* what, VkResult r) { return std::string(what) + " failed (VkResult " + std::to_string(r) + ")"; }
 
@@ -71,7 +80,7 @@ VkRenderer::~VkRenderer() {
         for (auto& [id, t] : tiles_) retire(t.buffer, t.memory, 0);
         tiles_.clear();
         destroyRetired(true);   // after vkDeviceWaitIdle: nothing is in flight
-        for (VkPipeline p : {stencilPipe_, coverPipe_, linePipe_, lineMaskPipe_}) if (p) vkDestroyPipeline(device_, p, nullptr);
+        for (VkPipeline p : {stencilPipe_, coverPipe_, linePipe_, lineMaskPipe_,solidPipe_}) if (p) vkDestroyPipeline(device_, p, nullptr);
         if (layout_) vkDestroyPipelineLayout(device_, layout_, nullptr);
         if (renderPass_) vkDestroyRenderPass(device_, renderPass_, nullptr);
         for (auto& f : frames_) {
@@ -139,7 +148,7 @@ bool VkRenderer::init(std::string& error) {
         }
     }
     if (!physical_) { error = "no Vulkan 1.1 device with graphics + present"; return false; }
-    for (VkFormat f : {VK_FORMAT_D24_UNORM_S8_UINT, VK_FORMAT_D32_SFLOAT_S8_UINT, VK_FORMAT_S8_UINT}) {
+    for (VkFormat f : {VK_FORMAT_D24_UNORM_S8_UINT, VK_FORMAT_D32_SFLOAT_S8_UINT}) {
         VkFormatProperties fp; vkGetPhysicalDeviceFormatProperties(physical_, f, &fp);
         if (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) { stencilFormat_ = f; break; }
     }
@@ -302,15 +311,40 @@ bool VkRenderer::recreateSwapchain(std::string& error) {
     return createSwapchain(error);
 }
 
+bool VkRenderer::detachSurface(std::string& error) {
+    if (const auto idle=vkDeviceWaitIdle(device_);idle!=VK_SUCCESS){error=vkError("detach surface idle",idle);return false;}
+    destroySwapchain();
+    if(surface_)vkDestroySurfaceKHR(instance_,surface_,nullptr);
+    surface_=VK_NULL_HANDLE;window_=nullptr;
+    diag::log("vk surface detached retained tiles=%zu",tiles_.size());
+    return true;
+}
+bool VkRenderer::attachSurface(ANativeWindow* window,std::string& error) {
+    if(surface_&&!detachSurface(error))return false;
+    window_=window;
+    VkAndroidSurfaceCreateInfoKHR info{VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR};info.window=window;
+    auto result=vkCreateAndroidSurfaceKHR(instance_,&info,nullptr,&surface_);
+    if(result!=VK_SUCCESS){error=vkError("attach surface",result);return false;}
+    VkBool32 present=VK_FALSE;result=vkGetPhysicalDeviceSurfaceSupportKHR(physical_,queueFamily_,surface_,&present);
+    if(result!=VK_SUCCESS||!present){error="retained queue cannot present to new surface";return false;}
+    std::vector<VkSurfaceFormatKHR> formats;
+    result=list(formats,[&](std::uint32_t* n,VkSurfaceFormatKHR* f){return vkGetPhysicalDeviceSurfaceFormatsKHR(physical_,surface_,n,f);});
+    if(result!=VK_SUCCESS||std::none_of(formats.begin(),formats.end(),[&](const auto& f){return f.format==colorFormat_&&f.colorSpace==colorSpace_;})){
+        error="retained format unavailable on new surface";return false;}
+    if(!createSwapchain(error))return false;
+    newTileSincePresent_=!tiles_.empty();retainedPresentation_=!tiles_.empty();lastPresentLog_={};
+    diag::log("vk surface attached retained tiles=%zu",tiles_.size());return true;
+}
+
 bool VkRenderer::createPipelines(std::string& error) {
     // Shader modules are local: destroyed on every exit path (the destructor does not own them).
     struct Modules {
-        VkDevice device; VkShaderModule m[2]{};
+        VkDevice device; VkShaderModule m[4]{};
         ~Modules() { for (auto x : m) if (x) vkDestroyShaderModule(device, x, nullptr); }
     } modules{device_};
-    const std::uint32_t* code[2] = {kVertexShader, kFragmentShader};
-    const std::size_t sizes[2] = {sizeof kVertexShader, sizeof kFragmentShader};
-    for (int i = 0; i < 2; ++i) {
+    const std::uint32_t* code[4] = {kVertexShader, kFragmentShader,kSolidVertexShader,kSolidFragmentShader};
+    const std::size_t sizes[4] = {sizeof kVertexShader, sizeof kFragmentShader,sizeof kSolidVertexShader,sizeof kSolidFragmentShader};
+    for (int i = 0; i < 4; ++i) {
         VkShaderModuleCreateInfo mi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO}; mi.codeSize = sizes[i]; mi.pCode = code[i];
         const VkResult r = vkCreateShaderModule(device_, &mi, nullptr, &modules.m[i]);
         if (r != VK_SUCCESS) { error = vkError("vkCreateShaderModule", r); return false; }
@@ -348,6 +382,7 @@ bool VkRenderer::createPipelines(std::string& error) {
     // Visual: translucent stroke bends no longer darken from segment overlap. Verification: Vulkan execution in CI.
     auto make = [&](int mode, VkPipeline* out) {
         VkPipelineDepthStencilStateCreateInfo dss{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+        if(mode==4){dss.depthTestEnable=VK_TRUE;dss.depthWriteEnable=VK_TRUE;dss.depthCompareOp=VK_COMPARE_OP_LESS_OR_EQUAL;}
         VkStencilOpState s{}; s.compareMask = 0xff; s.writeMask = 0xff; s.reference = 0;
         s.failOp = VK_STENCIL_OP_KEEP; s.depthFailOp = VK_STENCIL_OP_KEEP;
         if (mode == 0) {
@@ -389,6 +424,13 @@ bool VkRenderer::createPipelines(std::string& error) {
     if (r == VK_SUCCESS) r = make(1, &coverPipe_);
     if (r == VK_SUCCESS) r = make(2, &linePipe_);
     if (r == VK_SUCCESS) r = make(3, &lineMaskPipe_);
+    // Same attachment/layout ownership; only the immutable solid vertex domain and depth policy differ.
+    binding.stride=sizeof(SolidVertex);
+    VkVertexInputAttributeDescription solidAttrs[]={{0,0,VK_FORMAT_R16G16_SNORM,0},{1,0,VK_FORMAT_R16_SNORM,4},
+        {2,0,VK_FORMAT_R8G8_SNORM,6},{3,0,VK_FORMAT_R8G8B8A8_UNORM,8}};
+    vin.vertexAttributeDescriptionCount=4;vin.pVertexAttributeDescriptions=solidAttrs;
+    stages[0].module=modules.m[2];stages[1].module=modules.m[3];
+    if(r==VK_SUCCESS)r=make(4,&solidPipe_);
     if (r != VK_SUCCESS) { error = vkError("vkCreateGraphicsPipelines", r); return false; }
     return true;
 }
@@ -446,12 +488,14 @@ bool VkRenderer::uploadTile(const TileId& id, std::shared_ptr<TileMesh> mesh, in
     t.indexCount = mesh->indices.size();
     t.style = mesh->style;
     t.chunks = mesh->chunks;
+    t.solidChunks=mesh->solid.chunks;t.solidIndexCount=mesh->solid.indices.size();t.heightScale=mesh->solid.heightScale;
     std::memcpy(t.quant, mesh->quant, sizeof t.quant);
     t.styled[styleZoom] = std::move(batches);
     t.indexType = mesh->smallIndices() ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
     const VkDeviceSize vertexBytes = mesh->vertices.size() * sizeof(MeshVertex);   // multiple of 8: indices stay aligned
     t.indexOffset = vertexBytes;
-    const VkDeviceSize bytes = vertexBytes + mesh->indices.size() * (mesh->smallIndices() ? 2 : 4);
+    t.solidVertexOffset=mesh->solidOffset();t.solidIndexOffset=t.solidVertexOffset+mesh->solid.vertices.size()*sizeof(SolidVertex);
+    const VkDeviceSize bytes = mesh->gpuBytes();
     std::size_t batchCount = 0;
     for (const auto& [z, b] : t.styled) batchCount += b.size();
     if (bytes > 0) {
@@ -480,6 +524,11 @@ bool VkRenderer::uploadTile(const TileId& id, std::shared_ptr<TileMesh> mesh, in
             for (std::size_t i = 0; i < mesh->indices.size(); ++i) idx[i] = static_cast<std::uint16_t>(mesh->indices[i]);
         } else {
             std::memcpy(out + vertexBytes, mesh->indices.data(), mesh->indices.size() * 4);
+        }
+        if(!mesh->solid.vertices.empty()) {
+            std::memcpy(out+t.solidVertexOffset,mesh->solid.vertices.data(),mesh->solid.vertices.size()*sizeof(SolidVertex));
+            auto* idx=reinterpret_cast<std::uint16_t*>(out+t.solidIndexOffset);
+            for(std::size_t i=0;i<mesh->solid.indices.size();++i)idx[i]=static_cast<std::uint16_t>(mesh->solid.indices[i]);
         }
         vkUnmapMemory(device_, t.memory);
         t.allocBytes = req.size;
@@ -538,7 +587,7 @@ bool VkRenderer::physicalScissor(const float rect[4], VkRect2D& out) const {
     if (!rotationFor(transform_, rot) || logical_.width == 0 || logical_.height == 0) return false;
     float minX = 1e30f, minY = 1e30f, maxX = -1e30f, maxY = -1e30f;
     for (int i = 0; i < 4; ++i) {
-        const float lx = 2.f * rect[i & 1 ? 2 : 0] / logical_.width - 1.f, ly = 2.f * rect[i & 2 ? 3 : 1] / logical_.height - 1.f;
+        const float lx = 2.f * rect[i & 1 ? 2 : 0] / logical_.width - 1.f, ly = (2.f * rect[i & 2 ? 3 : 1] / logical_.height - 1.f)*camera_.groundCos();
         const float px = (rot[0] * lx + rot[1] * ly + 1.f) * 0.5f * extent_.width;
         const float py = (rot[2] * lx + rot[3] * ly + 1.f) * 0.5f * extent_.height;
         minX = std::min(minX, px); maxX = std::max(maxX, px); minY = std::min(minY, py); maxY = std::max(maxY, py);
@@ -589,7 +638,9 @@ VkRenderer::Result VkRenderer::drawTiles(const std::vector<DrawItem>& items, int
         const auto& t=it->second;VkLabels::Tile text{t.style.get(),{t.quant[0],t.quant[1],t.quant[2],t.quant[3]},
             {item.transform[0],item.transform[1],item.transform[2],item.transform[3]},
             {0,0,static_cast<float>(logical_.width),static_cast<float>(logical_.height)}};
-        if(item.clip)std::copy(item.rect,item.rect+4,text.clip.begin());textTiles.push_back(text);}
+        text.transform[1]*=camera_.groundCos();text.transform[3]*=camera_.groundCos();
+        if(item.clip){std::copy(item.rect,item.rect+4,text.clip.begin());text.clip[1]=(text.clip[1]-logical_.height/2.f)*camera_.groundCos()+logical_.height/2.f;
+            text.clip[3]=(text.clip[3]-logical_.height/2.f)*camera_.groundCos()+logical_.height/2.f;}textTiles.push_back(text);}
     if(!labels_->prepare(f.cmd,frame_,frameNumber_,textTiles,styleZoom,density_,logical_.width,logical_.height,stats.labels,error))return Result::Failed;
     VkClearValue clears[2]{};
     float bg[4]; colorOf(background, bg);
@@ -607,6 +658,7 @@ VkRenderer::Result VkRenderer::drawTiles(const std::vector<DrawItem>& items, int
         const float w = static_cast<float>(logical_.width), h = static_cast<float>(logical_.height);
         rotationFor(transform_, push.rotation);
         push.line[0] = 2.f / w; push.line[1] = 2.f / h;
+        push.view[0]=camera_.groundCos();push.view[1]=camera_.oblique?0.7071067811865475f:0.f;
         VkPipeline bound = VK_NULL_HANDLE;
         // Resolve each item to its GPU tile once; items whose tile is not on the GPU (or whose clip is empty) are skipped.
         // Each item uses its tile's batches for this style zoom, or the nearest style zoom it has (restyle still on its way):
@@ -644,6 +696,19 @@ VkRenderer::Result VkRenderer::drawTiles(const std::vector<DrawItem>& items, int
             push.transform[2] = t[0] * q[2] + t[2]; push.transform[3] = t[1] * q[3] + t[3];
         };
         const auto drawBatch = [&](const DrawBatch& b) {
+            if(b.bounded){
+                // Reuse stencil-then-bounded-cover: avoid thousands of full-tile cover rasters and offscreen draws.
+                // Bounds include one packed-position quantum plus stroke/miter and pixel rounding, in logical pixels.
+                const auto* t=current->item->transform;
+                const float x0=(b.bounds[0]*t[0]+t[2]+1)*w/2,x1=(b.bounds[2]*t[0]+t[2]+1)*w/2;
+                const float y0=(b.bounds[1]*t[1]+t[3]+1)*h/2,y1=(b.bounds[3]*t[1]+t[3]+1)*h/2;
+                const float pad=2*b.halfWidthPt*density_+1+std::max(std::abs(push.transform[0])*w,std::abs(push.transform[1])*h)/65534.f;
+                float rect[]={std::min(x0,x1)-pad,std::min(y0,y1)-pad,std::max(x0,x1)+pad,std::max(y0,y1)+pad};
+                if(current->item->clip){rect[0]=std::max(rect[0],current->item->rect[0]);rect[1]=std::max(rect[1],current->item->rect[1]);
+                    rect[2]=std::min(rect[2],current->item->rect[2]);rect[3]=std::min(rect[3],current->item->rect[3]);}
+                VkRect2D scissor;if(rect[0]>=rect[2]||rect[1]>=rect[3]||!physicalScissor(rect,scissor))return false;
+                vkCmdSetScissor(f.cmd,0,1,&scissor);
+            }
             const VkPipeline pipe = b.kind == DrawBatch::Kind::Stencil ? stencilPipe_ :
                 b.kind == DrawBatch::Kind::Cover || b.kind == DrawBatch::Kind::LineCover ? coverPipe_ :
                 b.kind == DrawBatch::Kind::LineMask ? lineMaskPipe_ : linePipe_;
@@ -681,6 +746,7 @@ VkRenderer::Result VkRenderer::drawTiles(const std::vector<DrawItem>& items, int
                 else if (b.pass == 5) ++stats.detailCrosswalks;
                 else ++stats.detailSurfaces;
             }
+            return true;
         };
         // Purpose: source terrain sits below base land-use fills, exactly as MapFlatLayers orders the flat reference.
         // Contract: independent resource clips; all geometry stays retained. Verification: Actions park/street captures.
@@ -697,16 +763,40 @@ VkRenderer::Result VkRenderer::drawTiles(const std::vector<DrawItem>& items, int
         // Purpose: include style-1 lines as well as style-20 roads in the existing casing/fill passes.
         // Footprint stencil fills/outlines sit above land-use and below streets/text; all resources keep their own clips.
         // Invocation: retained style73 layer; Verification: Actions content counts and city tour screenshots.
-        for(const auto& l:live)if(l.item->id.layer==3)for(const auto& b:*l.batches)if(b.pass==0){use(l);drawBatch(b);if(b.kind==DrawBatch::Kind::Cover)++stats.footprints;}
+        if(!camera_.oblique)for(const auto& l:live)if(l.item->id.layer==3)for(const auto& b:*l.batches)if(b.pass==0){use(l);if(drawBatch(b)&&b.kind==DrawBatch::Kind::Cover)++stats.footprints;}
         // Invocation: every frame's retained batch list. Contract: native PID104 sort spans BOTH sources; each keeps
         // its own resource clip and packed buffer, no extra upload or geometry build. Verification: mixed base CI/tour.
         for (std::uint8_t pass = 1; pass <= 5; ++pass) {
             std::vector<std::pair<const Live*, const DrawBatch*>> run;
             for (const auto& l : live) {
+                if(l.item->id.layer==3)continue; // footprint batches belong solely to pass0;3D has its own indexed pass
+                // Display-only switch: retain source beds/kerbs, skip lane/crosswalk masks AND colour submissions.
+                if (!markingsVisible_ && l.item->id.layer == 2 && (pass == 4 || pass == 5)) continue;
                 for (const auto& b : *l.batches) if (b.pass == pass) run.push_back({&l, &b});
             }
             std::stable_sort(run.begin(), run.end(), [](const auto& a, const auto& b) { return a.second->order < b.second->order; });
             for (const auto& [l, b] : run) { use(*l); drawBatch(*b); }
+        }
+        // Purpose: draw whole border buildings once per retained source, after streets and before billboard names.
+        // Invocation:3D frame. Contract: one existing tile buffer, depth-tested roofs/walls, no upload/style/tessellation;
+        // source physical heights use this latitude's ground metre scale. Verification: actual presented triangle log/tour.
+        if(camera_.oblique) {
+            std::set<TileId> drawn;double depthRange=std::max(w,h)*8.0;
+            const auto pixelsPerMetre=[&](const TileId& id){const double n=std::exp2(id.key.z);
+                const double metres=40075016.686/n/std::cosh(3.141592653589793*(1-2*(id.key.y+0.5)/n));
+                return camera_.pixelsPerWorld()/n/metres;};
+            for(const auto& l:live)if(l.item->id.layer==3)depthRange=std::max(depthRange,l.tile->heightScale*pixelsPerMetre(l.item->id)*4);
+            vkCmdBindPipeline(f.cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,solidPipe_);vkCmdSetScissor(f.cmd,0,1,&full);
+            for(const auto& l:live)if(l.item->id.layer==3&&l.tile->solidIndexCount&&drawn.insert(l.item->id).second){
+                use(l);vkCmdSetScissor(f.cmd,0,1,&full);
+                vkCmdBindVertexBuffers(f.cmd,0,1,&l.tile->buffer,&l.tile->solidVertexOffset);
+                vkCmdBindIndexBuffer(f.cmd,l.tile->buffer,l.tile->solidIndexOffset,VK_INDEX_TYPE_UINT16);
+                push.view[2]=static_cast<float>(l.tile->heightScale*pixelsPerMetre(l.item->id));push.view[3]=static_cast<float>(1/depthRange);
+                std::uint32_t color=0xffd8d5cfu;
+                for(const auto& b:*l.batches)if(b.kind==DrawBatch::Kind::Cover){color=b.argb;break;}
+                colorOf(color,push.color);vkCmdPushConstants(f.cmd,layout_,VK_SHADER_STAGE_VERTEX_BIT|VK_SHADER_STAGE_FRAGMENT_BIT,0,sizeof push,&push);
+                for(const auto& c:l.tile->solidChunks){vkCmdDrawIndexed(f.cmd,c.count,1,c.first,static_cast<std::int32_t>(c.vertexOffset),0);++stats.batches;stats.vertices+=c.count;stats.solidTriangles+=c.count/3;}
+            }
         }
     }
     const VkRect2D textScissor{{0,0},extent_};vkCmdSetScissor(f.cmd,0,1,&textScissor);
@@ -729,6 +819,16 @@ VkRenderer::Result VkRenderer::drawTiles(const std::vector<DrawItem>& items, int
     cpuMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR || suboptimal) return Result::Recreate;
     if (r != VK_SUCCESS) { error = vkError("vkQueuePresentKHR", r); return Result::Failed; }
+    // Purpose: prove same-generation HOME/resume reused the actual presented GPU resources, without an upload.
+    // Invocation: once per attached Surface after a successful frame. Contract: deduplicated IDs, existing auto-upload,
+    // no per-frame/per-tile logging. Verification: startup cache checks require both exact start-source identities.
+    if(retainedPresentation_&&stats.vertices>0){
+        std::set<TileId> reported;
+        for(const auto& item:items)if(hasTile(item.id)&&reported.insert(item.id).second)
+            diag::log("vk retained tile %d/%u/%u %s source=gpu revision=%llu",item.id.key.z,item.id.key.x,item.id.key.y,
+                kMeshLayerNames[item.id.layer],static_cast<unsigned long long>(item.id.revision));
+        retainedPresentation_=false;
+    }
     // CI checks for this line (core-app.yml): newly uploaded tiles reached the screen. At most once per second.
     const auto now = std::chrono::steady_clock::now();
     if (newTileSincePresent_ && stats.vertices > 0 && now - lastPresentLog_ >= std::chrono::seconds(1)) {

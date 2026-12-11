@@ -1,0 +1,23 @@
+# libtess2
+
+Upstream memononen/libtess2 v1.0.3, commit 8dbd6483e920311a58c9af10a10beb278efebc36.
+SGI Free Software License B 2.0, retained in LICENSE.txt.
+Used on tile workers for nonzero roof tessellation, including courtyards/intersections.
+No data source, runtime service, or expanded GPU vertex representation.
+
+8c7b9eae2b2856856970078522d7dd3416ca974f8d6e5610ae04c63622a444ac  Include/tesselator.h
+582c43ef2eb5aba92c6fb92913194a966989ffb044aef5dee0e37590029a86a5  LICENSE.txt
+44c720076808c7cd9921eb7638a5e27c3adddf267383afb49843cd2b03362bfc  Source/bucketalloc.c
+024e5e198f94947f9fbc923ce38a693f49efa0d7f7af69e5010c08d1970086f3  Source/bucketalloc.h
+e8752a23398e5cf9ee7b35daa91c0279f32e050f377bed38d3de852d7c6c92f3  Source/dict.c
+13becb67c070b468dba6a31766751fba74085778eca399a54d844a05f9df71de  Source/dict.h
+1b2ed092634483d7b9fd51c01609a68f1373bb0945b7e660f6abf65c8964ebb6  Source/geom.c
+dfc62f50e25c3ada66c9f1250f22f41b1e0fcafec825ae3310d8bf345accb170  Source/geom.h
+0fa745fb0eb630ade395058e3821f3a4703d324dfb3c0fafbd9f844ef9349a50  Source/mesh.c
+069ecee2567aa9f5265a86e67d898913b868d41917a57d7aa0d26d5e7aadb3d1  Source/mesh.h
+40e45567900745e7949a5d87567241932e5cbc06a973afd8bd9ce9a4d3986e2c  Source/priorityq.c
+22a31b149b8251e9d2bf63ade7386d2392e130b400c16828b3f6e06df7fa94c7  Source/priorityq.h
+5a2f188e47ba6c1dd813c96569f16755c55e3024f5c6b161aacdb0f146d24724  Source/sweep.c
+a53d039fe6601e3259f0a0dd9e13b5e19e49164b5e903e43b4cd66c93de9c008  Source/sweep.h
+8f6ad20e75400bb4e33ee4b2cb6ed4b6b1ef4ff51a7f7916eca65ce0674c3398  Source/tess.c
+91aa51981a2fa515b9699ad3a98968e29fec7856c6221529cb2ca35892d829d7  Source/tess.h

@@ -2,6 +2,8 @@ package com.iosmaps.core
 
 import android.app.ActivityManager
 import android.app.ApplicationExitInfo
+import android.content.Context
+import android.content.SharedPreferences
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
@@ -11,6 +13,7 @@ import android.util.Base64
 import android.view.MotionEvent
 import android.view.SurfaceHolder
 import android.view.SurfaceView
+import android.widget.Switch
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
@@ -19,16 +22,23 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import java.io.File
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 /**
  * MainActivity — the only screen of "iOS Maps Core" (launcher label). Compose shell only: all map work (network, decode,
@@ -155,13 +165,30 @@ private fun forwardTouch(event: MotionEvent) {
 
 @Composable
 private fun CoreScreen() {
+    val app = LocalContext.current.applicationContext
+    var preferences by remember { mutableStateOf<SharedPreferences?>(null) }
+    var markingsVisible by remember { mutableStateOf(true) }
+    var oblique by remember { mutableStateOf(false) }
+    // Purpose: restore the display-only option before the first map surface, without disk reads on the UI thread.
+    // Invocation: screen creation. Contract: platform preferences own persistence; native receives only a boolean.
+    // Verification: Actions toggles/recreates this screen and checks the actual switch and native draw counters.
+    LaunchedEffect(app) {
+        val stored = withContext(Dispatchers.IO) {
+            app.getSharedPreferences("map-display", Context.MODE_PRIVATE).let { Triple(it, it.getBoolean("markings", true), it.getBoolean("oblique", false)) }
+        }
+        NativeCore.setMarkingsVisible(stored.second)
+        markingsVisible = stored.second
+        NativeCore.setOblique(stored.third)
+        oblique = stored.third
+        preferences = stored.first
+    }
     Box(Modifier.fillMaxSize()) {
         // mapSurface — full-screen SurfaceView; native Vulkan draws into it (render thread in core.cpp). Its touch listener
         // only forwards raw pointers (pan / pinch are recognised natively, camera.cpp).
         // Purpose: expose the map by content description; SurfaceView inherits the accessibility class android.view.View.
         // Invocation: GestureTest selects "Map" through UiAutomator. Contract: identity only; touch/surface ownership unchanged.
         // Visual: full-screen map below the status text; no visible label added. Verification: scenario 3 in core-app.yml (CI).
-        AndroidView(modifier = Modifier.fillMaxSize(), factory = { context ->
+        if (preferences != null) AndroidView(modifier = Modifier.fillMaxSize(), factory = { context ->
             SurfaceView(context).apply {
                 contentDescription = "Map"
                 setOnTouchListener { view, event -> forwardTouch(event); if (event.actionMasked == MotionEvent.ACTION_UP) view.performClick(); true }
@@ -175,6 +202,55 @@ private fun CoreScreen() {
             }
         })
         CoreStatus(Modifier.align(Alignment.TopStart))
+        // Purpose: user-controlled2D/3D view, restored before Surface creation; no new work on the UI thread.
+        // Invocation: independent platform Switch, consumes its own touches. Contract: platform preferences persist;
+        // camera synchronization resets finger anchors and demands one frame, never rebuilds retained geometry.
+        // Visual: small white "3D" switch above the lane control. Verification: Actions real click/recreate/3D captures.
+        if (preferences != null) AndroidView(
+            modifier = Modifier.align(Alignment.BottomEnd).padding(end = 8.dp, bottom = 96.dp),
+            factory = { context ->
+                Switch(context).apply {
+                    text = "3D"
+                    contentDescription = "3D buildings"
+                    textSize = 12f
+                    setTextColor(android.graphics.Color.WHITE)
+                    setBackgroundColor(0x99000000.toInt())
+                    val pad = (6 * resources.displayMetrics.density).toInt()
+                    setPadding(pad, pad, pad, pad)
+                    isChecked = oblique
+                    setOnCheckedChangeListener { _, checked ->
+                        oblique = checked
+                        preferences?.edit()?.putBoolean("oblique", checked)?.apply()
+                        NativeCore.setOblique(checked)
+                    }
+                }
+            },
+        )
+        // markingsSwitch — small white labelled switch on translucent black at bottom-right, above system navigation.
+        // Purpose: hide only lane paint/crosswalks immediately. Invocation: real click on this platform Switch.
+        // Contract: its own View consumes touches; no event reaches forwardTouch. Default on; platform apply persists
+        // changes asynchronously in order. Native logs/wakes one frame; immutable tile data and downloads are untouched.
+        // Verification: Actions UI clicks, unchanged camera receipt and off/on draw screenshots.
+        if (preferences != null) AndroidView(
+            modifier = Modifier.align(Alignment.BottomEnd).padding(end = 8.dp, bottom = 48.dp),
+            factory = { context ->
+                Switch(context).apply {
+                    text = "Lanes & crosswalks"
+                    contentDescription = "Lanes & crosswalks"
+                    textSize = 12f
+                    setTextColor(android.graphics.Color.WHITE)
+                    setBackgroundColor(0x99000000.toInt())
+                    val pad = (6 * resources.displayMetrics.density).toInt()
+                    setPadding(pad, pad, pad, pad)
+                    isChecked = markingsVisible
+                    setOnCheckedChangeListener { _, checked ->
+                        markingsVisible = checked
+                        preferences?.edit()?.putBoolean("markings", checked)?.apply()
+                        NativeCore.setMarkingsVisible(checked)
+                    }
+                }
+            },
+        )
     }
 }
 

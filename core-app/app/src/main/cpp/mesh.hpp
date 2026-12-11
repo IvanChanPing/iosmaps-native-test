@@ -67,6 +67,7 @@ struct MeshStyle {
     // Verification: Actions detail fixture and real style-58 captures. Elevated rendering is a separate content path.
     std::vector<std::array<float, 4>> stripes;
     float tileMetres = 1;
+    std::vector<std::array<float,4>> bounds; // kind3 only: one immutable tile-space bounding box per feature
     std::vector<MeshLabel> labels;
     std::vector<LabelPoint> labelPoints;
     std::shared_ptr<const LabelData> text; // platform metrics/looks, prepared on workers after build or disk reload
@@ -76,12 +77,27 @@ struct MeshStyle {
 // Contract: index ranges are contiguous; each index addresses vertexOffset + local index.
 // Verification: CI oversized mesh and disk round-trip checks reconstruct every triangle.
 struct MeshChunk { std::uint32_t first = 0, count = 0, vertexOffset = 0; };
+// Purpose: retain Apple heights/tiers in the same immutable tile as flat footprints.
+// Invocation: source73 worker/cache/Vulkan. Contract: 12-byte vertices, two-byte XYZ, shared UInt16 domains;
+// normal(0,0) identifies roofs, other normals are vertical walls. RGB alpha0 selects native standard-map colour.
+// Verification: Actions courtyard/height/cache assertions and actual 3D tour captures; no display-time mesh work.
+struct SolidVertex { std::int16_t x,y,z; std::int8_t nx,ny; std::uint8_t r,g,b,a; };
+static_assert(sizeof(SolidVertex)==12,"compact building vertex");
+struct SolidRun { std::uint32_t first=0,count=0; std::uint64_t material=0; };
+struct SolidMesh {
+    std::vector<SolidVertex> vertices;
+    std::vector<std::uint32_t> indices;
+    std::vector<MeshChunk> chunks;
+    std::vector<SolidRun> runs;
+    float heightScale=1; // metres = signed normalized Z * scale, common tile domain
+};
 struct TileMesh {
     std::shared_ptr<const MeshStyle> style;
     float quant[4] = {1, 1, 0, 0};                  // tile unit = q * quant[0|1] + quant[2|3], q = int16 / 32767
     std::vector<MeshVertex> vertices;
     std::vector<std::uint32_t> indices;             // widened CPU storage of chunk-local UInt16 values
     std::vector<MeshChunk> chunks;
+    SolidMesh solid;
     // Build evidence (logged once; stored on disk).
     std::uint32_t featuresIn = 0, unmatched = 0, rings = 0, segments = 0;
     std::vector<std::string> unmatchedAttrs;        // per unmatched feature "k:v,k:v" (not stored on disk)
@@ -89,9 +105,13 @@ struct TileMesh {
     std::uint32_t baseLineFeatures = 0, baseLineUnmatched = 0;
     std::vector<std::string> unmatchedBaseLines;
     bool smallIndices() const { return true; }       // partitioned at build time, never widened on the GPU
-    std::size_t gpuBytes() const { return vertices.size() * sizeof(MeshVertex) + indices.size() * (smallIndices() ? 2 : 4); }
+    std::size_t flatBytes() const { return vertices.size()*sizeof(MeshVertex)+indices.size()*2; }
+    std::size_t solidOffset() const { return solid.vertices.empty()?flatBytes():(flatBytes()+15)&~std::size_t{15}; }
+    std::size_t gpuBytes() const { return solidOffset()+solid.vertices.size()*sizeof(SolidVertex)+solid.indices.size()*2; }
 };
 void partitionMesh(TileMesh& mesh);
+void partitionMesh(SolidMesh& mesh);
+SolidMesh buildSolidMesh(const iosmaps::BuildingTopology&,const float quant[4]);
 
 // orderZoom: the zoom whose Apple draw order (PID 104) sorts the index list, so equal-looking neighbours stay adjacent and
 // merge into one draw (the tile's own z). Throws style::StyleError like the stylesheet does.

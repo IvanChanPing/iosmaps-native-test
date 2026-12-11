@@ -8,6 +8,7 @@
 // Verification: CI checks the sheet parses to the last bit of every chapter and that road colours per class equal the
 // independently decoded table in the journal.
 #include <cstddef>
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <stdexcept>
@@ -39,6 +40,10 @@ public:
         std::vector<std::pair<std::uint32_t, std::vector<std::uint8_t>>> raw;   // pid -> value bytes (bit values packed LE)
     };
     Values resolve(int style, const Attrs& attrs, int zoom) const;
+    // Purpose: reuse the retained native road-text eligibility contract, including absent=true predicates.
+    // Invocation: tile-worker label preparation and Actions real-tile checks. Contract: first/end ranges for91/123,
+    // component0/non-alternate PID120 minimum rank; upper252 means unbounded. No geometry or glyph work.
+    std::array<float,2> labelBounds(int style, const Attrs& attrs) const;
 
     std::size_t styleCount() const { return styles_.size(); }
     std::size_t nodeCount() const { return nodes_.size(); }

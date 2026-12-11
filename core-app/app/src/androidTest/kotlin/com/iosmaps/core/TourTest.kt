@@ -1,6 +1,5 @@
 package com.iosmaps.core
 
-import android.content.Intent
 import android.graphics.Point
 import android.os.Debug
 import android.os.Process
@@ -9,6 +8,7 @@ import android.system.Os
 import android.system.OsConstants
 import android.util.Log
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.ext.junit.rules.ActivityScenarioRule
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.uiautomator.By
 import androidx.test.uiautomator.Direction
@@ -19,6 +19,7 @@ import java.io.File
 import kotlin.math.abs
 import kotlin.math.pow
 import org.junit.Test
+import org.junit.Rule
 import org.junit.runner.RunWith
 
 /**
@@ -31,6 +32,7 @@ import org.junit.runner.RunWith
  */
 @RunWith(AndroidJUnit4::class)
 class TourTest {
+    @get:Rule val activity = ActivityScenarioRule(MainActivity::class.java)
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
     private val device = UiDevice.getInstance(instrumentation)
     private val context = instrumentation.targetContext
@@ -143,11 +145,10 @@ class TourTest {
 
     @Test
     fun manhattanTour() {
-        context.startActivity(Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-        val map = checkNotNull(device.wait(Until.findObject(By.desc("Map").pkg(context.packageName)), 30_000))
-        map.setGestureMarginPercentage(0.15f)
+        fun map() = checkNotNull(device.wait(Until.findObject(By.desc("Map").pkg(context.packageName)), 30_000))
+            .also { it.setGestureMarginPercentage(0.15f) }
         // A tiny real pan obtains the initial native camera receipt without assuming the app's start zoom.
-        map.swipe(Direction.LEFT, 0.02f, 1500)
+        map().swipe(Direction.LEFT, 0.02f, 1500)
         phase("z12-start") { zoomTo(12.0) }
         for ((zoom, direction) in listOf(14.0 to Direction.LEFT, 16.0 to Direction.UP, 19.0 to Direction.LEFT)) {
             phase("z${zoom.toInt()}-anchor") {
@@ -156,19 +157,53 @@ class TourTest {
                 // Invocation: z16 transition through real existing map swipes; source camera feedback still gates zoom.
                 // Contract: additive physical input, all out/back blocks and eight-second still checks remain unchanged.
                 // Verification: Actions must show submitted road/place labels and footprint parts, with retained images.
-                if (zoom == 16.0) repeat(8) { map.swipe(Direction.LEFT, 0.8f, 8000) }
+                if (zoom == 16.0) repeat(8) { map().swipe(Direction.LEFT, 0.8f, 8000) }
+            }
+            if (zoom == 16.0) {
+                // Purpose: exercise the real labelled switch over dense street content and restore from platform prefs.
+                // Invocation: physical UI clicks and maintained ActivityScenario recreation, no settings/JNI backdoor.
+                // Contract: camera/gesture route unchanged, native presented counters prove actual off/on draw policy;
+                // both existing eight-second capture windows and the full original tour remain required.
+                val before = camera()
+                phase("markings-off") {
+                    val control = checkNotNull(device.wait(Until.findObject(By.desc("Lanes & crosswalks").pkg(context.packageName)), 30_000))
+                    check(control.isChecked) { "lane/crosswalk option not initially on" }
+                    control.click()
+                    check(device.wait(Until.hasObject(By.desc("Lanes & crosswalks").checked(false)), 30_000))
+                    activity.getScenario().recreate()
+                    check(device.wait(Until.hasObject(By.desc("Lanes & crosswalks").checked(false)), 30_000)) { "option did not restore" }
+                }
+                phase("markings-on") {
+                    checkNotNull(device.findObject(By.desc("Lanes & crosswalks").pkg(context.packageName))).click()
+                    check(device.wait(Until.hasObject(By.desc("Lanes & crosswalks").checked(true)), 30_000))
+                }
+                check(camera() == before) { "switch touches reached the map gesture path" }
+                // Purpose: capture compact roofs/walls and exercise persisted mode through real UI actions.
+                // Contract: UI recreation retains camera/GPU cache; full existing tour continues in2D.
+                // Visual: same dense blocks in oblique3D then flat2D. Verification: report requires actual solid draws.
+                phase("buildings-3d") {
+                    checkNotNull(device.findObject(By.desc("3D buildings").pkg(context.packageName))).click()
+                    check(device.wait(Until.hasObject(By.desc("3D buildings").checked(true)), 30_000))
+                    activity.getScenario().recreate()
+                    check(device.wait(Until.hasObject(By.desc("3D buildings").checked(true)), 30_000))
+                }
+                phase("buildings-2d") {
+                    checkNotNull(device.findObject(By.desc("3D buildings").pkg(context.packageName))).click()
+                    check(device.wait(Until.hasObject(By.desc("3D buildings").checked(false)), 30_000))
+                }
+                check(camera() == before) { "3D switch touches reached map gestures" }
             }
             val reverse = if (direction == Direction.LEFT) Direction.RIGHT else Direction.DOWN
             for ((leg, dir) in listOf("out" to direction, "back" to reverse)) {
                 for (block in 0 until 4) {
                     phase("z${zoom.toInt()}-$leg-$block", leg == "back") {
-                        repeat(4) { map.swipe(dir, 0.8f, 8000) }
+                        repeat(4) { map().swipe(dir, 0.8f, 8000) }
                         // Purpose: inject the same fast physical gesture on this non-scrollable map SurfaceView.
                         // Contract: UiAutomator2.4.1 fling uses swipeRect(reverse(dir),1,8000), then waits five seconds
                         // for a scroll event this custom map does not emit. Preserve its direction, distance and speed
                         // through the public swipe API; native camera receipts and all eight-second still checks remain.
                         // Verification: CI48828818146 records24 such timeouts (120s); rerun the complete tour on Actions.
-                        map.swipe(Direction.reverse(dir), 1.0f, 8000)
+                        map().swipe(Direction.reverse(dir), 1.0f, 8000)
                     }
                 }
             }

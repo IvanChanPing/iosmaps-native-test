@@ -85,6 +85,14 @@ jobs:
           for f in vmp4.hpp vmp4.cpp native_tile.hpp native_tile.cpp; do git show "$OLD:$C/$f" > "$H/old/$f"; done
           FLAGS="-std=c++17 -O2 -ffp-contract=off -Wall -Wextra"
           MESHOPT="$C/third_party/meshoptimizer/indexgenerator.cpp $C/third_party/meshoptimizer/allocator.cpp"
+          # libtess2 is C, compiled as C on this runner only; every mesh owner links its roof builder.
+          TESS_OBJECTS=""
+          for src in "$C"/third_party/libtess2/Source/*.c; do
+            obj="$H/$(basename "$src" .c).o"
+            cc -std=c99 -O2 -c "$src" -o "$obj"
+            TESS_OBJECTS="$TESS_OBJECTS $obj"
+          done
+          MESHOPT="$MESHOPT $C/solid_mesh.cpp $TESS_OBJECTS"
           # mesh.cpp reuses attrValue from the canonical vector decoder; both host mesh consumers need its owner.
           MESH_DECODE="$C/vmp4.cpp $C/vertex_pool.cpp"
           g++ $FLAGS -DCORE_REQUEST -I"$C" core-app/hostcheck/tile_dump.cpp "$C/vmp4.cpp" "$C/vertex_pool.cpp" \
@@ -104,6 +112,8 @@ jobs:
           # Production coverage and mesh owners: regression checks run only on this runner.
           g++ $FLAGS -I"$C" core-app/hostcheck/coverage_check.cpp -o "$H/coverage_check"
           "$H/coverage_check" | tee capture/hostcheck/coverage-check.txt
+          g++ $FLAGS -I"$C" core-app/hostcheck/camera_check.cpp "$C/camera.cpp" -o "$H/camera_check"
+          "$H/camera_check" | tee capture/hostcheck/camera-check.txt
           g++ $FLAGS -I"$C" core-app/hostcheck/mesh_check.cpp "$C/style.cpp" "$C/mesh.cpp" $MESH_DECODE $MESHOPT -lz -o "$H/mesh_check"
           "$H/mesh_check" "$H/style-fixture.styl" "$H/roundtrip.imc" | tee capture/hostcheck/mesh-check.txt
           # Timing A/B on THIS runner (emulator timings vary several-fold per run): style.cpp/scene.cpp of a71475c (before
@@ -116,7 +126,8 @@ jobs:
           # Production source building topology, compact fill/outline cache and native curved-label/collision owners.
           g++ $FLAGS -I"$C" core-app/hostcheck/content_check.cpp "$C/style.cpp" "$C/mesh.cpp" $MESH_DECODE $MESHOPT \
             renderer-core/bldg142.cpp -lz -o "$H/content_check"
-          "$H/content_check" "$H/sheet.styl" capture/hostcheck/tile-s73-15-9651-12312.vmp4 "$H/content.imc" | tee capture/hostcheck/content-check.txt
+          "$H/content_check" "$H/sheet.styl" capture/hostcheck/tile-s73-15-9651-12312.vmp4 "$H/content.imc" \
+            capture/hostcheck/tile-s20-15-9651-12311.vmp4 | tee capture/hostcheck/content-check.txt
           # Same Apple decoder and compact builder as the app: lanes, stripes, UInt16 domains and persistent metadata.
           g++ $FLAGS -I"$C" core-app/hostcheck/detail_check.cpp "$C/style.cpp" "$C/mesh.cpp" "$C/vmp4.cpp" \
             "$C/vertex_pool.cpp" renderer-core/dv3d.cpp renderer-core/tmesh.cpp renderer-core/bldg142.cpp $MESHOPT -lz -o "$H/detail_check"
@@ -251,7 +262,9 @@ jobs:
           # Charter numbers (journal DESIGN CHARTER rules 1, 3, 5): one buffer per tile upload, CPU vertices freed after upload,
           # time from start to the first tile frame logged.
           grep -qE 'vk upload tile [0-9/]+ (base|roads) .*vertices=[1-9].* buffers=1 ms=[0-9.]+ cpu vertex bytes held after upload=0([^0-9]|$)' capture/core-lines.txt || { echo 'upload line lacks buffers=1 / CPU bytes held 0'; exit 1; }
-          if grep -E 'vk upload tile .* buffers=([02-9]|[1-9][0-9])' capture/core-lines.txt; then echo 'a tile used other than one buffer'; exit 1; fi
+          if grep -E 'vk upload tile .* buffers=([2-9]|[1-9][0-9])' capture/core-lines.txt; then echo 'a tile used more than one buffer'; exit 1; fi
+          # Vulkan forbids zero-byte buffers. Only a wholly empty successful source may use zero allocations.
+          if grep -E 'vk upload tile .* buffers=0 ' capture/core-lines.txt | grep -vE ' vertices=0 indices=0 bytes=0 batches=0 buffers=0 '; then echo 'nonempty tile without one buffer'; exit 1; fi
           if grep -E 'cpu vertex bytes held after upload=[1-9]' capture/core-lines.txt; then echo 'CPU vertices kept after upload'; exit 1; fi
           grep -qE 'tile frame ms since start=[0-9]+' capture/core-lines.txt
           # Slice 2: sheet and roads fetched; reconcile each scene's features, unmatched details and representative z16
@@ -340,6 +353,8 @@ jobs:
           CHECK_RECOVERY: ${{ steps.recovery.outcome }}
           CHECK_GESTURES: ${{ steps.gestures.outcome }}
           REQUIRE_CORE_CONTENT: "1"
+          REQUIRE_MARKINGS: "1"
+          REQUIRE_BUILDINGS_3D: "1"
         run: python3 .github/scripts/core_session_report.py capture
 
       # Purpose: make pictures visible from the summary without searching log files.

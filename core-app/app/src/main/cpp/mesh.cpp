@@ -238,7 +238,7 @@ void finishMesh(TileMesh& m, std::shared_ptr<MeshStyle> st, Interner& interner) 
 // Contract: no topology changes; only vertices shared across a 65536-vertex boundary
 // are duplicated. Casing/fill share the same index list. Invalid topology is rejected.
 // Verification: oversized rings/roads and repeated styling in the CI host check.
-void partitionMesh(TileMesh& m) {
+template<class Mesh> void partitionDomain(Mesh& m) {
     if (m.indices.size() % 3) throw style::StyleError("mesh: incomplete triangle");
     // The usual tile already fits one UInt16 domain; preserve its arrays without hashing or copying vertices.
     if (m.vertices.size() <= 65536) {
@@ -247,7 +247,7 @@ void partitionMesh(TileMesh& m) {
         if (!m.indices.empty()) m.chunks.push_back({0, static_cast<std::uint32_t>(m.indices.size()), 0});
         return;
     }
-    std::vector<MeshVertex> vertices;
+    decltype(m.vertices) vertices;
     std::unordered_map<std::uint32_t, std::uint32_t> local;
     m.chunks.clear();
     for (std::size_t i = 0; i < m.indices.size(); i += 3) {
@@ -273,6 +273,8 @@ void partitionMesh(TileMesh& m) {
     }
     m.vertices = std::move(vertices);
 }
+void partitionMesh(TileMesh& m) { partitionDomain(m); }
+void partitionMesh(SolidMesh& m) { partitionDomain(m); }
 
 // Purpose: retain all matched style-1 area and line content in one immutable tile allocation.
 // Invocation: core local worker and legacy scene host adapter. Contract: shared quantization and interner, cover quad
@@ -477,7 +479,8 @@ TileMesh buildDetailMesh(const std::vector<iosmaps::SurfaceMesh>& surfaces, std:
 // Purpose: retain the old chapter142 decoder's XY/ring semantics in the existing compact stencil/stroke owners.
 // Invocation: style73 build worker, once per source generation. Contract: normalize outer/hole winding for nonzero
 // stencil, preserve complete border buildings, and reuse two-vertices-per-point outlines. The reference's no-terrain/
-// zero-roof placeholder filter is retained as an app policy, not claimed as an iOS rule. No roof triangulator is needed.
+// zero-roof placeholder filter is retained as an app policy, not claimed as an iOS rule. Flat roofs use stencil;
+// the same worker adds courtyard-safe12-byte solid roofs/walls through buildSolidMesh before one atomic save.
 // Verification: Actions synthetic courtyard/index/cache tests and live Central Park source tile/screenshots.
 TileMesh buildFootprintMesh(const iosmaps::BuildingTopology& t,std::shared_ptr<const style::Sheet> sheet,int styleIndex) {
     TileMesh m;auto st=newStyle(3,sheet);
@@ -514,13 +517,16 @@ TileMesh buildFootprintMesh(const iosmaps::BuildingTopology& t,std::shared_ptr<c
     for(unsigned i=0;i<4;++i)pushVertex(m,quad[i*2],quad[i*2+1],0,0);m.indices={0,1,2,0,2,3};
     st->attrs={withClient(rings.attrs[1])};st->roadClass={0};
     for(const auto& part:parts){
+        std::array<float,4> bounds{1e30f,1e30f,-1e30f,-1e30f};
         MeshFeature fill;fill.firstIndex=static_cast<std::uint32_t>(m.indices.size());fill.style=styleIndex;fill.attrs=0;fill.source=part.first;
         for(std::uint32_t r=part.first;r<part.first+part.second;++r){const auto range=rings.shapes[r];if(range.count<3)continue;
             const auto hub=static_cast<std::uint32_t>(m.vertices.size());
-            for(std::uint32_t i=0;i<range.count;++i){const auto p=2*std::size_t{range.start+i};pushVertex(m,rings.xy[p],rings.xy[p+1],0,0);}
+            for(std::uint32_t i=0;i<range.count;++i){const auto p=2*std::size_t{range.start+i};pushVertex(m,rings.xy[p],rings.xy[p+1],0,0);
+                bounds[0]=std::min(bounds[0],rings.xy[p]);bounds[1]=std::min(bounds[1],rings.xy[p+1]);
+                bounds[2]=std::max(bounds[2],rings.xy[p]);bounds[3]=std::max(bounds[3],rings.xy[p+1]);}
             for(std::uint32_t i=1;i+1<range.count;++i){m.indices.push_back(hub);m.indices.push_back(hub+i);m.indices.push_back(hub+i+1);}++fill.rings;
         }
-        fill.indexCount=static_cast<std::uint32_t>(m.indices.size())-fill.firstIndex;if(fill.indexCount){st->features.push_back(fill);m.rings+=fill.rings;}
+        fill.indexCount=static_cast<std::uint32_t>(m.indices.size())-fill.firstIndex;if(fill.indexCount){st->features.push_back(fill);st->bounds.push_back(bounds);m.rings+=fill.rings;}
         MeshFeature line;line.firstIndex=static_cast<std::uint32_t>(m.indices.size());line.style=styleIndex;line.source=part.first;
         for(std::uint32_t r=part.first;r<part.first+part.second;++r){const auto range=rings.shapes[r];if(range.count<3)continue;
             const auto first=static_cast<std::uint32_t>(m.vertices.size());
@@ -532,9 +538,9 @@ TileMesh buildFootprintMesh(const iosmaps::BuildingTopology& t,std::shared_ptr<c
             }
             for(std::uint32_t i=0;i<range.count;++i){const auto a=first+i*2;for(auto v:{a,a+1,a+2,a+2,a+1,a+3})m.indices.push_back(v);++m.segments;}
         }
-        line.indexCount=static_cast<std::uint32_t>(m.indices.size())-line.firstIndex;if(line.indexCount)st->features.push_back(line);
+        line.indexCount=static_cast<std::uint32_t>(m.indices.size())-line.firstIndex;if(line.indexCount){st->features.push_back(line);st->bounds.push_back(bounds);}
     }
-    m.style=std::move(st);partitionMesh(m);return m;
+    m.style=std::move(st);partitionMesh(m);m.solid=buildSolidMesh(t,m.quant);return m;
 }
 
 // Purpose: derive material batches for retained areas and lines without changing packed geometry.
@@ -554,9 +560,12 @@ StyledTile styleMesh(const MeshStyle& mesh, int zoom) {
     if(mesh.kind==3){
         // Native standard-map building style4023: PID163 roof,93 outline,97 width; shared geometry is zoom-independent.
         // Invocation: worker restyle/cache reload. Verification: actual sheet provenance and Actions footprint checks.
-        for(const auto& f:mesh.features){const auto& v=resolve(f);std::uint32_t color=0;float width=0;
+        if(mesh.bounds.size()!=mesh.features.size())throw DecodeError("footprint bounds count");
+        for(std::size_t i=0;i<mesh.features.size();++i){const auto& f=mesh.features[i];const auto& v=resolve(f);std::uint32_t color=0;float width=0;
+            const auto firstBatch=out.batches.size();
             if(f.rings){v.colour(163,color);if(visible(color)){out.batches.push_back({DrawBatch::Kind::Stencil,f.firstIndex,f.indexCount,0,0,0,0});out.batches.push_back({DrawBatch::Kind::Cover,0,6,color,0,0,0});}}
             else{v.colour(93,color);v.number(97,width);if(visible(color)&&width>0)out.batches.push_back({DrawBatch::Kind::Line,f.firstIndex,f.indexCount,color,width/2,0,0});}
+            for(auto b=firstBatch;b<out.batches.size();++b){out.batches[b].bounds=mesh.bounds[i];out.batches[b].bounded=true;}
         }
         return out;
     }
@@ -758,6 +767,23 @@ bool writeMesh(const std::string& path, const TileMesh& mesh, std::string& error
         w.put(&st.tileMetres, sizeof st.tileMetres);
         for (const auto& mapping : st.stripes) w.put(mapping.data(), sizeof(float) * 4);
     }
+    // Purpose: persist per-building raster bounds in the same existing durable transaction as geometry.
+    // Invocation: footprint producer v2. Contract: kind3 only, one finite XY box per feature; no extra GPU data.
+    // Verification: Actions exact bounds round trip and rejection of truncated metadata.
+    if(st.kind==3){
+        if(st.bounds.size()!=st.features.size()){error="footprint bounds count";return false;}
+        for(const auto& box:st.bounds)w.put(box.data(),sizeof(float)*4);
+        // SOL1 belongs to this same fsync/rename transaction; no acknowledged flat-only artifact for producer v3.
+        // Invocation: source73 worker. Contract: length-delimited12-byte vertices/UInt16 chunks/material identity.
+        // Verification: Actions exact round trip plus truncation rejection; no secondary save/publication path.
+        const auto& s=mesh.solid;w.u32(0x314c4f53);w.put(&s.heightScale,4);
+        w.u32(static_cast<std::uint32_t>(s.vertices.size()));w.u32(static_cast<std::uint32_t>(s.indices.size()));
+        w.u32(static_cast<std::uint32_t>(s.chunks.size()));w.u32(static_cast<std::uint32_t>(s.runs.size()));
+        w.put(s.vertices.data(),s.vertices.size()*sizeof(SolidVertex));
+        for(auto index:s.indices){if(index>65535){error="solid index width";return false;}const auto v=static_cast<std::uint16_t>(index);w.put(&v,2);}
+        for(const auto& c:s.chunks){w.u32(c.first);w.u32(c.count);w.u32(c.vertexOffset);}
+        for(const auto& run:s.runs){w.u32(run.first);w.u32(run.count);w.put(&run.material,8);}
+    }
     // Purpose: atomically persist complete label metadata alongside its immutable source tile.
     // Invocation: base/road cache writer. Contract: LBL1 is required for the labels-v1 producer;
     // detail bytes stay compatible. Existing sync/rename/directory-sync owns the whole transaction.
@@ -872,6 +898,29 @@ bool readMesh(const std::string& path, std::uint8_t kind, std::shared_ptr<const 
             if (!r.get(mapping.data(), sizeof(float) * 4)) { error = "truncated detail mapping"; return false; }
             for (float v : mapping) if (!std::isfinite(v)) { error = "invalid detail mapping"; return false; }
         }
+    }
+    if(kind==3){
+        if(std::uint64_t{h.features}*16>r.left){error="truncated footprint bounds";return false;}
+        st->bounds.resize(h.features);
+        for(auto& box:st->bounds){
+            if(!r.get(box.data(),sizeof(float)*4)){error="truncated footprint box";return false;}
+            for(float v:box)if(!std::isfinite(v)){error="nonfinite footprint box";return false;}
+            if(box[0]>box[2]||box[1]>box[3]){error="inverted footprint box";return false;}
+        }
+        auto& s=out.solid;std::uint32_t magic=0,nv=0,ni=0,nc=0,nr=0;
+        if(!r.u32(magic)||magic!=0x314c4f53||!r.get(&s.heightScale,4)||!std::isfinite(s.heightScale)||s.heightScale<=0||
+           !r.u32(nv)||!r.u32(ni)||!r.u32(nc)||!r.u32(nr)||std::uint64_t{nv}*12+std::uint64_t{ni}*2+std::uint64_t{nc}*12+std::uint64_t{nr}*16>r.left){error="invalid solid extension";return false;}
+        s.vertices.resize(nv);s.indices.resize(ni);s.chunks.resize(nc);s.runs.resize(nr);
+        r.get(s.vertices.data(),s.vertices.size()*sizeof(SolidVertex));
+        for(auto& index:s.indices){std::uint16_t v=0;r.get(&v,2);index=v;}
+        std::uint64_t next=0;
+        for(auto& c:s.chunks){r.u32(c.first);r.u32(c.count);r.u32(c.vertexOffset);
+            if(c.first!=next||!c.count||c.count%3||next+c.count>ni||c.vertexOffset>INT32_MAX){error="solid chunk range";return false;}
+            for(auto i=next;i<next+c.count;++i)if(std::uint64_t{c.vertexOffset}+s.indices[i]>=nv){error="solid vertex range";return false;}next+=c.count;}
+        if(next!=ni){error="solid chunks incomplete";return false;}next=0;
+        for(auto& run:s.runs){r.u32(run.first);r.u32(run.count);r.get(&run.material,8);
+            if(run.first!=next||!run.count||run.count%3||next+run.count>ni){error="solid material range";return false;}next+=run.count;}
+        if(next!=ni){error="solid materials incomplete";return false;}
     }
     // Purpose: validate the whole retained-label extension before publishing the shared style owner.
     // Invocation: base/road disk load. Contract: lengths are bounded by remaining bytes before allocation;

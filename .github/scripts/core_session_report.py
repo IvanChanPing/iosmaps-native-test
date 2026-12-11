@@ -34,6 +34,12 @@ METRICS = {
     "labels_roads_drawn_max": ("labels draw ", r"roads=(\d+)", max),
     "labels_places_drawn_max": ("labels draw ", r"places=(\d+)", max),
     "footprints_drawn_max": ("footprints draw ", r"parts=(\d+)", max),
+    "oblique_presented_last": ("buildings presented ", r"oblique=(\d+)", lambda values: values[-1]),
+    "solid_triangles_max": ("buildings presented ", r"triangles=(\d+)", max),
+    "solid_triangles_last": ("buildings presented ", r"triangles=(\d+)", lambda values: values[-1]),
+    "markings_visible_last": ("markings presented ", r"visible=(\d+)", lambda values: values[-1]),
+    "markings_lanes_max": ("markings presented ", r"lanes=(\d+)", max),
+    "markings_crosswalks_max": ("markings presented ", r"crosswalks=(\d+)", max),
     "detail_surfaces": ("detail [", r"surfaces=(\d+)", sum),
     "detail_lanes": ("detail [", r"lanes=(\d+)", sum),
     "detail_crosswalks": ("detail [", r"crosswalks=(\d+)", sum),
@@ -64,11 +70,13 @@ def cache_check(warm, after, warm_files="", after_files=""):
     added_keys = set(re.findall(names, after_files)) - old_keys
     changed = (old is not None and new is not None and old != new) or bool(old_keys and added_keys)
     errors = []
-    uploads = [t for t in after if "vk upload tile 14/4823/6158 " in t]
+    # A new Surface can present unchanged GPU buffers directly. Require actual presented IDs, not just a cache count.
+    uploads = [t for t in after if "vk upload tile 14/4823/6158 " in t or
+               (not changed and "vk retained tile 14/4823/6158 " in t and "source=gpu" in t)]
     for layer in ("base", "roads"):
         present = [t for t in uploads if f"6158 {layer} " in t]
-        if not present or (not changed and not any("source=disk" in t for t in present)):
-            errors.append(f"start {layer}: expected {'new-generation upload' if changed else 'disk reuse'}")
+        if not present or (not changed and not any("source=disk" in t or "source=gpu" in t for t in present)):
+            errors.append(f"start {layer}: expected {'new-generation upload' if changed else 'disk or GPU reuse'}")
     if not changed:
         errors.extend(t for t in after if re.search(r"^tile 14/4823/6158 style (1|20) attempt=\d+ start", t)
                       or re.search(r"tile scene \[14/4823/6158 (base|roads)\]", t))
@@ -350,6 +358,20 @@ def main():
         for field in ("labels_roads_drawn_max", "labels_places_drawn_max", "footprints_drawn_max"):
             if not any((row.get(field) or 0) > 0 for row in report["phases"]):
                 report["errors"].append(f"no visible content submissions: {field}")
+    if os.environ.get("REQUIRE_MARKINGS") == "1":
+        phases = {row["name"]: row for row in report["phases"]}
+        off, on = phases.get("markings-off", {}), phases.get("markings-on", {})
+        if (off.get("markings_visible_last"), off.get("markings_lanes_max"), off.get("markings_crosswalks_max")) != (0, 0, 0):
+            report["errors"].append("markings-off: no presented disabled frame with zero lane/crosswalk draws")
+        if on.get("markings_visible_last") != 1:
+            report["errors"].append("markings-on: no presented enabled frame")
+    if os.environ.get("REQUIRE_BUILDINGS_3D") == "1":
+        phases = {row["name"]: row for row in report["phases"]}
+        solid, flat = phases.get("buildings-3d", {}), phases.get("buildings-2d", {})
+        if solid.get("oblique_presented_last") != 1 or (solid.get("solid_triangles_max") or 0) <= 0:
+            report["errors"].append("buildings-3d: no presented oblique roofs/walls")
+        if flat.get("oblique_presented_last") != 0 or flat.get("solid_triangles_last") != 0:
+            report["errors"].append("buildings-2d: no presented flat frame without solids")
     report["schema_version"] = 1
     report["source_commit"] = os.environ.get("GITHUB_SHA")
     report["run_id"] = os.environ.get("GITHUB_RUN_ID")

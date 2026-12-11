@@ -19,6 +19,12 @@ std::string status();
 std::string awaitStatus(const std::string& previous);   // background only; latest changed snapshot while resumed
 void networkChanged();   // the default network became usable: a load waiting to retry tries again now
 void setResumed(bool resumed);   // activity onResume/onPause: network retries only start while resumed
+// Purpose: immediate persisted UI option -> next demanded frame, no tile work. Invocation: NativeCore switch.
+// Contract: atomic display flag and existing bounded uploader; Verification: Actions real UI off/on captures.
+void setMarkingsVisible(bool visible);
+// Purpose: persisted orthographic3D mode; invocation: Kotlin control, atomic camera update/wake only.
+// Contract: no tile rebuild/upload on mode change. Verification: Actions UI/camera/cache/solid draw phases.
+void setOblique(bool enabled);
 // Purpose: wake actual frame demand after background word raster completion, without a timer or UI callback.
 // Invocation: process-owned text worker; same lock/condition as tile arrivals. Verification: Actions label captures.
 void textReady();

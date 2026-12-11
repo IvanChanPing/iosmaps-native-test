@@ -140,7 +140,8 @@ void prepareLabels(MeshStyle& mesh, const std::array<std::uint8_t, 20>& digest) 
     constexpr std::array<std::uint8_t, 20> expected = {0x6c,0xa4,0x2c,0x4a,0xf1,0xf1,0xc5,0x2e,0xa3,0xcf,0xb4,0x9c,0xa5,0xfe,0xb8,0x6c,0x47,0xf8,0xb6,0xd4};
     if (digest != expected) { diag::log("label appearance unavailable for changed stylesheet"); return; }
     auto out = std::make_shared<LabelData>(); out->rows.resize(mesh.labels.size());
-    std::map<std::tuple<std::uint32_t,std::uint32_t,std::uint32_t>, std::array<jint,120>> group;
+    struct Group { std::array<jint,120> values; std::array<float,2> bounds{0,252}; };
+    std::map<std::tuple<std::uint32_t,std::uint32_t,std::uint32_t>, Group> group;
     auto* env = environment();
     for (std::size_t i = 0; i < mesh.labels.size(); ++i) {
         const auto& label = mesh.labels[i];
@@ -157,17 +158,18 @@ void prepareLabels(MeshStyle& mesh, const std::array<std::uint8_t, 20>& digest) 
                 label.style, input.value, static_cast<jint>(label.type), static_cast<jint>(label.rank), static_cast<jint>(label.point))}; checked(env);
             if (!result.value || env->GetArrayLength(static_cast<jintArray>(result.value)) != 120) throw style::StyleError("label profile shape");
             std::array<jint,120> values{}; env->GetIntArrayRegion(static_cast<jintArray>(result.value), 0, 120, values.data()); checked(env);
-            it = group.emplace(key, values).first;
+            Group readyGroup;readyGroup.values=values;
+            if(!label.point)readyGroup.bounds=mesh.sheet->labelBounds(label.style,attrs);
+            it = group.emplace(key, std::move(readyGroup)).first;
         }
         for (int z = 0; z < 24; ++z) {
-            auto& look = out->rows[i][z]; const auto* p = it->second.data() + z * 5;
+            auto& look = out->rows[i][z]; const auto* p = it->second.values.data() + z * 5;
             const float width = number(p[1]); look.height = number(p[2]); look.fill = p[3]; look.halo = p[4];
             if (!std::isfinite(width) || !(width > 0) || !std::isfinite(look.height) || look.height < 0) throw style::StyleError("invalid label look");
             bool visible = z >= static_cast<int>(label.minZoom) && look.height > 0 && (look.fill >> 24);
             if (!label.point) {
-                const auto v = mesh.sheet->resolve(label.style, mesh.attrs[label.attrs], z);
-                float rank = 0; v.number(120, rank);
-                visible = visible && v.integer(91) && v.integer(123) && z >= rank;
+                // Native absent91/123 are true, not zero; resolve the retained first/end interval once per attrs group.
+                visible = visible && z >= it->second.bounds[0] && z < it->second.bounds[1];
             }
             look.visible = visible;
             if (visible) look.word = measured(p[0], width, label.text, label.point ? static_cast<int>(label.type) : 0);

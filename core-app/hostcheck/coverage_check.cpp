@@ -64,6 +64,15 @@ int main() {
         resident.clear(); resident.insert(deep);
         plan = planCoverage(root.parent().parent(), on, {deep});
         require(plan.pieces.size() == 1 && plan.pieces[0].source == deep, "zoom-out discarded committed fine coverage");
+        // Joint lookup: base/road/detail arrive in any order, but an incomplete family never replaces complete coverage.
+        // Invocation: same production selector with complete-family residency; valid-empty siblings count as ready.
+        // Verification: every intermediate arrival keeps exactly one full cover and commits together on the final bit.
+        std::array<std::set<TileKey>,3> layers;
+        for(auto& layer:layers)layer.insert(root.parent());
+        const auto together=[&](const TileKey& k){return std::all_of(layers.begin(),layers.end(),[&](const auto& layer){return layer.count(k)!=0;});};
+        for(unsigned i=0;i<3;++i){layers[i].insert(root);const auto family=planCoverage(root,together,{root.parent()});
+            require(family.missing.empty()&&family.pieces.size()==1,"joint family lost complete fallback");
+            require(family.pieces[0].source==(i==2?root:root.parent()),"partial sibling arrival reached screen");}
         std::cout << "coverage: mixed arrivals, five-level parent, empty, isolation and zoom-out passed\n";
         return 0;
     } catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }

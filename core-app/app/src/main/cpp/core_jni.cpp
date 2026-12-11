@@ -42,6 +42,16 @@ extern "C" JNIEXPORT void JNICALL Java_com_iosmaps_core_NativeCore_setResumed(JN
     iosmaps::core::setResumed(resumed == JNI_TRUE);
 }
 
+// Purpose: pass the UI-owned preference without raster, cache or network work on this caller.
+// Invocation: NativeCore.setMarkingsVisible. Contract: boolean only; Verification: Actions switch UI and native log.
+extern "C" JNIEXPORT void JNICALL Java_com_iosmaps_core_NativeCore_setMarkingsVisible(JNIEnv*, jobject, jboolean visible) {
+    iosmaps::core::setMarkingsVisible(visible == JNI_TRUE);
+}
+// Same short UI boundary as the markings option; camera owns synchronization and pointer re-anchoring.
+extern "C" JNIEXPORT void JNICALL Java_com_iosmaps_core_NativeCore_setOblique(JNIEnv*, jobject, jboolean enabled) {
+    iosmaps::core::setOblique(enabled == JNI_TRUE);
+}
+
 // touch(action, ids, xs, ys): equal-length arrays (checked; at most 10 pointers used).
 extern "C" JNIEXPORT void JNICALL Java_com_iosmaps_core_NativeCore_touch(JNIEnv* env, jobject, jint action, jintArray ids,
                                                                           jfloatArray xs, jfloatArray ys) {

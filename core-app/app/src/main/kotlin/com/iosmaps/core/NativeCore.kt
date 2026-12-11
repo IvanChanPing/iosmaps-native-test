@@ -39,6 +39,12 @@ object NativeCore {
     external fun surface(surface: Surface, width: Int, height: Int)
     /** Surface going away; returns after the render thread released it. */
     external fun surfaceGone()
+    /** Purpose: display-only lane/crosswalk switch; no geometry or network changes.
+     * Invocation: restored preferences or the labelled map control. Contract: short native event/wake only.
+     * Verification: Actions real toggle clicks and submitted detail counters. */
+    external fun setMarkingsVisible(visible: Boolean)
+    /** Persisted45degree oblique view; retained geometry, labels and native input share the same camera. */
+    external fun setOblique(enabled: Boolean)
     /** The default network became usable (MainActivity's network callback): a load waiting in its retry back-off tries now. */
     external fun networkChanged()
     /** MainActivity onResume (true) / onPause (false): network retries only start while the activity is resumed. */

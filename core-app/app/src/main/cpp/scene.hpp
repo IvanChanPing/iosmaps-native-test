@@ -28,6 +28,11 @@ struct DrawBatch {
     // Contract: defaults preserve base/road batches; neither field changes or uploads geometry. Actions detail check.
     std::array<float, 4> stripe{};
     bool widthInTileUnits = false;
+    // Purpose: bound each building's stencil/cover/outline raster work to its own extent, including cache reload.
+    // Invocation: kind3 style batches -> physicalScissor. Contract: tile XY, CPU metadata only; GPU stays8-byte/UInt16.
+    // Verification: Actions courtyard/cache bounds plus full-content software-Vulkan tour.
+    std::array<float,4> bounds{};
+    bool bounded = false;
 };
 struct SceneGeometry {
     std::vector<float> vertices;

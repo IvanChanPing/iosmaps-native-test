@@ -40,7 +40,8 @@ class GestureTest {
     fun panAndPinch() {
         val context = instrumentation.targetContext
         context.startActivity(Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-        val map = device.wait(Until.findObject(By.desc("Map").pkg(context.packageName)), 30_000)
+        // Fresh node per gesture: UiObject2 is bound to one View and may go stale across lifecycle/UI changes.
+        fun map() = (device.wait(Until.findObject(By.desc("Map").pkg(context.packageName)), 30_000)
             ?: run {
                 val failure = IllegalStateException("map surface not found (content description: Map)")
                 try {
@@ -49,24 +50,25 @@ class GestureTest {
                     failure.addSuppressed(dumpFailure)
                 }
                 throw failure
-            }
-        map.setGestureMarginPercentage(0.15f)   // keep fingers off the system gesture edges
+            }).also { it.setGestureMarginPercentage(0.15f) }
+        map() // retain the original required initial lookup and missing-map evidence path
         phase("PHASE3_LOADED", 30_000)
-        map.swipe(Direction.LEFT, 0.6f, 1500)   // pan: content moves left, the camera moves east
+        map().swipe(Direction.LEFT, 0.6f, 1500)   // pan: content moves left, the camera moves east
         phase("PHASE3_PANNED", 15_000)
-        map.pinchOpen(0.8f, 1500)               // zoom in
+        map().pinchOpen(0.8f, 1500)               // zoom in
         phase("PHASE3_ZOOMED_IN", 15_000)
-        map.pinchClose(0.8f, 1500)              // zoom out
-        map.pinchClose(0.8f, 1500)
+        map().pinchClose(0.8f, 1500)              // zoom out
+        map().pinchClose(0.8f, 1500)
         phase("PHASE3_ZOOMED_OUT", 15_000)
         // Stress (user 2026-12-10: the phone build died "when I pushed it too hard"): 12 rounds of fast full pinches, flings
         // and fast swipes in all four directions, back to back, then the app must still be running and showing the map.
         val directions = arrayOf(Direction.LEFT, Direction.UP, Direction.RIGHT, Direction.DOWN)
         for (round in 0 until 12) {
-            map.pinchOpen(1f, 6000)
-            map.fling(directions[round % 4], 8000)
-            map.pinchClose(1f, 6000)
-            map.swipe(directions[(round + 2) % 4], 0.8f, 8000)
+            map().pinchOpen(1f, 6000)
+            // Same physical fling path, without waiting for nonexistent SurfaceView scroll-finished events.
+            map().swipe(Direction.reverse(directions[round % 4]), 1f, 8000)
+            map().pinchClose(1f, 6000)
+            map().swipe(directions[(round + 2) % 4], 0.8f, 8000)
         }
         phase("PHASE3_STRESSED", 10_000)
         // Purpose: expose late tile-arrival regressions with the camera held still.

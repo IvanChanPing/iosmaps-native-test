@@ -82,6 +82,7 @@ ANativeWindow* pendingWindow = nullptr;
 ANativeWindow* currentWindow = nullptr;
 bool resized = false, goneRequested = false, goneDone = false;
 bool dirty = false;   // camera moved or new tile geometry arrived: the render thread draws a frame
+std::atomic<bool> markingsVisible{true}; // UI changes visibility only; immutable source data remains resident
 float density = 1.f;  // screen pixels per point (AConfiguration dpi / 160), set in start()
 Camera camera((START_X + 0.5) / (1 << START_Z), (START_Y + 0.5) / (1 << START_Z), START_ZOOM);   // own mutex
 
@@ -337,7 +338,7 @@ std::string meshPath(const TileId& id, const apple::Manifest& svc) {
     // Invocation: both base/road disk identities; detail caches and immutable GPU geometry format stay unchanged.
     if (id.layer < 2) key += ":labels-v2-chains";
     if (id.layer == 2) key += ":flat-detail-v1";
-    if (id.layer == 3) key += ":footprints-v1";
+    if (id.layer == 3) key += ":buildings-v3-solid";
     char name[128];
     std::snprintf(name, sizeof name, "/%s-%d-%u-%u-%016llx.imc", layerName(id.layer), id.key.z, id.key.x, id.key.y,
                   static_cast<unsigned long long>(fnv1a(key)));
@@ -685,25 +686,71 @@ const char* coverName(Cover c) {
                  default: return "blank"; }
 }
 struct Coverage { std::size_t exact = 0, descendants = 0, ancestorRegions = 0, blankRegions = 0; std::vector<std::string> blankNames; };
-Cover addTileItems(const TileId& id, const CameraState& cam, const VkRenderer& renderer,
-                   const std::vector<TileKey>& retained, std::vector<VkRenderer::DrawItem>& items, Coverage& cov) {
-    const auto plan = planCoverage(id.key, [&](const TileKey& k) { return renderer.hasTile({id.layer, k, id.revision}); }, retained);
-    for (const auto& p : plan.pieces) {
-        VkRenderer::DrawItem it{};
-        it.id = {id.layer, p.source, id.revision};
-        tileTransform(cam, p.source, it.transform);
-        tileScreenRect(cam, p.region, it.rect);
-        it.clip = true;
-        items.push_back(it);
-        if (p.source == id.key) ++cov.exact;
-        else if (p.source.z > id.key.z) ++cov.descendants;
-        else ++cov.ancestorRegions;
+// Purpose: share the reference app's source73 z15-child policy between scheduling and complete-family readiness.
+// Invocation:3D demand at camera15+, including coarse retained cells. Contract: enumerate only the visible cell/view
+// intersection, require advertised exactz15 resources, otherwise retain normal resourceTile semantics; no huge child fanout.
+// Verification: Actions3D captures and complete-family coverage/cache counters.
+std::vector<TileKey> sourceKeys(const apple::Tileset& set,std::uint8_t layer,const TileKey& cell,const CameraState& cam) {
+    std::vector<TileKey> out;
+    if(layer==3&&cam.oblique&&cam.zoom>=15&&cell.z<15&&set.covers(15)) {
+        const double n=32768,cn=std::exp2(cell.z),scale=cam.pixelsPerWorld();
+        const double x0=std::max(double(cell.x)/cn,cam.cx-cam.widthPx/(2*scale));
+        const double x1=std::min((cell.x+1.0)/cn,cam.cx+cam.widthPx/(2*scale));
+        const double y0=std::max(double(cell.y)/cn,cam.cy-cam.groundHeight()/(2*scale));
+        const double y1=std::min((cell.y+1.0)/cn,cam.cy+cam.groundHeight()/(2*scale));
+        if(x0<x1&&y0<y1){const auto index=[&](double v){return static_cast<std::uint32_t>(std::clamp(std::floor(v*n),0.0,n-1));};
+            for(auto y=index(y0);y<=index(std::nextafter(y1,y0));++y)for(auto x=index(x0);x<=index(std::nextafter(x1,x0));++x){
+                int z;std::uint32_t rx,ry;if(apple::resourceTile(set,15,x,y,z,rx,ry)&&z==15)out.push_back({z,rx,ry});}}
+        if(!out.empty())return out;
     }
-    cov.blankRegions += plan.missing.size();
-    if (renderer.hasTile(id)) return Cover::Exact;
-    if (plan.missing.empty()) return Cover::Fallback;
-    if (cov.blankNames.size() < 3) cov.blankNames.push_back(tileName(id));
-    return plan.pieces.empty() ? Cover::Blank : Cover::Partial;
+    int z;std::uint32_t x,y;if(apple::resourceTile(set,cell.z,cell.x,cell.y,z,x,y))out.push_back({z,x,y});return out;
+}
+// Purpose: publish a place's complete source family together, replacing independent layer arrival on screen.
+// Invocation: demanded frame after uploads. Contract: existing disjoint coverage selector with joint-residency lookup;
+// empty successful tiles are ready. Complete fallback remains while siblings load, no fade/timer/whole-view barrier.
+// Verification: Actions delayed siblings, stationary coverage, full-content tour and uploaded phone telemetry.
+void addPlaceItems(const TileKey& key,const CameraState& cam,const VkRenderer& renderer,const apple::Manifest& svc,
+                   std::uint64_t revision,const std::vector<TileKey>& retained,std::vector<TileKey>& selected,
+                   std::vector<VkRenderer::DrawItem>& items,Coverage& cov) {
+    const auto sources=[&](const TileKey& k){
+        std::vector<TileId> ids;
+        for(std::uint8_t layer=0;layer<kMeshLayers;++layer)for(const auto& source:sourceKeys(tilesetFor(svc,layer),layer,k,cam))
+            ids.push_back({layer,source,revision});
+        return ids;
+    };
+    const auto plan=planCoverage(key,[&](const TileKey& k){const auto ids=sources(k);
+        return !ids.empty()&&std::all_of(ids.begin(),ids.end(),[&](const auto& id){return renderer.hasTile(id);});},retained);
+    const auto wanted=sources(key);
+    for(const auto& p:plan.pieces){
+        if(std::find(selected.begin(),selected.end(),p.source)==selected.end())selected.push_back(p.source);
+        for(const auto& id:sources(p.source)){
+            VkRenderer::DrawItem item{};item.id=id;tileTransform(cam,id.key,item.transform);
+            tileScreenRect(cam,p.region,item.rect);
+            if(id.key.z>p.region.z){float sourceRect[4];tileScreenRect(cam,id.key,sourceRect);
+                item.rect[0]=std::max(item.rect[0],sourceRect[0]);item.rect[1]=std::max(item.rect[1],sourceRect[1]);
+                item.rect[2]=std::min(item.rect[2],sourceRect[2]);item.rect[3]=std::min(item.rect[3],sourceRect[3]);}
+            item.clip=true;items.push_back(item);
+            if(std::find(wanted.begin(),wanted.end(),id)!=wanted.end())++cov.exact;
+            else if(p.source.z>key.z)++cov.descendants;else++cov.ancestorRegions;
+        }
+    }
+    cov.blankRegions+=plan.missing.size();
+}
+// Purpose: measure actual presented-source coverage, rather than counting a resident prefetched tile as displayed.
+// Invocation: joint scene and drop/timing observations. Contract: disjoint logical rectangles, view-clipped demand.
+// Verification: Actions exact/fallback/partial coverage and phone wanted-to-present decomposition.
+Cover tileCoverage(const TileId& id,const CameraState& cam,const std::vector<VkRenderer::DrawItem>& items) {
+    float r[4];tileScreenRect(cam,id.key,r);r[0]=std::max(r[0],0.f);r[1]=std::max(r[1],cam.groundTop());
+    r[2]=std::min(r[2],cam.widthPx);r[3]=std::min(r[3],cam.heightPx-cam.groundTop());
+    const double area=std::max(0.f,r[2]-r[0])*double(std::max(0.f,r[3]-r[1]));double covered=0,exact=0;
+    for(const auto& item:items)if(item.id.layer==id.layer){
+        const double overlap=std::max(0.f,std::min(r[2],item.rect[2])-std::max(r[0],item.rect[0]))*
+            double(std::max(0.f,std::min(r[3],item.rect[3])-std::max(r[1],item.rect[1])));
+        covered+=overlap;if(item.id==id)exact+=overlap;
+    }
+    if(area>0&&exact>=area-0.5)return Cover::Exact;
+    if(area>0&&covered>=area-0.5)return Cover::Fallback;
+    return covered>0?Cover::Partial:Cover::Blank;
 }
 
 // ---- process diagnostics (once a second / every 5 s on the render thread) -------------------------------------------
@@ -825,13 +872,14 @@ void renderLoop() {
     std::size_t secUploads = 0, secRestyled = 0, secEvicted = 0, secDrops = 0, secDropsStill = 0, secShown = 0, secBlankMax = 0;
     double secUploadMs = 0, secWaitMax = 0;
     Coverage lastCov;
-    std::vector<TileKey> committed[kMeshLayers];
+    std::vector<TileKey> committedPlaces; // last presented complete families, independent of each source's level
     std::uint64_t committedRevision = 0;
     using Rect = std::array<double, 4>;
     std::vector<Rect> previousRects[kMeshLayers];
     double coveragePct[kMeshLayers] = {}, lostPixels = 0;
     std::size_t lastPending = 0;
     bool wasActive = false;
+    int lastMarkingsPresented = -1;
     Thermal thermal;
     double lastCpuSeconds = processCpuSeconds();
     auto lastCpuAt = Clock::now();
@@ -871,8 +919,9 @@ void renderLoop() {
         }
         const auto loopStart = Clock::now();
         if (takeGone) {
-            renderer.reset();
-            releaseResults(pendingUploads);
+            std::string error;
+            if(renderer&&!renderer->detachSurface(error)){fail("surface detach: "+error);renderer.reset();}
+            if(!renderer)releaseResults(pendingUploads);
             if (oldWindow) ANativeWindow_release(oldWindow);
             std::lock_guard<std::mutex> l(mutex);
             if (currentWindow) ANativeWindow_release(currentWindow);
@@ -881,20 +930,23 @@ void renderLoop() {
             released.notify_all();
             diag::log("render surface released");
             redraw = false;
-            for (auto& layer : committed) layer.clear();
             haveLastCam = false;
             continue;
         }
         if (newWindow) {
-            renderer.reset();
-            for (auto& layer : committed) layer.clear();
+            // Surface lifetime is smaller than the GPU cache lifetime. Only an actual attach failure recreates device data.
+            std::string error;
+            if(renderer&&!renderer->attachSurface(newWindow,error)){
+                diag::log("retained surface attach failed: %s; recreating device",error.c_str());renderer.reset();
+            }
             haveLastCam = false;
             if (oldWindow) ANativeWindow_release(oldWindow);
-            auto r = std::make_unique<VkRenderer>(newWindow);
-            std::string error;
             const auto t0 = Clock::now();
-            if (!r->init(error)) { fail("vulkan: " + error); continue; }
-            renderer = std::move(r);
+            if(!renderer){
+                committedPlaces.clear();lastCover.clear();
+                auto r=std::make_unique<VkRenderer>(newWindow);
+                if(!r->init(error)){fail("vulkan: "+error);continue;}renderer=std::move(r);
+            }
             renderer->setDensity(density);
             std::lock_guard<std::mutex> l(mutex);
             gpuLine = renderer->describe() + " init " + std::to_string(static_cast<int>(msSince(t0))) + " ms";
@@ -903,6 +955,7 @@ void renderLoop() {
             redraw = true;
         }
         if (!renderer) { releaseResults(pendingUploads); redraw = false; continue; }   // no surface: tiles reload from disk later
+        if (!renderer->hasSurface()) { redraw=false; continue; } // retain completed claims until a surface can use them
         if (takeResize) {
             std::string error;
             if (!renderer->recreateSwapchain(error)) { fail("swapchain: " + error); renderer.reset(); releaseResults(pendingUploads); continue; }
@@ -916,14 +969,14 @@ void renderLoop() {
         std::uint64_t revision;
         { std::lock_guard<std::mutex> l(mutex); svc = service; revision = serviceRevision; }
         if (committedRevision != revision) {
-            for (auto& layer : committed) layer.clear();
+            committedPlaces.clear();
             haveLastCam = false; committedRevision = revision;
         }
         // Current viewport wins over the previous scheduling rank after a fast camera move. Obsolete artifacts remain
         // on disk; source-generation mismatch is rejected even when XYZ happens to match a new resource.
         const auto visibleNow = [&](const TileId& id) {
             float rect[4]; tileScreenRect(cam, id.key, rect);
-            return rect[0] < cam.widthPx && rect[1] < cam.heightPx && rect[2] > 0 && rect[3] > 0;
+            return rect[0] < cam.widthPx && rect[1] < cam.heightPx-cam.groundTop() && rect[2] > 0 && rect[3] > cam.groundTop();
         };
         std::stable_sort(pendingUploads.begin(), pendingUploads.end(), [&](const Built& a, const Built& b) {
             const bool av = visibleNow(a.id), bv = visibleNow(b.id);
@@ -991,35 +1044,40 @@ void renderLoop() {
             for (std::uint8_t layer = 0; layer < kMeshLayers; ++layer) {
                 const apple::Tileset& set = tilesetFor(*svc, layer);
                 for (const auto& k : data) {
-                    int rz; std::uint32_t rx, ry;
-                    if (!apple::resourceTile(set, k.z, k.x, k.y, rz, rx, ry)) continue;
-                    const TileKey r{rz, rx, ry};
-                    if (std::find(wanted[layer].begin(), wanted[layer].end(), r) == wanted[layer].end()) wanted[layer].push_back(r);
+                    for(const auto& r:sourceKeys(set,layer,k,cam))
+                        if (std::find(wanted[layer].begin(), wanted[layer].end(), r) == wanted[layer].end()) wanted[layer].push_back(r);
                 }
             }
         }
         // Coverage first (render thread only reads its own renderer): what each wanted tile draws this frame.
         std::vector<VkRenderer::DrawItem> fallback;
+        std::vector<TileKey> selectedPlaces;
         Coverage cov;
         std::map<TileId, Cover> nowCover;
+        if(svc)for(const auto& key:data)addPlaceItems(key,cam,*renderer,*svc,revision,committedPlaces,selectedPlaces,fallback,cov);
         for (std::uint8_t layer = 0; layer < kMeshLayers; ++layer)
-            for (const auto& key : wanted[layer])
-                nowCover[{layer, key, revision}] = addTileItems({layer, key, revision}, cam, *renderer, committed[layer], fallback, cov);
+            for (const auto& key : wanted[layer]){
+                const TileId id{layer,key,revision};const auto cover=tileCoverage(id,cam,fallback);nowCover[id]=cover;
+                if((cover==Cover::Blank||cover==Cover::Partial)&&cov.blankNames.size()<3)cov.blankNames.push_back(tileName(id));
+            }
         const std::size_t fallbackCount = cov.descendants + cov.ancestorRegions;
         std::set<TileId> pins;
         for (const auto& item : fallback) pins.insert(item.id);
+        // Prepared siblings are also in use until their complete family can replace its fallback.
+        for(std::uint8_t layer=0;layer<kMeshLayers;++layer)for(const auto& key:wanted[layer])pins.insert({layer,key,revision});
         // One coarse resource per visible group is requested before fine detail only when there is a hole. Two levels
         // is OUR policy, mapped through Apple's sparse manifest coverage. Keep the prepared coarse resources resident.
         std::vector<TileKey> coarse[kMeshLayers];
-        if (svc) for (std::uint8_t layer = 0; layer < kMeshLayers; ++layer) {
+        if (svc && cov.blankRegions) for (std::uint8_t layer = 0; layer < kMeshLayers; ++layer) {
             const auto& set = tilesetFor(*svc, layer);
-            for (const auto& k : wanted[layer]) {
+            for (const auto& k : data) {
                 TileKey up = k;
                 for (int n = 0; n < 2 && up.z > 1; ++n) up = up.parent();
                 int z; std::uint32_t x, y;
                 if (apple::resourceTile(set, up.z, up.x, up.y, z, x, y)) {
                     const TileKey c{z, x, y};
-                    if (c != k && std::find(coarse[layer].begin(), coarse[layer].end(), c) == coarse[layer].end())
+                    if (std::find(wanted[layer].begin(),wanted[layer].end(),c)==wanted[layer].end() &&
+                        std::find(coarse[layer].begin(), coarse[layer].end(), c) == coarse[layer].end())
                         coarse[layer].push_back(c);
                     pins.insert({layer, c, revision});
                 }
@@ -1027,7 +1085,7 @@ void renderLoop() {
         }
         renderer->pin(pins);
         // Drop detector: a wanted tile drawn exactly last frame and not now (the user's "tiles disappear and reappear").
-        const bool still = haveLastCam && cam.cx == lastCam.cx && cam.cy == lastCam.cy && cam.zoom == lastCam.zoom;
+        const bool still = haveLastCam && cam.cx == lastCam.cx && cam.cy == lastCam.cy && cam.zoom == lastCam.zoom && cam.oblique==lastCam.oblique;
         // Coverage measures resource availability, not background-colour pixels (valid land/empty road tiles count).
         // Disjoint rectangles make lost area detectable even when new arrivals add an equal area elsewhere.
         std::vector<Rect> rects[kMeshLayers];
@@ -1036,12 +1094,12 @@ void renderLoop() {
             return area({std::max(a[0], b[0]), std::max(a[1], b[1]), std::min(a[2], b[2]), std::min(a[3], b[3])});
         };
         for (const auto& item : fallback)
-            rects[item.id.layer].push_back({std::max(0.0, double(item.rect[0])), std::max(0.0, double(item.rect[1])),
-                std::min(double(cam.widthPx), double(item.rect[2])), std::min(double(cam.heightPx), double(item.rect[3]))});
+            rects[item.id.layer].push_back({std::max(0.0, double(item.rect[0])), std::max(double(cam.groundTop()), double(item.rect[1])),
+                std::min(double(cam.widthPx), double(item.rect[2])), std::min(double(cam.heightPx-cam.groundTop()), double(item.rect[3]))});
         for (std::size_t layer = 0; layer < kMeshLayers; ++layer) {
             double covered = 0;
             for (const auto& r : rects[layer]) covered += area(r);
-            coveragePct[layer] = covered * 100.0 / std::max(1.0, double(cam.widthPx) * cam.heightPx);
+            coveragePct[layer] = covered * 100.0 / std::max(1.0, double(cam.widthPx) * cam.groundHeight());
             if (still) for (const auto& old : previousRects[layer]) {
                 double retained = 0;
                 for (const auto& r : rects[layer]) retained += overlap(old, r);
@@ -1069,18 +1127,8 @@ void renderLoop() {
         {
             std::lock_guard<std::mutex> l(mutex);
             ++renderFrame;
-            for (const auto& id : shown) {
-                const auto it = store.find(id);
-                if (it == store.end() || !it->second.waiting) continue;
-                it->second.waiting = false;
-                const double waited = msSince(it->second.wantedSince);
-                ++secShown;
-                secWaitMax = std::max(secWaitMax, waited);
-                if (waited > 1000 && slowLogs < 10) {
-                    ++slowLogs;
-                    diag::log("slow tile %s on screen after ms=%.0f builds=%u", tileName(id).c_str(), waited, it->second.builds);
-                }
-            }
+            // Timing owns current visible demand only: never coarse prefetch, time away from the view, or pause time.
+            for(auto& [id,e]:store)if(!nowCover.count(id))e.waiting=false;
             bool queued = false;
             for (std::uint8_t layer = 0; layer < kMeshLayers; ++layer) {
                 std::vector<TileKey> demand = cov.blankRegions ? coarse[layer] : wanted[layer];
@@ -1109,7 +1157,8 @@ void renderLoop() {
                         else { e.work = Work::Fetch; netJobs.push_back({id, Work::Fetch, -1, nullptr}); }
                         queued = true;
                     }
-                    if (!onGpu && !e.waiting) { e.waiting = true; e.wantedSince = Clock::now(); }
+                    const auto visible=nowCover.find(id);
+                    if(visible!=nowCover.end()&&visible->second!=Cover::Exact&&!e.waiting){e.waiting=true;e.wantedSince=Clock::now();}
                     if (e.work != Work::None) ++pending;
                 }
             }
@@ -1126,6 +1175,7 @@ void renderLoop() {
 
         double cpuMs = 0;
         VkRenderer::FrameStats stats;
+        const bool frameMarkings=markingsVisible.load();renderer->setMarkingsVisible(frameMarkings);renderer->setCamera(cam);
         const auto result = renderer->drawTiles(fallback, targetZoom, 0xFFF9F5EDu, error, cpuMs, stats);
         // Upload backlog draws another frame; all other arrivals and touches wake the condition variable.
         redraw = !pendingUploads.empty() || stats.labels.retry; // bounded atlas transfer/retirement backlog; rasters wake by event
@@ -1138,17 +1188,32 @@ void renderLoop() {
         }
         // Only a presented frame becomes the comparison/continuity baseline. A retry or out-of-date swapchain did not
         // show this camera; treating it as presented would compare rectangles from two different views as stationary.
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            for(const auto& id:shown){auto it=store.find(id);if(it==store.end()||!it->second.waiting)continue;
+                it->second.waiting=false;const double waited=msSince(it->second.wantedSince);++secShown;secWaitMax=std::max(secWaitMax,waited);
+                if(waited>1000&&slowLogs<10){++slowLogs;diag::log("slow tile %s on screen after ms=%.0f builds=%u",tileName(id).c_str(),waited,it->second.builds);}
+            }
+        }
+        // Log the actual presented option, not a newer UI value that may have arrived while this frame waited.
+        if(lastMarkingsPresented!=int(frameMarkings)){
+            lastMarkingsPresented=frameMarkings;diag::log("markings presented visible=%d lanes=%zu crosswalks=%zu",
+                frameMarkings?1:0,stats.detailLanes,stats.detailCrosswalks);
+        }
+        // Purpose: expose actual displayed3D state/geometry through the existing bounded uploader, no polling.
+        // Invocation: successful demanded presentation; contract: emit once per mode change, then existing summary cadence.
+        // Verification: Actions3D/off phases reject a flag-only scene with no solid triangles.
+        static int lastOblique=-1;
+        if(lastOblique!=int(cam.oblique)){
+            lastOblique=cam.oblique;
+            diag::log("buildings presented oblique=%d triangles=%zu",cam.oblique?1:0,stats.solidTriangles);
+        }
         lastCover = std::move(nowCover);
         lastCam = cam;
         haveLastCam = true;
         lastPending = pending;
-        for (std::size_t layer = 0; layer < kMeshLayers; ++layer) {
-            committed[layer].clear();
-            for (const auto& item : fallback)
-                if (item.id.layer == layer && std::find(committed[layer].begin(), committed[layer].end(), item.id.key) == committed[layer].end())
-                    committed[layer].push_back(item.id.key);
-            previousRects[layer] = std::move(rects[layer]);
-        }
+        committedPlaces=std::move(selectedPlaces);
+        for(std::size_t layer=0;layer<kMeshLayers;++layer)previousRects[layer]=std::move(rects[layer]);
         // Eviction AFTER the frame is recorded: a tile drawn this frame or uploaded in the last 2 frames is never dropped.
         const std::size_t keep = kMeshLayers * static_cast<std::size_t>((9 + cam.widthPx / 512) * (9 + cam.heightPx / 512));
         const auto evicted = renderer->evict(keep, kGpuBudget);
@@ -1194,6 +1259,7 @@ void renderLoop() {
             diag::log("labels draw roads=%zu places=%zu quads=%zu pending=%zu atlas MB=%.2f",stats.labels.roads,
                       stats.labels.places,stats.labels.quads,stats.labels.pending,stats.labels.atlasBytes/1048576.0);
             diag::log("footprints draw parts=%zu",stats.footprints);
+            diag::log("buildings presented oblique=%d triangles=%zu",cam.oblique?1:0,stats.solidTriangles);
             diag::log("frames n=%zu cpu ms p50=%.2f max=%.2f zoom=%.2f data z=%d wanted base=%zu roads=%zu drawn=%zu fallback=%zu "
                       "gpu tiles=%zu pending=%zu loop ms p50=%.2f max=%.2f gap max ms=%.0f hitches=%d", secondCpu.size(),
                       secondCpu[secondCpu.size() / 2], secondCpu.back(), cam.zoom, data.empty() ? -1 : data[0].z, wanted[0].size(),
@@ -1376,6 +1442,7 @@ void setResumed(bool value) {
     {
         std::lock_guard<std::mutex> l(mutex);
         resumed = value;
+        if(!value)for(auto& [id,e]:store)e.waiting=false;
         if (value) dirty = true;   // wake a retained surface after an indefinite background wait
         seq = ++traceSeq;   // same lock as admit(): the log order of lifecycle vs admissions is exact
     }
@@ -1420,5 +1487,16 @@ void networkChanged() {
 void textReady() {
     {std::lock_guard<std::mutex> lock(mutex);if(!resumed||!currentWindow)return;dirty=true;}
     changed.notify_all();
+}
+void setMarkingsVisible(bool visible) {
+    if(markingsVisible.exchange(visible)==visible)return;
+    {std::lock_guard<std::mutex> lock(mutex);dirty=true;}
+    diag::log("map markings visible=%d",visible?1:0);
+    changed.notify_all();
+}
+void setOblique(bool enabled) {
+    if(!camera.setOblique(enabled))return;
+    {std::lock_guard<std::mutex> lock(mutex);dirty=true;}
+    diag::log("map oblique enabled=%d",enabled?1:0);changed.notify_all();
 }
 }  // namespace iosmaps::core

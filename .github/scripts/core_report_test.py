@@ -17,6 +17,9 @@ class ReportTest(unittest.TestCase):
         warm = [manifest]
         disk = [f"vk upload tile 14/4823/6158 {layer} source=disk" for layer in ("base", "roads")]
         self.assertEqual(cache_check(warm, disk)["status"], "success")
+        retained = [t.replace("vk upload", "vk retained").replace("source=disk", "source=gpu") for t in disk]
+        self.assertEqual(cache_check(warm, retained)["status"], "success")
+        self.assertEqual(cache_check(warm, retained[:1])["status"], "failure")
         network = [t.replace("source=disk", "source=net") for t in disk]
         self.assertEqual(cache_check(warm, network)["status"], "failure")
         changed = cache_check(warm, [manifest.replace("100", "101"), *network])
@@ -26,6 +29,8 @@ class ReportTest(unittest.TestCase):
         self.assertTrue(renamed["generation_changed"])
 
     def test_optional_fields(self):
+        off = metrics(["markings presented visible=0 lanes=0 crosswalks=0"])
+        self.assertEqual((off["markings_visible_last"], off["markings_lanes_max"], off["markings_crosswalks_max"]), (0, 0, 0))
         values = metrics(["pipeline future=9 blank max=7 still=0", "frames n=3 cpu ms p50=2.5 max=4.5 gap max ms=91"])
         self.assertEqual(values["blank_max"], 7)
         self.assertEqual(values["still_drops_counter"], 0)
@@ -57,6 +62,8 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(metrics(["pipeline gpu MB base=2 roads=3"])["gpu_total_mb_max"], 5)
 
     def test_label_footprint_memory_and_submissions(self):
+        solid = metrics(["buildings presented oblique=1 triangles=123"])
+        self.assertEqual((solid["oblique_presented_last"], solid["solid_triangles_max"]), (1, 123))
         # All five owners participate in one frame's total; emitted draws differ from prepared content.
         values = metrics(["pipeline gpu MB base=2 roads=3 detail MB=7 buildings MB=4 text MB=16.5",
                           "labels draw roads=12 places=3 pending=5 quads=80",

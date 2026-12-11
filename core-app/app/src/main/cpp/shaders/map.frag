@@ -6,6 +6,7 @@ layout(push_constant) uniform Push {
     vec4 color;
     vec4 line;
     vec4 stripe;
+    vec4 view;
 } pc;
 layout(location = 0) in float stripePhase;
 layout(location = 0) out vec4 outColor;

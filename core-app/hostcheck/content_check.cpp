@@ -1,5 +1,5 @@
 // Purpose: exercise the exact source footprint and road-letter/collision owners used by the app.
-// Invocation: Actions only, live.styl real-style73.vmp4 output.imc. Contract: real Apple topology plus a courtyard fixture;
+// Invocation: Actions only, live.styl real-style73.vmp4 output.imc real-style20.vmp4. Contract: real topology/road eligibility;
 // no mocked renderer, unchanged packed geometry across zoom/cache reload. Verification: assertions below, pixels by tour.
 #include "mesh.hpp"
 #include "label_layout.hpp"
@@ -17,21 +17,42 @@ void roundtrip(const TileMesh& m,const char* path){
     std::string error;if(!writeMesh(path,m,error))throw std::runtime_error(error);
     TileMesh loaded;if(!readMesh(path,3,m.style->sheet,loaded,error))throw std::runtime_error(error);
     require(loaded.indices==m.indices&&loaded.vertices.size()==m.vertices.size(),"footprint disk dimensions");
+    require(loaded.style->bounds==m.style->bounds&&loaded.style->bounds.size()==m.style->features.size(),"footprint raster bounds lost");
     require(std::memcmp(m.vertices.data(),loaded.vertices.data(),m.vertices.size()*sizeof(MeshVertex))==0,"footprint disk vertices");
     const auto indices=m.indices;
     for(int z:{12,16,19,14,19}){const auto a=styleMesh(*m.style,z),b=styleMesh(*loaded.style,z);require(a.batches.size()==b.batches.size(),"footprint disk styles");}
-    require(indices==m.indices&&m.gpuBytes()==m.vertices.size()*8+m.indices.size()*2,"footprint zoom rebuilt or expanded");
+    require(indices==m.indices&&m.gpuBytes()==m.solidOffset()+m.solid.vertices.size()*12+m.solid.indices.size()*2,"building zoom rebuilt or expanded");
+    require(loaded.solid.indices==m.solid.indices&&loaded.solid.heightScale==m.solid.heightScale&&loaded.solid.vertices.size()==m.solid.vertices.size(),"solid cache dimensions");
+    require(std::memcmp(loaded.solid.vertices.data(),m.solid.vertices.data(),m.solid.vertices.size()*12)==0,"solid cache bytes");
+    require(loaded.solid.runs.size()==m.solid.runs.size(),"solid materials lost");
+    for(std::size_t i=0;i<m.solid.runs.size();++i)require(loaded.solid.runs[i].material==m.solid.runs[i].material,"solid material identity changed");
 }
 }
 int main(int argc,char** argv){try{
-    require(argc==4,"usage: content_check live.styl style73 output");
+    require(argc==5,"usage: content_check live.styl style73 output style20");
     const auto sheetBytes=bytes(argv[1]);std::shared_ptr<const style::Sheet> sheet=style::Sheet::parse(sheetBytes.data(),sheetBytes.size());
-    iosmaps::BuildingTopology source;source.xyScaleBits=15;
+    iosmaps::BuildingTopology source;source.xyScaleBits=15;source.zScaleBits=8;source.zMin=0;source.zMax=128;
     source.stream={1,0,0,0,0,0, 1,0,100,0, 4,0,0,10,16384,0,10,16384,16384,10,0,16384,10,
                    4,4096,4096,10,12288,4096,10,12288,12288,10,4096,12288,10};
     const auto mesh=buildFootprintMesh(source,sheet);
     require(mesh.rings==2&&mesh.segments==8&&mesh.style->features.size()==2,"courtyard rings or outline missing");
     require(mesh.vertices.size()==32&&mesh.indices.size()==66,"footprint compact topology expanded");
+    require(!mesh.solid.indices.empty()&&std::abs(mesh.solid.heightScale-90)<0.001,"physical building height missing");
+    double roofArea=0;
+    for(const auto& chunk:mesh.solid.chunks)for(unsigned i=chunk.first;i<chunk.first+chunk.count;i+=3){
+        const auto& a=mesh.solid.vertices[chunk.vertexOffset+mesh.solid.indices[i]];
+        const auto& b=mesh.solid.vertices[chunk.vertexOffset+mesh.solid.indices[i+1]];
+        const auto& c=mesh.solid.vertices[chunk.vertexOffset+mesh.solid.indices[i+2]];
+        if(a.nx==0&&a.ny==0&&b.nx==0&&b.ny==0&&c.nx==0&&c.ny==0)
+            roofArea+=std::abs((double(b.x)-a.x)*(double(c.y)-a.y)-(double(c.x)-a.x)*(double(b.y)-a.y))*mesh.quant[0]*mesh.quant[1]/(2*32767.0*32767.0);
+    }
+    require(std::abs(roofArea-0.75)<0.0001,"solid roof courtyard filled");
+    // Same building's upper part must retain its elevation above the common ground, not reset to a short block.
+    auto tier=source;tier.stream[0]=2;tier.buildingMaterials={12345};
+    tier.stream.insert(tier.stream.end(),{0,0,140,0,4,4096,4096,100,12288,4096,100,12288,12288,100,4096,12288,100});
+    const auto tiers=buildFootprintMesh(tier,sheet);
+    require(std::abs(tiers.solid.heightScale-130)<0.001&&tiers.solid.runs.front().material==12345,"upper tier datum/material lost");
+    roundtrip(tiers,argv[3]);
     double area=0;const auto& roof=mesh.style->features.front();
     for(unsigned i=roof.firstIndex;i<roof.firstIndex+roof.indexCount;i+=3){double x[3],y[3];
         for(unsigned j=0;j<3;++j){const auto& v=mesh.vertices[mesh.indices[i+j]];x[j]=v.x/32767.0*mesh.quant[0]+mesh.quant[2];y[j]=v.y/32767.0*mesh.quant[1]+mesh.quant[3];}
@@ -40,6 +61,12 @@ int main(int argc,char** argv){try{
     const auto raw=bytes(argv[2]);const auto chapter=readTileChapter(raw.data(),raw.size(),142);require(!chapter.empty(),"real building chapter missing");
     const auto topology=iosmaps::building_topology(chapter.data(),chapter.size());const auto real=buildFootprintMesh(topology,sheet);
     require(real.rings>0&&real.segments>0,"real footprint content missing");roundtrip(real,argv[3]);
+    // Actual source roads must pass the native absent=true/interval/component-rank owner used by label workers.
+    const auto roadBytes=bytes(argv[4]);const auto roadSource=decodeVectorTile(roadBytes.data(),roadBytes.size(),15);
+    const auto roadMesh=buildRoadMesh(roadSource,sheet,15);unsigned eligible=0;
+    for(const auto& label:roadMesh.style->labels){const auto bounds=sheet->labelBounds(label.style,roadMesh.style->attrs[label.attrs]);
+        if(label.language<=1&&bounds[0]<=15&&15<bounds[1])++eligible;}
+    require(eligible>0,"all real road names hidden by native eligibility");
     // Connected same-name blocks join through the straightest branch, reverse endpoints and share languages' XY.
     // Invocation: production builder; contract: the perpendicular branch stays separate and survives disk reload.
     VectorTile roads;roads.lines.attrs={{},{{1,2}}};
@@ -61,5 +88,5 @@ int main(int argc,char** argv){try{
     require(!roadLetters({{{0,0}},{{50,0}},{{50,50}}},{0,40,80},1,letters),"sharp-bend name accepted");
     LabelCollision collision;collision.reset(12,100,100);
     require(collision.admit({0,0,10,10})&&collision.admit({10,0,20,10})&&!collision.admit({9,0,11,10}),"strict label collision");
-    std::remove(argv[3]);std::cout<<"content: source footprints rings="<<real.rings<<" vertices="<<real.vertices.size()<<" gpu_bytes="<<real.gpuBytes()<<"; courtyard/cache/layout/collision passed\n";return 0;
+    std::remove(argv[3]);std::cout<<"content: source footprints rings="<<real.rings<<" vertices="<<real.vertices.size()<<" gpu_bytes="<<real.gpuBytes()<<" eligible_roads="<<eligible<<"; courtyard/cache/layout/collision passed\n";return 0;
 }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}
