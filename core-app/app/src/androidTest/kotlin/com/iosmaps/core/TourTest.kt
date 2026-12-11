@@ -2,6 +2,7 @@ package com.iosmaps.core
 
 import android.content.Intent
 import android.graphics.Point
+import android.os.Debug
 import android.os.Process
 import android.os.SystemClock
 import android.system.Os
@@ -111,6 +112,35 @@ class TourTest {
         Log.i("coreci", "TOUR_END $name camera=${camera().joinToString(",")}")
     }
 
+    // Purpose: identify Java/UI method stacks behind the existing per-thread CPU measurements.
+    // Invocation: AFTER TOUR_DONE, so sampling overhead never enters the named comparison phases.
+    // Contract: platform sampling, 8 MiB bound, 1 ms interval, one active pan sequence plus an eight-second still window;
+    // always stop/flush on failure. The collector exports this exact private test artifact automatically.
+    // Verification: Actions requires a nonempty trace; inspect its main TID separately from instrumentation/native waits.
+    private fun sampleMainThread() {
+        val trace = File(context.filesDir, "tour-main-thread.trace")
+        Log.i("coreci", "PROFILE_BEGIN pid=$pid file=${trace.name} intervalUs=1000 bufferBytes=8388608")
+        Debug.startMethodTracingSampling(trace.absolutePath, 8 * 1024 * 1024, 1000)
+        try {
+            val map = checkNotNull(device.findObject(By.desc("Map").pkg(context.packageName)))
+            map.setGestureMarginPercentage(0.15f)
+            cpu()
+            repeat(2) {
+                map.swipe(Direction.LEFT, 0.6f, 6000)
+                map.swipe(Direction.RIGHT, 0.6f, 6000)
+            }
+            Log.i("coreci", "PROFILE_STILL pid=$pid")
+            repeat(4) {
+                SystemClock.sleep(2_000) // bounded CPU/stack observation window, not a readiness delay
+                cpu()
+            }
+        } finally {
+            Debug.stopMethodTracing()
+            Log.i("coreci", "PROFILE_END pid=$pid bytes=${trace.length()}")
+        }
+        check(trace.isFile && trace.length() > 0) { "method sample was not written" }
+    }
+
     @Test
     fun manhattanTour() {
         context.startActivity(Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
@@ -135,5 +165,6 @@ class TourTest {
         phase("z19-revisit", true) { zoomTo(19.0) }
         phase("z12-finish", true) { zoomTo(12.0) }
         Log.i("coreci", "TOUR_DONE pid=$pid")
+        sampleMainThread()
     }
 }

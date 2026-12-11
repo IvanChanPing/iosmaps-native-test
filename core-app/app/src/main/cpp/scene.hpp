@@ -35,7 +35,7 @@ struct SceneStats {
     std::vector<std::string> roadClasses;   // "class=<attr 1> features=<n> fill=#rrggbb casing=#rrggbb z16 fill=... casing=..."
     std::vector<std::string> unmatchedPolygons;   // attribute list of every area feature no style matched (not drawn)
 };
-// base = style-1 tile (land/water/land-cover polygons; its own road lines are replaced), roads = style-20 tile of the same key.
+// base = style-1 tile (land/water/land-cover polygons and lines), roads = style-20 tile of the same key.
 // zoom = integer style zoom (the tile zoom until the camera slice). Unmatched / fully transparent features are skipped and
 // counted. Areas: PID 92 colour in PID 104 order, nonzero stencil fill. Roads: casing pass (PID 93, width 94 + 2 x 97) then
 // fill pass (PID 92, width 94), both in PID 104 order; widths are points (JOURNAL "SLICE 2 design", assumption labelled).

@@ -19,11 +19,8 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -31,7 +28,6 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
-import kotlinx.coroutines.delay
 import java.io.File
 
 /**
@@ -65,6 +61,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         // Built tiles live in the app's cache folder (Android may clear it when storage is low; the map then downloads again).
         NativeCore.start(assets, Build.MODEL, BuildConfig.DIAG_URL, BuildConfig.BUILD_ID, File(cacheDir, "tiles").absolutePath)
+        NativeCore.observeStatus()
         installJavaCrashNote()
         if (savedInstanceState == null) Thread({ reportPreviousExits() }, "exit-report").start()
         getSystemService(ConnectivityManager::class.java).registerDefaultNetworkCallback(networkWatch)
@@ -158,9 +155,6 @@ private fun forwardTouch(event: MotionEvent) {
 
 @Composable
 private fun CoreScreen() {
-    var status by remember { mutableStateOf("") }
-    // Status text refresh: twice a second from the native core (stage, timings). Not per frame.
-    LaunchedEffect(Unit) { while (true) { status = NativeCore.status(); delay(500) } }
     Box(Modifier.fillMaxSize()) {
         // mapSurface — full-screen SurfaceView; native Vulkan draws into it (render thread in core.cpp). Its touch listener
         // only forwards raw pointers (pan / pinch are recognised natively, camera.cpp).
@@ -180,12 +174,22 @@ private fun CoreScreen() {
                 })
             }
         })
-        // statusText — small white monospace-ish text on a translucent black box, top-left: native stage + timings.
-        BasicText(
-            status,
-            style = TextStyle(color = Color.White, fontSize = 11.sp),
-            modifier = Modifier.align(Alignment.TopStart).padding(top = 40.dp, start = 8.dp)
-                .background(Color(0x99000000)).padding(6.dp),
-        )
+        CoreStatus(Modifier.align(Alignment.TopStart))
     }
+}
+
+/** Purpose: isolate status recomposition from the native map surface.
+ * Invocation: CoreScreen's top-left overlay. Contract: collects the existing conflated native event stream; no timer,
+ * JNI call, or map mutation on the UI thread. Native foreground admission suppresses background publications.
+ * Visual: unchanged small white 11sp text on translucent black, 40dp from top and 8dp from left.
+ * Verification: Actions startup/resume screenshots and per-thread tour CPU samples. */
+@Composable
+private fun CoreStatus(modifier: Modifier) {
+    val status by NativeCore.statusText.collectAsState()
+    BasicText(
+        status,
+        style = TextStyle(color = Color.White, fontSize = 11.sp),
+        modifier = modifier.padding(top = 40.dp, start = 8.dp)
+            .background(Color(0x99000000)).padding(6.dp),
+    )
 }

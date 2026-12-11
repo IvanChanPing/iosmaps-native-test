@@ -3,6 +3,7 @@
 // more than 65536 vertices, exact triangle preservation through disk reload and restyling.
 // Verification: byte comparisons, index limits and truncated-file rejection below.
 #include "mesh.hpp"
+#include <algorithm>
 #include <cstring>
 #include <fstream>
 #include <iostream>
@@ -29,7 +30,8 @@ int main(int argc, char** argv) {
         require(argc == 3, "usage: mesh_check fixture.styl output.imc");
         std::ifstream in(argv[1], std::ios::binary);
         const std::vector<std::uint8_t> bytes{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
-        auto sheet = style::Sheet::parse(bytes.data(), bytes.size());
+        // Keep the parsed sheet shared by the built and reloaded meshes, as the production loader does.
+        std::shared_ptr<const style::Sheet> sheet = style::Sheet::parse(bytes.data(), bytes.size());
         VectorTile tile;
         tile.lines.attrs = {{}, {{1, 2}}};
         for (unsigned i = 0; i < 40000; ++i) {
@@ -59,6 +61,33 @@ int main(int argc, char** argv) {
         require(triangles.size() == restored.size() &&
                 std::memcmp(triangles.data(), restored.data(), restored.size() * sizeof(MeshVertex)) == 0, "disk changed triangles");
         require(loaded.gpuBytes() == loaded.vertices.size() * 8 + loaded.indices.size() * 2, "GPU payload is not UInt16");
+        // Purpose: cover the formerly omitted style-1 lines through the same packed/disk owners as polygons.
+        // Invocation: this Actions fixture; contract: an out-of-tile line extends the shared quantization box, both
+        // geometry kinds survive chunking/restyling/reload, and casing/fill remain separate draw passes.
+        VectorTile base = tile;
+        base.lines.xy[0] = -0.25f;
+        base.polygons.xy = {0, 0, 1, 0, 0, 1};
+        base.polygons.shapes = {{0, 3}};
+        base.polygons.shapeAttrs = {1};
+        base.polygons.attrs = {{}, {{1, 2}}};
+        const auto mixed = buildAreaMesh(base, sheet, 14);
+        require(mixed.rings == 1 && mixed.segments == 39999 && mixed.baseLineFeatures == 1, "base line content missing");
+        require(mixed.quant[2] - mixed.quant[0] <= -0.25f, "base line escaped shared quantization");
+        require(mixed.indices.size() == mesh.indices.size() + 9, "mixed area/line triangle count");
+        const auto mixedTriangles = expand(mixed);
+        for (int zoom : {5, 14, 20, 14, 5}) {
+            const auto styled = styleMesh(*mixed.style, zoom);
+            for (unsigned pass : {0u, 1u, 2u})
+                require(std::any_of(styled.batches.begin(), styled.batches.end(),
+                                   [pass](const auto& b) { return b.pass == pass; }), "mixed base pass missing");
+        }
+        if (!writeMesh(argv[2], mixed, error) || !readMesh(argv[2], 0, sheet, loaded, error)) throw std::runtime_error(error);
+        const auto mixedRestored = expand(loaded);
+        require(mixedTriangles.size() == mixedRestored.size() &&
+                std::memcmp(mixedTriangles.data(), mixedRestored.data(), mixedRestored.size() * sizeof(MeshVertex)) == 0,
+                "mixed base disk changed triangles");
+        require(loaded.style->features.size() == 2 && loaded.style->features[0].rings == 1 &&
+                loaded.style->features[1].rings == 0, "mixed base disk lost geometry kind");
         { std::ofstream bad(argv[2], std::ios::binary | std::ios::trunc); bad << "IMC2"; }
         require(!readMesh(argv[2], 1, sheet, loaded, error), "truncated cache accepted");
         std::remove(argv[2]);

@@ -60,3 +60,11 @@ extern "C" JNIEXPORT void JNICALL Java_com_iosmaps_core_NativeCore_log(JNIEnv* e
 extern "C" JNIEXPORT jstring JNICALL Java_com_iosmaps_core_NativeCore_status(JNIEnv* env, jobject) {
     return env->NewStringUTF(iosmaps::core::status().c_str());
 }
+
+// Purpose: bridge native status notifications to the process-owned Kotlin observer, never the main thread.
+// Invocation: NativeCore.observeStatus. Contract: convert previous text before waiting; no retained JNI local references
+// cross threads and no Activity is captured. Verification: Actions Kotlin/native linkage plus foreground/resume scenarios.
+extern "C" JNIEXPORT jstring JNICALL Java_com_iosmaps_core_NativeCore_awaitStatus(JNIEnv* env, jobject, jstring previous) {
+    const auto value = iosmaps::core::awaitStatus(text(env, previous));
+    return env->NewStringUTF(value.c_str());
+}

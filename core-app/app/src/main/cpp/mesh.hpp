@@ -2,7 +2,7 @@
 // mesh — build-once tile geometry for iOS Maps Core (2026-12-10, user: "build the tile once and store it so it never has to
 // be built again"; "never convert it into anything more than" iOS's compact form).
 //
-// What it is: one decoded Apple tile (style 1 areas or style 20 roads) turned ONCE into a compact GPU form that never depends
+// What it is: one decoded Apple tile (style 1 areas/lines or style 20 roads) turned ONCE into a compact GPU form that never depends
 // on the zoom it is shown at:
 //  - 8-byte vertex: position as two signed 16-bit normalized integers (R16G16_SNORM, mandatory vertex format in Vulkan,
 //    spec "Mandatory Format Support: 16-bit Components") over the tile's own bounding box, plus a 16-bit normalized
@@ -34,11 +34,11 @@ struct MeshFeature {
     std::int32_t style = -1;                        // matched style index in MeshStyle::sheet
     std::uint32_t attrs = 0;                        // index into MeshStyle::attrs
     std::uint32_t source = 0;                       // feature number in the decoded tile (logs)
-    std::uint32_t rings = 0;                        // areas: rings drawn for this feature
+    std::uint32_t rings = 0;                        // positive = area rings; zero = line geometry (including base lines)
 };
 // The zoom-independent description styleMesh needs. Small (KB); kept with the GPU tile after the vertices are uploaded.
 struct MeshStyle {
-    std::uint8_t kind = 0;                          // 0 = areas (style-1 tile), 1 = roads (style-20 tile)
+    std::uint8_t kind = 0;                          // 0 = base areas/lines (style 1), 1 = roads (style 20)
     std::shared_ptr<const style::Sheet> sheet;      // the sheet the style indices belong to
     std::vector<MeshFeature> features;              // in index-list order
     std::vector<style::Attrs> attrs;                // distinct attribute lists, client attributes merged
@@ -58,6 +58,9 @@ struct TileMesh {
     // Build evidence (logged once; stored on disk).
     std::uint32_t featuresIn = 0, unmatched = 0, rings = 0, segments = 0;
     std::vector<std::string> unmatchedAttrs;        // per unmatched feature "k:v,k:v" (not stored on disk)
+    // Build-only base-line evidence, separate from the existing polygon counters; geometry/attrs/rings persist normally.
+    std::uint32_t baseLineFeatures = 0, baseLineUnmatched = 0;
+    std::vector<std::string> unmatchedBaseLines;
     bool smallIndices() const { return true; }       // partitioned at build time, never widened on the GPU
     std::size_t gpuBytes() const { return vertices.size() * sizeof(MeshVertex) + indices.size() * (smallIndices() ? 2 : 4); }
 };
@@ -70,11 +73,11 @@ TileMesh buildRoadMesh(const VectorTile& roads, std::shared_ptr<const style::She
 
 struct StyledTile {
     std::vector<DrawBatch> batches;                 // first/count are INDEX ranges
-    std::size_t features = 0, invisible = 0;
+    std::size_t features = 0, invisible = 0, baseLineInvisible = 0;
     std::vector<std::string> roadClasses;           // "class=<attr 1> features=<n> fill=#.. casing=#.. z16 fill=#.. casing=#.."
 };
 // Areas: per visible feature a Stencil batch (its fans) + a Cover batch (indices 0..5 = tile quad), stable-sorted by order.
-// Roads: casing pass then fill pass; opaque features with the same look and adjacent index ranges share one batch;
+// Lines in either source: casing pass then fill pass; opaque features with the same look and adjacent ranges share one batch;
 // translucent ones get LineMask + LineCover over the same range.
 StyledTile styleMesh(const MeshStyle& mesh, int zoom);
 

@@ -69,11 +69,12 @@ using Clock = std::chrono::steady_clock;
 double msSince(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
 
 std::mutex mutex;
-std::condition_variable changed, released;
+std::condition_variable changed, released, statusChanged;
 bool started = false;
 bool renderRunning = false;   // the render thread exists (guarded by mutex)
 // Status (guarded by mutex).
 std::string stage = "starting", loadLine, tileLine, decodeLine, gpuLine, frameLine, errorLine;
+std::string publishedStatus = "iOS Maps Core — starting";
 // Render-thread inputs (guarded by mutex).
 ANativeWindow* pendingWindow = nullptr;
 ANativeWindow* currentWindow = nullptr;
@@ -140,11 +141,25 @@ std::uint64_t networkEpoch = 0;   // bumped by networkChanged(); wakes getWithRe
 bool resumed = false;             // MainActivity between onResume and onPause; requests only start while true (guarded by mutex)
 std::uint64_t traceSeq = 0;       // orders lifecycle changes and request admissions in the log (guarded by mutex)
 
-void setStage(const std::string& s) { std::lock_guard<std::mutex> l(mutex); stage = s; }
+// Purpose: publish the small status overlay only when its source changes, without a UI timer or JNI callback.
+// Invocation: stage/error/source events and bounded render summaries; caller holds mutex.
+// Contract: one latest snapshot, no queue; the process-owned Kotlin waiter sleeps on statusChanged and reads only while
+// resumed. Tile/CPU detail is coalesced by the render summary, never formatted or sent to Compose every frame.
+// Verification: Actions startup/recovery/tour exercise foreground, pause and retained-state delivery.
+void publishStatusLocked() {
+    std::string s = "iOS Maps Core — " + stage;
+    for (const auto* line : {&loadLine, &tileLine, &decodeLine, &gpuLine, &frameLine, &errorLine})
+        if (!line->empty()) s += "\n" + *line;
+    if (s == publishedStatus) return;
+    publishedStatus = std::move(s);
+    statusChanged.notify_one();
+}
+void setStage(const std::string& s) { std::lock_guard<std::mutex> l(mutex); stage = s; publishStatusLocked(); }
 void fail(const std::string& what) {
     diag::log("ERROR %s", what.c_str());
     std::lock_guard<std::mutex> l(mutex);
     errorLine = what; stage = "failed";
+    publishStatusLocked();
 }
 
 // Keeps retrying transient failures until they succeed, so a network blip at start-up never leaves the map empty
@@ -200,6 +215,7 @@ net::Response getWithRetry(const std::string& url, const net::Headers& headers, 
         const int waitS = std::min(15, 1 << std::min(attempt - 1, 4));
         std::unique_lock<std::mutex> l(mutex);
         stage = std::string(what) + ": retry " + std::to_string(attempt) + " (" + r.error.substr(0, 60) + ")";
+        publishStatusLocked();
         if (!cancel) changed.wait_for(l, std::chrono::seconds(waitS), [&] { return networkEpoch != epoch; });
         else {
             // Purpose: release obsolete retries while retaining the existing backoff for useful requests.
@@ -284,6 +300,7 @@ bool refreshService(std::array<std::uint8_t, SHA_DIGEST_LENGTH>& sheetDigest) {
         for (auto& [id, e] : store) { e.failed = false; e.diskMiss = false; }
         stage = "drawing";
         dirty = true;
+        publishStatusLocked();
     }
     changed.notify_all();
     return true;
@@ -303,6 +320,9 @@ std::string meshPath(const TileId& id, const apple::Manifest& svc) {
     std::string key = set.endpoint + ":" + set.query + ":" + set.version + ":" + std::to_string(set.style) + ":";
     for (const auto b : svc.stylesheetSha1) { char t[3]; std::snprintf(t, sizeof t, "%02x", b); key += t; }
     key += ":IMC2";
+    // Producer identity changes only for the base layer: old area-only meshes lack tag-31 geometry.
+    // Keep the compatible IMC2 layout and all road cache entries; old base files age out by the existing cache policy.
+    if (id.layer == 0) key += ":base-lines-v1";
     char name[128];
     std::snprintf(name, sizeof name, "/%s-%d-%u-%u-%016llx.imc", layerName(id.layer), id.key.z, id.key.x, id.key.y,
                   static_cast<unsigned long long>(fnv1a(key)));
@@ -371,6 +391,13 @@ std::shared_ptr<TileMesh> buildMesh(const TileId& id, const std::vector<std::uin
         for (const auto& attrs : mesh->unmatchedAttrs) ++unmatchedCounts[attrs];
         for (const auto& [attrs, count] : unmatchedCounts)
             diag::log("style [%s] unmatched polygon attrs=%s count=%zu", name.c_str(), attrs.c_str(), count);
+        // Build-only evidence through the existing bounded uploader; do not fold line counts into polygon statistics.
+        diag::log("base lines [%s] features=%u unmatched=%u invisible=%zu segments=%u", name.c_str(),
+                  mesh->baseLineFeatures, mesh->baseLineUnmatched, styled.baseLineInvisible, mesh->segments);
+        unmatchedCounts.clear();
+        for (const auto& attrs : mesh->unmatchedBaseLines) ++unmatchedCounts[attrs];
+        for (const auto& [attrs, count] : unmatchedCounts)
+            diag::log("base lines [%s] unmatched attrs=%s count=%zu", name.c_str(), attrs.c_str(), count);
     } else {
         diag::log("style [%s] zoom=%d roads features=%u unmatched=%u invisible=%zu", name.c_str(), zoom, mesh->featuresIn,
                   mesh->unmatched, styled.invisible);
@@ -381,6 +408,8 @@ std::shared_ptr<TileMesh> buildMesh(const TileId& id, const std::vector<std::uin
               mesh->indices.size(), mesh->gpuBytes());
     mesh->unmatchedAttrs.clear();
     mesh->unmatchedAttrs.shrink_to_fit();
+    mesh->unmatchedBaseLines.clear();
+    mesh->unmatchedBaseLines.shrink_to_fit();
     return mesh;
 }
 
@@ -719,6 +748,7 @@ void renderLoop() {
     std::vector<double> secondCpu, secondLoop;
     std::size_t secondFallbackMax = 0;
     auto secondStart = Clock::now();
+    auto lastStatusAt = Clock::time_point{};
     bool loggedFirstTileFrame = false;
     // Build-once change 2026-12-10: results wait here and are uploaded within kUploadBudgetMs per frame; the drop detector
     // compares each wanted tile's coverage with the previous frame ("tile drop" = it was drawn exactly and now is not).
@@ -738,6 +768,7 @@ void renderLoop() {
     using Rect = std::array<double, 4>;
     std::vector<Rect> previousRects[2];
     double coveragePct[2] = {0, 0}, lostPixels = 0;
+    std::size_t lastPending = 0;
     bool wasActive = false;
     Thermal thermal;
     double lastCpuSeconds = processCpuSeconds();
@@ -749,8 +780,21 @@ void renderLoop() {
         bool takeResize = false, takeGone = false;
         {
             std::unique_lock<std::mutex> l(mutex);
-            // Idle heartbeat supplies bounded diagnostics without spinning at display refresh while the network waits.
-            changed.wait_for(l, std::chrono::seconds(1), [&] { return pendingWindow || resized || goneRequested || dirty || redraw; });
+            // Purpose: retain the presented map without planning/sorting/GPU work while idle, while preserving CI's
+            // stationary coverage observations. Invocation: render-loop admission, same mutex as all producers.
+            // Contract: only real demand reaches the render path. A foreground timeout reports the last PRESENTED
+            // resource coverage; this thread alone changes GPU residency, so no frame means it has not changed.
+            // No frame counter, camera, coverage baseline, UI status or GPU state is changed by this observation.
+            // Paused/no-surface loops wait indefinitely. Verification: unchanged CI hold and whole-view assertions.
+            const auto needsFrame = [&] { return pendingWindow || resized || goneRequested || dirty || redraw; };
+            if (!resumed || !currentWindow) changed.wait(l, needsFrame);
+            else if (!changed.wait_for(l, std::chrono::seconds(1), needsFrame)) {
+                if (haveLastCam)
+                    diag::log("coverage base pct=%.4f roads pct=%.4f lost still px=%.3f revision=%llu pending=%zu touch=%d idle=1",
+                              coveragePct[0], coveragePct[1], lostPixels, static_cast<unsigned long long>(committedRevision),
+                              lastPending, touching.load() ? 1 : 0);
+                continue;
+            }
             newWindow = pendingWindow; pendingWindow = nullptr;
             // Handed over in the same locked step: at every moment the window this thread may use is currentWindow, so
             // surfaceGone() can never see "no window" while a renderer is being built on one.
@@ -788,6 +832,7 @@ void renderLoop() {
             renderer->setDensity(density);
             std::lock_guard<std::mutex> l(mutex);
             gpuLine = renderer->describe() + " init " + std::to_string(static_cast<int>(msSince(t0))) + " ms";
+            publishStatusLocked();
             takeResize = false;
             redraw = true;
         }
@@ -1029,6 +1074,7 @@ void renderLoop() {
         lastCover = std::move(nowCover);
         lastCam = cam;
         haveLastCam = true;
+        lastPending = pending;
         for (int layer = 0; layer < 2; ++layer) {
             committed[layer].clear();
             for (const auto& item : fallback)
@@ -1115,11 +1161,18 @@ void renderLoop() {
             lostPixels = 0;
             secondStart = Clock::now();
         }
-        std::lock_guard<std::mutex> l(mutex);
-        char text[160];
-        std::snprintf(text, sizeof text, "zoom %.2f, data z%d, tiles %zu (+%zu pending), last cpu %.2f ms", cam.zoom,
-                      data.empty() ? -1 : data[0].z, stats.tiles, pending, cpuMs);
-        frameLine = text;
+        // The small overlay follows the first frame, at most one moving summary per second, and the settled result.
+        // This cadence is UI policy, not an iOS rendering rule; it never schedules a map frame or a background timer.
+        if (lastStatusAt == Clock::time_point{} || presentedAt - lastStatusAt >= std::chrono::seconds(1) ||
+            (!active && pending == 0 && !redraw)) {
+            std::lock_guard<std::mutex> l(mutex);
+            char text[160];
+            std::snprintf(text, sizeof text, "zoom %.2f, data z%d, tiles %zu (+%zu pending), last cpu %.2f ms", cam.zoom,
+                          data.empty() ? -1 : data[0].z, stats.tiles, pending, cpuMs);
+            frameLine = text;
+            publishStatusLocked();
+            lastStatusAt = presentedAt;
+        }
     }
 }
 }  // namespace
@@ -1205,10 +1258,17 @@ void surfaceGone() {
 
 std::string status() {
     std::lock_guard<std::mutex> l(mutex);
-    std::string s = "iOS Maps Core — " + stage;
-    for (const auto* line : {&loadLine, &tileLine, &decodeLine, &gpuLine, &frameLine, &errorLine})
-        if (!line->empty()) s += "\n" + *line;
-    return s;
+    return publishedStatus;
+}
+
+// Purpose: event-driven JNI status delivery. Invocation: NativeCore's single process-owned background waiter.
+// Contract: releases mutex while waiting; no timeout, Activity reference or rendering work. Pause suppresses delivery;
+// resume wakes the predicate and replays the latest different snapshot. The existing status() remains a nonblocking read.
+// Verification: Actions lifecycle scenarios and tour; no UI-thread caller may invoke this blocking API.
+std::string awaitStatus(const std::string& previous) {
+    std::unique_lock<std::mutex> l(mutex);
+    statusChanged.wait(l, [&] { return resumed && publishedStatus != previous; });
+    return publishedStatus;
 }
 
 void setResumed(bool value) {
@@ -1216,9 +1276,11 @@ void setResumed(bool value) {
     {
         std::lock_guard<std::mutex> l(mutex);
         resumed = value;
+        if (value) dirty = true;   // wake a retained surface after an indefinite background wait
         seq = ++traceSeq;   // same lock as admit(): the log order of lifecycle vs admissions is exact
     }
     changed.notify_all();
+    statusChanged.notify_one();
     diag::log("lifecycle resumed=%d seq=%llu", value ? 1 : 0, static_cast<unsigned long long>(seq));
 }
 
@@ -1233,7 +1295,9 @@ void touch(int action, int count, const int* ids, const float* xs, const float* 
     if (action == 0) { events = 0; maxPointers = 0; diag::log("gesture start"); }
     ++events;
     maxPointers = std::max(maxPointers, count);
-    if (moved) {
+    // The final UP/CANCEL is a real state change even when its coordinates equal the last MOVE: publish the settled
+    // frame/status once rather than relying on an idle render heartbeat to notice that the gesture ended.
+    if (moved || action == 1 || action == 3) {
         { std::lock_guard<std::mutex> l(mutex); dirty = true; }
         changed.notify_all();
     }

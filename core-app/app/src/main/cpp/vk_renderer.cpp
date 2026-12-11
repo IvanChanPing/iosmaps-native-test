@@ -642,11 +642,12 @@ VkRenderer::Result VkRenderer::drawTiles(const std::vector<DrawItem>& items, int
             if (l.item->id.layer != 0) continue;
             for (const auto& b : *l.batches) if (b.pass == 0) { use(l); drawBatch(b); }
         }
-        // Passes 1 and 2: road casing then fill, each stable-sorted by Apple order over all road tiles.
+        // Purpose: include style-1 lines as well as style-20 roads in the existing casing/fill passes.
+        // Invocation: every frame's retained batch list. Contract: native PID104 sort spans BOTH sources; each keeps
+        // its own resource clip and packed buffer, no extra upload or geometry build. Verification: mixed base CI/tour.
         for (std::uint8_t pass = 1; pass <= 2; ++pass) {
             std::vector<std::pair<const Live*, const DrawBatch*>> run;
             for (const auto& l : live) {
-                if (l.item->id.layer != 1) continue;
                 for (const auto& b : *l.batches) if (b.pass == pass) run.push_back({&l, &b});
             }
             std::stable_sort(run.begin(), run.end(), [](const auto& a, const auto& b) { return a.second->order < b.second->order; });

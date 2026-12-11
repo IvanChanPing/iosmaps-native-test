@@ -83,6 +83,12 @@ def collect():
         for name in names:
             if name.startswith("tour-") and name.endswith(".png") and "/" not in name:
                 Path("capture", name).write_bytes(command(f"adb exec-out run-as com.iosmaps.core cat files/{name}"))
+        # Purpose: retain the bounded post-tour Java method sample alongside the already exported CPU/log evidence.
+        # Invocation: after every scenario; Contract: exact test-owned filename only, no broad private-file export.
+        # Verification: TourTest checks nonempty output; Actions retains capture even when later checks fail.
+        if "tour-main-thread.trace" in names:
+            Path("capture/tour-main-thread.trace").write_bytes(command(
+                "adb exec-out run-as com.iosmaps.core cat files/tour-main-thread.trace"))
         subprocess.run("adb exec-out run-as com.iosmaps.core cat files/s3-map-missing.xml > capture/s3-map-missing.xml", shell=True)
         # Retain GestureTest's final untouched-map image beside its coverage/loss observations.
         for phase in ("LOADED", "PANNED", "ZOOMED_IN", "ZOOMED_OUT", "STRESSED", "STILL"):

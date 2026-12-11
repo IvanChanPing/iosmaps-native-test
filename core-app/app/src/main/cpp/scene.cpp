@@ -27,7 +27,7 @@ void append(const TileMesh& mesh, const StyledTile& styled, SceneGeometry& out) 
     for (auto b : styled.batches) { b.first += base; out.batches.push_back(b); }
 }
 
-// Areas of a style-1 tile. The area mesh's first 6 indices are the cover quad, so appended first it lands at vertices 0..5.
+// Areas and lines of a style-1 tile. The first 6 indices remain the cover quad at expanded vertices 0..5.
 void appendAreas(const VectorTile& base, const style::Sheet& sheet, int zoom, SceneGeometry& out, SceneStats& stats) {
     const TileMesh mesh = buildAreaMesh(base, borrow(sheet), zoom);
     const StyledTile styled = styleMesh(*mesh.style, zoom);
@@ -36,8 +36,9 @@ void appendAreas(const VectorTile& base, const style::Sheet& sheet, int zoom, Sc
     stats.polygonUnmatched = mesh.unmatched;
     stats.polygonInvisible = styled.invisible;
     stats.unmatchedPolygons = mesh.unmatchedAttrs;
-    stats.baseLinesSkipped = base.lines.shapes.size();
+    stats.baseLinesSkipped = 0;   // buildAreaMesh now retains this chapter through the canonical stroke builder
     out.polygonRings += mesh.rings;
+    out.lineSegments += mesh.segments;
 }
 
 // Road casing then fill of a style-20 tile.

@@ -45,11 +45,12 @@ std::string attrText(const AttrList& attrs) {
 }
 
 // Quantisation box: the tile square plus every point (Apple shapes can reach past the tile edge), per axis.
-void setQuant(TileMesh& m, const std::vector<float>& xy) {
+void setQuant(TileMesh& m, const std::vector<float>& xy, const std::vector<float>& extra = {}) {
     float minX = 0, maxX = 1, minY = 0, maxY = 1;
-    for (std::size_t i = 0; i + 1 < xy.size(); i += 2) {
-        if (std::isfinite(xy[i])) { minX = std::min(minX, xy[i]); maxX = std::max(maxX, xy[i]); }
-        if (std::isfinite(xy[i + 1])) { minY = std::min(minY, xy[i + 1]); maxY = std::max(maxY, xy[i + 1]); }
+    // One quantization domain includes both base chapters before any vertex is packed, including border-crossing lines.
+    for (const auto* points : {&xy, &extra}) for (std::size_t i = 0; i + 1 < points->size(); i += 2) {
+        if (std::isfinite((*points)[i])) { minX = std::min(minX, (*points)[i]); maxX = std::max(maxX, (*points)[i]); }
+        if (std::isfinite((*points)[i + 1])) { minY = std::min(minY, (*points)[i + 1]); maxY = std::max(maxY, (*points)[i + 1]); }
     }
     m.quant[0] = std::max((maxX - minX) / 2, 1e-6f);
     m.quant[1] = std::max((maxY - minY) / 2, 1e-6f);
@@ -107,6 +108,21 @@ std::shared_ptr<MeshStyle> newStyle(std::uint8_t kind, std::shared_ptr<const sty
     st->sheet = std::move(sheet);
     return st;
 }
+
+void appendRoadGeometry(TileMesh& m, MeshStyle& st, const ShapeLayer& layer, const style::Sheet& sheet,
+                        int orderZoom, Interner& interner, TileMesh& evidence);
+
+// Purpose: finish either source through one attribute/index owner. Invocation: both build-once builders.
+// Contract: shared attrs span all feature kinds, one partition pass, no geometry work in styleMesh.
+// Verification: CI mixed base plus oversized road and disk round-trip cases.
+void finishMesh(TileMesh& m, std::shared_ptr<MeshStyle> st, Interner& interner) {
+    st->attrs = std::move(interner.list);
+    st->roadClass.assign(st->attrs.size(), 0);
+    for (std::size_t a = 0; a < st->attrs.size(); ++a)
+        for (const auto& kv : st->attrs[a]) if (kv.first == 1) { st->roadClass[a] = kv.second; break; }
+    m.style = std::move(st);
+    partitionMesh(m);
+}
 }  // namespace
 
 // Purpose: retain triangle order and feature ranges while bounding each index domain.
@@ -150,11 +166,15 @@ void partitionMesh(TileMesh& m) {
     m.vertices = std::move(vertices);
 }
 
+// Purpose: retain all matched style-1 area and line content in one immutable tile allocation.
+// Invocation: core local worker and legacy scene host adapter. Contract: shared quantization and interner, cover quad
+// remains indices 0..5; positive rings identify areas, zero rings identify lines. Polygon evidence stays separate.
+// Verification: CI mixed-content/oversized/disk fixture; real-tile content is visible in the existing tour captures.
 TileMesh buildAreaMesh(const VectorTile& base, std::shared_ptr<const style::Sheet> sheet, int orderZoom) {
     TileMesh m;
     auto st = newStyle(0, sheet);
     const ShapeLayer& layer = base.polygons;
-    setQuant(m, layer.xy);
+    setQuant(m, layer.xy, base.lines.xy);
     // Cover quad = the tile square: vertices 0..3, indices 0..5 (the Cover batch of every area).
     const float quad[8] = {0, 0, 1, 0, 1, 1, 0, 1};
     for (int i = 0; i < 4; ++i) pushVertex(m, quad[2 * i], quad[2 * i + 1], 0, 0);
@@ -178,22 +198,25 @@ TileMesh buildAreaMesh(const VectorTile& base, std::shared_ptr<const style::Shee
         f.indexCount = static_cast<std::uint32_t>(m.indices.size()) - f.firstIndex;
         if (f.indexCount) st->features.push_back(f);
     }
-    st->attrs = std::move(interner.list);
-    st->roadClass.assign(st->attrs.size(), 0);
-    m.style = std::move(st);
-    partitionMesh(m);
+    TileMesh lineEvidence;
+    appendRoadGeometry(m, *st, base.lines, *sheet, orderZoom, interner, lineEvidence);
+    m.baseLineFeatures = lineEvidence.featuresIn;
+    m.baseLineUnmatched = lineEvidence.unmatched;
+    m.unmatchedBaseLines = std::move(lineEvidence.unmatchedAttrs);
+    finishMesh(m, std::move(st), interner);
     return m;
 }
 
-TileMesh buildRoadMesh(const VectorTile& roads, std::shared_ptr<const style::Sheet> sheet, int orderZoom) {
-    TileMesh m;
-    auto st = newStyle(1, sheet);
-    const ShapeLayer& layer = roads.lines;
-    setQuant(m, layer.xy);
+namespace {
+// Purpose: share the existing compact two-vertices-per-point stroke builder between styles 1 and 20.
+// Invocation: buildAreaMesh/buildRoadMesh once per source generation. Contract: caller fixes quantization first;
+// casing/fill reuse the same topology, zero-length points and miter rules are unchanged. No uploads or zoom rebuilds.
+// Verification: mesh_check compares immutable triangles and mixed-kind disk reloads on Actions.
+void appendRoadGeometry(TileMesh& m, MeshStyle& st, const ShapeLayer& layer, const style::Sheet& sheet,
+                        int orderZoom, Interner& interner, TileMesh& evidence) {
     const auto shapes = shapesByFeature(layer);
-    Interner interner;
     std::vector<float> pts, nrm;
-    for (const auto& c : candidates(layer, shapes, *sheet, orderZoom, interner, m)) {
+    for (const auto& c : candidates(layer, shapes, sheet, orderZoom, interner, evidence)) {
         MeshFeature f;
         f.firstIndex = static_cast<std::uint32_t>(m.indices.size());
         f.style = c.style; f.attrs = c.attrs; f.source = c.feature;
@@ -238,17 +261,25 @@ TileMesh buildRoadMesh(const VectorTile& roads, std::shared_ptr<const style::She
             }
         }
         f.indexCount = static_cast<std::uint32_t>(m.indices.size()) - f.firstIndex;
-        if (f.indexCount) st->features.push_back(f);
+        if (f.indexCount) st.features.push_back(f);
     }
-    st->attrs = std::move(interner.list);
-    st->roadClass.assign(st->attrs.size(), 0);
-    for (std::size_t a = 0; a < st->attrs.size(); ++a)
-        for (const auto& kv : st->attrs[a]) if (kv.first == 1) { st->roadClass[a] = kv.second; break; }
-    m.style = std::move(st);
-    partitionMesh(m);
+}
+}  // namespace
+
+TileMesh buildRoadMesh(const VectorTile& roads, std::shared_ptr<const style::Sheet> sheet, int orderZoom) {
+    TileMesh m;
+    auto st = newStyle(1, sheet);
+    setQuant(m, roads.lines.xy);
+    Interner interner;
+    appendRoadGeometry(m, *st, roads.lines, *sheet, orderZoom, interner, m);
+    finishMesh(m, std::move(st), interner);
     return m;
 }
 
+// Purpose: derive material batches for retained areas and lines without changing packed geometry.
+// Invocation: local restyle/build worker. Contract: rings distinguish feature geometry inside a base tile; all area
+// batches precede line passes, and Vulkan sorts casing/fill across both source layers by native PID104.
+// Verification: existing style fixtures plus mixed base restyle/disk checks; no new renderer or data source.
 StyledTile styleMesh(const MeshStyle& mesh, int zoom) {
     StyledTile out;
     out.features = mesh.features.size();
@@ -263,6 +294,7 @@ StyledTile styleMesh(const MeshStyle& mesh, int zoom) {
         struct Area { std::uint32_t order, argb, first, count; };
         std::vector<Area> areas;
         for (const auto& f : mesh.features) {
+            if (!f.rings) continue;
             const auto& v = resolve(f);
             std::uint32_t argb = 0;
             if (!v.colour(style::kFillColour, argb) || !visible(argb)) { ++out.invisible; continue; }
@@ -273,13 +305,13 @@ StyledTile styleMesh(const MeshStyle& mesh, int zoom) {
             out.batches.push_back({DrawBatch::Kind::Stencil, a.first, a.count, 0, 0, a.order, 0});
             out.batches.push_back({DrawBatch::Kind::Cover, 0, 6, a.argb, 0, a.order, 0});
         }
-        return out;
     }
     struct Road { std::uint32_t order, fill, casing; float fillHalf, casingHalf; std::uint32_t first, count; };
     std::vector<Road> list;
     std::map<std::uint32_t, std::map<std::pair<std::uint32_t, std::uint32_t>, std::size_t>> classes;
     std::map<std::pair<std::uint32_t, std::pair<std::uint32_t, std::uint32_t>>, const MeshFeature*> example;
     for (const auto& f : mesh.features) {
+        if (f.rings) continue;
         const auto& v = resolve(f);
         std::uint32_t fill = 0, casing = 0;
         float width = 0, casingExtra = 0;
@@ -289,7 +321,10 @@ StyledTile styleMesh(const MeshStyle& mesh, int zoom) {
         v.number(style::kCasingWidth, casingExtra);
         const float casingWidth = width + 2 * casingExtra;
         if (!std::isfinite(casingWidth)) throw style::StyleError("stylesheet: casing width overflow");
-        if ((!hasFill || !(width > 0)) && (!hasCasing || !(casingWidth > 0))) { ++out.invisible; continue; }
+        if ((!hasFill || !(width > 0)) && (!hasCasing || !(casingWidth > 0))) {
+            if (mesh.kind == 0) ++out.baseLineInvisible; else ++out.invisible;
+            continue;
+        }
         list.push_back({v.integer(style::kOrder), hasFill ? fill : 0u, hasCasing ? casing : 0u, width / 2, casingWidth / 2,
                         f.firstIndex, f.indexCount});
         if (const std::uint32_t cls = mesh.roadClass[f.attrs]) {
@@ -448,7 +483,10 @@ bool readMesh(const std::string& path, std::uint8_t kind, std::shared_ptr<const 
     r.get(out.vertices.data(), out.vertices.size() * sizeof(MeshVertex));
     out.indices.resize(h.indices);
     for (auto& i : out.indices) {
-        if (h.indexSize == 2) { std::uint16_t s; r.get(&s, 2); i = s; } else { r.get(&i, 4); }
+        // Header validation admits UInt16 only; consume the checked value, never an unwritten output parameter.
+        std::uint16_t s = 0;
+        if (!r.get(&s, sizeof s)) { error = "truncated indices"; return false; }
+        i = s;
         if (i >= h.vertices) { error = "index out of range"; return false; }
     }
     st->features.resize(h.features);

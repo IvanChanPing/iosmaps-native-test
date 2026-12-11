@@ -2,10 +2,35 @@ package com.iosmaps.core
 
 import android.content.res.AssetManager
 import android.view.Surface
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlin.concurrent.thread
 
-/** NativeCore — the whole JNI surface of libiosmapscore (core_jni.cpp). Four calls; nothing per frame or per tile. */
+/** NativeCore — JNI lifecycle/input boundary and a conflated status stream; no per-frame status polling. */
 object NativeCore {
     init { System.loadLibrary("iosmapscore") }
+
+    private val statusUpdates = MutableStateFlow("iOS Maps Core — starting")
+    val statusText = statusUpdates.asStateFlow()
+    private var statusObserverStarted = false
+
+    /** Purpose: deliver changed native status without main-thread JNI, periodic wakeups or Activity retention.
+     * Invocation: MainActivity after start; synchronized guard keeps one observer across Activity recreation.
+     * Contract: process lifetime like the native core, one latest StateFlow value, native wait releases its lock and
+     * suppresses delivery while paused. A recreated screen immediately collects the retained value.
+     * Verification: Actions lifecycle/tour; the named core-status thread is visible to the existing CPU sampler. */
+    @Synchronized fun observeStatus() {
+        if (statusObserverStarted) return
+        statusObserverStarted = true
+        thread(name = "core-status", isDaemon = true) {
+            var previous = ""
+            while (true) {
+                previous = awaitStatus(previous)
+                statusUpdates.value = previous
+            }
+        }
+    }
+    private external fun awaitStatus(previous: String): String
 
     /** Starts the core once per process: log upload, CA bundle from assets, then the tile load on a native thread.
      *  [tileCacheDir]: folder where built tiles are stored so they are never built twice (the app's cache folder). */
