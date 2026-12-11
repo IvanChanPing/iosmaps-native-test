@@ -6,6 +6,7 @@
 // Slice 2: colours, widths and draw order come from Apple's stylesheet (style.hpp); see buildStyledScene.
 #include "style.hpp"
 #include "vmp4.hpp"
+#include <array>
 #include <string>
 #include <cstdint>
 #include <vector>
@@ -22,6 +23,11 @@ struct DrawBatch {
     // per pass, ggl::CommandBuffer::stableSortRenderItems); areas never overlap across tiles so they draw tile by tile.
     std::uint32_t order = 0;
     std::uint8_t pass = 0;
+    // Flat detail uses passes 3 surface / 4 lane / 5 crosswalk, with terrain in pass 0 below base polygons.
+    // Purpose: carry source-local paint mapping and metre-derived widths to the existing Vulkan draw owner.
+    // Contract: defaults preserve base/road batches; neither field changes or uploads geometry. Actions detail check.
+    std::array<float, 4> stripe{};
+    bool widthInTileUnits = false;
 };
 struct SceneGeometry {
     std::vector<float> vertices;

@@ -47,6 +47,11 @@ TILES = [
     (20, 12, -73.9800, 40.7500, "roads z12, Manhattan"),
 ]
 
+# Existing dv3d reference captures: a broad initial tile and a close street tile with mapped crosswalks.
+# Purpose: exercise the app's reused surface decoder through detail_check, separately from slice-1 vector comparisons.
+# Contract: same manifest/auth owner; raw source files retained in capture, never fabricated detail data.
+DETAIL_TILES = [(14, 4823, 6158), (17, 38592, 49264)]
+
 
 ENCODED = []   # URLs whose response came Content-Encoding: gzip (Apple's edge can do this unasked, run 48589646118)
 
@@ -288,7 +293,7 @@ def main():
     if status != 200:
         raise SystemExit("manifest HTTP %d" % status)
     open(os.path.join(outdir, "manifest.pb"), "wb").write(manifest)
-    sets = {s: tileset(manifest, s) for s in (1, 20)}
+    sets = {s: tileset(manifest, s) for s in (1, 20, 58)}
     token, url, version, zooms = sets[1]
     for s, (_, u, v, zs) in sorted(sets.items()):
         say("manifest %d B; style %d %s version %s zooms %s" % (len(manifest), s, u, v, " ".join(map(str, zs))))
@@ -305,6 +310,29 @@ def main():
             say("REQUEST MISMATCH rc=%d\n want: %s\n got:  %s\n stderr: %s" % (got.returncode, want, got.stdout.splitlines(), got.stderr))
         else:
             say("request: app C++ == Python from facts (url, 5 headers, version, zooms)")
+
+    # Purpose: validate the new detail request and preserve actual style-58 input for the compact-mesh checks.
+    # Invocation: same Actions host step. Contract: every declared fixture must be covered and fetched; failure is fatal.
+    # Verification: request equality plus detail_check's decoded content, quantization and disk round-trip assertions.
+    detail_token, detail_url, detail_version, detail_zooms = sets[58]
+    for z, x, y in DETAIL_TILES:
+        if z not in detail_zooms:
+            raise SystemExit(f"detail fixture z{z} is outside advertised coverage")
+        endpoint, headers = expected_request(detail_token, detail_url, detail_version, z, x, y, 58)
+        if not fetch_only:
+            want = ["version " + detail_version, "zooms " + " ".join(map(str, detail_zooms)), "url " + endpoint] + \
+                   ["header %s: %s" % h for h in headers]
+            got = subprocess.run([new_bin, "request", os.path.join(outdir, "manifest.pb"), str(z), str(x), str(y), "58"],
+                                 capture_output=True, text=True)
+            if got.returncode != 0 or got.stdout.splitlines() != want:
+                raise SystemExit(f"detail request mismatch: {got.stderr}")
+        status, body = get(endpoint, dict(headers))
+        if status != 200:
+            raise SystemExit(f"detail tile {z}/{x}/{y}: HTTP {status}")
+        path = os.path.join(outdir, f"tile-s58-{z}-{x}-{y}.vmp4")
+        with open(path, "wb") as out:
+            out.write(body)
+        say(f"detail tile {z}/{x}/{y}: {len(body)} B sha256={hashlib.sha256(body).hexdigest()}")
 
     curved = fine_curved = compared = 0
     for style, z, a, b, place in TILES:

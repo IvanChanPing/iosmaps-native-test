@@ -23,6 +23,7 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <cmath>
 #include <cstdlib>
 #include <ctime>
 #include <iterator>
@@ -63,7 +64,7 @@ constexpr std::size_t kRawStoreLimit = 512;
 constexpr int kLocalThreads = 2;
 constexpr std::uint64_t kDiskBudget = 256ull << 20;
 constexpr double kUploadBudgetMs = 6.0;
-constexpr std::size_t kGpuBudget[2] = {60u << 20, 40u << 20};   // base areas, roads
+constexpr std::size_t kGpuBudget[kMeshLayers] = {60u << 20, 40u << 20, 60u << 20};   // base, roads, flat detail; app policy
 
 using Clock = std::chrono::steady_clock;
 double msSince(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
@@ -235,7 +236,13 @@ net::Response getWithRetry(const std::string& url, const net::Headers& headers, 
 
 bool refusedStatus(long status) { return status == 401 || status == 403 || status == 429 || status >= 500; }
 
-const char* layerName(std::uint8_t layer) { return layer == 0 ? "base" : "roads"; }
+const char* layerName(std::uint8_t layer) { return kMeshLayerNames[layer]; }
+// Purpose: give every content layer the same request/cache/fallback ownership, without aliasing detail to roads.
+// Invocation: workers, meshPath and render demand. Contract: layer IDs are the fixed MeshStyle kinds; optional detail
+// has empty coverage when absent. Verification: Actions requests, per-layer disk reuse and detail tour counters.
+const apple::Tileset& tilesetFor(const apple::Manifest& svc, std::uint8_t layer) {
+    return layer == 0 ? svc.base : layer == 1 ? svc.roads : svc.detail;
+}
 std::string tileName(const TileId& id) {
     char t[64];
     std::snprintf(t, sizeof t, "%d/%u/%u %s", id.key.z, id.key.x, id.key.y, layerName(id.layer));
@@ -250,7 +257,7 @@ bool sameContent(const apple::Manifest& a, const apple::Manifest& b) {
     const auto same = [](const apple::Tileset& x, const apple::Tileset& y) {
         return x.style == y.style && x.version == y.version && x.endpoint == y.endpoint && x.query == y.query;
     };
-    return same(a.base, b.base) && same(a.roads, b.roads) && a.stylesheetSha1 == b.stylesheetSha1;
+    return same(a.base, b.base) && same(a.roads, b.roads) && same(a.detail, b.detail) && a.stylesheetSha1 == b.stylesheetSha1;
 }
 
 // Fetches the manifest (and the stylesheet when its digest changed) and publishes them; load thread only.
@@ -264,6 +271,8 @@ bool refreshService(std::array<std::uint8_t, SHA_DIGEST_LENGTH>& sheetDigest) {
               manifest->base.style, manifest->base.version.c_str(), __builtin_popcount(manifest->base.zooms),
               manifest->base.coverage.size(), manifest->tokenBytes, manifest->roads.version.c_str(), manifest->roads.coverage.size(),
               manifest->stylesheetName.c_str());
+    diag::log("manifest detail style=%d version=%s coverage=%zu", manifest->detail.style,
+              manifest->detail.version.c_str(), manifest->detail.coverage.size());
     {
         std::lock_guard<std::mutex> l(mutex);
         loadLine = "manifest " + std::to_string(m.body.size()) + " B in " + std::to_string(static_cast<int>(m.seconds * 1000)) + " ms";
@@ -316,13 +325,14 @@ std::uint64_t fnv1a(const std::string& s) {
 // age out by the LRU trim). Empty when the disk cache is off.
 std::string meshPath(const TileId& id, const apple::Manifest& svc) {
     if (cacheDir.empty()) return {};
-    const apple::Tileset& set = id.layer == 0 ? svc.base : svc.roads;
+    const apple::Tileset& set = tilesetFor(svc, id.layer);
     std::string key = set.endpoint + ":" + set.query + ":" + set.version + ":" + std::to_string(set.style) + ":";
     for (const auto b : svc.stylesheetSha1) { char t[3]; std::snprintf(t, sizeof t, "%02x", b); key += t; }
     key += ":IMC2";
     // Producer identity changes only for the base layer: old area-only meshes lack tag-31 geometry.
     // Keep the compatible IMC2 layout and all road cache entries; old base files age out by the existing cache policy.
     if (id.layer == 0) key += ":base-lines-v1";
+    if (id.layer == 2) key += ":flat-detail-v1";
     char name[128];
     std::snprintf(name, sizeof name, "/%s-%d-%u-%u-%016llx.imc", layerName(id.layer), id.key.z, id.key.x, id.key.y,
                   static_cast<unsigned long long>(fnv1a(key)));
@@ -372,6 +382,34 @@ std::shared_ptr<TileMesh> buildMesh(const TileId& id, const std::vector<std::uin
                                     const std::shared_ptr<const style::Sheet>& styles, int zoom, StyledTile& styled, double& ms) {
     const std::string name = tileName(id);
     const auto d0 = Clock::now();
+    if (id.layer == 2) {
+        // Purpose: reuse the existing Apple-specific decoder, then pack the flat-map content once off the UI/render threads.
+        // Contract: independent style-58 identity; no tag100 is valid empty content. MapFlatLayers' Mercator metre scale
+        // is stored with the immutable mesh for lane widths. Native source Z stays the decoder's 3D contract, not this pass.
+        // Verification: real-tile detail host check, packed bytes and content counts in the automatically uploaded log.
+        const auto chapter = readTileChapter(raw.data(), raw.size(), 100);
+        const auto surfaces = chapter.empty() ? std::vector<iosmaps::SurfaceMesh>() :
+            iosmaps::read_surface_meshes(chapter.data(), chapter.size());
+        const double n = std::ldexp(1.0, id.key.z);
+        const double metres = 40075016.686 / n / std::cosh(3.14159265358979323846 * (1 - 2 * (id.key.y + 0.5) / n));
+        auto mesh = std::make_shared<TileMesh>(buildDetailMesh(surfaces, styles, id.key.z, metres));
+        styled = styleMesh(*mesh->style, zoom);
+        ms = msSince(d0);
+        std::size_t crosswalks = 0, lanes = 0, areas = 0;
+        for (const auto& f : mesh->style->features) {
+            const auto material = attrValue(mesh->style->attrs[f.attrs], 100);
+            if (!f.rings) ++lanes;
+            else if (material && *material == 11) ++crosswalks;
+            else ++areas;
+        }
+        diag::log("detail [%s] records=%zu surfaces=%zu lanes=%zu crosswalks=%zu unmatched=%u invisible=%zu", name.c_str(),
+                  surfaces.size(), areas, lanes, crosswalks, mesh->unmatched, styled.invisible);
+        diag::log("tile scene [%s] ms=%.1f vertices=%zu batches=%zu rings=%u segments=%u raw bytes=%zu indices=%zu mesh bytes=%zu",
+                  name.c_str(), ms, mesh->vertices.size(), styled.batches.size(), mesh->rings, mesh->segments, raw.size(),
+                  mesh->indices.size(), mesh->gpuBytes());
+        mesh->unmatchedAttrs.clear(); mesh->unmatchedAttrs.shrink_to_fit();
+        return mesh;
+    }
     const auto tile = decodeVectorTile(raw.data(), raw.size(), static_cast<unsigned>(id.key.z));
     const double decodeMs = msSince(d0);
     diag::log("decode ms=%.1f tile %s lines shapes=%zu points=%zu features=%zu polygons shapes=%zu points=%zu features=%zu",
@@ -440,7 +478,7 @@ void netWorker() {
             ++counters.fetchStarted;
         }
         try {
-            const apple::Tileset& set = job.id.layer == 0 ? svc->base : svc->roads;
+            const apple::Tileset& set = tilesetFor(*svc, job.id.layer);
             const auto request = apple::tileRequest(set, job.id.key.z, static_cast<int>(job.id.key.x), static_cast<int>(job.id.key.y));
             char what[64];
             std::snprintf(what, sizeof what, "tile %d/%u/%u style %d", job.id.key.z, job.id.key.x, job.id.key.y, set.style);
@@ -746,6 +784,7 @@ void renderLoop() {
     bool redraw = false;
     // Per-second frame statistics (charter rule 4 / plan: frame time logged on the emulator and the phone).
     std::vector<double> secondCpu, secondLoop;
+    std::array<std::size_t, 3> secondDetailDraws{};
     std::size_t secondFallbackMax = 0;
     auto secondStart = Clock::now();
     auto lastStatusAt = Clock::time_point{};
@@ -759,21 +798,23 @@ void renderLoop() {
     bool haveLastCam = false;
     Clock::time_point lastPresent{};
     double gapMax = 0;
-    int hitches = 0, dropLogs = 0, slowLogs = 0, seconds = 0;
+    int hitches = 0, dropLogs = 0, slowLogs = 0;
     std::size_t secUploads = 0, secRestyled = 0, secEvicted = 0, secDrops = 0, secDropsStill = 0, secShown = 0, secBlankMax = 0;
     double secUploadMs = 0, secWaitMax = 0;
     Coverage lastCov;
-    std::vector<TileKey> committed[2];
+    std::vector<TileKey> committed[kMeshLayers];
     std::uint64_t committedRevision = 0;
     using Rect = std::array<double, 4>;
-    std::vector<Rect> previousRects[2];
-    double coveragePct[2] = {0, 0}, lostPixels = 0;
+    std::vector<Rect> previousRects[kMeshLayers];
+    double coveragePct[kMeshLayers] = {}, lostPixels = 0;
     std::size_t lastPending = 0;
     bool wasActive = false;
     Thermal thermal;
     double lastCpuSeconds = processCpuSeconds();
     auto lastCpuAt = Clock::now();
     std::map<int, double> threadLast;
+    auto lastThreadAt = Clock::now();
+    threadCpu(threadLast, 0);   // establish a counter baseline without reporting an invented first interval
     for (;;) {
         ANativeWindow* newWindow = nullptr;
         ANativeWindow* oldWindow = nullptr;   // replaced window; released after the renderer that used it is gone
@@ -817,12 +858,14 @@ void renderLoop() {
             released.notify_all();
             diag::log("render surface released");
             redraw = false;
-            committed[0].clear(); committed[1].clear(); haveLastCam = false;
+            for (auto& layer : committed) layer.clear();
+            haveLastCam = false;
             continue;
         }
         if (newWindow) {
             renderer.reset();
-            committed[0].clear(); committed[1].clear(); haveLastCam = false;
+            for (auto& layer : committed) layer.clear();
+            haveLastCam = false;
             if (oldWindow) ANativeWindow_release(oldWindow);
             auto r = std::make_unique<VkRenderer>(newWindow);
             std::string error;
@@ -850,7 +893,8 @@ void renderLoop() {
         std::uint64_t revision;
         { std::lock_guard<std::mutex> l(mutex); svc = service; revision = serviceRevision; }
         if (committedRevision != revision) {
-            committed[0].clear(); committed[1].clear(); haveLastCam = false; committedRevision = revision;
+            for (auto& layer : committed) layer.clear();
+            haveLastCam = false; committedRevision = revision;
         }
         // Current viewport wins over the previous scheduling rank after a fast camera move. Obsolete artifacts remain
         // on disk; source-generation mismatch is rejected even when XYZ happens to match a new resource.
@@ -919,10 +963,10 @@ void renderLoop() {
         if (uploadFailed) { fail("upload: " + error); renderer.reset(); releaseResults(pendingUploads); continue; }
 
         // Plan the frame: camera -> data tiles -> each layer's resource tiles -> store requests -> draw items.
-        std::vector<TileKey> wanted[2];
+        std::vector<TileKey> wanted[kMeshLayers];
         if (svc) {
-            for (std::uint8_t layer = 0; layer < 2; ++layer) {
-                const apple::Tileset& set = layer == 0 ? svc->base : svc->roads;
+            for (std::uint8_t layer = 0; layer < kMeshLayers; ++layer) {
+                const apple::Tileset& set = tilesetFor(*svc, layer);
                 for (const auto& k : data) {
                     int rz; std::uint32_t rx, ry;
                     if (!apple::resourceTile(set, k.z, k.x, k.y, rz, rx, ry)) continue;
@@ -935,7 +979,7 @@ void renderLoop() {
         std::vector<VkRenderer::DrawItem> fallback;
         Coverage cov;
         std::map<TileId, Cover> nowCover;
-        for (std::uint8_t layer = 0; layer < 2; ++layer)
+        for (std::uint8_t layer = 0; layer < kMeshLayers; ++layer)
             for (const auto& key : wanted[layer])
                 nowCover[{layer, key, revision}] = addTileItems({layer, key, revision}, cam, *renderer, committed[layer], fallback, cov);
         const std::size_t fallbackCount = cov.descendants + cov.ancestorRegions;
@@ -943,9 +987,9 @@ void renderLoop() {
         for (const auto& item : fallback) pins.insert(item.id);
         // One coarse resource per visible group is requested before fine detail only when there is a hole. Two levels
         // is OUR policy, mapped through Apple's sparse manifest coverage. Keep the prepared coarse resources resident.
-        std::vector<TileKey> coarse[2];
-        if (svc) for (std::uint8_t layer = 0; layer < 2; ++layer) {
-            const auto& set = layer == 0 ? svc->base : svc->roads;
+        std::vector<TileKey> coarse[kMeshLayers];
+        if (svc) for (std::uint8_t layer = 0; layer < kMeshLayers; ++layer) {
+            const auto& set = tilesetFor(*svc, layer);
             for (const auto& k : wanted[layer]) {
                 TileKey up = k;
                 for (int n = 0; n < 2 && up.z > 1; ++n) up = up.parent();
@@ -963,7 +1007,7 @@ void renderLoop() {
         const bool still = haveLastCam && cam.cx == lastCam.cx && cam.cy == lastCam.cy && cam.zoom == lastCam.zoom;
         // Coverage measures resource availability, not background-colour pixels (valid land/empty road tiles count).
         // Disjoint rectangles make lost area detectable even when new arrivals add an equal area elsewhere.
-        std::vector<Rect> rects[2];
+        std::vector<Rect> rects[kMeshLayers];
         const auto area = [](const Rect& r) { return std::max(0.0, r[2] - r[0]) * std::max(0.0, r[3] - r[1]); };
         const auto overlap = [&](const Rect& a, const Rect& b) {
             return area({std::max(a[0], b[0]), std::max(a[1], b[1]), std::min(a[2], b[2]), std::min(a[3], b[3])});
@@ -971,7 +1015,7 @@ void renderLoop() {
         for (const auto& item : fallback)
             rects[item.id.layer].push_back({std::max(0.0, double(item.rect[0])), std::max(0.0, double(item.rect[1])),
                 std::min(double(cam.widthPx), double(item.rect[2])), std::min(double(cam.heightPx), double(item.rect[3]))});
-        for (int layer = 0; layer < 2; ++layer) {
+        for (std::size_t layer = 0; layer < kMeshLayers; ++layer) {
             double covered = 0;
             for (const auto& r : rects[layer]) covered += area(r);
             coveragePct[layer] = covered * 100.0 / std::max(1.0, double(cam.widthPx) * cam.heightPx);
@@ -1015,7 +1059,7 @@ void renderLoop() {
                 }
             }
             bool queued = false;
-            for (std::uint8_t layer = 0; layer < 2; ++layer) {
+            for (std::uint8_t layer = 0; layer < kMeshLayers; ++layer) {
                 std::vector<TileKey> demand = cov.blankRegions ? coarse[layer] : wanted[layer];
                 const auto& tail = cov.blankRegions ? wanted[layer] : coarse[layer];
                 demand.insert(demand.end(), tail.begin(), tail.end());
@@ -1075,7 +1119,7 @@ void renderLoop() {
         lastCam = cam;
         haveLastCam = true;
         lastPending = pending;
-        for (int layer = 0; layer < 2; ++layer) {
+        for (std::size_t layer = 0; layer < kMeshLayers; ++layer) {
             committed[layer].clear();
             for (const auto& item : fallback)
                 if (item.id.layer == layer && std::find(committed[layer].begin(), committed[layer].end(), item.id.key) == committed[layer].end())
@@ -1083,7 +1127,7 @@ void renderLoop() {
             previousRects[layer] = std::move(rects[layer]);
         }
         // Eviction AFTER the frame is recorded: a tile drawn this frame or uploaded in the last 2 frames is never dropped.
-        const std::size_t keep = 2 * static_cast<std::size_t>((9 + cam.widthPx / 512) * (9 + cam.heightPx / 512));
+        const std::size_t keep = kMeshLayers * static_cast<std::size_t>((9 + cam.widthPx / 512) * (9 + cam.heightPx / 512));
         const auto evicted = renderer->evict(keep, kGpuBudget);
         lastEvicted.clear();
         for (const auto& ev : evicted) lastEvicted.insert(ev.id);
@@ -1100,6 +1144,9 @@ void renderLoop() {
         lastPresent = presentedAt;
         wasActive = active;
         secondCpu.push_back(cpuMs);
+        secondDetailDraws[0] = std::max(secondDetailDraws[0], stats.detailSurfaces);
+        secondDetailDraws[1] = std::max(secondDetailDraws[1], stats.detailLanes);
+        secondDetailDraws[2] = std::max(secondDetailDraws[2], stats.detailCrosswalks);
         secondLoop.push_back(msSince(loopStart));
         secondFallbackMax = std::max(secondFallbackMax, fallbackCount);
         if (frames <= 3) diag::log("frame %d presented cpu ms=%.2f tiles=%zu", frames, cpuMs, stats.tiles);
@@ -1118,12 +1165,15 @@ void renderLoop() {
                       wanted[1].size(), stats.tiles, secondFallbackMax, renderer->tileCount(), pending,
                       secondLoop[secondLoop.size() / 2], secondLoop.back(), gapMax, hitches);
             diag::log("pipeline uploads=%zu upload ms=%.1f waiting=%zu restyled=%zu evicted=%zu gpu MB base=%.2f roads=%.2f "
-                      "cover exact=%zu below=%zu above=%zu blank=%zu blank max=%zu drops=%zu still=%zu shown=%zu wait max ms=%.0f",
+                      "cover exact=%zu below=%zu above=%zu blank=%zu blank max=%zu drops=%zu still=%zu shown=%zu wait max ms=%.0f detail MB=%.2f",
                       secUploads, secUploadMs, pendingUploads.size(), secRestyled, secEvicted, renderer->layerBytes(0) / 1048576.0,
                       renderer->layerBytes(1) / 1048576.0, lastCov.exact, lastCov.descendants, lastCov.ancestorRegions,
-                      lastCov.blankRegions, secBlankMax, secDrops, secDropsStill, secShown, secWaitMax);
+                      lastCov.blankRegions, secBlankMax, secDrops, secDropsStill, secShown, secWaitMax, renderer->layerBytes(2) / 1048576.0);
             diag::log("coverage base pct=%.4f roads pct=%.4f lost still px=%.3f revision=%llu pending=%zu touch=%d",
                       coveragePct[0], coveragePct[1], lostPixels, static_cast<unsigned long long>(revision), pending, active ? 1 : 0);
+            // Purpose: retain actual colour-draw evidence beside decoded counts, once per existing summary interval.
+            // Contract: per-frame maxima; no new timer, UI work or log sink. Verification: tour requires all three kinds.
+            diag::log("detail draw surfaces=%zu lanes=%zu crosswalks=%zu", secondDetailDraws[0], secondDetailDraws[1], secondDetailDraws[2]);
             if (!lastCov.blankNames.empty()) {
                 std::string names;
                 for (const auto& n : lastCov.blankNames) names += (names.empty() ? "" : ", ") + n;
@@ -1148,11 +1198,21 @@ void renderLoop() {
             const double cpuPct = (cpuNow - lastCpuSeconds) / std::max(1e-3, std::chrono::duration<double>(Clock::now() - lastCpuAt).count()) * 100.0;
             diag::log("process rss MB=%.0f cpu %%=%.0f thermal=%d headroom=%.2f log dropped=%llu log posts failed=%llu", rssMb(), cpuPct,
                       thermal.now(), thermal.room(), diag::dropped(), diag::failedPosts());
-            if (++seconds % 5 == 0) diag::log("threads cpu %% %s", threadCpu(threadLast, 5.0).c_str());
+            // Purpose: keep per-thread CPU percentages meaningful after event-driven idle gaps and HOME/resume.
+            // Invocation: existing bounded diagnostics only; no new wakeup or UI work. Contract: counter delta divided
+            // by the measured steady-clock interval, never by five presumed render-summary ticks.
+            // Verification: compare logged interval/percentages with TourTest's independent /proc samples on Actions.
+            const auto threadAt = Clock::now();
+            const double threadSeconds = std::chrono::duration<double>(threadAt - lastThreadAt).count();
+            if (threadSeconds >= 5.0) {
+                diag::log("threads cpu %% %s interval s=%.3f", threadCpu(threadLast, threadSeconds).c_str(), threadSeconds);
+                lastThreadAt = threadAt;
+            }
             (void)elapsed;
             lastCpuSeconds = cpuNow;
             lastCpuAt = Clock::now();
             secondCpu.clear();
+            secondDetailDraws.fill(0);
             secondLoop.clear();
             secondFallbackMax = 0;
             gapMax = 0; hitches = 0; dropLogs = 0; slowLogs = 0;

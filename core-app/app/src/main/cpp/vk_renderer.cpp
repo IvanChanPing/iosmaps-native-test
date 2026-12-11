@@ -15,8 +15,8 @@ const std::uint32_t kVertexShader[] =
 const std::uint32_t kFragmentShader[] =
 #include "map.frag.inc"
 ;
-struct Push { float transform[4], rotation[4], color[4], line[4]; };
-static_assert(sizeof(Push) == 64, "push block layout");
+struct Push { float transform[4], rotation[4], color[4], line[4], stripe[4]; };
+static_assert(sizeof(Push) == 80, "push block layout within guaranteed 128 bytes");
 
 std::string vkError(const char* what, VkResult r) { return std::string(what) + " failed (VkResult " + std::to_string(r) + ")"; }
 
@@ -437,6 +437,7 @@ bool VkRenderer::setStyle(const TileId& id, const MeshStyle* owner, int styleZoo
 bool VkRenderer::uploadTile(const TileId& id, std::shared_ptr<TileMesh> mesh, int styleZoom, std::vector<DrawBatch> batches,
                             const char* source, std::string& error) {
     const auto uploadStart = std::chrono::steady_clock::now();
+    if (id.layer >= kMeshLayers) { error = "invalid tile layer"; return false; }
     GpuTile t;
     t.vertexCount = mesh->vertices.size();
     t.indexCount = mesh->indices.size();
@@ -486,35 +487,41 @@ bool VkRenderer::uploadTile(const TileId& id, std::shared_ptr<TileMesh> mesh, in
     const auto old = tiles_.find(id);
     const bool replacing = old != tiles_.end();
     if (old != tiles_.end()) {
-        layerBytes_[id.layer & 1] -= std::min<std::size_t>(layerBytes_[id.layer & 1], old->second.allocBytes);
+        layerBytes_[id.layer] -= std::min<std::size_t>(layerBytes_[id.layer], old->second.allocBytes);
         retire(old->second.buffer, old->second.memory, old->second.lastFrame);
         tiles_.erase(old);
     }
     diag::log("vk upload tile %d/%u/%u %s style zoom=%d vertices=%zu indices=%zu bytes=%llu batches=%zu buffers=%d ms=%.2f "
-              "cpu vertex bytes held after upload=%zu source=%s replaced=%d index bits=16 revision=%llu", id.key.z, id.key.x, id.key.y, id.layer == 0 ? "base" : "roads",
+              "cpu vertex bytes held after upload=%zu source=%s replaced=%d index bits=16 revision=%llu", id.key.z, id.key.x, id.key.y, kMeshLayerNames[id.layer],
               styleZoom, t.vertexCount, t.indexCount, static_cast<unsigned long long>(bytes), batchCount, bytes > 0 ? 1 : 0,
               std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - uploadStart).count(), heldAfter, source,
               replacing ? 1 : 0, static_cast<unsigned long long>(id.revision));
     t.lastFrame = frameNumber_;   // a new upload is not evictable for 2 frames (Sol review: lastFrame 0 made it first in line)
-    layerBytes_[id.layer & 1] += t.allocBytes;
+    layerBytes_[id.layer] += t.allocBytes;
     tiles_.emplace(id, std::move(t));
     newTileSincePresent_ = true;
     return true;
 }
 
-std::vector<VkRenderer::Evicted> VkRenderer::evict(std::size_t keep, const std::size_t budget[2]) {
+std::vector<VkRenderer::Evicted> VkRenderer::evict(std::size_t keep, const std::size_t budget[kMeshLayers]) {
     std::vector<Evicted> out;
     const auto over = [&](std::uint8_t layer) { return tiles_.size() > keep || layerBytes_[layer] > budget[layer]; };
-    if (!over(0) && !over(1)) return out;
+    // Purpose: apply the existing pin/fence/LRU policy independently to every content layer.
+    // Invocation: post-present trim; contract: detail never aliases the base byte counter. Actions tour checks totals.
+    const auto anyOver = [&] {
+        for (std::uint8_t layer = 0; layer < kMeshLayers; ++layer) if (over(layer)) return true;
+        return false;
+    };
+    if (!anyOver()) return out;
     std::vector<std::pair<std::uint64_t, TileId>> order;
     for (const auto& [id, t] : tiles_)
         if (!pinned_.count(id) && t.lastFrame + 2 <= frameNumber_) order.push_back({t.lastFrame, id});
     std::sort(order.begin(), order.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
     for (const auto& [frame, id] : order) {
-        if (!over(0) && !over(1)) break;
-        if (!over(id.layer & 1)) continue;   // this layer is within count and bytes: keep its tiles
+        if (!anyOver()) break;
+        if (!over(id.layer)) continue;   // this layer is within count and bytes: keep its tiles
         auto it = tiles_.find(id);
-        layerBytes_[id.layer & 1] -= std::min<std::size_t>(layerBytes_[id.layer & 1], it->second.allocBytes);
+        layerBytes_[id.layer] -= std::min<std::size_t>(layerBytes_[id.layer], it->second.allocBytes);
         out.push_back({id, static_cast<std::size_t>(it->second.allocBytes)});
         retire(it->second.buffer, it->second.memory, it->second.lastFrame);
         tiles_.erase(it);
@@ -621,7 +628,16 @@ VkRenderer::Result VkRenderer::drawTiles(const std::vector<DrawItem>& items, int
             if (pipe != bound) { vkCmdBindPipeline(f.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe); bound = pipe; }
             colorOf(b.argb, push.color);
             const bool line = b.kind == DrawBatch::Kind::Line || b.kind == DrawBatch::Kind::LineMask || b.kind == DrawBatch::Kind::LineCover;
-            push.line[2] = line ? b.halfWidthPt * density_ : 0.f;   // points -> pixels, identical mask and cover coverage
+            // Purpose: reuse the flat shader for metre-width lane paint and source-mapped crosswalk stripes.
+            // Invocation: each retained batch. Contract: tile-local width scales with its original tile, including
+            // fallback; ordinary road widths stay in points. Affine mapping is converted to the packed position domain.
+            // Visual: white/coloured lane markings and 1:1 crosswalk bars. Verification: detail fixture and CI screenshots.
+            const float units = b.widthInTileUnits ? std::abs(current->item->transform[0]) * w / 2 : density_;
+            push.line[2] = line ? b.halfWidthPt * units : 0.f;
+            const float* q = current->tile->quant;
+            push.stripe[0] = b.stripe[0] * q[0]; push.stripe[1] = b.stripe[1] * q[1];
+            push.stripe[2] = b.stripe[0] * q[2] + b.stripe[1] * q[3] + b.stripe[2];
+            push.stripe[3] = b.kind == DrawBatch::Kind::LineMask || b.kind == DrawBatch::Kind::Stencil ? 0 : b.stripe[3];
             vkCmdPushConstants(f.cmd, layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof push, &push);
             // Purpose: split a material range across immutable UInt16 domains without changing stencil/pass order.
             // Invocation: every indexed batch; contract: all chunks share one buffer and a per-draw vertex base.
@@ -635,7 +651,21 @@ VkRenderer::Result VkRenderer::drawTiles(const std::vector<DrawItem>& items, int
                 vkCmdDrawIndexed(f.cmd, end - first, 1, first, static_cast<std::int32_t>(c->vertexOffset), 0);
             }
             ++stats.batches; stats.vertices += b.count;
+            // Purpose: distinguish prepared content from submitted visible colour draws for parity acceptance.
+            // Invocation: this frame's clipped detail batches; contract: exclude stencil-only masks, no per-draw logging.
+            // Verification: Actions requires surfaces, lanes and crosswalk submissions during the real-touch tour.
+            if (current->item->id.layer == 2 && b.kind != DrawBatch::Kind::LineMask && b.count) {
+                if (b.pass == 4) ++stats.detailLanes;
+                else if (b.pass == 5) ++stats.detailCrosswalks;
+                else ++stats.detailSurfaces;
+            }
         };
+        // Purpose: source terrain sits below base land-use fills, exactly as MapFlatLayers orders the flat reference.
+        // Contract: independent resource clips; all geometry stays retained. Verification: Actions park/street captures.
+        for (const auto& l : live) {
+            if (l.item->id.layer != 2) continue;
+            for (const auto& b : *l.batches) if (b.pass == 0) { use(l); drawBatch(b); }
+        }
         // Pass 0: areas, tile by tile in item order (tiles do not overlap; a fallback ancestor comes first so the tiles it
         // stands in for are not hidden - core puts ancestors before real tiles).
         for (const auto& l : live) {
@@ -645,7 +675,7 @@ VkRenderer::Result VkRenderer::drawTiles(const std::vector<DrawItem>& items, int
         // Purpose: include style-1 lines as well as style-20 roads in the existing casing/fill passes.
         // Invocation: every frame's retained batch list. Contract: native PID104 sort spans BOTH sources; each keeps
         // its own resource clip and packed buffer, no extra upload or geometry build. Verification: mixed base CI/tour.
-        for (std::uint8_t pass = 1; pass <= 2; ++pass) {
+        for (std::uint8_t pass = 1; pass <= 5; ++pass) {
             std::vector<std::pair<const Live*, const DrawBatch*>> run;
             for (const auto& l : live) {
                 for (const auto& b : *l.batches) if (b.pass == pass) run.push_back({&l, &b});

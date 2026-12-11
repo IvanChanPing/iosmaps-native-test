@@ -45,6 +45,17 @@ class ReportTest(unittest.TestCase):
             self.assertEqual(result["crop"], (5, 30, 95, 95))
             self.assertEqual(result["exact"], 0.5)
 
+    def test_detail_memory_and_content(self):
+        values = metrics(["pipeline gpu MB base=2 roads=3 detail MB=7",
+                          "detail [17/1/2 detail] records=5 surfaces=2 lanes=1 crosswalks=2 unmatched=0 invisible=0",
+                          "detail draw surfaces=5 lanes=4 crosswalks=3"])
+        self.assertEqual(values["gpu_total_mb_max"], 12)
+        self.assertEqual(values["gpu_detail_mb_max"], 7)
+        self.assertEqual((values["detail_surfaces"], values["detail_lanes"], values["detail_crosswalks"]), (2, 1, 2))
+        self.assertEqual((values["detail_surfaces_drawn_max"], values["detail_lanes_drawn_max"],
+                          values["detail_crosswalks_drawn_max"]), (5, 4, 3))
+        self.assertEqual(metrics(["pipeline gpu MB base=2 roads=3"])["gpu_total_mb_max"], 5)
+
     def test_pid_revisits_and_main_cpu(self):
         def line(msg, pid=42, tag="iosmapscore"):
             return f"12-10 21:00:00.000  {pid} 43 I {tag}: {msg}"

@@ -14,7 +14,7 @@ from pathlib import Path
 from PIL import Image, ImageDraw
 
 LINE = re.compile(r"^\S+\s+\S+\s+(\d+)\s+(\d+)\s+\S\s+(\S+)\s*:\s?(.*)$")
-TILE = r"(\d+/\d+/\d+) (base|roads)"
+TILE = r"(\d+/\d+/\d+) (base|roads|detail)"
 METRICS = {
     "frame_cpu_p50_max_ms": ("frames ", r"cpu ms p50=([\d.]+)", max),
     "frame_cpu_max_ms": ("frames ", r"cpu ms p50=[\d.]+ max=([\d.]+)", max),
@@ -28,6 +28,13 @@ METRICS = {
     "visible_tile_wait_max_ms": ("pipeline ", r"wait max ms=([\d.]+)", max),
     "gpu_base_mb_max": ("pipeline ", r"gpu MB base=([\d.]+)", max),
     "gpu_roads_mb_max": ("pipeline ", r"roads=([\d.]+)", max),
+    "gpu_detail_mb_max": ("pipeline ", r"detail MB=([\d.]+)", max),
+    "detail_surfaces": ("detail [", r"surfaces=(\d+)", sum),
+    "detail_lanes": ("detail [", r"lanes=(\d+)", sum),
+    "detail_crosswalks": ("detail [", r"crosswalks=(\d+)", sum),
+    "detail_surfaces_drawn_max": ("detail draw ", r"surfaces=(\d+)", max),
+    "detail_lanes_drawn_max": ("detail draw ", r"lanes=(\d+)", max),
+    "detail_crosswalks_drawn_max": ("detail draw ", r"crosswalks=(\d+)", max),
     "disk_hits": ("loading ", r"disk hit=(\d+)", sum),
     "builds": ("loading ", r"builds=(\d+)", sum),
     "duplicate_builds": ("loading ", r"duplicate=(\d+)", sum),
@@ -105,8 +112,15 @@ def metrics(messages):
     result["tile_drop_events"] = sum(t.startswith("tile drop ") for t in messages)
     result["still_drop_events"] = sum(t.startswith("tile drop ") and "still=1" in t for t in messages)
     result["blank_events"] = sum(t.startswith("blank tiles ") for t in messages)
-    samples = [sum(map(float, m.groups())) for t in messages if t.startswith("pipeline ")
-               for m in [re.search(r"gpu MB base=([\d.]+) roads=([\d.]+)", t)] if m]
+    # Purpose: include the independent detail allocation in simultaneous GPU totals, preserving old two-layer reports.
+    # Invocation: each phase. Contract: optional detail field absent on historical builds only; no fabricated detail metric.
+    # Verification: reporter fixture checks old and new totals plus detail material counts.
+    samples = []
+    for t in messages:
+        m = re.search(r"gpu MB base=([\d.]+) roads=([\d.]+)", t) if t.startswith("pipeline ") else None
+        if m:
+            detail_memory = re.search(r"detail MB=([\d.]+)", t)
+            samples.append(sum(map(float, m.groups())) + (float(detail_memory[1]) if detail_memory else 0))
     result["gpu_total_mb_max"] = max(samples, default=None)
     detail = [tuple(map(int, m.groups())) for t in messages
               for m in [re.search(r"polygons features=(\d+) unmatched=(\d+) invisible=(\d+)", t)] if m]
@@ -318,6 +332,12 @@ def main():
         report["errors"].append("workload below 60 distinct geographic uploaded tiles (layers counted separately)")
     if report.get("gesture_ends", 0) < 120:
         report["errors"].append("fewer than 120 real tour gestures reached the native camera")
+    # Purpose: reject a content batch that only decoded/uploaded detail but never submitted it on the map.
+    # Invocation: current branch Actions acceptance. Contract: additive to every existing workload/cache/coverage check;
+    # actual raster appearance is reviewed in the saved pictures, and draw counts do not claim pixel identity with iOS.
+    for kind in ("surfaces", "lanes", "crosswalks"):
+        if not any((row.get(f"detail_{kind}_drawn_max") or 0) > 0 for row in report["phases"]):
+            report["errors"].append(f"no detail {kind} colour draws observed during tour")
     report["schema_version"] = 1
     report["source_commit"] = os.environ.get("GITHUB_SHA")
     report["run_id"] = os.environ.get("GITHUB_RUN_ID")

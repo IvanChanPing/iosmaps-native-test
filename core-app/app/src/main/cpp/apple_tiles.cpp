@@ -264,12 +264,14 @@ Manifest readManifest(const std::uint8_t* data, std::size_t size) {
     if (m.resourceBase.empty() || m.resourceBase.back() != '/') throw ServiceError("manifest: resource base URL missing");
     m.stylesheetUrl = check.endpoint;
 
-    bool haveBase = false, haveRoads = false;
+    bool haveBase = false, haveRoads = false, haveDetail = false;
     for (const Field& field : records) {
         const Record rec = readRecord(field);
         if (rec.scale != 0 || rec.tileSize != 2) continue;
         if (!haveBase && rec.style == 1 && rec.requestStyle == 1) { m.base = tilesetFrom(rec, 1, token); haveBase = true; }
         else if (!haveRoads && rec.style == 20) { m.roads = tilesetFrom(rec, 20, token); haveRoads = true; }
+        // Same first-record rule as NativeTileClient/engineManifest, retaining advertised spatial coverage.
+        else if (!haveDetail && rec.style == 58) { m.detail = tilesetFrom(rec, 58, token); haveDetail = true; }
     }
     if (!haveBase) throw ServiceError("manifest: no style-1 base tileset");
     if (!haveRoads) throw ServiceError("manifest: no style-20 roads tileset");

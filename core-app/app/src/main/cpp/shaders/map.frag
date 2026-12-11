@@ -5,6 +5,14 @@ layout(push_constant) uniform Push {
     vec4 rotation;
     vec4 color;
     vec4 line;
+    vec4 stripe;
 } pc;
+layout(location = 0) in float stripePhase;
 layout(location = 0) out vec4 outColor;
-void main() { outColor = pc.color; }
+// Purpose: use the legacy flat crosswalk's exact 1:1 stripe coverage, without a generated bitmap.
+// Invocation: mapped crosswalk draws only; contract: masks disable stripe, ordinary material colours are unchanged.
+// Visual: source-aligned alternating white bars. Verification: shader compilation and tour screenshots on Actions.
+void main() {
+    if (pc.stripe.w != 0.0 && fract(stripePhase) >= 0.5) discard;
+    outColor = pc.color;
+}

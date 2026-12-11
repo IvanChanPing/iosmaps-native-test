@@ -55,10 +55,15 @@ int main(int argc, char** argv) {
             return 0;
         }
 #ifdef CORE_REQUEST
-        if (argc == 6 && std::strcmp(argv[1], "request") == 0) {
+        if ((argc == 6 || argc == 7) && std::strcmp(argv[1], "request") == 0) {
             const auto bytes = readFile(argv[2]);
             const auto manifest = iosmaps::core::apple::readManifest(bytes.data(), bytes.size());
-            const auto& base = manifest.base;
+            // Purpose: compare the production source selection for all flat-map layers with the Python facts reader.
+            // Invocation: Actions request fixture, optional final style ID; unsupported IDs fail explicitly.
+            // Contract: same manifest owner/request signer, never a second request implementation.
+            const int style = argc == 7 ? std::stoi(argv[6]) : 1;
+            if (style != 1 && style != 20 && style != 58) throw std::runtime_error("unsupported request style");
+            const auto& base = style == 1 ? manifest.base : style == 20 ? manifest.roads : manifest.detail;
             std::printf("version %s\nzooms", base.version.c_str());
             for (int z = 0; z < 32; ++z) if (base.covers(z)) std::printf(" %d", z);
             std::printf("\n");
@@ -75,7 +80,7 @@ int main(int argc, char** argv) {
             return 0;
         }
 #endif
-        std::fprintf(stderr, "usage: tile_dump tile <file> <zoom> | request <manifest> <z> <x> <y>\n");
+        std::fprintf(stderr, "usage: tile_dump tile <file> <zoom> | request <manifest> <z> <x> <y> [style]\n");
         return 2;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "tile_dump: %s\n", e.what());

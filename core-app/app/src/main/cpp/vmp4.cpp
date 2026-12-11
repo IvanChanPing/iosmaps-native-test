@@ -137,9 +137,10 @@ void readLineFeatures(const std::vector<std::uint8_t>& bytes, ShapeLayer& layer)
         start += n;
     }
 }
-}  // namespace
-
-VectorTile decodeVectorTile(const std::uint8_t* data, std::size_t size, unsigned zoom) {
+// Purpose: share the existing envelope validation across vector and detailed content readers.
+// Invocation: decodeVectorTile/readTileChapter. Contract: every declared extent is checked before any payload access.
+// Verification: unchanged real/synthetic vector comparisons plus detail host captures in Actions.
+std::vector<Chapter> readChapters(const std::uint8_t* data, std::size_t size) {
     if (size < 8 || std::memcmp(data, "VMP4", 4) != 0) throw DecodeError("native tile is not VMP4");
     const auto count = le(data, size, 6, 2);
     if (8 + std::size_t{count} * 10 > size) throw DecodeError("invalid chapter table");
@@ -150,6 +151,18 @@ VectorTile decodeVectorTile(const std::uint8_t* data, std::size_t size, unsigned
         if (c.offset > size || c.length == 0 || c.length > size - c.offset) throw DecodeError("invalid chapter extent");
         chapters[i] = c;
     }
+    return chapters;
+}
+}  // namespace
+
+std::vector<std::uint8_t> readTileChapter(const std::uint8_t* data, std::size_t size, unsigned tag) {
+    const auto chapters = readChapters(data, size);
+    for (const auto& c : chapters) if (c.tag == tag) return payload(data, size, c);
+    return {};
+}
+
+VectorTile decodeVectorTile(const std::uint8_t* data, std::size_t size, unsigned zoom) {
+    const auto chapters = readChapters(data, size);
     VectorTile tile;
     // The first chapter of each kind is used (same as the old app and the source it was ported from).
     for (const auto& c : chapters) {

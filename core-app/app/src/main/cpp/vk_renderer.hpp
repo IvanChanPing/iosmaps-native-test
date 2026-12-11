@@ -37,7 +37,7 @@ public:
 
     // Slice 3a: every tile of every layer has its own GPU geometry (charter rule 3: one vertex buffer per tile).
     struct TileId {
-        std::uint8_t layer;   // 0 = base areas (style 1), 1 = roads (style 20)
+        std::uint8_t layer;   // 0 = base (style 1), 1 = roads (style 20), 2 = flat detail (style 58)
         TileKey key;
         std::uint64_t revision = 0;   // content generation; token-only renewal does not change it
         bool operator<(const TileId& o) const { return revision != o.revision ? revision < o.revision : layer != o.layer ? layer < o.layer : key < o.key; }
@@ -54,12 +54,12 @@ public:
     // Stores batches for another style zoom; ignored (false) when the tile is gone or was replaced by a different mesh.
     bool setStyle(const TileId& id, const MeshStyle* owner, int styleZoom, std::vector<DrawBatch> batches);
     std::size_t tileCount() const { return tiles_.size(); }
-    std::size_t layerBytes(std::uint8_t layer) const { return layerBytes_[layer & 1]; }
+    std::size_t layerBytes(std::uint8_t layer) const { return layerBytes_[layer]; }
     // Called AFTER drawTiles: drops least recently drawn tiles while the count exceeds `keep` or a layer exceeds its byte
     // budget. Never a pinned dependency (including empty content), tile drawn this frame or uploaded in the last 2 frames; buffers are destroyed after
     // their fence. Returns what it dropped (core logs it).
     struct Evicted { TileId id; std::size_t bytes; };
-    std::vector<Evicted> evict(std::size_t keep, const std::size_t budget[2]);
+    std::vector<Evicted> evict(std::size_t keep, const std::size_t budget[kMeshLayers]);
     // Purpose: protect selected coverage including valid-empty tiles before byte-budget eviction.
     // Invocation: core sets the complete frame dependency set; verification: CI coverage/gesture checks.
     void pin(std::set<TileId> ids) { pinned_ = std::move(ids); }
@@ -69,7 +69,11 @@ public:
         bool clip;            // fallback ancestor: draw only inside `rect` (iOS fallback node for one missing tile)
         float rect[4];        // logical pixels x0, y0, x1, y1
     };
-    struct FrameStats { std::size_t tiles = 0, batches = 0, vertices = 0; };
+    struct FrameStats {
+        std::size_t tiles = 0, batches = 0, vertices = 0;
+        // Actual colour submissions, not decoded features or stencil masks; reported at the existing summary cadence.
+        std::size_t detailSurfaces = 0, detailLanes = 0, detailCrosswalks = 0;
+    };
     // Areas tile by tile, then road casing and road fill, each pass stable-sorted by Apple order over all drawn tiles.
     // Each tile draws with its batches for `styleZoom`, or the nearest style zoom it has until the restyle arrives.
     Result drawTiles(const std::vector<DrawItem>& items, int styleZoom, std::uint32_t background, std::string& error,
@@ -124,7 +128,7 @@ private:
     };
     std::map<TileId, GpuTile> tiles_;
     std::set<TileId> pinned_;
-    std::size_t layerBytes_[2] = {0, 0};            // allocation bytes per layer (base, roads)
+    std::size_t layerBytes_[kMeshLayers] = {};      // independent base, roads and detail allocation budgets
     struct Retired { VkBuffer buffer; VkDeviceMemory memory; std::uint64_t lastFrame; };
     std::vector<Retired> retired_;
     std::uint64_t frameNumber_ = 0;       // frames submitted so far; frame N's fence is waited before frame N+2 records

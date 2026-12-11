@@ -84,6 +84,9 @@ jobs:
           git fetch --no-tags --depth=1 origin "$OLD"
           for f in vmp4.hpp vmp4.cpp native_tile.hpp native_tile.cpp; do git show "$OLD:$C/$f" > "$H/old/$f"; done
           FLAGS="-std=c++17 -O2 -ffp-contract=off -Wall -Wextra"
+          MESHOPT="$C/third_party/meshoptimizer/indexgenerator.cpp $C/third_party/meshoptimizer/allocator.cpp"
+          # mesh.cpp reuses attrValue from the canonical vector decoder; both host mesh consumers need its owner.
+          MESH_DECODE="$C/vmp4.cpp $C/vertex_pool.cpp"
           g++ $FLAGS -DCORE_REQUEST -I"$C" core-app/hostcheck/tile_dump.cpp "$C/vmp4.cpp" "$C/vertex_pool.cpp" \
             "$C/apple_tiles.cpp" -lz -lcrypto -o "$H/new_dump"
           g++ $FLAGS -I"$H/old" core-app/hostcheck/tile_dump.cpp "$H/old/vmp4.cpp" "$H/old/native_tile.cpp" -lz -o "$H/old_dump"
@@ -93,7 +96,7 @@ jobs:
           python3 .github/scripts/core_style_fixture.py "$H/style-fixture.styl"
           python3 .github/scripts/test_core_style_check.py
           python3 .github/scripts/core_report_test.py
-          g++ $FLAGS -I"$C" core-app/hostcheck/style_check.cpp "$C/style.cpp" "$C/scene.cpp" "$C/mesh.cpp" -lz -o "$H/style_check"
+          g++ $FLAGS -I"$C" core-app/hostcheck/style_check.cpp "$C/style.cpp" "$C/scene.cpp" "$C/mesh.cpp" $MESH_DECODE $MESHOPT -lz -o "$H/style_check"
           "$H/style_check" "$H/style-fixture.styl"
           # The tile workers' job picker (job_queue.hpp): empty / all-stale / mixed stale / ties.
           g++ $FLAGS -I"$C" core-app/hostcheck/job_queue_check.cpp -o "$H/job_queue_check"
@@ -101,19 +104,27 @@ jobs:
           # Production coverage and mesh owners: regression checks run only on this runner.
           g++ $FLAGS -I"$C" core-app/hostcheck/coverage_check.cpp -o "$H/coverage_check"
           "$H/coverage_check" | tee capture/hostcheck/coverage-check.txt
-          g++ $FLAGS -I"$C" core-app/hostcheck/mesh_check.cpp "$C/style.cpp" "$C/mesh.cpp" -lz -o "$H/mesh_check"
+          g++ $FLAGS -I"$C" core-app/hostcheck/mesh_check.cpp "$C/style.cpp" "$C/mesh.cpp" $MESH_DECODE $MESHOPT -lz -o "$H/mesh_check"
           "$H/mesh_check" "$H/style-fixture.styl" "$H/roundtrip.imc" | tee capture/hostcheck/mesh-check.txt
           # Timing A/B on THIS runner (emulator timings vary several-fold per run): style.cpp/scene.cpp of a71475c (before
           # Astra review #3) vs the current ones, same real sheet and tiles. Informational: printed, kept in capture.
           SHEET_URL=$("$H/new_dump" stylesheet capture/hostcheck/manifest.pb)
           curl -fsS --compressed -o "$H/sheet.styl" "$SHEET_URL"
+          # Retain this run's exact sheet for unmatched-style investigation; never compare against an older decoded sheet.
+          cp "$H/sheet.styl" capture/hostcheck/default.styl
+          sha256sum capture/hostcheck/default.styl > capture/hostcheck/stylesheet.sha256
+          # Same Apple decoder and compact builder as the app: lanes, stripes, UInt16 domains and persistent metadata.
+          g++ $FLAGS -I"$C" core-app/hostcheck/detail_check.cpp "$C/style.cpp" "$C/mesh.cpp" "$C/vmp4.cpp" \
+            "$C/vertex_pool.cpp" renderer-core/dv3d.cpp renderer-core/tmesh.cpp renderer-core/bldg142.cpp $MESHOPT -lz -o "$H/detail_check"
+          "$H/detail_check" "$H/style-fixture.styl" "$H/sheet.styl" capture/hostcheck/tile-s58-14-4823-6158.vmp4 \
+            capture/hostcheck/tile-s58-17-38592-49264.vmp4 "$H/detail-roundtrip.imc" | tee capture/hostcheck/detail-check.txt
           PREV=a71475cd8677bb6fd7a572f5a8d6bb400faa54c2
           mkdir -p "$H/prev"
           git fetch --no-tags --depth=1 origin "$PREV"
           for f in style.hpp style.cpp scene.hpp scene.cpp; do git show "$PREV:$C/$f" > "$H/prev/$f"; done
           BENCH_SRC="$C/vmp4.cpp $C/vertex_pool.cpp"
           g++ $FLAGS -I"$H/prev" -I"$C" core-app/hostcheck/scene_bench.cpp "$H/prev/style.cpp" "$H/prev/scene.cpp" $BENCH_SRC -lz -o "$H/bench_prev"
-          g++ $FLAGS -I"$C" core-app/hostcheck/scene_bench.cpp "$C/style.cpp" "$C/scene.cpp" "$C/mesh.cpp" $BENCH_SRC -lz -o "$H/bench_now"
+          g++ $FLAGS -I"$C" core-app/hostcheck/scene_bench.cpp "$C/style.cpp" "$C/scene.cpp" "$C/mesh.cpp" $BENCH_SRC $MESHOPT -lz -o "$H/bench_now"
           T="capture/hostcheck/tile-s1-14-4823-6158.vmp4 capture/hostcheck/tile-s20-14-4823-6158.vmp4 14 15"
           { echo "a71475c: $("$H/bench_prev" "$H/sheet.styl" $T)"; echo "current: $("$H/bench_now" "$H/sheet.styl" $T)"; } | tee capture/hostcheck/scene-bench.txt
 

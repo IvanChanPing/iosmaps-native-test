@@ -94,9 +94,14 @@ endforeach()
 add_custom_target(iosmaps_core_shaders DEPENDS ${IOSMAPS_SHADERS})
 
 # --- the app library --------------------------------------------------------------------------------------------------
+# Reuse the retained Apple-specific decoders and pinned MIT meshoptimizer 1.3 indexing only; no Java wire, no new decoder.
+# Invocation: app build on Actions. Contract: geometry compaction happens once on local workers; no runtime dependency fetch.
+# Verification: detail_check uses these same sources before the Android build.
+set(IOSMAPS_RENDERER "${CMAKE_CURRENT_SOURCE_DIR}/../../../../../renderer-core")
 add_library(iosmapscore SHARED
     core_jni.cpp core.cpp camera.cpp diag.cpp net.cpp vmp4.cpp scene.cpp mesh.cpp vk_renderer.cpp vertex_pool.cpp apple_tiles.cpp style.cpp
-    third_party/volk/volk.c)
+    third_party/volk/volk.c third_party/meshoptimizer/indexgenerator.cpp third_party/meshoptimizer/allocator.cpp
+    "${IOSMAPS_RENDERER}/dv3d.cpp" "${IOSMAPS_RENDERER}/tmesh.cpp" "${IOSMAPS_RENDERER}/bldg142.cpp")
 add_dependencies(iosmapscore iosmaps_core_shaders)
 target_compile_features(iosmapscore PRIVATE cxx_std_17)
 target_compile_options(iosmapscore PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -ffp-contract=off>)

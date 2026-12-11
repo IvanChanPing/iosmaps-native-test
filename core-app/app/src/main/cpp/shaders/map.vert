@@ -6,10 +6,16 @@ layout(push_constant) uniform Push {
     vec4 rotation;    // 2x2 pre-rotation for the surface transform: clip.x = r.x*x + r.y*y, clip.y = r.z*x + r.w*y
     vec4 color;       // fragment colour (also read by map.frag)
     vec4 line;        // xy = 2/logical width, 2/logical height; z = half line width in pixels; w unused
+    vec4 stripe;      // source affine crosswalk mapping, transformed to packed position coordinates
 } pc;
 layout(location = 0) in vec2 position;
 layout(location = 1) in vec2 normal;
+layout(location = 0) out float stripePhase;
 void main() {
+    // Purpose: retain the source stripe phase across zoom/fallback with no extra vertex attributes.
+    // Invocation: style-58 crosswalk batch; contract: affine interpolation, zero enable for other batches.
+    // Verification: shared MapFlatLayers/path.frag formula and Actions detail screenshots.
+    stripePhase = dot(position, pc.stripe.xy) + pc.stripe.z;
     vec2 p = position * pc.transform.xy + pc.transform.zw;
     // Tile y is up, clip y is down: a tile-space normal points (n.x, -n.y) on screen. Build-once mesh (mesh.hpp): position
     // and normal arrive as 16-bit normalized integers; the position's per-tile scale is folded into pc.transform, and the

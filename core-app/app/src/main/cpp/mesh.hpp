@@ -20,12 +20,16 @@
 #include "scene.hpp"
 #include "style.hpp"
 #include "vmp4.hpp"
+#include "../../../../../renderer-core/dv3d.hpp"
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <string>
 #include <vector>
 
 namespace iosmaps::core {
+inline constexpr std::size_t kMeshLayers = 3;
+inline constexpr const char* kMeshLayerNames[kMeshLayers] = {"base", "roads", "detail"};
 struct MeshVertex { std::int16_t x, y, nx, ny; };
 static_assert(sizeof(MeshVertex) == 8, "8-byte vertex");
 
@@ -38,11 +42,17 @@ struct MeshFeature {
 };
 // The zoom-independent description styleMesh needs. Small (KB); kept with the GPU tile after the vertices are uploaded.
 struct MeshStyle {
-    std::uint8_t kind = 0;                          // 0 = base areas/lines (style 1), 1 = roads (style 20)
+    std::uint8_t kind = 0;                          // 0 = base, 1 = roads, 2 = flat style-58 detail
     std::shared_ptr<const style::Sheet> sheet;      // the sheet the style indices belong to
     std::vector<MeshFeature> features;              // in index-list order
     std::vector<style::Attrs> attrs;                // distinct attribute lists, client attributes merged
     std::vector<std::uint32_t> roadClass;           // per attrs entry: value of attribute 1 (0 = none); for logs
+    // Purpose: retain the legacy flat detail material contract independently of camera zoom.
+    // Invocation: buildDetailMesh, disk reload and styleMesh; no geometry or texture rebuilding during styling.
+    // Contract: kind 2 only, one affine stripe mapping per feature; widths use this tile's ground metres.
+    // Verification: Actions detail fixture and real style-58 captures. Elevated rendering is a separate content path.
+    std::vector<std::array<float, 4>> stripes;
+    float tileMetres = 1;
 };
 // Purpose: address arbitrarily large tiles with only UInt16 GPU indices.
 // Invocation: mesh construction partitions triangles once; disk and renderer retain these ranges.
@@ -70,6 +80,8 @@ void partitionMesh(TileMesh& mesh);
 // merge into one draw (the tile's own z). Throws style::StyleError like the stylesheet does.
 TileMesh buildAreaMesh(const VectorTile& base, std::shared_ptr<const style::Sheet> sheet, int orderZoom);
 TileMesh buildRoadMesh(const VectorTile& roads, std::shared_ptr<const style::Sheet> sheet, int orderZoom);
+TileMesh buildDetailMesh(const std::vector<iosmaps::SurfaceMesh>& surfaces, std::shared_ptr<const style::Sheet> sheet,
+                         int orderZoom, double tileMetres);
 
 struct StyledTile {
     std::vector<DrawBatch> batches;                 // first/count are INDEX ranges

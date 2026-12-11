@@ -1,5 +1,6 @@
 // mesh.cpp — see mesh.hpp. Build-once compact tile geometry, per-zoom styling, disk form.
 #include "mesh.hpp"
+#include "third_party/meshoptimizer/meshoptimizer.h"
 #include <algorithm>
 #include <cerrno>
 #include <cmath>
@@ -276,6 +277,93 @@ TileMesh buildRoadMesh(const VectorTile& roads, std::shared_ptr<const style::She
     return m;
 }
 
+// Purpose: port the old flat map's street beds, sidewalks, lane paint and mapped crosswalks into retained compact tiles.
+// Invocation: style-58 local worker, using dv3d::read_surface_meshes without a Java wire/expanded GPU stream.
+// Contract: XY is the flat-map projection of the source; elevations are not claimed as rendered here. Source triangles
+// keep material boundaries/order, meshoptimizer merges only identical packed vertices, and the shared stroke builder
+// keeps two vertices per lane point. Source stripe mappings and ground-metre widths survive disk reload/restyling.
+// Verification: Actions synthetic/real detail checks; tour content counts and screenshots cover the rendering path.
+TileMesh buildDetailMesh(const std::vector<iosmaps::SurfaceMesh>& surfaces, std::shared_ptr<const style::Sheet> sheet,
+                         int orderZoom, double tileMetres) {
+    if (!std::isfinite(tileMetres) || tileMetres <= 0) throw style::StyleError("detail: invalid metre scale");
+    TileMesh m;
+    auto st = newStyle(2, sheet);
+    st->tileMetres = static_cast<float>(tileMetres);
+    ShapeLayer lanes;
+    lanes.attrs.emplace_back();
+    std::vector<float> positions;
+    for (const auto& s : surfaces) {
+        if (s.triangles.size() % 6) throw style::StyleError("detail: incomplete triangle");
+        positions.insert(positions.end(), s.triangles.begin(), s.triangles.end());
+        for (const auto& line : s.lines) {
+            if (line.size() % 2) throw style::StyleError("detail: incomplete lane point");
+            positions.insert(positions.end(), line.begin(), line.end());
+        }
+    }
+    for (float v : positions) if (!std::isfinite(v)) throw style::StyleError("detail: nonfinite position");
+    setQuant(m, positions);
+    positions.clear(); positions.shrink_to_fit();
+    Interner interner;
+    for (std::size_t source = 0; source < surfaces.size(); ++source) {
+        const auto& s = surfaces[source];
+        // Apple's material list is not required to be sorted; the stylesheet owner requires unique sorted keys.
+        const std::map<std::uint32_t, std::uint32_t> ordered(s.attributes.begin(), s.attributes.end());
+        const AttrList attrs(ordered.begin(), ordered.end());
+        const auto material = attrValue(attrs, 100);
+        const bool crosswalk = material && *material == 11;
+        if (!s.lines.empty()) {
+            lanes.attrs.push_back(attrs);
+            for (const auto& line : s.lines) {
+                lanes.shapes.push_back({static_cast<std::uint32_t>(lanes.xy.size() / 2), static_cast<std::uint32_t>(line.size() / 2)});
+                lanes.shapeAttrs.push_back(static_cast<std::uint32_t>(lanes.attrs.size() - 1));
+                lanes.xy.insert(lanes.xy.end(), line.begin(), line.end());
+            }
+        }
+        if (s.triangles.empty()) continue;
+        ++m.featuresIn;
+        auto client = withClient(attrs);
+        const int matched = sheet->match(client);
+        if (matched < 0 && !crosswalk) { ++m.unmatched; m.unmatchedAttrs.push_back(attrText(attrs)); continue; }
+        MeshFeature f;
+        f.firstIndex = static_cast<std::uint32_t>(m.indices.size());
+        f.style = matched; f.attrs = interner.of(std::move(client)); f.source = static_cast<std::uint32_t>(source);
+        f.rings = static_cast<std::uint32_t>(s.triangles.size() / 6);
+        for (std::size_t i = 0; i < s.triangles.size(); i += 2) {
+            m.indices.push_back(static_cast<std::uint32_t>(m.vertices.size()));
+            pushVertex(m, s.triangles[i], s.triangles[i + 1], 0, 0);
+        }
+        f.indexCount = static_cast<std::uint32_t>(m.indices.size()) - f.firstIndex;
+        st->features.push_back(f);
+        std::array<float, 4> stripe{};
+        if (crosswalk && s.has_mapping) {
+            for (float v : s.mapping) if (!std::isfinite(v)) throw style::StyleError("detail: nonfinite mapping");
+            const double length = double(s.mapping[2]) * s.mapping[2] + double(s.mapping[3]) * s.mapping[3];
+            if (length > 0) {
+                stripe[0] = static_cast<float>(s.mapping[2] / length);
+                stripe[1] = static_cast<float>(s.mapping[3] / length);
+                stripe[2] = -(stripe[0] * s.mapping[0] + stripe[1] * s.mapping[1]);
+                stripe[3] = 1;
+                for (float v : stripe) if (!std::isfinite(v)) throw style::StyleError("detail: mapping overflow");
+            }
+        }
+        st->stripes.push_back(stripe);
+        m.rings += f.rings;
+    }
+    appendRoadGeometry(m, *st, lanes, *sheet, orderZoom, interner, m);
+    st->stripes.resize(st->features.size());
+    if (!m.indices.empty()) {
+        std::vector<unsigned int> remap(m.vertices.size());
+        const auto count = meshopt_generateVertexRemap(remap.data(), m.indices.data(), m.indices.size(),
+                                                       m.vertices.data(), m.vertices.size(), sizeof(MeshVertex));
+        std::vector<MeshVertex> compact(count);
+        meshopt_remapVertexBuffer(compact.data(), m.vertices.data(), m.vertices.size(), sizeof(MeshVertex), remap.data());
+        meshopt_remapIndexBuffer(m.indices.data(), m.indices.data(), m.indices.size(), remap.data());
+        m.vertices = std::move(compact);
+    }
+    finishMesh(m, std::move(st), interner);
+    return m;
+}
+
 // Purpose: derive material batches for retained areas and lines without changing packed geometry.
 // Invocation: local restyle/build worker. Contract: rings distinguish feature geometry inside a base tile; all area
 // batches precede line passes, and Vulkan sorts casing/fill across both source layers by native PID104.
@@ -290,6 +378,54 @@ StyledTile styleMesh(const MeshStyle& mesh, int zoom) {
         if (it == cache.end()) it = cache.emplace(std::make_pair(f.style, f.attrs), sheet.resolve(f.style, mesh.attrs[f.attrs], zoom)).first;
         return it->second;
     };
+    if (mesh.kind == 2) {
+        // Purpose: reproduce MapFlatLayers' flat detail passes without its per-frame style/geometry work.
+        // Contract: terrain below base, then surfaces, lanes, crosswalks; native PID104 within a pass. PINEMarkingColor
+        // attr101 selects the retained Apple palette (the lane PID92 is a placeholder), width PID94 is in metres.
+        // Crosswalk white/1:1 affine stripe matches the existing flat reference; DvMt textures/3D are separate work.
+        // Verification: detail_check exercises all passes, width units, mappings and identical post-cache batches.
+        constexpr std::uint32_t paint[] = {0, 0xfffffb00u, 0xfff0f0f0u, 0xff0096ffu, 0xffff2600u, 0xff9437ffu};
+        for (std::size_t i = 0; i < mesh.features.size(); ++i) {
+            const auto& f = mesh.features[i];
+            const auto& attrs = mesh.attrs[f.attrs];
+            const auto material = attrValue(attrs, 100);
+            const auto marking = attrValue(attrs, 101);
+            const bool crosswalk = f.rings && material && *material == 11;
+            std::uint32_t color = 0, order = 0;
+            float half = 0;
+            std::uint8_t pass = 3;
+            if (crosswalk) { color = 0xffffffffu; pass = 5; }
+            else if (f.style >= 0) {
+                const auto& value = resolve(f);
+                order = value.integer(style::kOrder);
+                if (!f.rings) {
+                    float width = 0;
+                    value.number(style::kWidth, width);
+                    if (marking && *marking < sizeof paint / sizeof *paint) color = paint[*marking];
+                    half = width / (2 * mesh.tileMetres);
+                    pass = 4;
+                    if (!(half > 0)) color = 0;
+                } else {
+                    value.colour(style::kFillColour, color);
+                    if (material && *material == 3) pass = 0;
+                }
+            }
+            if (!visible(color)) { ++out.invisible; continue; }
+            DrawBatch b{DrawBatch::Kind::Line, f.firstIndex, f.indexCount, color, half, order, pass};
+            b.stripe = mesh.stripes[i];
+            b.widthInTileUnits = !f.rings;
+            if ((color >> 24) != 255) {
+                auto mask = b; mask.kind = DrawBatch::Kind::LineMask; mask.argb = 0;
+                out.batches.push_back(mask);
+                b.kind = DrawBatch::Kind::LineCover;
+            }
+            out.batches.push_back(b);
+        }
+        std::stable_sort(out.batches.begin(), out.batches.end(), [](const DrawBatch& a, const DrawBatch& b) {
+            return std::tie(a.pass, a.order) < std::tie(b.pass, b.order);
+        });
+        return out;
+    }
     if (mesh.kind == 0) {
         struct Area { std::uint32_t order, argb, first, count; };
         std::vector<Area> areas;
@@ -431,6 +567,15 @@ bool writeMesh(const std::string& path, const TileMesh& mesh, std::string& error
         for (const auto& kv : st.attrs[a]) { w.u32(kv.first); w.u32(kv.second); }
         w.u32(st.roadClass[a]);
     }
+    // Kind-2 extension only: base/road IMC2 bytes and producer identities stay compatible.
+    // Purpose: make paint metadata as durable as geometry. Invocation: existing atomic writer/reloader.
+    // Contract: one mapping per feature plus metre scale; no independent file or partial publication.
+    // Verification: detail_check round-trip/truncation on Actions.
+    if (st.kind == 2) {
+        if (st.stripes.size() != st.features.size()) { error = "detail mapping count"; return false; }
+        w.put(&st.tileMetres, sizeof st.tileMetres);
+        for (const auto& mapping : st.stripes) w.put(mapping.data(), sizeof(float) * 4);
+    }
     const std::string tmp = path + ".tmp";
     std::FILE* f = std::fopen(tmp.c_str(), "wb");
     if (!f) { error = "open " + tmp + ": " + std::strerror(errno); return false; }
@@ -493,7 +638,8 @@ bool readMesh(const std::string& path, std::uint8_t kind, std::shared_ptr<const 
     for (auto& feature : st->features) {
         DiskFeature d;
         r.get(&d, sizeof d);
-        if (std::uint64_t{d.first} + d.count > h.indices || d.style < 0 || static_cast<std::size_t>(d.style) >= sheet->styleCount() ||
+        if (std::uint64_t{d.first} + d.count > h.indices || d.style < (kind == 2 ? -1 : 0) ||
+            (d.style >= 0 && static_cast<std::size_t>(d.style) >= sheet->styleCount()) ||
             d.attrs >= h.attrs) { error = "feature out of range"; return false; }
         feature = {d.first, d.count, d.style, d.attrs, d.source, d.rings};
     }
@@ -519,6 +665,15 @@ bool readMesh(const std::string& path, std::uint8_t kind, std::shared_ptr<const 
         for (std::size_t i = 1; i < st->attrs[a].size(); ++i)
             if (st->attrs[a][i - 1].first >= st->attrs[a][i].first) { error = "unordered attributes"; return false; }
         r.u32(st->roadClass[a]);
+    }
+    if (kind == 2) {
+        if (!r.get(&st->tileMetres, sizeof st->tileMetres) || !std::isfinite(st->tileMetres) || st->tileMetres <= 0 ||
+            std::uint64_t{h.features} * 16 > r.left) { error = "invalid detail metadata"; return false; }
+        st->stripes.resize(h.features);
+        for (auto& mapping : st->stripes) {
+            if (!r.get(mapping.data(), sizeof(float) * 4)) { error = "truncated detail mapping"; return false; }
+            for (float v : mapping) if (!std::isfinite(v)) { error = "invalid detail mapping"; return false; }
+        }
     }
     if (r.left != 0) { error = "trailing bytes"; return false; }
     out.style = std::move(st);

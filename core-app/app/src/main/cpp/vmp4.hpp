@@ -30,4 +30,8 @@ struct VectorTile {
 };
 // zoom = tile key z (Apple flattens curves finer above z14). Throws DecodeError on malformed input.
 VectorTile decodeVectorTile(const std::uint8_t* data, std::size_t size, unsigned zoom);
+// Purpose: reuse validated VMP4 framing/decompression for the existing Apple-specific content decoders.
+// Invocation: style-58 local worker and Actions host check. Contract: first matching chapter, empty if absent;
+// malformed envelopes/compression throw DecodeError under the same 32 MiB chapter bound as base/roads.
+std::vector<std::uint8_t> readTileChapter(const std::uint8_t* data, std::size_t size, unsigned tag);
 }  // namespace iosmaps::core
