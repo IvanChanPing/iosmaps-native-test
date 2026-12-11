@@ -105,7 +105,10 @@ int main(int argc, char** argv) {
         require(loaded.style->features.size() == 2 && loaded.style->features[0].rings == 1 &&
                 loaded.style->features[1].rings == 0, "mixed base disk lost geometry kind");
         require(loaded.style->labels.size() == 3, "base lost source labels");
-        const auto& place = loaded.style->labels.back();
+        // Chain preparation may reorder roads; point identity, never vector position, owns this assertion.
+        const auto point = std::find_if(loaded.style->labels.begin(), loaded.style->labels.end(), [](const auto& l) { return l.point; });
+        require(point != loaded.style->labels.end(), "base lost source point label");
+        const auto& place = *point;
         require(place.point == 1 && place.type == 0 && place.text == "Montréal" && place.language == 7 &&
                 place.rank == 4 && place.minZoom == 8 && place.path.count == 1 &&
                 loaded.style->labelPoints.size() == 40001, "place source metadata changed");

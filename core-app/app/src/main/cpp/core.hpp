@@ -7,17 +7,21 @@
 #include <android/asset_manager.h>
 #include <android/native_window.h>
 #include <string>
+#include <functional>
 
 namespace iosmaps::core {
 // tileCacheDir: folder for built tiles (2026-12-10 build-once disk cache, created if missing); empty = no disk cache.
 void start(AAssetManager* assets, const std::string& device, const std::string& diagUrl, const std::string& buildId,
-           const std::string& tileCacheDir);
+           const std::string& tileCacheDir,const std::function<void()>& initializeText);
 void surface(ANativeWindow* window, int width, int height);   // takes ownership of one window reference
 void surfaceGone();
 std::string status();
 std::string awaitStatus(const std::string& previous);   // background only; latest changed snapshot while resumed
 void networkChanged();   // the default network became usable: a load waiting to retry tries again now
 void setResumed(bool resumed);   // activity onResume/onPause: network retries only start while resumed
+// Purpose: wake actual frame demand after background word raster completion, without a timer or UI callback.
+// Invocation: process-owned text worker; same lock/condition as tile arrivals. Verification: Actions label captures.
+void textReady();
 // Slice 3a: map-surface touches (MotionEvent action masked; pointers still down after the event). Moves the camera.
 void touch(int action, int count, const int* ids, const float* xs, const float* ys);
 }

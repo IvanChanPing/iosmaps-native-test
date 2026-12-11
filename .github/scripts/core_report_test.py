@@ -56,6 +56,20 @@ class ReportTest(unittest.TestCase):
                           values["detail_crosswalks_drawn_max"]), (5, 4, 3))
         self.assertEqual(metrics(["pipeline gpu MB base=2 roads=3"])["gpu_total_mb_max"], 5)
 
+    def test_label_footprint_memory_and_submissions(self):
+        # All five owners participate in one frame's total; emitted draws differ from prepared content.
+        values = metrics(["pipeline gpu MB base=2 roads=3 detail MB=7 buildings MB=4 text MB=16.5",
+                          "labels draw roads=12 places=3 pending=5 quads=80",
+                          "footprints draw parts=47"])
+        self.assertEqual(values["gpu_total_mb_max"], 32.5)
+        self.assertEqual(values["gpu_buildings_mb_max"], 4)
+        self.assertEqual(values["gpu_text_mb_max"], 16.5)
+        self.assertEqual((values["labels_roads_drawn_max"], values["labels_places_drawn_max"],
+                          values["footprints_drawn_max"]), (12, 3, 47))
+        historical = metrics(["pipeline gpu MB base=2 roads=3"])
+        self.assertIsNone(historical["labels_places_drawn_max"])
+        self.assertIsNone(historical["footprints_drawn_max"])
+
     def test_pid_revisits_and_main_cpu(self):
         def line(msg, pid=42, tag="iosmapscore"):
             return f"12-10 21:00:00.000  {pid} 43 I {tag}: {msg}"

@@ -14,7 +14,7 @@ from pathlib import Path
 from PIL import Image, ImageDraw
 
 LINE = re.compile(r"^\S+\s+\S+\s+(\d+)\s+(\d+)\s+\S\s+(\S+)\s*:\s?(.*)$")
-TILE = r"(\d+/\d+/\d+) (base|roads|detail)"
+TILE = r"(\d+/\d+/\d+) (base|roads|detail|buildings)"
 METRICS = {
     "frame_cpu_p50_max_ms": ("frames ", r"cpu ms p50=([\d.]+)", max),
     "frame_cpu_max_ms": ("frames ", r"cpu ms p50=[\d.]+ max=([\d.]+)", max),
@@ -29,6 +29,11 @@ METRICS = {
     "gpu_base_mb_max": ("pipeline ", r"gpu MB base=([\d.]+)", max),
     "gpu_roads_mb_max": ("pipeline ", r"roads=([\d.]+)", max),
     "gpu_detail_mb_max": ("pipeline ", r"detail MB=([\d.]+)", max),
+    "gpu_buildings_mb_max": ("pipeline ", r"buildings MB=([\d.]+)", max),
+    "gpu_text_mb_max": ("pipeline ", r"text MB=([\d.]+)", max),
+    "labels_roads_drawn_max": ("labels draw ", r"roads=(\d+)", max),
+    "labels_places_drawn_max": ("labels draw ", r"places=(\d+)", max),
+    "footprints_drawn_max": ("footprints draw ", r"parts=(\d+)", max),
     "detail_surfaces": ("detail [", r"surfaces=(\d+)", sum),
     "detail_lanes": ("detail [", r"lanes=(\d+)", sum),
     "detail_crosswalks": ("detail [", r"crosswalks=(\d+)", sum),
@@ -112,15 +117,15 @@ def metrics(messages):
     result["tile_drop_events"] = sum(t.startswith("tile drop ") for t in messages)
     result["still_drop_events"] = sum(t.startswith("tile drop ") and "still=1" in t for t in messages)
     result["blank_events"] = sum(t.startswith("blank tiles ") for t in messages)
-    # Purpose: include the independent detail allocation in simultaneous GPU totals, preserving old two-layer reports.
-    # Invocation: each phase. Contract: optional detail field absent on historical builds only; no fabricated detail metric.
-    # Verification: reporter fixture checks old and new totals plus detail material counts.
+    # Purpose: include detail, footprint and all atlas/buffer allocations in simultaneous GPU totals.
+    # Invocation: each phase. Contract: optional fields preserve historical reports; no fabricated resource metric.
+    # Verification: reporter fixtures check two/five-owner totals and actual detail/label/footprint submissions.
     samples = []
     for t in messages:
         m = re.search(r"gpu MB base=([\d.]+) roads=([\d.]+)", t) if t.startswith("pipeline ") else None
         if m:
-            detail_memory = re.search(r"detail MB=([\d.]+)", t)
-            samples.append(sum(map(float, m.groups())) + (float(detail_memory[1]) if detail_memory else 0))
+            extras = [re.search(rf"{name} MB=([\d.]+)", t) for name in ("detail", "buildings", "text")]
+            samples.append(sum(map(float, m.groups())) + sum(float(value[1]) for value in extras if value))
     result["gpu_total_mb_max"] = max(samples, default=None)
     detail = [tuple(map(int, m.groups())) for t in messages
               for m in [re.search(r"polygons features=(\d+) unmatched=(\d+) invisible=(\d+)", t)] if m]
@@ -338,6 +343,13 @@ def main():
     for kind in ("surfaces", "lanes", "crosswalks"):
         if not any((row.get(f"detail_{kind}_drawn_max") or 0) > 0 for row in report["phases"]):
             report["errors"].append(f"no detail {kind} colour draws observed during tour")
+    # Purpose: require visible new content on this branch while retaining historical report/fixture compatibility.
+    # Invocation: core-app.yml explicitly enables this gate. Contract: source decode/upload alone cannot pass;
+    # all original coverage, gesture, cache, image and tour checks stay required. Verification: content screenshots.
+    if os.environ.get("REQUIRE_CORE_CONTENT") == "1":
+        for field in ("labels_roads_drawn_max", "labels_places_drawn_max", "footprints_drawn_max"):
+            if not any((row.get(field) or 0) > 0 for row in report["phases"]):
+                report["errors"].append(f"no visible content submissions: {field}")
     report["schema_version"] = 1
     report["source_commit"] = os.environ.get("GITHUB_SHA")
     report["run_id"] = os.environ.get("GITHUB_RUN_ID")

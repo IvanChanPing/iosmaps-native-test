@@ -3,6 +3,9 @@
 Fresh C++ + Compose map app (applicationId com.iosmaps.core). Branch codex/native-map-build2-vulkan. Task journal:
 projects/iosmaps-core/JOURNAL.md on the build box. Times UTC.
 
+## 2026-12-11
+- 2026-12-11 17:28 UTC — Candidate retains source road/place labels, text/locales/attributes/rank/minimum zoom with shared compact paths and atomic cache persistence; adds source/CI fixtures and corrects the tour's scroll-event wait while preserving the exact physical gestures, phases, still checks and thresholds. Adds bounded native wall-stage timing through the existing uploader. Candidate awaits Actions; visible label drawing and2D/3D buildings remain unfinished. The preceding build30 CI failed at the900s tour timeout; no new candidate release or green CI is claimed.
+
 ## 2026-12-10
 - 2026-12-10 22:13 UTC — CI now reaches exact tour zooms and distinguishes new Apple tile generations from unnecessary same-version downloads; Home/resume also checks built-tile reuse.
 - 2026-12-10 21:38 UTC — CI now measures long map sessions and keeps all scenario results even when one fails.

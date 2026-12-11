@@ -82,14 +82,16 @@ unset(CMAKE_VISIBILITY_INLINES_HIDDEN)
 # --- shaders (offline SPIR-V, embedded as C words) -------------------------------------------------------------------
 find_program(IOSMAPS_GLSLC NAMES glslc HINTS "${CMAKE_ANDROID_NDK}/shader-tools/linux-x86_64" REQUIRED)
 set(IOSMAPS_SHADER_OUT "${CMAKE_CURRENT_BINARY_DIR}/shaders")
-foreach(stage vert frag)
-  set(output "${IOSMAPS_SHADER_OUT}/map.${stage}.inc")
+foreach(program map label)
+ foreach(stage vert frag)
+  set(output "${IOSMAPS_SHADER_OUT}/${program}.${stage}.inc")
   add_custom_command(OUTPUT "${output}"
       COMMAND "${CMAKE_COMMAND}" -E make_directory "${IOSMAPS_SHADER_OUT}"
-      COMMAND "${IOSMAPS_GLSLC}" --target-env=vulkan1.1 -Werror -O -mfmt=c "${CMAKE_CURRENT_SOURCE_DIR}/shaders/map.${stage}" -o "${output}"
-      DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/map.${stage}"
+      COMMAND "${IOSMAPS_GLSLC}" --target-env=vulkan1.1 -Werror -O -mfmt=c "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${program}.${stage}" -o "${output}"
+      DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${program}.${stage}"
       VERBATIM)
   list(APPEND IOSMAPS_SHADERS "${output}")
+ endforeach()
 endforeach()
 add_custom_target(iosmaps_core_shaders DEPENDS ${IOSMAPS_SHADERS})
 
@@ -99,7 +101,7 @@ add_custom_target(iosmaps_core_shaders DEPENDS ${IOSMAPS_SHADERS})
 # Verification: detail_check uses these same sources before the Android build.
 set(IOSMAPS_RENDERER "${CMAKE_CURRENT_SOURCE_DIR}/../../../../../renderer-core")
 add_library(iosmapscore SHARED
-    core_jni.cpp core.cpp camera.cpp diag.cpp net.cpp vmp4.cpp scene.cpp mesh.cpp vk_renderer.cpp vertex_pool.cpp apple_tiles.cpp style.cpp
+    core_jni.cpp core.cpp camera.cpp diag.cpp net.cpp vmp4.cpp scene.cpp mesh.cpp vk_renderer.cpp vertex_pool.cpp apple_tiles.cpp style.cpp labels.cpp vk_labels.cpp
     third_party/volk/volk.c third_party/meshoptimizer/indexgenerator.cpp third_party/meshoptimizer/allocator.cpp
     "${IOSMAPS_RENDERER}/dv3d.cpp" "${IOSMAPS_RENDERER}/tmesh.cpp" "${IOSMAPS_RENDERER}/bldg142.cpp")
 add_dependencies(iosmapscore iosmaps_core_shaders)

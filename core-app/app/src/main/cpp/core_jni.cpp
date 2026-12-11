@@ -1,6 +1,7 @@
 // core_jni.cpp — JNI entry points of NativeCore.kt (iOS Maps Core). Thin: converts arguments and calls core.hpp.
 #include "core.hpp"
 #include "diag.hpp"
+#include "labels.hpp"
 #include <android/asset_manager_jni.h>
 #include <android/native_window_jni.h>
 #include <jni.h>
@@ -20,8 +21,10 @@ jobject assetsRef = nullptr;   // keeps the Java AssetManager alive for AAssetMa
 extern "C" JNIEXPORT void JNICALL Java_com_iosmaps_core_NativeCore_start(JNIEnv* env, jobject, jobject assets, jstring device,
                                                                           jstring diagUrl, jstring buildId, jstring tileCacheDir) {
     if (!assetsRef) assetsRef = env->NewGlobalRef(assets);
+    // Purpose: retain platform text Class/AssetManager once, without an Activity or UI-thread shaping.
+    // Invocation: start; workers perform every later platform call. Verification: Actions JNI startup/text counts.
     iosmaps::core::start(AAssetManager_fromJava(env, assetsRef), text(env, device), text(env, diagUrl), text(env, buildId),
-                         text(env, tileCacheDir));
+                         text(env, tileCacheDir),[env]{iosmaps::core::initTextBridge(env,assetsRef,iosmaps::core::textReady);});
 }
 
 extern "C" JNIEXPORT void JNICALL Java_com_iosmaps_core_NativeCore_surface(JNIEnv* env, jobject, jobject surface, jint width, jint height) {

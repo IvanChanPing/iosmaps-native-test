@@ -21,6 +21,7 @@
 #include "style.hpp"
 #include "vmp4.hpp"
 #include "../../../../../renderer-core/dv3d.hpp"
+#include "../../../../../renderer-core/bldg142.hpp"
 #include <array>
 #include <cstdint>
 #include <memory>
@@ -28,8 +29,9 @@
 #include <vector>
 
 namespace iosmaps::core {
-inline constexpr std::size_t kMeshLayers = 3;
-inline constexpr const char* kMeshLayerNames[kMeshLayers] = {"base", "roads", "detail"};
+struct LabelData;
+inline constexpr std::size_t kMeshLayers = 4;
+inline constexpr const char* kMeshLayerNames[kMeshLayers] = {"base", "roads", "detail", "buildings"};
 struct MeshVertex { std::int16_t x, y, nx, ny; };
 static_assert(sizeof(MeshVertex) == 8, "8-byte vertex");
 
@@ -54,7 +56,7 @@ struct MeshLabel {
 };
 // The zoom-independent description styleMesh needs. Kept with the GPU tile after the vertices are uploaded.
 struct MeshStyle {
-    std::uint8_t kind = 0;                          // 0 = base, 1 = roads, 2 = flat style-58 detail
+    std::uint8_t kind = 0;                          // 0 = base, 1 = roads, 2 = flat style-58 detail, 3 = footprints
     std::shared_ptr<const style::Sheet> sheet;      // the sheet the style indices belong to
     std::vector<MeshFeature> features;              // in index-list order
     std::vector<style::Attrs> attrs;                // distinct attribute lists, client attributes merged
@@ -67,6 +69,7 @@ struct MeshStyle {
     float tileMetres = 1;
     std::vector<MeshLabel> labels;
     std::vector<LabelPoint> labelPoints;
+    std::shared_ptr<const LabelData> text; // platform metrics/looks, prepared on workers after build or disk reload
 };
 // Purpose: address arbitrarily large tiles with only UInt16 GPU indices.
 // Invocation: mesh construction partitions triangles once; disk and renderer retain these ranges.
@@ -96,6 +99,10 @@ TileMesh buildAreaMesh(const VectorTile& base, std::shared_ptr<const style::Shee
 TileMesh buildRoadMesh(const VectorTile& roads, std::shared_ptr<const style::Sheet> sheet, int orderZoom);
 TileMesh buildDetailMesh(const std::vector<iosmaps::SurfaceMesh>& surfaces, std::shared_ptr<const style::Sheet> sheet,
                          int orderZoom, double tileMetres);
+// Purpose: project existing Apple building topology into compact roof fills/courtyard-aware outlines, once per tile.
+// Invocation: style73 worker/host checks. Contract: source rings,8-byte vertices/UInt16 chunks; source4023 standard
+// footprint appearance, no expanded Java/terrain32 mesh. Verification: Actions real/synthetic footprint fixture.
+TileMesh buildFootprintMesh(const iosmaps::BuildingTopology& topology,std::shared_ptr<const style::Sheet> sheet,int styleIndex=4023);
 
 struct StyledTile {
     std::vector<DrawBatch> batches;                 // first/count are INDEX ranges

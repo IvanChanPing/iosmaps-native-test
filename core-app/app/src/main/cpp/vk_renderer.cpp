@@ -66,6 +66,7 @@ VkRenderer::VkRenderer(ANativeWindow* window) : window_(window) {}
 VkRenderer::~VkRenderer() {
     if (device_) {
         vkDeviceWaitIdle(device_);
+        labels_.reset(); // atlas/buffers die only after this renderer's submitted frames finish
         destroySwapchain();
         for (auto& [id, t] : tiles_) retire(t.buffer, t.memory, 0);
         tiles_.clear();
@@ -166,6 +167,8 @@ bool VkRenderer::init(std::string& error) {
         if ((r = vkCreateFence(device_, &fi, nullptr, &f.fence)) != VK_SUCCESS) { error = vkError("vkCreateFence", r); return false; }
     }
     if (!createSwapchain(error) || !createPipelines(error)) return false;
+    labels_=std::make_unique<VkLabels>(physical_,device_,renderPass_);
+    if(!labels_->init(error))return false;
     description_ = std::string(chosen.deviceName) + " type=" + std::to_string(chosen.deviceType) + " api=" +
         std::to_string(VK_API_VERSION_MAJOR(chosen.apiVersion)) + "." + std::to_string(VK_API_VERSION_MINOR(chosen.apiVersion)) +
         " stencil=" + std::to_string(stencilFormat_);
@@ -577,6 +580,17 @@ VkRenderer::Result VkRenderer::drawTiles(const std::vector<DrawItem>& items, int
     if ((r = vkResetCommandBuffer(f.cmd, 0)) != VK_SUCCESS) { error = vkError("vkResetCommandBuffer", r); return Result::Failed; }
     VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO}; begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     if ((r = vkBeginCommandBuffer(f.cmd, &begin)) != VK_SUCCESS) { error = vkError("vkBeginCommandBuffer", r); return Result::Failed; }
+    // Purpose: prepare only display quads/first-use word transfers before the map render pass.
+    // Invocation: demanded frame after its fence. Contract: source packed paths stay immutable;
+    // platform shaping is worker-owned; raster callbacks demand another frame, no UI work/full-screen bitmap.
+    // Verification: Actions label draw counters, atlas budget and actual pan/zoom screenshots.
+    std::vector<VkLabels::Tile> textTiles;
+    for(const auto& item:items){auto it=tiles_.find(item.id);if(it==tiles_.end()||!it->second.style->text)continue;
+        const auto& t=it->second;VkLabels::Tile text{t.style.get(),{t.quant[0],t.quant[1],t.quant[2],t.quant[3]},
+            {item.transform[0],item.transform[1],item.transform[2],item.transform[3]},
+            {0,0,static_cast<float>(logical_.width),static_cast<float>(logical_.height)}};
+        if(item.clip)std::copy(item.rect,item.rect+4,text.clip.begin());textTiles.push_back(text);}
+    if(!labels_->prepare(f.cmd,frame_,frameNumber_,textTiles,styleZoom,density_,logical_.width,logical_.height,stats.labels,error))return Result::Failed;
     VkClearValue clears[2]{};
     float bg[4]; colorOf(background, bg);
     std::memcpy(clears[0].color.float32, bg, sizeof bg);
@@ -681,6 +695,9 @@ VkRenderer::Result VkRenderer::drawTiles(const std::vector<DrawItem>& items, int
             for (const auto& b : *l.batches) if (b.pass == 0) { use(l); drawBatch(b); }
         }
         // Purpose: include style-1 lines as well as style-20 roads in the existing casing/fill passes.
+        // Footprint stencil fills/outlines sit above land-use and below streets/text; all resources keep their own clips.
+        // Invocation: retained style73 layer; Verification: Actions content counts and city tour screenshots.
+        for(const auto& l:live)if(l.item->id.layer==3)for(const auto& b:*l.batches)if(b.pass==0){use(l);drawBatch(b);if(b.kind==DrawBatch::Kind::Cover)++stats.footprints;}
         // Invocation: every frame's retained batch list. Contract: native PID104 sort spans BOTH sources; each keeps
         // its own resource clip and packed buffer, no extra upload or geometry build. Verification: mixed base CI/tour.
         for (std::uint8_t pass = 1; pass <= 5; ++pass) {
@@ -692,6 +709,8 @@ VkRenderer::Result VkRenderer::drawTiles(const std::vector<DrawItem>& items, int
             for (const auto& [l, b] : run) { use(*l); drawBatch(*b); }
         }
     }
+    const VkRect2D textScissor{{0,0},extent_};vkCmdSetScissor(f.cmd,0,1,&textScissor);
+    float textRotation[4];rotationFor(transform_,textRotation);labels_->draw(f.cmd,frame_,textRotation);
     vkCmdEndRenderPass(f.cmd);
     if ((r = vkEndCommandBuffer(f.cmd)) != VK_SUCCESS) { error = vkError("vkEndCommandBuffer", r); return Result::Failed; }
     finishStage(2);

@@ -113,6 +113,10 @@ jobs:
           # Retain this run's exact sheet for unmatched-style investigation; never compare against an older decoded sheet.
           cp "$H/sheet.styl" capture/hostcheck/default.styl
           sha256sum capture/hostcheck/default.styl > capture/hostcheck/stylesheet.sha256
+          # Production source building topology, compact fill/outline cache and native curved-label/collision owners.
+          g++ $FLAGS -I"$C" core-app/hostcheck/content_check.cpp "$C/style.cpp" "$C/mesh.cpp" $MESH_DECODE $MESHOPT \
+            renderer-core/bldg142.cpp -lz -o "$H/content_check"
+          "$H/content_check" "$H/sheet.styl" capture/hostcheck/tile-s73-15-9651-12312.vmp4 "$H/content.imc" | tee capture/hostcheck/content-check.txt
           # Same Apple decoder and compact builder as the app: lanes, stripes, UInt16 domains and persistent metadata.
           g++ $FLAGS -I"$C" core-app/hostcheck/detail_check.cpp "$C/style.cpp" "$C/mesh.cpp" "$C/vmp4.cpp" \
             "$C/vertex_pool.cpp" renderer-core/dv3d.cpp renderer-core/tmesh.cpp renderer-core/bldg142.cpp $MESHOPT -lz -o "$H/detail_check"
@@ -335,6 +339,7 @@ jobs:
           CHECK_STARTUP: ${{ steps.startup.outcome }}
           CHECK_RECOVERY: ${{ steps.recovery.outcome }}
           CHECK_GESTURES: ${{ steps.gestures.outcome }}
+          REQUIRE_CORE_CONTENT: "1"
         run: python3 .github/scripts/core_session_report.py capture
 
       # Purpose: make pictures visible from the summary without searching log files.

@@ -150,7 +150,14 @@ class TourTest {
         map.swipe(Direction.LEFT, 0.02f, 1500)
         phase("z12-start") { zoomTo(12.0) }
         for ((zoom, direction) in listOf(14.0 to Direction.LEFT, 16.0 to Direction.UP, 19.0 to Direction.LEFT)) {
-            phase("z${zoom.toInt()}-anchor") { zoomTo(zoom) }
+            phase("z${zoom.toInt()}-anchor") {
+                zoomTo(zoom)
+                // Purpose: measure the requested full street/label/building load over land, beyond the Hudson anchor.
+                // Invocation: z16 transition through real existing map swipes; source camera feedback still gates zoom.
+                // Contract: additive physical input, all out/back blocks and eight-second still checks remain unchanged.
+                // Verification: Actions must show submitted road/place labels and footprint parts, with retained images.
+                if (zoom == 16.0) repeat(8) { map.swipe(Direction.LEFT, 0.8f, 8000) }
+            }
             val reverse = if (direction == Direction.LEFT) Direction.RIGHT else Direction.DOWN
             for ((leg, dir) in listOf("out" to direction, "back" to reverse)) {
                 for (block in 0 until 4) {

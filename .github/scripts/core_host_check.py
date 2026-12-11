@@ -342,7 +342,7 @@ def main():
     if status != 200:
         raise SystemExit("manifest HTTP %d" % status)
     open(os.path.join(outdir, "manifest.pb"), "wb").write(manifest)
-    sets = {s: tileset(manifest, s) for s in (1, 20, 58)}
+    sets = {s: tileset(manifest, s) for s in (1, 20, 58, 73)}
     token, url, version, zooms = sets[1]
     for s, (_, u, v, zs) in sorted(sets.items()):
         say("manifest %d B; style %d %s version %s zooms %s" % (len(manifest), s, u, v, " ".join(map(str, zs))))
@@ -382,6 +382,21 @@ def main():
         with open(path, "wb") as out:
             out.write(body)
         say(f"detail tile {z}/{x}/{y}: {len(body)} B sha256={hashlib.sha256(body).hexdigest()}")
+
+    # Purpose: retain a real building source for the production compact footprint decoder on this same runner.
+    # Invocation: existing host fixture collection. Contract: same manifest/auth, advertised zoom and actual HTTP200.
+    building_token, building_url, building_version, building_zooms = sets[73]
+    z, x, y = 15, 9651, 12312
+    if z not in building_zooms:
+        raise SystemExit("building fixture outside advertised coverage")
+    endpoint, headers = expected_request(building_token, building_url, building_version, z, x, y, 73)
+    status, body = get(endpoint, dict(headers))
+    if status != 200:
+        raise SystemExit(f"building fixture HTTP{status}")
+    path = os.path.join(outdir, "tile-s73-15-9651-12312.vmp4")
+    with open(path, "wb") as target:
+        target.write(body)
+    say(f"building tile15/9651/12312: {len(body)} B sha256={hashlib.sha256(body).hexdigest()}")
 
     curved = fine_curved = compared = 0
     real_roads = real_places = 0

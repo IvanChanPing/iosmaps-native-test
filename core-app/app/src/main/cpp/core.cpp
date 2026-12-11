@@ -1,5 +1,6 @@
 // core.cpp — see core.hpp.
 #include "core.hpp"
+#include "labels.hpp"
 #include "apple_tiles.hpp"
 #include "camera.hpp"
 #include "coverage_plan.hpp"
@@ -64,7 +65,7 @@ constexpr std::size_t kRawStoreLimit = 512;
 constexpr int kLocalThreads = 2;
 constexpr std::uint64_t kDiskBudget = 256ull << 20;
 constexpr double kUploadBudgetMs = 6.0;
-constexpr std::size_t kGpuBudget[kMeshLayers] = {60u << 20, 40u << 20, 60u << 20};   // base, roads, flat detail; app policy
+constexpr std::size_t kGpuBudget[kMeshLayers] = {60u << 20, 40u << 20, 60u << 20, 40u << 20}; // base,roads,detail,footprints; app policy
 
 using Clock = std::chrono::steady_clock;
 double msSince(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
@@ -241,7 +242,7 @@ const char* layerName(std::uint8_t layer) { return kMeshLayerNames[layer]; }
 // Invocation: workers, meshPath and render demand. Contract: layer IDs are the fixed MeshStyle kinds; optional detail
 // has empty coverage when absent. Verification: Actions requests, per-layer disk reuse and detail tour counters.
 const apple::Tileset& tilesetFor(const apple::Manifest& svc, std::uint8_t layer) {
-    return layer == 0 ? svc.base : layer == 1 ? svc.roads : svc.detail;
+    return layer == 0 ? svc.base : layer == 1 ? svc.roads : layer == 2 ? svc.detail : svc.buildings;
 }
 std::string tileName(const TileId& id) {
     char t[64];
@@ -257,7 +258,7 @@ bool sameContent(const apple::Manifest& a, const apple::Manifest& b) {
     const auto same = [](const apple::Tileset& x, const apple::Tileset& y) {
         return x.style == y.style && x.version == y.version && x.endpoint == y.endpoint && x.query == y.query;
     };
-    return same(a.base, b.base) && same(a.roads, b.roads) && same(a.detail, b.detail) && a.stylesheetSha1 == b.stylesheetSha1;
+    return same(a.base, b.base) && same(a.roads, b.roads) && same(a.detail, b.detail) && same(a.buildings,b.buildings) && a.stylesheetSha1 == b.stylesheetSha1;
 }
 
 // Fetches the manifest (and the stylesheet when its digest changed) and publishes them; load thread only.
@@ -329,13 +330,14 @@ std::string meshPath(const TileId& id, const apple::Manifest& svc) {
     std::string key = set.endpoint + ":" + set.query + ":" + set.version + ":" + std::to_string(set.style) + ":";
     for (const auto b : svc.stylesheetSha1) { char t[3]; std::snprintf(t, sizeof t, "%02x", b); key += t; }
     key += ":IMC2";
-    // Base-lines-v1 distinguishes the earlier area-only producer; labels-v1 below distinguishes geometry-only base/roads.
+    // Base-lines-v1 distinguishes the earlier area-only producer; labels-v2-chains retains stitched source names.
     // Detail keeps its existing cache identity; obsolete producers age out by the existing cache policy.
     if (id.layer == 0) key += ":base-lines-v1";
     // Source labels are required metadata, so old geometry-only artifacts cannot satisfy these producers.
     // Invocation: both base/road disk identities; detail caches and immutable GPU geometry format stay unchanged.
-    if (id.layer < 2) key += ":labels-v1";
+    if (id.layer < 2) key += ":labels-v2-chains";
     if (id.layer == 2) key += ":flat-detail-v1";
+    if (id.layer == 3) key += ":footprints-v1";
     char name[128];
     std::snprintf(name, sizeof name, "/%s-%d-%u-%u-%016llx.imc", layerName(id.layer), id.key.z, id.key.x, id.key.y,
                   static_cast<unsigned long long>(fnv1a(key)));
@@ -385,6 +387,15 @@ std::shared_ptr<TileMesh> buildMesh(const TileId& id, const std::vector<std::uin
                                     const std::shared_ptr<const style::Sheet>& styles, int zoom, StyledTile& styled, double& ms) {
     const std::string name = tileName(id);
     const auto d0 = Clock::now();
+    if(id.layer==3){
+        // Existing Apple decoder -> direct compact rings, no Java/expanded3D intermediate or zoom rebuild.
+        // Invocation: independently scheduled style73 worker; absence of142 is valid empty content. Actions real fixture.
+        const auto chapter=readTileChapter(raw.data(),raw.size(),142);
+        const auto topology=chapter.empty()?iosmaps::BuildingTopology{}:iosmaps::building_topology(chapter.data(),chapter.size());
+        auto mesh=std::make_shared<TileMesh>(buildFootprintMesh(topology,styles));styled=styleMesh(*mesh->style,zoom);ms=msSince(d0);
+        diag::log("footprints [%s] parts=%zu rings=%u vertices=%zu indices=%zu gpu bytes=%zu ms=%.2f",name.c_str(),mesh->style->features.size()/2,mesh->rings,mesh->vertices.size(),mesh->indices.size(),mesh->gpuBytes(),ms);
+        return mesh;
+    }
     if (id.layer == 2) {
         // Purpose: reuse the existing Apple-specific decoder, then pack the flat-map content once off the UI/render threads.
         // Contract: independent style-58 identity; no tag100 is valid empty content. MapFlatLayers' Mercator metre scale
@@ -588,6 +599,8 @@ void localWorker() {
                     continue;
                 }
                 utimensat(AT_FDCWD, path.c_str(), nullptr, 0);   // least-recently-used order: this file was just used
+                // Prepare immutable platform text metadata before publishing this tile to the renderer.
+                prepareLabels(*std::const_pointer_cast<MeshStyle>(mesh->style),svc->stylesheetSha1);
                 StyledTile styled = styleMesh(*mesh->style, zoom);
                 {
                     std::lock_guard<std::mutex> l(mutex);
@@ -605,6 +618,7 @@ void localWorker() {
             StyledTile styled;
             double ms = 0;
             auto mesh = buildMesh(job.id, *raw, styles, zoom, styled, ms);
+            prepareLabels(*std::const_pointer_cast<MeshStyle>(mesh->style),svc->stylesheetSha1);
             bool saved = false;
             const std::string path = meshPath(job.id, *svc);
             if (!path.empty()) {
@@ -1114,7 +1128,7 @@ void renderLoop() {
         VkRenderer::FrameStats stats;
         const auto result = renderer->drawTiles(fallback, targetZoom, 0xFFF9F5EDu, error, cpuMs, stats);
         // Upload backlog draws another frame; all other arrivals and touches wake the condition variable.
-        redraw = !pendingUploads.empty();   // completions and gestures notify; network latency does not justify busy rendering
+        redraw = !pendingUploads.empty() || stats.labels.retry; // bounded atlas transfer/retirement backlog; rasters wake by event
         if (result == VkRenderer::Result::Failed) { fail("draw: " + error); renderer.reset(); releaseResults(pendingUploads); continue; }
         if (result == VkRenderer::Result::Retry) { redraw = true; continue; }
         if (result == VkRenderer::Result::Recreate) {
@@ -1176,16 +1190,21 @@ void renderLoop() {
             // Verification: next Actions tour and uploaded phone log; all frame/coverage acceptance stays intact.
             diag::log("vk stage wall ms max fence=%.2f acquire=%.2f record=%.2f submit=%.2f present=%.2f",
                       secondVkStages[0], secondVkStages[1], secondVkStages[2], secondVkStages[3], secondVkStages[4]);
+            // Existing bounded upload/cadence, no extra timer or per-frame logging; counts prove submitted labels.
+            diag::log("labels draw roads=%zu places=%zu quads=%zu pending=%zu atlas MB=%.2f",stats.labels.roads,
+                      stats.labels.places,stats.labels.quads,stats.labels.pending,stats.labels.atlasBytes/1048576.0);
+            diag::log("footprints draw parts=%zu",stats.footprints);
             diag::log("frames n=%zu cpu ms p50=%.2f max=%.2f zoom=%.2f data z=%d wanted base=%zu roads=%zu drawn=%zu fallback=%zu "
                       "gpu tiles=%zu pending=%zu loop ms p50=%.2f max=%.2f gap max ms=%.0f hitches=%d", secondCpu.size(),
                       secondCpu[secondCpu.size() / 2], secondCpu.back(), cam.zoom, data.empty() ? -1 : data[0].z, wanted[0].size(),
                       wanted[1].size(), stats.tiles, secondFallbackMax, renderer->tileCount(), pending,
                       secondLoop[secondLoop.size() / 2], secondLoop.back(), gapMax, hitches);
             diag::log("pipeline uploads=%zu upload ms=%.1f waiting=%zu restyled=%zu evicted=%zu gpu MB base=%.2f roads=%.2f "
-                      "cover exact=%zu below=%zu above=%zu blank=%zu blank max=%zu drops=%zu still=%zu shown=%zu wait max ms=%.0f detail MB=%.2f",
+                      "cover exact=%zu below=%zu above=%zu blank=%zu blank max=%zu drops=%zu still=%zu shown=%zu wait max ms=%.0f detail MB=%.2f buildings MB=%.2f text MB=%.2f",
                       secUploads, secUploadMs, pendingUploads.size(), secRestyled, secEvicted, renderer->layerBytes(0) / 1048576.0,
                       renderer->layerBytes(1) / 1048576.0, lastCov.exact, lastCov.descendants, lastCov.ancestorRegions,
-                      lastCov.blankRegions, secBlankMax, secDrops, secDropsStill, secShown, secWaitMax, renderer->layerBytes(2) / 1048576.0);
+                      lastCov.blankRegions, secBlankMax, secDrops, secDropsStill, secShown, secWaitMax, renderer->layerBytes(2) / 1048576.0,
+                      renderer->layerBytes(3)/1048576.0,stats.labels.gpuBytes/1048576.0);
             diag::log("coverage base pct=%.4f roads pct=%.4f lost still px=%.3f revision=%llu pending=%zu touch=%d",
                       coveragePct[0], coveragePct[1], lostPixels, static_cast<unsigned long long>(revision), pending, active ? 1 : 0);
             // Purpose: retain actual colour-draw evidence beside decoded counts, once per existing summary interval.
@@ -1256,7 +1275,7 @@ void renderLoop() {
 }  // namespace
 
 void start(AAssetManager* assets, const std::string& device, const std::string& diagUrl, const std::string& buildId,
-           const std::string& tileCacheDir) {
+           const std::string& tileCacheDir,const std::function<void()>& initializeText) {
     {
         std::lock_guard<std::mutex> l(mutex);
         if (started) return;
@@ -1283,6 +1302,9 @@ void start(AAssetManager* assets, const std::string& device, const std::string& 
               diagUrl.empty() ? "off" : "on");
     if (pem.empty()) { fail("CA bundle asset missing"); return; }
     if (!netReady) { fail("curl_global_init failed"); return; }
+    // Initialize after TLS/auto-upload, before worker publication: bridge failures reach both status and the box.
+    // The synchronous callback retains no JNI environment after start returns. Verification: Actions startup/error path.
+    try {initializeText();}catch(const std::exception& e){fail(std::string("text initialization: ")+e.what());return;}
     if (!cacheDir.empty() && mkdir(cacheDir.c_str(), 0700) != 0 && errno != EEXIST) {
         diag::log("disk cache off: mkdir %s: %s", cacheDir.c_str(), std::strerror(errno));   // the map still works, from the network
         std::lock_guard<std::mutex> l(mutex);
@@ -1394,5 +1416,9 @@ void networkChanged() {
     }
     changed.notify_all();
     if (epoch <= 20) diag::log("network: default network usable (event %llu)", static_cast<unsigned long long>(epoch));
+}
+void textReady() {
+    {std::lock_guard<std::mutex> lock(mutex);if(!resumed||!currentWindow)return;dirty=true;}
+    changed.notify_all();
 }
 }  // namespace iosmaps::core

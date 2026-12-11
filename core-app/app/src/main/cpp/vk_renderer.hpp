@@ -8,6 +8,7 @@
 #include "camera.hpp"
 #include "mesh.hpp"
 #include "scene.hpp"
+#include "vk_labels.hpp"
 #include <android/native_window.h>
 #include <volk.h>
 #include <chrono>
@@ -76,6 +77,8 @@ public:
         // or thread CPU time; fence, acquire/retirement, record, submit and present. No per-frame log or extra GPU wait.
         // Verification: Actions frame diagnostics and unchanged tour; reported maxima need not belong to one frame.
         std::array<double, 5> wallStages{};
+        VkLabels::Stats labels;
+        std::size_t footprints=0;
         // Actual colour submissions, not decoded features or stencil masks; reported at the existing summary cadence.
         std::size_t detailSurfaces = 0, detailLanes = 0, detailCrosswalks = 0;
     };
@@ -116,6 +119,7 @@ private:
     VkPipelineLayout layout_ = VK_NULL_HANDLE;
     VkPipeline stencilPipe_ = VK_NULL_HANDLE, coverPipe_ = VK_NULL_HANDLE, linePipe_ = VK_NULL_HANDLE,
                lineMaskPipe_ = VK_NULL_HANDLE;
+    std::unique_ptr<VkLabels> labels_;
     struct Frame { VkCommandPool pool = VK_NULL_HANDLE; VkCommandBuffer cmd = VK_NULL_HANDLE; VkSemaphore acquired = VK_NULL_HANDLE; VkFence fence = VK_NULL_HANDLE; };
     Frame frames_[2];
     std::uint32_t frame_ = 0;

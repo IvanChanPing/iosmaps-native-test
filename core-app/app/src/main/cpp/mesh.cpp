@@ -171,10 +171,59 @@ void appendLabels(TileMesh& m, MeshStyle& st, const ShapeLayer& layer,
     }
 }
 
+// Purpose: port the retained RoadLabelChains499f67a source, so block-sized name records have usable continuous paths.
+// Invocation: finishMesh once on the tile worker. Contract: source1e-5 tile-unit endpoint tolerance, dot<=0 links,
+// straightest continuation and1000-piece walk limit; as in that port, iOS's attribute/distance tie-break is not copied.
+// Language/name groups retain their original attrs; identical chain descriptors share one packed point range.
+// Verification: Actions shared-path/multilingual/cache checks plus connected/branched line fixture.
+void stitchLabels(TileMesh& m,MeshStyle& st) {
+    if(st.labels.empty())return;
+    auto old=std::move(st.labelPoints);st.labelPoints.clear();std::vector<MeshLabel> labels;
+    using Descriptor=std::vector<std::tuple<std::uint32_t,std::uint32_t,bool>>;
+    std::map<Descriptor,ShapeRange> ranges;
+    auto retain=[&](MeshLabel label,const Descriptor& descriptor){
+        auto found=ranges.find(descriptor);
+        if(found==ranges.end()){
+            ShapeRange range{static_cast<std::uint32_t>(st.labelPoints.size()),0};
+            for(const auto& part:descriptor){const auto first=std::get<0>(part),count=std::get<1>(part);const bool reverse=std::get<2>(part);
+                for(std::uint32_t i=range.count?1u:0u;i<count;++i){st.labelPoints.push_back(old[first+(reverse?count-1-i:i)]);++range.count;}}
+            found=ranges.emplace(descriptor,range).first;
+        }
+        label.path=found->second;labels.push_back(std::move(label));
+    };
+    std::map<std::pair<std::string,std::uint32_t>,std::vector<std::size_t>> groups;
+    for(std::size_t i=0;i<st.labels.size();++i){const auto& label=st.labels[i];
+        if(label.point)retain(label,{{label.path.start,label.path.count,false}});else groups[{label.text,label.language}].push_back(i);}
+    for(const auto& group:groups){const auto& ids=group.second;const auto n=ids.size();
+        std::vector<int> links(n*2,-1),cluster(n*2);std::vector<LabelPoint> ends;
+        auto endpoint=[&](std::size_t e){const auto r=st.labels[ids[e/2]].path;return old[r.start+((e&1)?r.count-1:0)];};
+        auto direction=[&](std::size_t e){const auto r=st.labels[ids[e/2]].path;const auto a=old[r.start+((e&1)?r.count-1:0)],b=old[r.start+((e&1)?r.count-2:1)];
+            const float dx=(b.x-a.x)*m.quant[0],dy=(b.y-a.y)*m.quant[1],length=std::hypot(dx,dy);return std::array<float,2>{length>0?dx/length:0,length>0?dy/length:0};};
+        for(std::size_t e=0;e<n*2;++e){const auto p=endpoint(e);std::size_t c=0;
+            for(;c<ends.size();++c)if(std::abs(int(p.x)-ends[c].x)*m.quant[0]/32767.f<=1e-5f&&std::abs(int(p.y)-ends[c].y)*m.quant[1]/32767.f<=1e-5f)break;
+            if(c==ends.size())ends.push_back(p);cluster[e]=static_cast<int>(c);}
+        for(std::size_t c=0;c<ends.size();++c)for(std::size_t i=0;i<n*2;++i){if(cluster[i]!=static_cast<int>(c)||links[i]>=0)continue;const auto di=direction(i);
+            int best=-1;float score=2;
+            for(std::size_t j=i+1;j<n*2;++j){if(cluster[j]!=static_cast<int>(c)||links[j]>=0||j/2==i/2)continue;const auto dj=direction(j);const float dot=di[0]*dj[0]+di[1]*dj[1];
+                if(dot<=0&&dot<score){score=dot;best=static_cast<int>(j);}}
+            if(best>=0){links[i]=best;links[best]=static_cast<int>(i);}}
+        std::vector<bool> used(n);
+        for(int pass=0;pass<2;++pass)for(std::size_t i=0;i<n;++i){if(used[i])continue;int end=-1;
+            if(links[i*2]<0)end=static_cast<int>(i*2);else if(links[i*2+1]<0)end=static_cast<int>(i*2+1);else if(pass)end=static_cast<int>(i*2);
+            if(end<0)continue;Descriptor descriptor;const auto owner=ids[std::size_t(end)/2];
+            for(unsigned walked=0;end>=0&&!used[std::size_t(end)/2]&&walked<1000;++walked){const auto piece=std::size_t(end)/2;const bool reverse=(end&1)!=0;used[piece]=true;
+                const auto r=st.labels[ids[piece]].path;descriptor.emplace_back(r.start,r.count,reverse);end=links[piece*2+(reverse?0:1)];}
+            retain(st.labels[owner],descriptor);
+        }
+    }
+    st.labels=std::move(labels);
+}
+
 // Purpose: finish either source through one attribute/index owner. Invocation: both build-once builders.
 // Contract: shared attrs span all feature kinds, one partition pass, no geometry work in styleMesh.
 // Verification: CI mixed base plus oversized road and disk round-trip cases.
 void finishMesh(TileMesh& m, std::shared_ptr<MeshStyle> st, Interner& interner) {
+    stitchLabels(m,*st);
     st->attrs = std::move(interner.list);
     st->roadClass.assign(st->attrs.size(), 0);
     for (std::size_t a = 0; a < st->attrs.size(); ++a)
@@ -425,6 +474,69 @@ TileMesh buildDetailMesh(const std::vector<iosmaps::SurfaceMesh>& surfaces, std:
     return m;
 }
 
+// Purpose: retain the old chapter142 decoder's XY/ring semantics in the existing compact stencil/stroke owners.
+// Invocation: style73 build worker, once per source generation. Contract: normalize outer/hole winding for nonzero
+// stencil, preserve complete border buildings, and reuse two-vertices-per-point outlines. The reference's no-terrain/
+// zero-roof placeholder filter is retained as an app policy, not claimed as an iOS rule. No roof triangulator is needed.
+// Verification: Actions synthetic courtyard/index/cache tests and live Central Park source tile/screenshots.
+TileMesh buildFootprintMesh(const iosmaps::BuildingTopology& t,std::shared_ptr<const style::Sheet> sheet,int styleIndex) {
+    TileMesh m;auto st=newStyle(3,sheet);
+    if(t.stream.empty()){m.style=st;return m;}
+    if(t.xyScaleBits<1||t.xyScaleBits>32)throw DecodeError("footprint XY scale");
+    const double scale=1.0/double(std::uint64_t{1}<<(t.xyScaleBits-1));
+    ShapeLayer rings;rings.attrs={{},{{19,0},{85,16},{65573,0},{65671,0}}};
+    std::vector<std::pair<std::uint32_t,std::uint32_t>> parts;
+    const auto& s=t.stream;std::size_t at=0;
+    auto need=[&](std::size_t n){if(n>s.size()-at)throw DecodeError("footprint topology truncated");};
+    while(at<s.size()){
+        need(6);const auto count=s[at];at+=6;++m.featuresIn;
+        for(std::uint32_t p=0;p<count;++p){need(4);const auto holes=s[at];const auto roof=static_cast<std::int32_t>(s[at+2]);at+=4;
+            const auto first=static_cast<std::uint32_t>(rings.shapes.size());std::int32_t ground=INT32_MAX;bool anyZ=false;
+            for(std::uint32_t r=0;r<=holes;++r){need(1);const auto count=s[at++];need(std::size_t{count}*3);
+                std::vector<std::array<float,2>> points;points.reserve(count);
+                for(std::uint32_t i=0;i<count;++i){
+                    const auto x=static_cast<std::int32_t>(s[at++]),y=static_cast<std::int32_t>(s[at++]),z=static_cast<std::int32_t>(s[at++]);
+                    ground=std::min(ground,z);anyZ=anyZ||z!=0;
+                    const float px=static_cast<float>((t.xyOffset+double(x))*scale),py=static_cast<float>((t.xyOffset+double(y))*scale);
+                    if(!std::isfinite(px)||!std::isfinite(py))throw DecodeError("footprint coordinate");points.push_back({px,py});
+                }
+                if(points.size()>1&&points.front()==points.back())points.pop_back();
+                double area=0;for(std::size_t i=0;i<points.size();++i){const auto& a=points[i];const auto& b=points[(i+1)%points.size()];area+=double(a[0])*b[1]-double(b[0])*a[1];}
+                if((r==0&&area<0)||(r!=0&&area>0))std::reverse(points.begin(),points.end());
+                ShapeRange range{static_cast<std::uint32_t>(rings.xy.size()/2),static_cast<std::uint32_t>(points.size())};
+                for(const auto& v:points){rings.xy.push_back(v[0]);rings.xy.push_back(v[1]);}
+                rings.shapes.push_back(range);rings.shapeAttrs.push_back(1);
+            }
+            if(anyZ&&roof>ground)parts.push_back({first,holes+1});
+        }
+    }
+    setQuant(m,rings.xy);const float quad[]={0,0,1,0,1,1,0,1};
+    for(unsigned i=0;i<4;++i)pushVertex(m,quad[i*2],quad[i*2+1],0,0);m.indices={0,1,2,0,2,3};
+    st->attrs={withClient(rings.attrs[1])};st->roadClass={0};
+    for(const auto& part:parts){
+        MeshFeature fill;fill.firstIndex=static_cast<std::uint32_t>(m.indices.size());fill.style=styleIndex;fill.attrs=0;fill.source=part.first;
+        for(std::uint32_t r=part.first;r<part.first+part.second;++r){const auto range=rings.shapes[r];if(range.count<3)continue;
+            const auto hub=static_cast<std::uint32_t>(m.vertices.size());
+            for(std::uint32_t i=0;i<range.count;++i){const auto p=2*std::size_t{range.start+i};pushVertex(m,rings.xy[p],rings.xy[p+1],0,0);}
+            for(std::uint32_t i=1;i+1<range.count;++i){m.indices.push_back(hub);m.indices.push_back(hub+i);m.indices.push_back(hub+i+1);}++fill.rings;
+        }
+        fill.indexCount=static_cast<std::uint32_t>(m.indices.size())-fill.firstIndex;if(fill.indexCount){st->features.push_back(fill);m.rings+=fill.rings;}
+        MeshFeature line;line.firstIndex=static_cast<std::uint32_t>(m.indices.size());line.style=styleIndex;line.source=part.first;
+        for(std::uint32_t r=part.first;r<part.first+part.second;++r){const auto range=rings.shapes[r];if(range.count<3)continue;
+            const auto first=static_cast<std::uint32_t>(m.vertices.size());
+            for(std::uint32_t i=0;i<=range.count;++i){const auto a=range.start+(i+range.count-1)%range.count,b=range.start+i%range.count,c=range.start+(i+1)%range.count;
+                const float ax=rings.xy[b*2]-rings.xy[a*2],ay=rings.xy[b*2+1]-rings.xy[a*2+1],bx=rings.xy[c*2]-rings.xy[b*2],by=rings.xy[c*2+1]-rings.xy[b*2+1];
+                const float al=std::hypot(ax,ay),bl=std::hypot(bx,by);float nx=0,ny=0;
+                if(al>0&&bl>0){const float sx=-ay/al-by/bl,sy=ax/al+bx/bl,len=std::hypot(sx,sy);if(len>0){const float d=std::max((sx/len)*(-by/bl)+(sy/len)*(bx/bl),0.5f);nx=sx/len/d;ny=sy/len/d;}}
+                pushVertex(m,rings.xy[b*2],rings.xy[b*2+1],nx,ny);pushVertex(m,rings.xy[b*2],rings.xy[b*2+1],-nx,-ny);
+            }
+            for(std::uint32_t i=0;i<range.count;++i){const auto a=first+i*2;for(auto v:{a,a+1,a+2,a+2,a+1,a+3})m.indices.push_back(v);++m.segments;}
+        }
+        line.indexCount=static_cast<std::uint32_t>(m.indices.size())-line.firstIndex;if(line.indexCount)st->features.push_back(line);
+    }
+    m.style=std::move(st);partitionMesh(m);return m;
+}
+
 // Purpose: derive material batches for retained areas and lines without changing packed geometry.
 // Invocation: local restyle/build worker. Contract: rings distinguish feature geometry inside a base tile; all area
 // batches precede line passes, and Vulkan sorts casing/fill across both source layers by native PID104.
@@ -439,6 +551,15 @@ StyledTile styleMesh(const MeshStyle& mesh, int zoom) {
         if (it == cache.end()) it = cache.emplace(std::make_pair(f.style, f.attrs), sheet.resolve(f.style, mesh.attrs[f.attrs], zoom)).first;
         return it->second;
     };
+    if(mesh.kind==3){
+        // Native standard-map building style4023: PID163 roof,93 outline,97 width; shared geometry is zoom-independent.
+        // Invocation: worker restyle/cache reload. Verification: actual sheet provenance and Actions footprint checks.
+        for(const auto& f:mesh.features){const auto& v=resolve(f);std::uint32_t color=0;float width=0;
+            if(f.rings){v.colour(163,color);if(visible(color)){out.batches.push_back({DrawBatch::Kind::Stencil,f.firstIndex,f.indexCount,0,0,0,0});out.batches.push_back({DrawBatch::Kind::Cover,0,6,color,0,0,0});}}
+            else{v.colour(93,color);v.number(97,width);if(visible(color)&&width>0)out.batches.push_back({DrawBatch::Kind::Line,f.firstIndex,f.indexCount,color,width/2,0,0});}
+        }
+        return out;
+    }
     if (mesh.kind == 2) {
         // Purpose: reproduce MapFlatLayers' flat detail passes without its per-frame style/geometry work.
         // Contract: terrain below base, then surfaces, lanes, crosswalks; native PID104 within a pass. PINEMarkingColor
