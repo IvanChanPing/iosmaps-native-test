@@ -1,0 +1,340 @@
+#!/usr/bin/env python3
+"""Purpose: explain owner symptoms per real-touch tour phase, retaining optional metrics as null, never invented zeroes.
+Invocation: core-app.yml passes capture/; emits results.json, results.md and contact.png even on acceptance failure.
+Contract: native lines scoped to the tour PID; phase markers from TourTest; per-second counters summed or maximized as
+documented. Pillow handles PNG decoding/cropping; no custom image codec. Extra engine log fields are ignored.
+Verification: core_report_test.py fixtures on Actions plus actual emulator tour and exported raw evidence.
+"""
+import collections
+import json
+import os
+import re
+import sys
+from pathlib import Path
+from PIL import Image, ImageDraw
+
+LINE = re.compile(r"^\S+\s+\S+\s+(\d+)\s+(\d+)\s+\S\s+(\S+)\s*:\s?(.*)$")
+TILE = r"(\d+/\d+/\d+) (base|roads)"
+METRICS = {
+    "frame_cpu_p50_max_ms": ("frames ", r"cpu ms p50=([\d.]+)", max),
+    "frame_cpu_max_ms": ("frames ", r"cpu ms p50=[\d.]+ max=([\d.]+)", max),
+    "frame_loop_max_ms": ("frames ", r"loop ms p50=[\d.]+ max=([\d.]+)", max),
+    "frame_gap_max_ms": ("frames ", r"gap max ms=([\d.]+)", max),
+    "drawn_max": ("frames ", r"drawn=(\d+)", max),
+    "gpu_tiles_max": ("frames ", r"gpu tiles=(\d+)", max),
+    "blank_max": ("pipeline ", r"blank max=(\d+)", max),
+    "drops_counter": ("pipeline ", r"drops=(\d+)", sum),
+    "still_drops_counter": ("pipeline ", r"still=(\d+)", sum),
+    "visible_tile_wait_max_ms": ("pipeline ", r"wait max ms=([\d.]+)", max),
+    "gpu_base_mb_max": ("pipeline ", r"gpu MB base=([\d.]+)", max),
+    "gpu_roads_mb_max": ("pipeline ", r"roads=([\d.]+)", max),
+    "disk_hits": ("loading ", r"disk hit=(\d+)", sum),
+    "builds": ("loading ", r"builds=(\d+)", sum),
+    "duplicate_builds": ("loading ", r"duplicate=(\d+)", sum),
+    "rss_mb_max": ("process ", r"rss MB=([\d.]+)", max),
+    "process_cpu_pct_max": ("process ", r"cpu %=([\d.]+)", max),
+}
+
+
+def cache_check(warm, after, warm_files="", after_files=""):
+    """Purpose: require build-once reuse for the same resource identity, while allowing a new Apple generation.
+    Invocation: --cache startup|recovery capture; fixtures. Contract: core.cpp meshPath includes tileset version,
+    style and stylesheet SHA1. Compare manifest receipts and start-tile filename hashes; preserve real same-generation
+    failures. New generation must still upload both start layers. Verification: changed/same-version CI fixtures.
+    """
+    pattern = r"manifest parsed style=1 version=(\S+).*roads version=(\S+).*stylesheet=(\S+)"
+    before_gen = [m.groups() for t in warm for m in [re.search(pattern, t)] if m]
+    after_gen = [m.groups() for t in after for m in [re.search(pattern, t)] if m]
+    old = before_gen[-1] if before_gen else None
+    new = after_gen[-1] if after_gen else old
+    names = r"(?:base|roads)-14-4823-6158-[0-9a-f]+\.imc"
+    old_keys = set(re.findall(names, warm_files))
+    added_keys = set(re.findall(names, after_files)) - old_keys
+    changed = (old is not None and new is not None and old != new) or bool(old_keys and added_keys)
+    errors = []
+    uploads = [t for t in after if "vk upload tile 14/4823/6158 " in t]
+    for layer in ("base", "roads"):
+        present = [t for t in uploads if f"6158 {layer} " in t]
+        if not present or (not changed and not any("source=disk" in t for t in present)):
+            errors.append(f"start {layer}: expected {'new-generation upload' if changed else 'disk reuse'}")
+    if not changed:
+        errors.extend(t for t in after if re.search(r"^tile 14/4823/6158 style (1|20) attempt=\d+ start", t)
+                      or re.search(r"tile scene \[14/4823/6158 (base|roads)\]", t))
+    return {"generation_before": old, "generation_after": new, "generation_changed": changed,
+            "new_cache_keys": sorted(added_keys), "errors": errors,
+            "status": "failure" if errors else "success"}
+
+
+def cache_main():
+    """Purpose: bind cache checks to real startup/recovery PIDs and phase boundaries, retaining a JSON receipt.
+    Invocation: workflow after the existing screen/lifecycle assertions. Contract: warm evidence from before HOME;
+    recovery after PHASE_BACK; no app mutation. Verification: actual Actions run and cache_check regression fixtures.
+    """
+    mode, directory = sys.argv[2], Path(sys.argv[3])
+    text = (directory / "logcat.txt").read_text(errors="replace")
+    pid = (directory / "pid.txt").read_text().strip()
+    boundary = next(i for i, t in enumerate(text.splitlines()) if "coreci" in t and "PHASE_RESUME_START" in t)
+    def app(lines, wanted):
+        return [m[4] for t in lines for m in [LINE.match(t)] if m and m[1] == wanted and m[3] == "iosmapscore"]
+    warm = app(text.splitlines()[:boundary], pid)
+    if mode == "startup":
+        after = app(text.splitlines()[boundary:], pid)
+        files = "s1-resume-cache.txt"
+    else:
+        lines = (directory / "logcat2.txt").read_text(errors="replace").splitlines()
+        boundary = next(i for i, t in enumerate(lines) if "coreci" in t and "PHASE_BACK" in t)
+        after = app(lines[boundary:], (directory / "s2-pid.txt").read_text().strip())
+        files = "s2-recovered-cache.txt"
+    result = cache_check(warm, after, (directory / "s1-warm-cache.txt").read_text(),
+                         (directory / files).read_text())
+    (directory / f"cache-{mode}.json").write_text(json.dumps(result, indent=2) + "\n")
+    print(json.dumps(result, indent=2))
+    return int(bool(result["errors"]))
+
+
+def metrics(messages):
+    """Purpose: read known numeric fields tolerantly. Invocation: every phase and still interval.
+    Contract: no samples => None, preserving distinction from measured zero; names specify max versus sum.
+    Verification: optional telemetry/unknown-field fixtures; counter windows may straddle a phase by up to one second.
+    """
+    result = {}
+    for key, (prefix, pattern, reduce) in METRICS.items():
+        values = [float(match[1]) for text in messages if text.startswith(prefix)
+                  for match in [re.search(pattern, text)] if match]
+        result[key] = reduce(values) if values else None
+    result["tile_drop_events"] = sum(t.startswith("tile drop ") for t in messages)
+    result["still_drop_events"] = sum(t.startswith("tile drop ") and "still=1" in t for t in messages)
+    result["blank_events"] = sum(t.startswith("blank tiles ") for t in messages)
+    samples = [sum(map(float, m.groups())) for t in messages if t.startswith("pipeline ")
+               for m in [re.search(r"gpu MB base=([\d.]+) roads=([\d.]+)", t)] if m]
+    result["gpu_total_mb_max"] = max(samples, default=None)
+    detail = [tuple(map(int, m.groups())) for t in messages
+              for m in [re.search(r"polygons features=(\d+) unmatched=(\d+) invisible=(\d+)", t)] if m]
+    result["polygon_features"] = sum(v[0] for v in detail) if detail else None
+    result["unmatched_polygon_features"] = sum(v[1] for v in detail) if detail else None
+    vertices = [int(m[1]) for t in messages
+                for m in [re.search(r"vk upload tile .* vertices=(\d+)", t)] if m]
+    result["uploaded_vertices"] = sum(vertices) if vertices else None
+    return result
+
+
+def image_fraction(path, rect):
+    """Purpose: quantify background-colour pixels in the actual Map area, not system bars or status text.
+    Invocation: both immediate and still PNGs. Contract: crop to visible bounds, inset sides 5%, top 30%, bottom 5%;
+    exact #F9F5ED plus RGB tolerance 3 reported separately. This proxy includes legitimately background-coloured land.
+    Verification: fixture with known crop and colours; original screenshots preserved for human interpretation.
+    """
+    with Image.open(path) as source:
+        source = source.convert("RGB")
+        left, top, right, bottom = rect
+        w, h = right - left, bottom - top
+        box = (max(0, left + w // 20), max(0, top + h * 3 // 10),
+               min(source.width, right - w // 20), min(source.height, bottom - h // 20))
+        if box[2] <= box[0] or box[3] <= box[1]:
+            raise ValueError(f"invalid map crop {box}")
+        crop = source.crop(box)
+        colours = crop.getcolors(crop.width * crop.height)
+        target = (249, 245, 237)
+        exact = sum(n for n, rgb in colours if rgb == target)
+        near = sum(n for n, rgb in colours if max(abs(a - b) for a, b in zip(rgb, target)) <= 3)
+        total = crop.width * crop.height
+        return {"file": path.name, "crop": box, "pixels": total, "exact": exact / total, "near": near / total}
+
+
+def analyze(text, directory):
+    """Purpose: associate phase input/still/revisit with native events and CPU samples from the same process.
+    Invocation: report and regression fixtures. Contract: repeated successful fetch/build identities are evidence;
+    uploads from disk or GPU reuse are legitimate. Missing phases/metrics remain explicit and cannot silently pass.
+    Verification: regression fixtures plus the >=60 identity gate in main; this does not assert style richness/parity.
+    """
+    lines = text.splitlines()
+    start = next((i for i, t in enumerate(lines) if "coreci" in t and "TOUR_START" in t), None)
+    errors = []
+    if start is None:
+        return {"phases": [], "errors": ["tour start marker missing"], "tile_layer_identities": 0}
+    records = [(i, m[1], m[3], m[4]) for i, line in enumerate(lines[start:], start)
+               for m in [LINE.match(line)] if m]
+    pid = next((p for _, p, tag, msg in records if tag == "coreci" and msg.startswith("TOUR_BEGIN ")), None)
+    if pid is None:
+        return {"phases": [], "errors": ["tour never reached first phase"], "tile_layer_identities": 0}
+    app = [(i, msg) for i, p, tag, msg in records if p == pid and tag == "iosmapscore"]
+    own = [(i, msg) for i, p, tag, msg in records if p == pid and tag == "coreci"]
+    if any("Fatal signal" in l or "FATAL EXCEPTION" in l for l in lines[start:]):
+        errors.append("crash during tour (see raw logcat)")
+    errors.extend(msg for _, msg in app if msg.startswith("ERROR"))
+    if not any(msg.startswith("TOUR_DONE ") for _, msg in own):
+        errors.append("tour did not finish")
+    uploads = set()
+    builds = collections.Counter()
+    downloads = collections.Counter()
+    phase_rows = []
+    prior_cpu = {}
+    cpu_values = []
+    for i, msg in own:
+        m = re.match(r"TOUR_CPU pid=(\d+) tid=(\d+) name=(\S+) ticks=(\d+) hz=(\d+) elapsed=(\d+)", msg)
+        if m:
+            p, tid, name, ticks, hz, elapsed = m.groups()
+            ticks, hz, elapsed = int(ticks), int(hz), int(elapsed)
+            previous = prior_cpu.get(tid)
+            if previous and elapsed > previous[1] and ticks >= previous[0] and hz > 0:
+                pct = (ticks - previous[0]) / hz / ((elapsed - previous[1]) / 1000) * 100
+                cpu_values.append((i, tid, name, pct, tid == p))
+            prior_cpu[tid] = (ticks, elapsed)
+    for n, (begin, marker) in enumerate(own):
+        m = re.match(r"TOUR_BEGIN (\S+) revisit=(\d) rect=(\d+),(\d+),(\d+),(\d+)", marker)
+        if not m:
+            continue
+        name, revisit = m[1], m[2] == "1"
+        end = next((i for i, msg in own[n + 1:] if msg.startswith(f"TOUR_END {name} ")), None)
+        still = next((i for i, msg in own[n + 1:] if msg.startswith(f"TOUR_STILL {name} ")), None)
+        if end is None or still is None or not begin < still < end:
+            errors.append(f"{name}: incomplete phase")
+            end = len(lines)
+        messages = [msg for i, msg in app if begin < i < end]
+        row = {"name": name, "revisit": revisit, **metrics(messages),
+               "still": metrics([msg for i, msg in app if still is not None and still < i < end])}
+        row["repeat_downloads"] = []
+        row["repeat_builds"] = []
+        row["disk_uploads"] = 0
+        row["new_tile_layers"] = 0
+        for msg in messages:
+            up = re.search(r"vk upload tile " + TILE, msg)
+            build = re.search(r"tile scene \[" + TILE + r"\]", msg)
+            fetch = re.search(r"^tile (\d+/\d+/\d+) style (\d+) attempt=\d+ status=200", msg)
+            if up:
+                key = f"{up[1]} {up[2]}"
+                row["new_tile_layers"] += key not in uploads
+                uploads.add(key)
+                row["disk_uploads"] += "source=disk" in msg
+            if build:
+                key = f"{build[1]} {build[2]}"
+                if builds[key]:
+                    row["repeat_builds"].append(key)
+                builds[key] += 1
+            if fetch:
+                key = f"{fetch[1]} style={fetch[2]}"
+                if downloads[key]:
+                    row["repeat_downloads"].append(key)
+                downloads[key] += 1
+        threads = collections.defaultdict(list)
+        for i, tid, name_thread, pct, main in cpu_values:
+            if begin < i < end:
+                threads[f"{tid}:{name_thread}{':MAIN' if main else ''}"].append(pct)
+        row["threads_cpu_pct_max"] = {key: max(value) for key, value in threads.items()}
+        row["main_cpu_pct_max"] = max((max(v) for key, v in threads.items() if key.endswith(":MAIN")), default=None)
+        row["native_threads"] = [t for t in messages if t.startswith("threads cpu %")]
+        row["images"] = []
+        for mode in ("moving", "still"):
+            path = directory / f"tour-{row['name']}-{mode}.png"
+            try:
+                row["images"].append(image_fraction(path, tuple(map(int, m.group(3, 4, 5, 6)))))
+            except (OSError, ValueError) as failure:
+                errors.append(f"{row['name']} {mode} image: {failure}")
+        row["missing_optional_metrics"] = [key for key, value in row.items() if value is None]
+        for reason, condition in (
+            ("tile dropped while still", row["still_drop_events"] or row["still_drops_counter"]),
+            ("repeat scene build", row["repeat_builds"]),
+            ("repeat download", row["repeat_downloads"]),
+        ):
+            if condition:
+                errors.append(f"{row['name']}: {reason}")
+        phase_rows.append(row)
+    names = {r["name"] for r in phase_rows}
+    required = {"z12-start", "z14-anchor", "z16-anchor", "z19-anchor", "z12-return", "z19-revisit", "z12-finish"}
+    required.update(f"z{z}-{leg}-{block}" for z in (14, 16, 19) for leg in ("out", "back") for block in range(4))
+    errors.extend(f"missing phase {name}" for name in sorted(required - names))
+    # Do not accept a mislabeled phase if real gesture feedback did not reach its target.
+    for _, msg in own:
+        m = re.match(r"TOUR_END z(\d+)-(?:anchor|start|return|revisit|finish) camera=([\d.]+)", msg)
+        if m and abs(float(m[2]) - int(m[1])) > 0.1:
+            errors.append(f"camera endpoint mismatch: {msg}")
+    return {"pid": int(pid), "phases": phase_rows, "errors": errors,
+            "tile_layer_identities": len(uploads), "geographic_tiles": len({u.split()[0] for u in uploads}),
+            "gesture_ends": sum(msg.startswith("gesture end ") for _, msg in app),
+            "scene_builds": sum(builds.values()), "successful_downloads": sum(downloads.values()),
+            "frame_timing_environment": "Android x86_64 emulator; llvmpipe software Vulkan, not phone timings",
+            "coverage_proxy": "background-colour fraction is not a count of missing map features",
+            "counter_boundary_uncertainty_seconds": 1}
+
+
+def render(report, directory):
+    """Purpose: publish a short human table and a browsable contact sheet alongside complete JSON.
+    Invocation: main regardless of acceptance. Contract: preview is a new asset on this run's own release; full PNGs
+    and raw logs stay in Actions artifacts. Verification: result JSON and exact same table in job summary/results.md.
+    """
+    lines = ["# iOS Maps Core session results", "", report.get("frame_timing_environment", "tour absent"), "",
+             f"Distinct tile/layer identities: {report['tile_layer_identities']}; geographic tiles: {report.get('geographic_tiles', 0)}.",
+             "", "| Phase | New tiles/layers | Still drops | Blank max | Background moving/still | Gap ms | Slow tile ms | GPU MB | RSS MB | CPU % | Main % | Rebuild/fetch repeats |",
+             "|---|---:|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|"]
+    thumbs = []
+    def show(value):
+        return "n/a" if value is None else f"{value:.1f}"
+    for row in report["phases"]:
+        fractions = "/".join(f"{i['near']:.1%}" for i in row["images"]) or "n/a"
+        lines.append(f"| {row['name']} | {row['new_tile_layers']} | {show(row['still_drops_counter'])} | "
+                     f"{show(row['blank_max'])} | {fractions} | {show(row['frame_gap_max_ms'])} | "
+                     f"{show(row['visible_tile_wait_max_ms'])} | {show(row['gpu_total_mb_max'])} | "
+                     f"{show(row['rss_mb_max'])} | {show(row['process_cpu_pct_max'])} | "
+                     f"{show(row['main_cpu_pct_max'])} | {len(row['repeat_builds'])}/{len(row['repeat_downloads'])} |")
+        for item in row["images"]:
+            with Image.open(directory / item["file"]) as original:
+                thumb = original.convert("RGB")
+                thumb.thumbnail((240, 460))
+                thumbs.append((item["file"], thumb.copy()))
+    if thumbs:
+        sheet = Image.new("RGB", (4 * 260, ((len(thumbs) + 3) // 4) * 500), "white")
+        draw = ImageDraw.Draw(sheet)
+        for i, (name, thumb) in enumerate(thumbs):
+            x, y = (i % 4) * 260, (i // 4) * 500
+            draw.text((x + 5, y + 5), name.replace("tour-", "").replace(".png", ""), fill="black")
+            sheet.paste(thumb, (x + 5, y + 30))
+        sheet.save(directory / "contact.png")
+    lines.extend(["", "Background-colour pixels include legitimate land; compare the images with logged blanks.",
+                  "Per-second counter attribution can cross phase boundaries by up to one second; raw events are separate.",
+                  "Missing optional metrics are n/a and listed in JSON. Full per-thread samples are in JSON/logcat.", "",
+                  "## Scenario checks", ""])
+    for name, value in report.get("scenarios", {}).items():
+        lines.append(f"- {name}: {value}")
+    for name, value in report.get("cache_checks", {}).items():
+        lines.append(f"- {name} cache: {value['status']}; generation changed={value['generation_changed']}; "
+                     f"{value['generation_before']} -> {value['generation_after']}")
+    lines.extend(["", "## Findings", ""] + [f"- {error}" for error in report["errors"]])
+    body = "\n".join(lines) + "\n"
+    (directory / "results.md").write_text(body)
+    if os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
+            out.write(body)
+
+
+def main():
+    directory = Path(sys.argv[1])
+    directory.mkdir(exist_ok=True)
+    path = directory / "logcat4.txt"
+    report = analyze(path.read_text(errors="replace") if path.exists() else "", directory)
+    instrument = directory / "s4-instrument.txt"
+    if not instrument.exists() or "OK (1 test)" not in instrument.read_text(errors="replace"):
+        report["errors"].append("TourTest instrumentation did not pass")
+    if report.get("geographic_tiles", 0) < 60:
+        report["errors"].append("workload below 60 distinct geographic uploaded tiles (layers counted separately)")
+    if report.get("gesture_ends", 0) < 120:
+        report["errors"].append("fewer than 120 real tour gestures reached the native camera")
+    report["schema_version"] = 1
+    report["source_commit"] = os.environ.get("GITHUB_SHA")
+    report["run_id"] = os.environ.get("GITHUB_RUN_ID")
+    report["scenarios"] = {name: os.environ.get(f"CHECK_{name.upper()}", "absent")
+                           for name in ("startup", "recovery", "gestures")}
+    report["cache_checks"] = {name: json.loads(path.read_text()) for name in ("startup", "recovery")
+                              for path in [directory / f"cache-{name}.json"] if path.exists()}
+    collection = directory / "collection.json"
+    report["collection"] = json.loads(collection.read_text()) if collection.exists() else {}
+    for name in ("startup", "recovery", "gestures", "tour"):
+        if report["collection"].get(name, {}).get("status") != "success":
+            report["errors"].append(f"{name}: collection failed or absent")
+    (directory / "results.json").write_text(json.dumps(report, indent=2) + "\n")
+    render(report, directory)
+    print((directory / "results.md").read_text())
+    return int(bool(report["errors"]))
+
+
+if __name__ == "__main__":
+    raise SystemExit(cache_main() if sys.argv[1:2] == ["--cache"] else main())

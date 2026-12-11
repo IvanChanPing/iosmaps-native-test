@@ -1,0 +1,86 @@
+#!/usr/bin/env python3
+"""Purpose: regression checks for the session reporter; Invocation: Actions host step.
+Contract: synthetic threadtime logs and real PNG fixtures, no Android/native build here.
+Verification: assertions exercise optional fields, PID scope, CPU deltas, repeat identities and precise crop counts.
+"""
+import tempfile
+import unittest
+from pathlib import Path
+from PIL import Image
+from core_session_report import analyze, cache_check, image_fraction, metrics
+from core_collect import command
+
+
+class ReportTest(unittest.TestCase):
+    def test_cache_identity_change_and_reuse(self):
+        manifest = "manifest parsed style=1 version=100 roads version=100 stylesheet=sheet.styl"
+        warm = [manifest]
+        disk = [f"vk upload tile 14/4823/6158 {layer} source=disk" for layer in ("base", "roads")]
+        self.assertEqual(cache_check(warm, disk)["status"], "success")
+        network = [t.replace("source=disk", "source=net") for t in disk]
+        self.assertEqual(cache_check(warm, network)["status"], "failure")
+        changed = cache_check(warm, [manifest.replace("100", "101"), *network])
+        self.assertTrue(changed["generation_changed"])
+        self.assertEqual(changed["status"], "success")
+        renamed = cache_check(warm, network, "base-14-4823-6158-a.imc", "base-14-4823-6158-b.imc")
+        self.assertTrue(renamed["generation_changed"])
+
+    def test_optional_fields(self):
+        values = metrics(["pipeline future=9 blank max=7 still=0", "frames n=3 cpu ms p50=2.5 max=4.5 gap max ms=91"])
+        self.assertEqual(values["blank_max"], 7)
+        self.assertEqual(values["still_drops_counter"], 0)
+        self.assertEqual(values["frame_gap_max_ms"], 91)
+        self.assertIsNone(values["gpu_total_mb_max"])
+        self.assertIsNone(metrics(["process cpu %=unavailable"])["process_cpu_pct_max"])
+
+    def test_crop_and_colour(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "fixture.png"
+            image = Image.new("RGB", (100, 100), (249, 245, 237))
+            for x in range(50, 100):
+                for y in range(100):
+                    image.putpixel((x, y), (0, 0, 0))
+            image.save(path)
+            result = image_fraction(path, (0, 0, 100, 100))
+            self.assertEqual(result["crop"], (5, 30, 95, 95))
+            self.assertEqual(result["exact"], 0.5)
+
+    def test_pid_revisits_and_main_cpu(self):
+        def line(msg, pid=42, tag="iosmapscore"):
+            return f"12-10 21:00:00.000  {pid} 43 I {tag}: {msg}"
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            for name in ("first", "second"):
+                for mode in ("moving", "still"):
+                    Image.new("RGB", (100, 100), (249, 245, 237)).save(root / f"tour-{name}-{mode}.png")
+            messages = [line("TOUR_START", tag="coreci")]
+            for name in ("first", "second"):
+                messages += [line(f"TOUR_BEGIN {name} revisit=1 rect=0,0,100,100", tag="coreci"),
+                             line("TOUR_CPU pid=42 tid=42 name=main ticks=100 hz=100 elapsed=1000", tag="coreci"),
+                             line("tile scene [14/1/2 base] ms=1"),
+                             line("tile 14/1/2 style 1 attempt=1 status=200"),
+                             line("vk upload tile 14/1/2 base source=disk"),
+                             line("vk upload tile 14/99/99 base source=net", pid=99),
+                             line(f"TOUR_STILL {name} camera=12,0.2,0.3", tag="coreci"),
+                             line("TOUR_CPU pid=42 tid=42 name=main ticks=120 hz=100 elapsed=2000", tag="coreci"),
+                             line(f"TOUR_END {name} camera=12,0.2,0.3", tag="coreci")]
+            messages += [line("TOUR_DONE pid=42", tag="coreci")]
+            result = analyze("\n".join(messages), root)
+            self.assertEqual(result["tile_layer_identities"], 1)
+            self.assertEqual(result["phases"][0]["main_cpu_pct_max"], 20)
+            self.assertEqual(result["phases"][1]["repeat_builds"], ["14/1/2 base"])
+            self.assertEqual(result["phases"][1]["repeat_downloads"], ["14/1/2 style=1"])
+
+    def test_missing_tour(self):
+        self.assertIn("tour start marker missing", analyze("", Path("."))["errors"])
+
+    def test_collection_keeps_failed_command_output(self):
+        with tempfile.TemporaryDirectory() as temp:
+            output = Path(temp) / "failed.txt"
+            with self.assertRaises(RuntimeError):
+                command("printf evidence; exit 7", output)
+            self.assertEqual(output.read_text(), "evidence")
+
+
+if __name__ == "__main__":
+    unittest.main()

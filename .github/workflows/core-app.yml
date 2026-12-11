@@ -11,6 +11,8 @@ on:
   push:
     branches:
       - codex/native-map-build2-vulkan
+      - codex/core-ci-plan
+      - codex/core-astra-decide
     paths:
       - .github/workflows/core-app.yml
       - '.github/scripts/core_*.py'
@@ -46,6 +48,7 @@ jobs:
       - name: Install the app toolchain
         run: |
           set -euo pipefail
+          python3 -m pip install --disable-pip-version-check 'Pillow==11.3.0'
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
             "platforms;android-37.2" "build-tools;36.0.0" "cmake;3.22.1" "ndk;28.2.13676358"
 
@@ -89,11 +92,17 @@ jobs:
           # batch boundaries. These commands run on GitHub only; they are not a local-build instruction.
           python3 .github/scripts/core_style_fixture.py "$H/style-fixture.styl"
           python3 .github/scripts/test_core_style_check.py
+          python3 .github/scripts/core_report_test.py
           g++ $FLAGS -I"$C" core-app/hostcheck/style_check.cpp "$C/style.cpp" "$C/scene.cpp" "$C/mesh.cpp" -lz -o "$H/style_check"
           "$H/style_check" "$H/style-fixture.styl"
           # The tile workers' job picker (job_queue.hpp): empty / all-stale / mixed stale / ties.
           g++ $FLAGS -I"$C" core-app/hostcheck/job_queue_check.cpp -o "$H/job_queue_check"
           "$H/job_queue_check" | tee capture/hostcheck/job-queue-check.txt
+          # Production coverage and mesh owners: regression checks run only on this runner.
+          g++ $FLAGS -I"$C" core-app/hostcheck/coverage_check.cpp -o "$H/coverage_check"
+          "$H/coverage_check" | tee capture/hostcheck/coverage-check.txt
+          g++ $FLAGS -I"$C" core-app/hostcheck/mesh_check.cpp "$C/style.cpp" "$C/mesh.cpp" -lz -o "$H/mesh_check"
+          "$H/mesh_check" "$H/style-fixture.styl" "$H/roundtrip.imc" | tee capture/hostcheck/mesh-check.txt
           # Timing A/B on THIS runner (emulator timings vary several-fold per run): style.cpp/scene.cpp of a71475c (before
           # Astra review #3) vs the current ones, same real sheet and tiles. Informational: printed, kept in capture.
           SHEET_URL=$("$H/new_dump" stylesheet capture/hostcheck/manifest.pb)
@@ -185,7 +194,11 @@ jobs:
           sudo udevadm settle --timeout=30
           test -r /dev/kvm && test -w /dev/kvm
 
+      # Purpose: collect scenarios independently; one harness/check failure must not hide another scenario.
+      # Invocation: push/manual build. Contract: collection.json keeps per-scenario errors; checks below run even if
+      # collection returns nonzero. Verification: real system input and screenshots on software Vulkan, not phone timings.
       - name: Run on the emulator
+        id: emulator
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
         with:
           api-level: 35
@@ -197,35 +210,14 @@ jobs:
           emulator-options: -no-window -gpu software -no-snapshot -noaudio -no-boot-anim
           # The runner executes this script LINE BY LINE (each line its own shell): keep every command on one line.
           script: |
-            adb install -r iosmaps-core-debug.apk
-            adb logcat -G 16M
-            setsid nohup adb logcat -v threadtime > capture/logcat-live.txt 2>&1 < /dev/null &
-            adb shell settings put global hide_error_dialogs 1
-            adb shell am start -W -n com.iosmaps.core/.MainActivity > capture/am-start.txt
-            sleep 40; adb shell am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS > /dev/null; adb exec-out screencap -p > capture/core-40s.png
-            adb shell log -t coreci PHASE_RESUME_START; python3 .github/scripts/core_background.py capture/s1-home
-            sleep 5; adb shell am start -W -n com.iosmaps.core/.MainActivity > capture/am-resume.txt
-            sleep 15; adb exec-out screencap -p > capture/core-resumed.png
-            adb shell pidof com.iosmaps.core > capture/pid.txt || echo none > capture/pid.txt
-            adb logcat -d -v threadtime > capture/logcat.txt
-            adb shell am force-stop com.iosmaps.core; adb shell input keyevent KEYCODE_HOME; python3 .github/scripts/core_airplane.py on capture/s2-airplane-on
-            adb shell input keyevent KEYCODE_HOME; adb shell log -t coreci PHASE_OFFLINE_START; adb shell am start -W -n com.iosmaps.core/.MainActivity > capture/s2-am-start.txt; sleep 25; adb exec-out screencap -p > capture/s2-offline.png
-            adb shell log -t coreci PHASE_SLEEP; adb shell input keyevent KEYCODE_SLEEP; sleep 20; adb shell log -t coreci PHASE_WAKE; adb shell input keyevent KEYCODE_WAKEUP; sleep 2; adb shell input swipe 720 2600 720 800 300; sleep 10
-            adb shell log -t coreci PHASE_SETTINGS; python3 .github/scripts/core_airplane.py off capture/s2-airplane-off
-            sleep 25; adb shell log -t coreci PHASE_BACK; adb shell am start -W -n com.iosmaps.core/.MainActivity > capture/s2-am-back.txt; sleep 30; adb exec-out screencap -p > capture/s2-recovered.png
-            adb shell pidof com.iosmaps.core > capture/s2-pid.txt || echo none > capture/s2-pid.txt
-            adb logcat -d -v threadtime > capture/logcat2.txt
-            adb install -r iosmaps-core-gesture-test.apk
-            adb shell log -t coreci PHASE3_START; adb shell am instrument -w -e class com.iosmaps.core.GestureTest com.iosmaps.core.test/androidx.test.runner.AndroidJUnitRunner > capture/s3-instrument.txt 2>&1 || true
-            # Purpose: collect GestureTest's lookup-failure hierarchy before later acceptance checks fail. Contract: debug run-as reads private storage, no shared-storage permission; absent on success. Verification: uploaded capture/s3-map-missing.xml and collection stderr.
-            adb exec-out run-as com.iosmaps.core cat files/s3-map-missing.xml > capture/s3-map-missing.xml 2> capture/s3-hierarchy-pull.txt || true
-            adb logcat -d -v threadtime > capture/logcat3.txt
-            for p in LOADED PANNED ZOOMED_IN ZOOMED_OUT; do adb pull /sdcard/Download/s3-PHASE3_$p.png capture/s3-$p.png || true; done
+            python3 .github/scripts/core_collect.py
 
       # The run only passes if the app's own log (tag iosmapscore) shows the whole first-tile path, after launch AND after
       # resume: manifest + tile HTTP 200, decoded geometry, GPU upload, and a presented frame containing that geometry.
       # Screenshots are still kept and looked at; this step makes a background-only or crashed app fail the run.
       - name: Check the app reached the screen with the tile
+        id: startup
+        if: ${{ !cancelled() }}
         run: |
           set -euo pipefail
           L=capture/logcat.txt
@@ -261,6 +253,8 @@ jobs:
           RS=$(awk -v pid="$PID" -v m="$M" 'NR > m && $3 == pid && /iosmapscore *: render surface released/ { print NR; exit }' "$L")
           [[ -n "$RS" ]] || { echo 'surface not released after HOME'; exit 1; }
           awk -v pid="$PID" -v m="$RS" 'NR > m && $3 == pid && /iosmapscore *: frame presented with scene vertices=[1-9]/ { f = 1 } END { exit !f }' "$L" || { echo 'no tile frame after resume'; exit 1; }
+          # Same-source HOME/resume must load built meshes, never fetch/build them again.
+          python3 .github/scripts/core_session_report.py --cache startup capture
 
       # Scenario 2 (recovery path, the CI run 48576626394 failure), all through user-level actions: Airplane mode is toggled
       # in the Settings screen (.github/scripts/core_airplane.py taps the row; user's UI-first rule), power key to sleep,
@@ -268,8 +262,12 @@ jobs:
       # Required: an offline failure before sleep; NO request ADMITTED (logged "<what> attempt=N start") while the last
       # lifecycle state is paused. Admission is what is ordered; a transfer admitted just before a pause may begin after it
       # (core.cpp admit, Astra review F3); one finishing in flight is allowed;
-      # after the final resume manifest 200, tile 200, a tile-bearing frame; no native ERROR, no crash.
+      # after the final resume manifest 200, a tile-bearing frame and cache-aware start-tile uploads;
+      # changed Apple versions/SHA1 cache keys require new data, unchanged keys require disk reuse without rebuild/fetch.
+      # no native ERROR, no crash. This explicitly tests build-once recovery rather than demanding a new download.
       - name: Check recovery after offline start, screen-off and Settings
+        id: recovery
+        if: ${{ !cancelled() }}
         run: |
           set -euo pipefail
           L2=capture/logcat2.txt
@@ -302,7 +300,7 @@ jobs:
           test "$(count "$M1" "$MS" 'iosmapscore *: manifest attempt=[0-9]+ status=0 bytes')" -ge 1 || { echo 'scenario 2: no offline failure before sleep'; exit 1; }
           END=$(( $(wc -l < "$L2") + 1 ))
           test "$(count "$RB" "$END" 'iosmapscore *: manifest attempt=[0-9]+ status=200')" -ge 1 || { echo 'scenario 2: manifest not loaded after return'; exit 1; }
-          test "$(count "$RB" "$END" 'iosmapscore *: tile 14/4823/6158 style 1 attempt=[0-9]+ status=200')" -ge 1 || { echo 'scenario 2: tile not loaded after return'; exit 1; }
+          python3 .github/scripts/core_session_report.py --cache recovery capture
           test "$(count "$RB" "$END" 'iosmapscore *: frame presented with scene vertices=[1-9]')" -ge 1 || { echo 'scenario 2: no tile frame after return'; exit 1; }
           test "$(count "$M1" "$END" 'iosmapscore *: ERROR')" -eq 0 || { echo 'scenario 2: native ERROR line'; exit 1; }
           test "$(awk -v a="$M1" 'NR > a && /FATAL EXCEPTION|Fatal signal/ { n++ } END { print n + 0 }' "$L2")" -eq 0 || { echo 'scenario 2: crash'; exit 1; }
@@ -311,11 +309,39 @@ jobs:
       # window); the app's log must show the camera moving, new tiles fetched + uploaded + drawn for each new view, and
       # per-second frame times. Emulator (llvmpipe) numbers only: phone frame times come from the phone diagnostics build.
       - name: Check pan and pinch on the map
+        id: gestures
+        if: ${{ !cancelled() }}
         run: |
           set -euo pipefail
           test -s capture/logcat3.txt
           cat capture/s3-instrument.txt
           python3 .github/scripts/core_gesture_check.py capture/logcat3.txt capture/s3-instrument.txt
+
+      - name: Report the long map session
+        id: tour
+        if: ${{ !cancelled() }}
+        env:
+          CHECK_STARTUP: ${{ steps.startup.outcome }}
+          CHECK_RECOVERY: ${{ steps.recovery.outcome }}
+          CHECK_GESTURES: ${{ steps.gestures.outcome }}
+        run: python3 .github/scripts/core_session_report.py capture
+
+      # Purpose: make pictures visible from the summary without searching log files.
+      # Contract: append only this run's report assets to its unique release; never replace any existing asset/release.
+      # Verification: gh release upload fails on a collision; artifact upload below runs even if release publication fails.
+      - name: Publish the session pictures and table
+        if: ${{ !cancelled() && github.event_name == 'push' && hashFiles('capture/results.json') != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="core-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${GITHUB_SHA::7}"
+          ASSETS=(capture/results.json capture/results.md)
+          if [ -f capture/contact.png ]; then ASSETS+=(capture/contact.png); fi
+          gh release upload "$TAG" "${ASSETS[@]}" --repo "$GITHUB_REPOSITORY"
+          URL="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$TAG"
+          echo "[Results JSON]($URL/results.json) · [Full table]($URL/results.md) · [Screenshots]($URL/contact.png)" >> "$GITHUB_STEP_SUMMARY"
+          if [ -f capture/contact.png ]; then echo "![Tour screenshots]($URL/contact.png)" >> "$GITHUB_STEP_SUMMARY"; fi
 
       - name: Keep the results
         if: always()

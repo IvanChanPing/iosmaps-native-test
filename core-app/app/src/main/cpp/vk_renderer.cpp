@@ -441,6 +441,7 @@ bool VkRenderer::uploadTile(const TileId& id, std::shared_ptr<TileMesh> mesh, in
     t.vertexCount = mesh->vertices.size();
     t.indexCount = mesh->indices.size();
     t.style = mesh->style;
+    t.chunks = mesh->chunks;
     std::memcpy(t.quant, mesh->quant, sizeof t.quant);
     t.styled[styleZoom] = std::move(batches);
     t.indexType = mesh->smallIndices() ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
@@ -483,15 +484,17 @@ bool VkRenderer::uploadTile(const TileId& id, std::shared_ptr<TileMesh> mesh, in
     const std::size_t heldAfter = mesh.use_count() == 1 ? 0 : static_cast<std::size_t>(bytes);
     mesh.reset();
     const auto old = tiles_.find(id);
+    const bool replacing = old != tiles_.end();
     if (old != tiles_.end()) {
         layerBytes_[id.layer & 1] -= std::min<std::size_t>(layerBytes_[id.layer & 1], old->second.allocBytes);
         retire(old->second.buffer, old->second.memory, old->second.lastFrame);
         tiles_.erase(old);
     }
     diag::log("vk upload tile %d/%u/%u %s style zoom=%d vertices=%zu indices=%zu bytes=%llu batches=%zu buffers=%d ms=%.2f "
-              "cpu vertex bytes held after upload=%zu source=%s", id.key.z, id.key.x, id.key.y, id.layer == 0 ? "base" : "roads",
+              "cpu vertex bytes held after upload=%zu source=%s replaced=%d index bits=16 revision=%llu", id.key.z, id.key.x, id.key.y, id.layer == 0 ? "base" : "roads",
               styleZoom, t.vertexCount, t.indexCount, static_cast<unsigned long long>(bytes), batchCount, bytes > 0 ? 1 : 0,
-              std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - uploadStart).count(), heldAfter, source);
+              std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - uploadStart).count(), heldAfter, source,
+              replacing ? 1 : 0, static_cast<unsigned long long>(id.revision));
     t.lastFrame = frameNumber_;   // a new upload is not evictable for 2 frames (Sol review: lastFrame 0 made it first in line)
     layerBytes_[id.layer & 1] += t.allocBytes;
     tiles_.emplace(id, std::move(t));
@@ -505,7 +508,7 @@ std::vector<VkRenderer::Evicted> VkRenderer::evict(std::size_t keep, const std::
     if (!over(0) && !over(1)) return out;
     std::vector<std::pair<std::uint64_t, TileId>> order;
     for (const auto& [id, t] : tiles_)
-        if (t.lastFrame + 2 <= frameNumber_) order.push_back({t.lastFrame, id});   // not drawn in the last 2 frames
+        if (!pinned_.count(id) && t.lastFrame + 2 <= frameNumber_) order.push_back({t.lastFrame, id});
     std::sort(order.begin(), order.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
     for (const auto& [frame, id] : order) {
         if (!over(0) && !over(1)) break;
@@ -620,7 +623,17 @@ VkRenderer::Result VkRenderer::drawTiles(const std::vector<DrawItem>& items, int
             const bool line = b.kind == DrawBatch::Kind::Line || b.kind == DrawBatch::Kind::LineMask || b.kind == DrawBatch::Kind::LineCover;
             push.line[2] = line ? b.halfWidthPt * density_ : 0.f;   // points -> pixels, identical mask and cover coverage
             vkCmdPushConstants(f.cmd, layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof push, &push);
-            vkCmdDrawIndexed(f.cmd, b.count, 1, b.first, 0, 0);   // first/count are index ranges (mesh.hpp)
+            // Purpose: split a material range across immutable UInt16 domains without changing stencil/pass order.
+            // Invocation: every indexed batch; contract: all chunks share one buffer and a per-draw vertex base.
+            // Verification: CI reconstructs oversized mesh triangles and exercises this path in the emulator.
+            const auto& chunks = current->tile->chunks;
+            auto c = std::lower_bound(chunks.begin(), chunks.end(), b.first,
+                [](const MeshChunk& chunk, std::uint32_t first) { return chunk.first + chunk.count <= first; });
+            for (; c != chunks.end() && c->first < b.first + b.count; ++c) {
+                const auto first = std::max(b.first, c->first);
+                const auto end = std::min(b.first + b.count, c->first + c->count);
+                vkCmdDrawIndexed(f.cmd, end - first, 1, first, static_cast<std::int32_t>(c->vertexOffset), 0);
+            }
             ++stats.batches; stats.vertices += b.count;
         };
         // Pass 0: areas, tile by tile in item order (tiles do not overlap; a fallback ancestor comes first so the tiles it

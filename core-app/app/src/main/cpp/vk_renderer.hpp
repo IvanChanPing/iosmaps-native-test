@@ -13,6 +13,7 @@
 #include <chrono>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -38,10 +39,11 @@ public:
     struct TileId {
         std::uint8_t layer;   // 0 = base areas (style 1), 1 = roads (style 20)
         TileKey key;
-        bool operator<(const TileId& o) const { return layer != o.layer ? layer < o.layer : key < o.key; }
-        bool operator==(const TileId& o) const { return layer == o.layer && key == o.key; }
+        std::uint64_t revision = 0;   // content generation; token-only renewal does not change it
+        bool operator<(const TileId& o) const { return revision != o.revision ? revision < o.revision : layer != o.layer ? layer < o.layer : key < o.key; }
+        bool operator==(const TileId& o) const { return revision == o.revision && layer == o.layer && key == o.key; }
     };
-    // Build-once change (2026-12-10): copies the compact mesh (8-byte vertices, then 16- or 32-bit indices) into ONE buffer
+    // Build-once change (2026-12-10): copies the compact mesh (8-byte vertices, then chunk-local 16-bit indices) into ONE buffer
     // and frees the CPU copy (charter rule 1); `batches` are the mesh styled for `styleZoom`. The tile keeps its small
     // MeshStyle so later zooms are restyled without rebuilding or re-uploading geometry. Logs one "vk upload tile" line.
     bool uploadTile(const TileId& id, std::shared_ptr<TileMesh> mesh, int styleZoom, std::vector<DrawBatch> batches,
@@ -54,10 +56,13 @@ public:
     std::size_t tileCount() const { return tiles_.size(); }
     std::size_t layerBytes(std::uint8_t layer) const { return layerBytes_[layer & 1]; }
     // Called AFTER drawTiles: drops least recently drawn tiles while the count exceeds `keep` or a layer exceeds its byte
-    // budget. Never a tile drawn in the frame just recorded or uploaded in the last 2 frames; buffers are destroyed after
+    // budget. Never a pinned dependency (including empty content), tile drawn this frame or uploaded in the last 2 frames; buffers are destroyed after
     // their fence. Returns what it dropped (core logs it).
     struct Evicted { TileId id; std::size_t bytes; };
     std::vector<Evicted> evict(std::size_t keep, const std::size_t budget[2]);
+    // Purpose: protect selected coverage including valid-empty tiles before byte-budget eviction.
+    // Invocation: core sets the complete frame dependency set; verification: CI coverage/gesture checks.
+    void pin(std::set<TileId> ids) { pinned_ = std::move(ids); }
     struct DrawItem {
         TileId id;
         float transform[4];   // tile -> logical clip (camera.cpp tileTransform)
@@ -112,11 +117,13 @@ private:
         VkIndexType indexType = VK_INDEX_TYPE_UINT16;
         float quant[4] = {1, 1, 0, 0};              // mesh quantisation, folded into the tile transform per draw
         std::shared_ptr<const MeshStyle> style;     // per-feature table for restyling (small)
+        std::vector<MeshChunk> chunks;             // immutable UInt16 index domains, shared by every style
         std::map<int, std::vector<DrawBatch>> styled;   // style zoom -> batches (index ranges); at most 4 kept
         std::size_t vertexCount = 0, indexCount = 0;
         std::uint64_t lastFrame = 0;                // frame number that last drew it (set at upload: protected 2 frames)
     };
     std::map<TileId, GpuTile> tiles_;
+    std::set<TileId> pinned_;
     std::size_t layerBytes_[2] = {0, 0};            // allocation bytes per layer (base, roads)
     struct Retired { VkBuffer buffer; VkDeviceMemory memory; std::uint64_t lastFrame; };
     std::vector<Retired> retired_;

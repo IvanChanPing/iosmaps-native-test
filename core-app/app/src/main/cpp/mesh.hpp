@@ -9,7 +9,8 @@
 //    direction for road width (zero for areas). iOS road vertices are 16 bytes with 2-byte positions (REA 24B156, DaVinci
 //    RibbonVbo / ggl::Ribbon::DefaultVbo); this flat map needs no texture or elevation fields, so 8 bytes.
 //  - roads: exactly 2 vertices per road point (left/right), shared through an index list, 6 indices per segment
-//    (the iOS DaVinci ribbon contract); joins use the miter direction stored per point (limit 2 = scale 1/cos <= 2).
+//    (the iOS DaVinci ribbon contract), apart from shared boundary points duplicated between UInt16 chunks;
+//    joins use the miter direction stored per point (limit 2 = scale 1/cos <= 2).
 //  - areas: each ring's points once, triangle-fan indices for the nonzero stencil fill (unchanged drawing method).
 //  - EVERY feature the stylesheet matches is kept, visible at the build zoom or not, so a later zoom can show it.
 // What changes with zoom (colour, width, casing, order, visibility) is NOT in the geometry: styleMesh() turns the small
@@ -43,17 +44,24 @@ struct MeshStyle {
     std::vector<style::Attrs> attrs;                // distinct attribute lists, client attributes merged
     std::vector<std::uint32_t> roadClass;           // per attrs entry: value of attribute 1 (0 = none); for logs
 };
+// Purpose: address arbitrarily large tiles with only UInt16 GPU indices.
+// Invocation: mesh construction partitions triangles once; disk and renderer retain these ranges.
+// Contract: index ranges are contiguous; each index addresses vertexOffset + local index.
+// Verification: CI oversized mesh and disk round-trip checks reconstruct every triangle.
+struct MeshChunk { std::uint32_t first = 0, count = 0, vertexOffset = 0; };
 struct TileMesh {
     std::shared_ptr<const MeshStyle> style;
     float quant[4] = {1, 1, 0, 0};                  // tile unit = q * quant[0|1] + quant[2|3], q = int16 / 32767
     std::vector<MeshVertex> vertices;
-    std::vector<std::uint32_t> indices;             // GPU gets 16-bit indices when vertices <= 65536
+    std::vector<std::uint32_t> indices;             // widened CPU storage of chunk-local UInt16 values
+    std::vector<MeshChunk> chunks;
     // Build evidence (logged once; stored on disk).
     std::uint32_t featuresIn = 0, unmatched = 0, rings = 0, segments = 0;
     std::vector<std::string> unmatchedAttrs;        // per unmatched feature "k:v,k:v" (not stored on disk)
-    bool smallIndices() const { return vertices.size() <= 65536; }
+    bool smallIndices() const { return true; }       // partitioned at build time, never widened on the GPU
     std::size_t gpuBytes() const { return vertices.size() * sizeof(MeshVertex) + indices.size() * (smallIndices() ? 2 : 4); }
 };
+void partitionMesh(TileMesh& mesh);
 
 // orderZoom: the zoom whose Apple draw order (PID 104) sorts the index list, so equal-looking neighbours stay adjacent and
 // merge into one draw (the tile's own z). Throws style::StyleError like the stylesheet does.
@@ -70,8 +78,8 @@ struct StyledTile {
 // translucent ones get LineMask + LineCover over the same range.
 StyledTile styleMesh(const MeshStyle& mesh, int zoom);
 
-// Disk form ("IMC1", little-endian, version 1). writeMesh writes <path>.tmp then renames it (a crash never leaves half a
-// file under the real name). readMesh validates every count and range against the file size and the sheet; any mismatch
+// Disk form ("IMC2", little-endian, version 2), including immutable UInt16 chunks. writeMesh flushes and synchronizes the
+// temporary file before rename, then synchronizes the directory before acknowledging. readMesh validates ranges; mismatch
 // returns false with a reason (the caller deletes the file and fetches again). "missing" = no such file.
 bool writeMesh(const std::string& path, const TileMesh& mesh, std::string& error);
 bool readMesh(const std::string& path, std::uint8_t kind, std::shared_ptr<const style::Sheet> sheet, TileMesh& out,

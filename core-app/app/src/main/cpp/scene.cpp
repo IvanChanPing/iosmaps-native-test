@@ -16,8 +16,9 @@ std::shared_ptr<const style::Sheet> borrow(const style::Sheet& s) { return {&s, 
 // Appends a styled mesh as plain float vertices in index order (de-indexed); batch index ranges become vertex ranges.
 void append(const TileMesh& mesh, const StyledTile& styled, SceneGeometry& out) {
     const auto base = static_cast<std::uint32_t>(out.vertices.size() / 4);
-    for (const auto i : mesh.indices) {
-        const MeshVertex& v = mesh.vertices[i];
+    // Chunks preserve index order; add their base before expanding for the legacy host-check API.
+    for (const auto& chunk : mesh.chunks) for (std::size_t j = chunk.first; j < chunk.first + chunk.count; ++j) {
+        const MeshVertex& v = mesh.vertices[chunk.vertexOffset + mesh.indices[j]];
         out.vertices.push_back(v.x / 32767.f * mesh.quant[0] + mesh.quant[2]);
         out.vertices.push_back(v.y / 32767.f * mesh.quant[1] + mesh.quant[3]);
         out.vertices.push_back(v.nx / 32767.f * 2);

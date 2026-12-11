@@ -61,6 +61,8 @@ if(NOT iosmaps_curl_POPULATED)
     set(${option} OFF CACHE BOOL "" FORCE)
   endforeach()
   set(BUILD_STATIC_LIBS ON CACHE BOOL "" FORCE)
+  # Tile cancellation uses the multi poll loop; a synchronous resolver would block its demand checks.
+  set(ENABLE_THREADED_RESOLVER ON CACHE BOOL "nonblocking DNS for cancellable tile transfers" FORCE)
   # zlib ON: Apple's edge sometimes sends tiles gzip-encoded even when not asked (CI run 48589646118, z12 tile, US runner);
   # curl decodes gzip/deflate only when built with zlib (CURLOPT_ACCEPT_ENCODING man page). NDK sysroot provides zlib.
   set(CURL_ZLIB ON CACHE STRING "" FORCE)

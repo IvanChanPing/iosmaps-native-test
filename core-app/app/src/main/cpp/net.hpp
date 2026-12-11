@@ -6,6 +6,7 @@
 // Limits: 15 s connect, 30 s total, 32 MiB decoded body. No HTTP/2 yet (nghttp2 not built). gzip/deflate bodies are decoded
 // (Apple's edge can send gzip even unasked, CI run 48589646118).
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -21,9 +22,14 @@ struct Response {
     // 56 receive, 52 empty reply, 18 short reply; curl.se/libcurl/c/libcurl-errors.html). Certificate/TLS, URL, option and
     // allocation failures stay false: retrying them would hide a real fault.
     bool retryable = false;
+    bool cancelled = false;          // obsolete demand, not a failed tile; incomplete body must not enter the cache
 };
 bool init(std::string caBundlePem);  // once, before any request (curl_global_init + CA bundle); false = curl unusable
 std::size_t caBytes();
-Response get(const std::string& url, const Headers& headers);
+// Purpose: stop obsolete tile work without occupying a worker until its network timeout.
+// Invocation: core tile worker supplies a thread-safe demand predicate; manifest and logs omit it.
+// Contract: libcurl multi on the calling thread, 100 ms poll ceiling, checked completion and handle detachment;
+// the persistent handle retains connections. Verification: CI builds and drives real fast pan/pinch requests.
+Response get(const std::string& url, const Headers& headers, const std::function<bool()>& cancel = {});
 Response post(const std::string& url, const std::string& body, const Headers& headers);
 }

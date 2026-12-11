@@ -7,6 +7,9 @@
 #include <cstring>
 #include <map>
 #include <tuple>
+#include <unordered_map>
+#include <fcntl.h>
+#include <unistd.h>
 
 namespace iosmaps::core {
 namespace {
@@ -106,6 +109,47 @@ std::shared_ptr<MeshStyle> newStyle(std::uint8_t kind, std::shared_ptr<const sty
 }
 }  // namespace
 
+// Purpose: retain triangle order and feature ranges while bounding each index domain.
+// Invocation: both geometry builders, once before saving; never from styleMesh.
+// Contract: no topology changes; only vertices shared across a 65536-vertex boundary
+// are duplicated. Casing/fill share the same index list. Invalid topology is rejected.
+// Verification: oversized rings/roads and repeated styling in the CI host check.
+void partitionMesh(TileMesh& m) {
+    if (m.indices.size() % 3) throw style::StyleError("mesh: incomplete triangle");
+    // The usual tile already fits one UInt16 domain; preserve its arrays without hashing or copying vertices.
+    if (m.vertices.size() <= 65536) {
+        for (auto i : m.indices) if (i >= m.vertices.size()) throw style::StyleError("mesh: vertex outside tile");
+        m.chunks.clear();
+        if (!m.indices.empty()) m.chunks.push_back({0, static_cast<std::uint32_t>(m.indices.size()), 0});
+        return;
+    }
+    std::vector<MeshVertex> vertices;
+    std::unordered_map<std::uint32_t, std::uint32_t> local;
+    m.chunks.clear();
+    for (std::size_t i = 0; i < m.indices.size(); i += 3) {
+        unsigned added = 0;
+        for (unsigned j = 0; j < 3; ++j) {
+            if (m.indices[i + j] >= m.vertices.size()) throw style::StyleError("mesh: vertex outside tile");
+            if (!local.count(m.indices[i + j])) ++added;
+        }
+        if (m.chunks.empty() || local.size() + added > 65536) {
+            local.clear();
+            m.chunks.push_back({static_cast<std::uint32_t>(i), 0, static_cast<std::uint32_t>(vertices.size())});
+        }
+        for (unsigned j = 0; j < 3; ++j) {
+            const auto original = m.indices[i + j];
+            auto it = local.find(original);
+            if (it == local.end()) {
+                it = local.emplace(original, static_cast<std::uint32_t>(local.size())).first;
+                vertices.push_back(m.vertices[original]);
+            }
+            m.indices[i + j] = it->second;
+        }
+        m.chunks.back().count += 3;
+    }
+    m.vertices = std::move(vertices);
+}
+
 TileMesh buildAreaMesh(const VectorTile& base, std::shared_ptr<const style::Sheet> sheet, int orderZoom) {
     TileMesh m;
     auto st = newStyle(0, sheet);
@@ -137,6 +181,7 @@ TileMesh buildAreaMesh(const VectorTile& base, std::shared_ptr<const style::Shee
     st->attrs = std::move(interner.list);
     st->roadClass.assign(st->attrs.size(), 0);
     m.style = std::move(st);
+    partitionMesh(m);
     return m;
 }
 
@@ -200,6 +245,7 @@ TileMesh buildRoadMesh(const VectorTile& roads, std::shared_ptr<const style::She
     for (std::size_t a = 0; a < st->attrs.size(); ++a)
         for (const auto& kv : st->attrs[a]) if (kv.first == 1) { st->roadClass[a] = kv.second; break; }
     m.style = std::move(st);
+    partitionMesh(m);
     return m;
 }
 
@@ -261,6 +307,7 @@ StyledTile styleMesh(const MeshStyle& mesh, int zoom) {
             std::size_t j = i + 1;
             const bool opaque = (colour(list[i]) >> 24) == 255;
             while (opaque && j < list.size() && colour(list[j]) == colour(list[i]) && half(list[j]) == half(list[i]) &&
+                   list[j].order == list[i].order &&
                    list[j].first == list[j - 1].first + list[j - 1].count) ++j;   // merge only adjacent index ranges
             const std::uint32_t first = list[i].first, count = list[j - 1].first + list[j - 1].count - first;
             if (visible(colour(list[i])) && half(list[i]) > 0 && count) {
@@ -290,29 +337,33 @@ StyledTile styleMesh(const MeshStyle& mesh, int zoom) {
 
 // ---- disk form ------------------------------------------------------------------------------------------------------
 namespace {
-constexpr char kMagic[4] = {'I', 'M', 'C', '1'};
-constexpr std::uint32_t kVersion = 1;
+constexpr char kMagic[4] = {'I', 'M', 'C', '2'};
+constexpr std::uint32_t kVersion = 2;
 struct Header {
     char magic[4];
     std::uint32_t version, kind;
     float quant[4];
     std::uint32_t vertices, indices, features, attrs, indexSize;
     std::uint32_t featuresIn, unmatched, rings, segments;
+    std::uint32_t chunks;
 };
 struct DiskFeature { std::uint32_t first, count; std::int32_t style; std::uint32_t attrs, source, rings; };
 
 struct Writer {
     std::vector<std::uint8_t> bytes;
-    void put(const void* p, std::size_t n) { const auto* b = static_cast<const std::uint8_t*>(p); bytes.insert(bytes.end(), b, b + n); }
+    void put(const void* p, std::size_t n) { if (!n) return; const auto* b = static_cast<const std::uint8_t*>(p); bytes.insert(bytes.end(), b, b + n); }
     void u32(std::uint32_t v) { put(&v, 4); }
 };
 struct Reader {
     const std::uint8_t* p; std::size_t left;
-    bool get(void* out, std::size_t n) { if (n > left) return false; std::memcpy(out, p, n); p += n; left -= n; return true; }
+    bool get(void* out, std::size_t n) { if (n > left) return false; if (n) { std::memcpy(out, p, n); p += n; left -= n; } return true; }
     bool u32(std::uint32_t& v) { return get(&v, 4); }
 };
 }  // namespace
 
+// Purpose: retain the finished artifact before releasing raw bytes. Invocation: localWorker only, off UI/render threads.
+// Contract: one owner per versioned path; file sync -> rename -> directory sync -> successful acknowledgment. A sync
+// failure retains the caller's raw bytes. Verification: CI round-trip/truncation; power-cut behavior follows fsync's contract.
 bool writeMesh(const std::string& path, const TileMesh& mesh, std::string& error) {
     if (!mesh.style) { error = "no style table"; return false; }
     const MeshStyle& st = *mesh.style;
@@ -327,6 +378,7 @@ bool writeMesh(const std::string& path, const TileMesh& mesh, std::string& error
     h.attrs = static_cast<std::uint32_t>(st.attrs.size());
     h.indexSize = mesh.smallIndices() ? 2 : 4;
     h.featuresIn = mesh.featuresIn; h.unmatched = mesh.unmatched; h.rings = mesh.rings; h.segments = mesh.segments;
+    h.chunks = static_cast<std::uint32_t>(mesh.chunks.size());
     w.put(&h, sizeof h);
     w.put(mesh.vertices.data(), mesh.vertices.size() * sizeof(MeshVertex));
     if (h.indexSize == 2) {
@@ -338,6 +390,7 @@ bool writeMesh(const std::string& path, const TileMesh& mesh, std::string& error
         const DiskFeature d{f.firstIndex, f.indexCount, f.style, f.attrs, f.source, f.rings};
         w.put(&d, sizeof d);
     }
+    for (const auto& c : mesh.chunks) { w.u32(c.first); w.u32(c.count); w.u32(c.vertexOffset); }
     for (std::size_t a = 0; a < st.attrs.size(); ++a) {
         w.u32(static_cast<std::uint32_t>(st.attrs[a].size()));
         for (const auto& kv : st.attrs[a]) { w.u32(kv.first); w.u32(kv.second); }
@@ -347,12 +400,23 @@ bool writeMesh(const std::string& path, const TileMesh& mesh, std::string& error
     std::FILE* f = std::fopen(tmp.c_str(), "wb");
     if (!f) { error = "open " + tmp + ": " + std::strerror(errno); return false; }
     const bool wrote = std::fwrite(w.bytes.data(), 1, w.bytes.size(), f) == w.bytes.size();
+    const bool synced = wrote && std::fflush(f) == 0 && fsync(fileno(f)) == 0;
     const bool closed = std::fclose(f) == 0;
-    if (!wrote || !closed) { error = "write failed"; std::remove(tmp.c_str()); return false; }
+    if (!synced || !closed) { error = "write/sync failed"; std::remove(tmp.c_str()); return false; }
     if (std::rename(tmp.c_str(), path.c_str()) != 0) { error = std::string("rename: ") + std::strerror(errno); std::remove(tmp.c_str()); return false; }
+    const auto slash = path.find_last_of('/');
+    const std::string dir = slash == std::string::npos ? "." : slash == 0 ? "/" : path.substr(0, slash);
+    const int fd = open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) { error = "directory open after rename failed"; return false; }
+    const bool durable = fsync(fd) == 0;
+    const bool dirClosed = close(fd) == 0;
+    if (!durable || !dirClosed) { error = "directory sync after rename failed"; return false; }
     return true;
 }
 
+// Purpose: restore immutable geometry without decoding. Invocation: disk load worker / CI.
+// Contract: validate section sizes, local indices, chunk bases, quantization and attributes before publishing style.
+// Verification: mesh_check compares every triangle after a round trip and rejects a truncated artifact.
 bool readMesh(const std::string& path, std::uint8_t kind, std::shared_ptr<const style::Sheet> sheet, TileMesh& out,
               std::string& error) {
     std::FILE* f = std::fopen(path.c_str(), "rb");
@@ -366,16 +430,19 @@ bool readMesh(const std::string& path, std::uint8_t kind, std::shared_ptr<const 
     Reader r{bytes.data(), bytes.size()};
     Header h{};
     if (!r.get(&h, sizeof h) || std::memcmp(h.magic, kMagic, 4) != 0 || h.version != kVersion) { error = "bad header"; return false; }
-    if (h.kind != kind || (h.indexSize != 2 && h.indexSize != 4)) { error = "wrong kind or index size"; return false; }
+    if (h.kind != kind || h.indexSize != 2) { error = "wrong kind or index size"; return false; }
     // Size check before any allocation: every section must fit in what is left of the file.
     const std::uint64_t need = std::uint64_t{h.vertices} * sizeof(MeshVertex) + std::uint64_t{h.indices} * h.indexSize +
-                               std::uint64_t{h.features} * sizeof(DiskFeature);
+                               std::uint64_t{h.features} * sizeof(DiskFeature) + std::uint64_t{h.chunks} * 12 +
+                               std::uint64_t{h.attrs} * 8;
     if (need > r.left) { error = "truncated"; return false; }
     auto st = std::make_shared<MeshStyle>();
     st->kind = kind;
     st->sheet = sheet;
     out = TileMesh{};
     std::memcpy(out.quant, h.quant, sizeof out.quant);
+    for (float q : out.quant) if (!std::isfinite(q)) { error = "invalid quantization"; return false; }
+    if (!(out.quant[0] > 0) || !(out.quant[1] > 0)) { error = "invalid quantization scale"; return false; }
     out.featuresIn = h.featuresIn; out.unmatched = h.unmatched; out.rings = h.rings; out.segments = h.segments;
     out.vertices.resize(h.vertices);
     r.get(out.vertices.data(), out.vertices.size() * sizeof(MeshVertex));
@@ -392,6 +459,18 @@ bool readMesh(const std::string& path, std::uint8_t kind, std::shared_ptr<const 
             d.attrs >= h.attrs) { error = "feature out of range"; return false; }
         feature = {d.first, d.count, d.style, d.attrs, d.source, d.rings};
     }
+    out.chunks.resize(h.chunks);
+    std::uint64_t nextIndex = 0;
+    for (auto& c : out.chunks) {
+        r.u32(c.first); r.u32(c.count); r.u32(c.vertexOffset);
+        if (c.first != nextIndex || !c.count || c.count % 3 || nextIndex + c.count > h.indices || c.vertexOffset > INT32_MAX) {
+            error = "invalid chunk range"; return false;
+        }
+        for (std::uint64_t i = c.first; i < nextIndex + c.count; ++i)
+            if (std::uint64_t{c.vertexOffset} + out.indices[i] >= h.vertices) { error = "invalid chunk vertex"; return false; }
+        nextIndex += c.count;
+    }
+    if (nextIndex != h.indices) { error = "incomplete chunks"; return false; }
     st->attrs.resize(h.attrs);
     st->roadClass.resize(h.attrs);
     for (std::uint32_t a = 0; a < h.attrs; ++a) {
@@ -399,6 +478,8 @@ bool readMesh(const std::string& path, std::uint8_t kind, std::shared_ptr<const 
         if (!r.u32(n) || n > 64 || std::uint64_t{n} * 8 + 4 > r.left) { error = "attrs out of range"; return false; }
         st->attrs[a].resize(n);
         for (auto& kv : st->attrs[a]) { r.u32(kv.first); r.u32(kv.second); }
+        for (std::size_t i = 1; i < st->attrs[a].size(); ++i)
+            if (st->attrs[a][i - 1].first >= st->attrs[a][i].first) { error = "unordered attributes"; return false; }
         r.u32(st->roadClass[a]);
     }
     if (r.left != 0) { error = "trailing bytes"; return false; }

@@ -69,6 +69,11 @@ class GestureTest {
             map.swipe(directions[(round + 2) % 4], 0.8f, 8000)
         }
         phase("PHASE3_STRESSED", 10_000)
+        // Purpose: expose late tile-arrival regressions with the camera held still.
+        // Invocation: end of the real gesture scenario. Contract: leave the map untouched;
+        // core_gesture_check requires full coverage and zero lost area through this interval.
+        // Verification: retained STILL screenshot plus per-second native coverage records in CI.
+        phase("PHASE3_STILL", 10_000)
         check(device.executeShellCommand("pidof ${context.packageName}").isNotBlank()) { "app process gone after the stress gestures" }
         checkNotNull(device.findObject(By.desc("Map").pkg(context.packageName))) { "map gone after the stress gestures" }
     }

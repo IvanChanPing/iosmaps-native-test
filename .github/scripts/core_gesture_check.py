@@ -10,7 +10,7 @@ import re
 import sys
 from pathlib import Path
 
-MARKERS = ["PHASE3_START", "PHASE3_LOADED", "PHASE3_PANNED", "PHASE3_ZOOMED_IN", "PHASE3_ZOOMED_OUT", "PHASE3_STRESSED"]
+MARKERS = ["PHASE3_START", "PHASE3_LOADED", "PHASE3_PANNED", "PHASE3_ZOOMED_IN", "PHASE3_ZOOMED_OUT", "PHASE3_STRESSED", "PHASE3_STILL"]
 
 
 def check(log_text, instrument_text):
@@ -79,7 +79,7 @@ def check(log_text, instrument_text):
     zout = window("PHASE3_ZOOMED_IN", "PHASE3_ZOOMED_OUT")
     zout_ends = gesture_ends(zout)
     assert zout_ends and zout_ends[-1][1] <= zin_ends[-1][1] - 0.5, f"pinch close did not zoom out: {zout_ends}"
-    assert any(u[0] < zout_ends[-1][4] + 1 and u[0] <= 13 for u in uploads(zout)), "zoom out: no coarser tile uploaded"
+    # A cached zoom-out needs no upload; camera movement plus complete resource coverage below proves the reuse route.
     stress = window("PHASE3_ZOOMED_OUT", "PHASE3_STRESSED")
     stress_ends = gesture_ends(stress)
     assert len(stress_ends) >= 24, f"stress: too few gestures reached the core: {len(stress_ends)}"
@@ -88,6 +88,11 @@ def check(log_text, instrument_text):
     assert len(stats) >= 3, f"too few frame-time lines: {len(stats)}"
     for t in stats:
         assert re.search(r"cpu ms p50=[0-9.]+ max=[0-9.]+", t), f"bad frame line: {t}"
+        loop = re.search(r"loop ms p50=([0-9.]+) max=([0-9.]+) gap max ms=([0-9.]+)", t)
+        assert loop, f"whole-loop/gap measurements missing: {t}"
+        # Software Vulkan is not a phone FPS benchmark. This ceiling catches multi-second freezes;
+        # the actual distributions remain in the artifact instead of claiming 60 Hz on llvmpipe.
+        assert float(loop[2]) < 2000 and float(loop[3]) < 2000, f"render froze for two seconds: {t}"
     print(f"gestures: pan +{len(pan_new)} tiles, zoom {zoom_after_pan:.2f} -> {zin_ends[-1][1]:.2f} -> {zout_ends[-1][1]:.2f}")
     print("frame-time lines (emulator, llvmpipe):")
     for t in stats:
@@ -109,6 +114,26 @@ def check(log_text, instrument_text):
                 totals[key] = totals.get(key, 0) + float(value)
                 maxima[key] = max(maxima.get(key, 0), float(value))
     drops = [t for _, t in app if t.startswith("tile drop ")]
+    assert not [t for t in drops if "still=1" in t], f"exact tile lost while stationary: {drops}"
+    # Purpose: measure holes from disjoint ready-resource clips, independent of feature/background colour.
+    # Invocation: each settled gesture phase and the final untouched interval. Contract: require observations,
+    # full coverage of both layers, and no loss of previously covered area; missing telemetry fails closed.
+    # Verification: production log records plus the deterministic coverage host check in the same CI job.
+    def coverage(texts):
+        return [tuple(map(float, m.groups())) for t in texts for m in
+                [re.search(r"coverage base pct=([0-9.]+) roads pct=([0-9.]+) lost still px=([0-9.]+)", t)] if m]
+
+    all_coverage = coverage([t for _, t in app])
+    assert all_coverage, "coverage telemetry absent"
+    assert max(r[2] for r in all_coverage) <= 1, f"stationary region loss: {max(r[2] for r in all_coverage)} pixels"
+    for label, texts in [("loaded", loaded), ("pan", pan), ("zoom in", zin), ("zoom out", zout)]:
+        samples = coverage(texts)
+        assert len(samples) >= 2, f"{label}: insufficient coverage samples"
+        assert all(min(r[:2]) >= 99.99 for r in samples[-2:]), f"{label}: settled holes: {samples[-2:]}"
+    stationary = coverage(window("PHASE3_STRESSED", "PHASE3_STILL"))
+    assert len(stationary) >= 5, f"hold: insufficient idle observations: {len(stationary)}"
+    assert all(min(r[:2]) >= 99.99 and r[2] <= 1 for r in stationary), f"hold: coverage changed: {stationary}"
+    assert not any("replaced=1" in t for _, t in app if "vk upload tile " in t), "resident geometry reuploaded"
     print(f"build-once: {len(builds)} tiles built once each; disk hits {totals.get('disk hit', 0):.0f}, "
           f"loads {totals.get('loads', 0):.0f}, restyles {totals.get('restyles', 0):.0f}, uploads {totals.get('uploads', 0):.0f}, "
           f"evicted {totals.get('evicted', 0):.0f}")
