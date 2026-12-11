@@ -71,6 +71,11 @@ public:
     };
     struct FrameStats {
         std::size_t tiles = 0, batches = 0, vertices = 0;
+        // Purpose: distinguish renderer wall waits from command-recording cost in the existing auto-uploaded summary.
+        // Invocation: drawTiles -> core render summary. Contract: five disjoint steady-clock intervals, not GPU timestamps
+        // or thread CPU time; fence, acquire/retirement, record, submit and present. No per-frame log or extra GPU wait.
+        // Verification: Actions frame diagnostics and unchanged tour; reported maxima need not belong to one frame.
+        std::array<double, 5> wallStages{};
         // Actual colour submissions, not decoded features or stencil masks; reported at the existing summary cadence.
         std::size_t detailSurfaces = 0, detailLanes = 0, detailCrosswalks = 0;
     };

@@ -55,6 +55,20 @@ int main(int argc, char** argv) {
             return 0;
         }
 #ifdef CORE_REQUEST
+        // Purpose: inspect the production decoder's source labels without changing the historical geometry A/B format.
+        // Invocation: core_host_check.py with the NEW binary only. Contract: UTF-8 bytes printed as hex, references and
+        // language stay in source order; old decoder headers need not define these fields. Verification: Actions fixtures.
+        if (argc == 4 && std::strcmp(argv[1], "labels") == 0) {
+            const auto bytes = readFile(argv[2]);
+            const auto tile = iosmaps::core::decodeVectorTile(bytes.data(), bytes.size(), static_cast<unsigned>(std::stoul(argv[3])));
+            for (const auto& group : {std::make_pair("road", &tile.roadLabels), std::make_pair("place", &tile.placeLabels)})
+                for (const auto& label : *group.second) {
+                    std::printf("%s %u %u %u ", group.first, label.first, label.count, label.language);
+                    for (const unsigned char c : label.text) std::printf("%02x", c);
+                    std::printf("\n");
+                }
+            return 0;
+        }
         if ((argc == 6 || argc == 7) && std::strcmp(argv[1], "request") == 0) {
             const auto bytes = readFile(argv[2]);
             const auto manifest = iosmaps::core::apple::readManifest(bytes.data(), bytes.size());

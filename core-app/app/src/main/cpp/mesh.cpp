@@ -46,12 +46,13 @@ std::string attrText(const AttrList& attrs) {
 }
 
 // Quantisation box: the tile square plus every point (Apple shapes can reach past the tile edge), per axis.
-void setQuant(TileMesh& m, const std::vector<float>& xy, const std::vector<float>& extra = {}) {
+void setQuant(TileMesh& m, const std::vector<float>& xy, const std::vector<float>& extra = {},
+              const std::vector<float>& points = {}) {
     float minX = 0, maxX = 1, minY = 0, maxY = 1;
     // One quantization domain includes both base chapters before any vertex is packed, including border-crossing lines.
-    for (const auto* points : {&xy, &extra}) for (std::size_t i = 0; i + 1 < points->size(); i += 2) {
-        if (std::isfinite((*points)[i])) { minX = std::min(minX, (*points)[i]); maxX = std::max(maxX, (*points)[i]); }
-        if (std::isfinite((*points)[i + 1])) { minY = std::min(minY, (*points)[i + 1]); maxY = std::max(maxY, (*points)[i + 1]); }
+    for (const auto* source : {&xy, &extra, &points}) for (std::size_t i = 0; i + 1 < source->size(); i += 2) {
+        if (std::isfinite((*source)[i])) { minX = std::min(minX, (*source)[i]); maxX = std::max(maxX, (*source)[i]); }
+        if (std::isfinite((*source)[i + 1])) { minY = std::min(minY, (*source)[i + 1]); maxY = std::max(maxY, (*source)[i + 1]); }
     }
     m.quant[0] = std::max((maxX - minX) / 2, 1e-6f);
     m.quant[1] = std::max((maxY - minY) / 2, 1e-6f);
@@ -112,6 +113,63 @@ std::shared_ptr<MeshStyle> newStyle(std::uint8_t kind, std::shared_ptr<const sty
 
 void appendRoadGeometry(TileMesh& m, MeshStyle& st, const ShapeLayer& layer, const style::Sheet& sheet,
                         int orderZoom, Interner& interner, TileMesh& evidence);
+
+// Purpose: port NativeMapGeometry::roadAnchor's longest source path into compact retained label data.
+// Invocation: base/road builders before finishMesh; same worker and same attribute interner as geometry.
+// Contract: source text/locales stay intact even without a matching style; no glyph work or zoom-specific pruning.
+// Paths use the tile quantization domain and 4 bytes per point, including source points beyond the tile boundary.
+// Verification: mesh_check checks source attrs, quantization, disk round trip and restyle identity on Actions.
+void appendLabels(TileMesh& m, MeshStyle& st, const ShapeLayer& layer,
+                  const std::vector<VectorTile::Label>& labels, bool points, Interner& interner) {
+    // One source path per shape, shared by every language; same range owner used elsewhere in the compact tile.
+    std::map<std::uint32_t, ShapeRange> paths;
+    for (const auto& source : labels) {
+        if (source.text.empty()) continue;
+        if (std::uint64_t{source.first} + source.count > layer.shapes.size()) throw DecodeError("label shape range");
+        std::uint32_t best = source.first;
+        double longest = -1;
+        for (std::uint32_t s = source.first; s < source.first + source.count; ++s) {
+            const auto& shape = layer.shapes[s];
+            if (std::uint64_t{shape.start} + shape.count > layer.xy.size() / 2) throw DecodeError("label point range");
+            double length = 0;
+            for (std::uint32_t p = 1; p < shape.count; ++p) {
+                const std::size_t a = 2 * std::size_t{shape.start + p};
+                length += std::hypot(layer.xy[a] - layer.xy[a - 2], layer.xy[a + 1] - layer.xy[a - 1]);
+            }
+            if (shape.count >= (points ? 1u : 2u) && length > longest) { longest = length; best = s; }
+        }
+        if (longest < 0) continue;
+        if (best >= layer.shapeAttrs.size() || layer.shapeAttrs[best] >= layer.attrs.size()) throw DecodeError("label attributes");
+        MeshLabel label;
+        label.text = source.text; label.language = source.language;
+        const auto& attrs = layer.attrs[layer.shapeAttrs[best]];
+        auto value = [&](std::uint32_t key, std::uint32_t fallback) {
+            const auto* v = attrValue(attrs, key); return v ? *v : fallback;
+        };
+        label.point = points ? 1 : 0;
+        label.type = points ? value(6, 0) : 0;
+        label.rank = value(10, 99); label.minZoom = value(85, 0);
+        label.attrs = interner.of(withClient(attrs));
+        label.style = st.sheet->match(interner.list[label.attrs]);
+        auto found = paths.find(best);
+        if (found == paths.end()) {
+            const auto& shape = layer.shapes[best];
+            const std::size_t count = points ? 1 : shape.count;
+            ShapeRange range{static_cast<std::uint32_t>(st.labelPoints.size()), 0};
+            for (std::size_t p = 0; p < count; ++p) {
+                const auto a = 2 * (std::size_t{shape.start} + p);
+                if (!std::isfinite(layer.xy[a]) || !std::isfinite(layer.xy[a + 1])) throw DecodeError("nonfinite label point");
+                const LabelPoint q{q16((layer.xy[a] - m.quant[2]) / m.quant[0]), q16((layer.xy[a + 1] - m.quant[3]) / m.quant[1])};
+                if (range.count == 0 || q.x != st.labelPoints.back().x || q.y != st.labelPoints.back().y) {
+                    st.labelPoints.push_back(q); ++range.count;
+                }
+            }
+            found = paths.emplace(best, range).first;
+        }
+        label.path = found->second;
+        if (label.path.count >= (points ? 1u : 2u)) st.labels.push_back(std::move(label));
+    }
+}
 
 // Purpose: finish either source through one attribute/index owner. Invocation: both build-once builders.
 // Contract: shared attrs span all feature kinds, one partition pass, no geometry work in styleMesh.
@@ -175,7 +233,7 @@ TileMesh buildAreaMesh(const VectorTile& base, std::shared_ptr<const style::Shee
     TileMesh m;
     auto st = newStyle(0, sheet);
     const ShapeLayer& layer = base.polygons;
-    setQuant(m, layer.xy, base.lines.xy);
+    setQuant(m, layer.xy, base.lines.xy, base.points.xy);
     // Cover quad = the tile square: vertices 0..3, indices 0..5 (the Cover batch of every area).
     const float quad[8] = {0, 0, 1, 0, 1, 1, 0, 1};
     for (int i = 0; i < 4; ++i) pushVertex(m, quad[2 * i], quad[2 * i + 1], 0, 0);
@@ -204,6 +262,8 @@ TileMesh buildAreaMesh(const VectorTile& base, std::shared_ptr<const style::Shee
     m.baseLineFeatures = lineEvidence.featuresIn;
     m.baseLineUnmatched = lineEvidence.unmatched;
     m.unmatchedBaseLines = std::move(lineEvidence.unmatchedAttrs);
+    appendLabels(m, *st, base.lines, base.roadLabels, false, interner);
+    appendLabels(m, *st, base.points, base.placeLabels, true, interner);
     finishMesh(m, std::move(st), interner);
     return m;
 }
@@ -273,6 +333,7 @@ TileMesh buildRoadMesh(const VectorTile& roads, std::shared_ptr<const style::She
     setQuant(m, roads.lines.xy);
     Interner interner;
     appendRoadGeometry(m, *st, roads.lines, *sheet, orderZoom, interner, m);
+    appendLabels(m, *st, roads.lines, roads.roadLabels, false, interner);
     finishMesh(m, std::move(st), interner);
     return m;
 }
@@ -576,6 +637,22 @@ bool writeMesh(const std::string& path, const TileMesh& mesh, std::string& error
         w.put(&st.tileMetres, sizeof st.tileMetres);
         for (const auto& mapping : st.stripes) w.put(mapping.data(), sizeof(float) * 4);
     }
+    // Purpose: atomically persist complete label metadata alongside its immutable source tile.
+    // Invocation: base/road cache writer. Contract: LBL1 is required for the labels-v1 producer;
+    // detail bytes stay compatible. Existing sync/rename/directory-sync owns the whole transaction.
+    // Verification: Actions multilingual label/cache round trip and truncated extension rejection.
+    if (st.kind < 2) {
+        w.u32(0x314C424C); w.u32(static_cast<std::uint32_t>(st.labels.size()));
+        w.u32(static_cast<std::uint32_t>(st.labelPoints.size()));
+        w.put(st.labelPoints.data(), st.labelPoints.size() * sizeof(LabelPoint));
+        for (const auto& label : st.labels) {
+            w.u32(label.language); w.u32(label.attrs); w.u32(label.type); w.u32(label.rank); w.u32(label.minZoom);
+            w.u32(label.point);
+            w.u32(static_cast<std::uint32_t>(label.style));
+            w.u32(static_cast<std::uint32_t>(label.text.size())); w.u32(label.path.start); w.u32(label.path.count);
+            w.put(label.text.data(), label.text.size());
+        }
+    }
     const std::string tmp = path + ".tmp";
     std::FILE* f = std::fopen(tmp.c_str(), "wb");
     if (!f) { error = "open " + tmp + ": " + std::strerror(errno); return false; }
@@ -673,6 +750,38 @@ bool readMesh(const std::string& path, std::uint8_t kind, std::shared_ptr<const 
         for (auto& mapping : st->stripes) {
             if (!r.get(mapping.data(), sizeof(float) * 4)) { error = "truncated detail mapping"; return false; }
             for (float v : mapping) if (!std::isfinite(v)) { error = "invalid detail mapping"; return false; }
+        }
+    }
+    // Purpose: validate the whole retained-label extension before publishing the shared style owner.
+    // Invocation: base/road disk load. Contract: lengths are bounded by remaining bytes before allocation;
+    // attrs/style indices must name this tile's tables. Geometry-only producers use different cache keys.
+    // Verification: Actions truncated-label and metadata equality checks.
+    if (kind < 2) {
+        std::uint32_t magic = 0, count = 0, points = 0;
+        if (!r.u32(magic) || magic != 0x314C424C || !r.u32(count) || !r.u32(points) ||
+            std::uint64_t{points} * sizeof(LabelPoint) + std::uint64_t{count} * 40 > r.left) {
+            error = "invalid label extension"; return false;
+        }
+        st->labelPoints.resize(points);
+        if (!r.get(st->labelPoints.data(), std::size_t{points} * sizeof(LabelPoint))) { error = "truncated label paths"; return false; }
+        st->labels.reserve(count);
+        for (std::uint32_t i = 0; i < count; ++i) {
+            MeshLabel label;
+            std::uint32_t s = 0, text = 0;
+            if (!r.u32(label.language) || !r.u32(label.attrs) || !r.u32(label.type) || !r.u32(label.rank) ||
+                !r.u32(label.minZoom) || !r.u32(label.point) || !r.u32(s) || !r.u32(text) ||
+                !r.u32(label.path.start) || !r.u32(label.path.count) ||
+                label.point > 1 || label.attrs >= h.attrs ||
+                (s != UINT32_MAX && s >= sheet->styleCount()) || text == 0 || text > 4096 ||
+                label.path.count < (label.point ? 1u : 2u) ||
+                std::uint64_t{label.path.start} + label.path.count > points || text > r.left) {
+                error = "invalid label record"; return false;
+            }
+            label.style = s == UINT32_MAX ? -1 : static_cast<std::int32_t>(s);
+            label.text.resize(text);
+            if (!r.get(label.text.data(), text) ||
+                label.text.find('\0') != std::string::npos) { error = "invalid label payload"; return false; }
+            st->labels.push_back(std::move(label));
         }
     }
     if (r.left != 0) { error = "trailing bytes"; return false; }

@@ -272,6 +272,55 @@ def synthetic_curve_tile():
     return header + table + body, raw_points
 
 
+def label_fixture(missing_strings=False, bad_offset=False):
+    """Purpose: exercise production tag10/31/30 parsing with explicit source strings and inherited attrs.
+    Invocation: Actions host step only. Contract: reuses BitWriter and the existing curve pool fixture;
+    offset zero, multilingual names, one-point anchors and absent/bad tables have distinct assertions.
+    Verification: new_dump labels output must match every source reference below; geometry A/B stays unchanged.
+    """
+    tile, _ = synthetic_curve_tile()
+    n = int.from_bytes(tile[6:8], "little")
+    chapters = []
+    for i in range(n):
+        entry = tile[8 + 10 * i:18 + 10 * i]
+        tag, offset, length = (int.from_bytes(entry[a:b], "little") for a, b in ((0, 2), (2, 6), (6, 10)))
+        if tag != 31:
+            chapters.append((tag, tile[offset:offset + length]))
+    names = ["Canal Street", "Rue du Canal", "Montréal"]
+    strings = b"".join(text.encode("utf-8") + b"\0" for text in names)
+    offsets = [0, len(names[0].encode()) + 1, len(names[0].encode()) + len(names[1].encode()) + 2]
+    lines = BitWriter()
+    for value in (0, 0, 3, 0, 0, 2):
+        lines.varuint(value)
+    lines.put(0x20, 8)
+    for value in (len(strings) if bad_offset else 0, 0, offsets[1], 7):
+        lines.varuint(value)
+    lines.put(0x02, 8)
+    for value in (1, 1, 2, 0):  # one attr addition and no removal
+        lines.varuint(value)
+    lines.put(0x10, 8)
+    for value in (0, 0):
+        lines.varuint(value)
+    lines.put(0, 8)  # second feature inherits attrs and advances to shape 1
+    points = BitWriter()
+    for value in (0, 7, 1, 1, 1, offsets[2], 7):
+        points.varuint(value)
+    points.put(0x04, 8)
+    for value in (3, 6, 3, 10, 4, 85, 8, 0):
+        points.varuint(value)
+    chapters.extend([(31, b"\0" + lines.bytes()), (30, b"\0" + points.bytes())])
+    if not missing_strings:
+        chapters.append((10, b"\0" + strings))
+    offset = 8 + 10 * len(chapters)
+    table, body = b"", b""
+    for tag, payload in chapters:
+        table += tag.to_bytes(2, "little") + (offset + len(body)).to_bytes(4, "little") + len(payload).to_bytes(4, "little")
+        body += payload
+    expected = [f"road 0 1 0 {names[0].encode().hex()}", f"road 0 1 7 {names[1].encode().hex()}",
+                f"road 1 1 0 {names[0].encode().hex()}", f"place 7 1 7 {names[2].encode().hex()}"]
+    return b"VMP4\0\0" + len(chapters).to_bytes(2, "little") + table + body, expected
+
+
 def main():
     args = sys.argv[1:]
     if not args:
@@ -335,6 +384,7 @@ def main():
         say(f"detail tile {z}/{x}/{y}: {len(body)} B sha256={hashlib.sha256(body).hexdigest()}")
 
     curved = fine_curved = compared = 0
+    real_roads = real_places = 0
     for style, z, a, b, place in TILES:
         _, s_url, s_version, s_zooms = sets[style]
         if z not in s_zooms:
@@ -359,6 +409,14 @@ def main():
         line = "tile %d/%d/%d %s: %d B, read pools %s" % (z, x, y, place, len(body),
                                                          ", ".join("tag%d->ch%d curves=%d" % p for p in pools))
         if not fetch_only:
+            # Purpose: require labels to survive the same real decoder invocation as geometry, across the real fixture set.
+            # Contract: a source tile may legitimately have no names; the complete geographic set must contain both kinds.
+            # The exact synthetic reference assertions below guard framing/text/locale, rather than accepting counts alone.
+            label_run = subprocess.run([new_bin, "labels", path, str(z)], capture_output=True, text=True)
+            if label_run.returncode != 0:
+                failures.append(f"real label decode {z}/{x}/{y}: {label_run.stderr}")
+            real_roads += sum(row.startswith("road ") for row in label_run.stdout.splitlines())
+            real_places += sum(row.startswith("place ") for row in label_run.stdout.splitlines())
             runs = []
             for name, binary in (("new", new_bin), ("old", old_bin)):
                 r = subprocess.run([binary, "tile", path, str(z)], capture_output=True)
@@ -404,6 +462,21 @@ def main():
             say("synthetic curve tile z%d: identical but points %s <= raw %d" % (z, flat_points, raw_points))
         else:
             say("synthetic curve tile z%d: new == old byte for byte; %d raw points -> %s" % (z, raw_points, "; ".join(layers)))
+    if not fetch_only:
+        for variant in ("valid", "missing-strings", "bad-offset"):
+            data, expected = label_fixture(variant == "missing-strings", variant == "bad-offset")
+            path = os.path.join(outdir, f"synthetic-labels-{variant}.vmp4")
+            with open(path, "wb") as target:
+                target.write(data)
+            result = subprocess.run([new_bin, "labels", path, "14"], capture_output=True, text=True)
+            if variant == "valid":
+                if result.returncode != 0 or result.stdout.splitlines() != expected:
+                    failures.append(f"source label mismatch: {result.stdout!r} {result.stderr}")
+            elif result.returncode == 0:
+                failures.append(f"malformed label fixture accepted: {variant}")
+        if real_roads == 0 or real_places == 0:
+            failures.append(f"real fixture label coverage missing: roads={real_roads} places={real_places}")
+        say(f"labels: real roads={real_roads} places={real_places}; exact multilingual/offset-zero and malformed-table cases checked")
     open(os.path.join(outdir, "report.txt"), "w").write("\n".join(report) + "\n")
     if failures:
         print("FAIL: " + "; ".join(failures))

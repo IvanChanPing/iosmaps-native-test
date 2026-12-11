@@ -114,7 +114,22 @@ void readPolygonFeatures(const std::vector<std::uint8_t>& bytes, ShapeLayer& lay
 // tag 31 (_readLines 0x1905a9b98): header vertex chapter, initial shape, label/shield/lane capacities, feature count; per
 // feature one byte (labels high nibble, shields low nibble), labels 2 varuints, shields 2 varuints, flags byte: 0x80 shape
 // count, 0x40 8 bytes, 0x20 2 bytes, 0x10 varuint, 0x08 4 bytes, 0x04 24 bytes lane geometry, 0x02 attribute changes.
-void readLineFeatures(const std::vector<std::uint8_t>& bytes, ShapeLayer& layer) {
+// Purpose: resolve tile_wire.cpp's tag-10 contract, including offset zero.
+// Invocation: line/point decoders. Contract: invalid offsets, absent tables and strings over 4096 bytes fail the tile;
+// no text or locale is synthesized. Verification: malformed-reference and real-tile Actions fixtures.
+std::string labelText(const std::vector<std::uint8_t>& strings, std::uint32_t offset) {
+    if (offset >= strings.size()) throw DecodeError("label outside string table");
+    std::size_t end = offset;
+    while (end < strings.size() && strings[end] && end - offset <= 4096) ++end;
+    if (end == strings.size() || end - offset > 4096) throw DecodeError("unterminated label");
+    return {reinterpret_cast<const char*>(strings.data() + offset), end - offset};
+}
+
+// Purpose: port tile_wire.cpp::road_shape_attributes into the existing compact decoder.
+// Invocation: decodeVectorTile. Contract: preserve every locale and inherited feature attrs, including invisible names;
+// label visibility is a later style decision. Verification: real-tile reference comparison in Actions.
+void readLineFeatures(const std::vector<std::uint8_t>& bytes, ShapeLayer& layer,
+                      const std::vector<std::uint8_t>& strings, std::vector<VectorTile::Label>& labels) {
     BitReader r(bytes.data(), bytes.size());
     r.varuint();
     std::uint32_t start = r.varuint();
@@ -123,7 +138,12 @@ void readLineFeatures(const std::vector<std::uint8_t>& bytes, ShapeLayer& layer)
     AttrList running{{5, 1}};
     for (std::uint32_t i = 0; i < count; ++i) {
         const auto nibbles = r.bits(8);
-        for (std::uint32_t l = 0; l < (nibbles >> 4); ++l) { r.varuint(); r.varuint(); }
+        std::vector<std::pair<std::uint32_t, std::uint32_t>> refs;
+        for (std::uint32_t l = 0; l < (nibbles >> 4); ++l) {
+            const auto offset = r.varuint();
+            const auto language = r.varuint();
+            refs.emplace_back(offset, language);
+        }
         for (std::uint32_t s = 0; s < (nibbles & 15); ++s) { r.varuint(); r.varuint(); }
         const auto flags = r.bits(8);
         const std::uint32_t n = (flags & 0x80) ? r.varuint() : 1;
@@ -134,7 +154,42 @@ void readLineFeatures(const std::vector<std::uint8_t>& bytes, ShapeLayer& layer)
         if (flags & 0x04) for (int k = 0; k < 6; ++k) r.bits(32);
         if (flags & 0x02) readAttributeChanges(r, running);
         assign(layer, start, n, running);
+        for (const auto& ref : refs) labels.push_back({start, n, ref.second, labelText(strings, ref.first)});
         start += n;
+    }
+}
+
+// Purpose: port tile_wire.cpp::place_labels framing without its app-owned zoom overrides.
+// Invocation: decodeVectorTile for tag30. Contract: one source point per feature; full locales, rank, category and zoom
+// remain available to placement. Point categories are filtered by the consumer, never replaced with other data.
+// Verification: Actions real point-label comparisons and malformed range/reference cases.
+void readPointFeatures(const std::vector<std::uint8_t>& bytes, ShapeLayer& layer,
+                       const std::vector<std::uint8_t>& strings, std::vector<VectorTile::Label>& labels) {
+    BitReader r(bytes.data(), bytes.size());
+    r.varuint();
+    const auto first = r.varuint();
+    r.varuint();
+    const auto count = r.varuint();
+    if (std::uint64_t{first} + count > layer.shapes.size()) throw DecodeError("point feature exceeds pool");
+    AttrList running{{5, 3}};
+    for (std::uint32_t i = 0; i < count; ++i) {
+        const auto n = r.varuint();
+        if (n > 255) throw DecodeError("too many point labels");
+        std::vector<std::pair<std::uint32_t, std::uint32_t>> refs;
+        for (std::uint32_t j = 0; j < n; ++j) {
+            const auto offset = r.varuint();
+            const auto language = r.varuint();
+            refs.emplace_back(offset, language);
+        }
+        const auto flags = r.bits(8);
+        if (flags & 0x80) { r.bits(32); r.bits(32); }
+        if (flags & 0x40) { r.bits(32); r.bits(32); }
+        if (flags & 0x20) r.bits(32);
+        if (flags & 0x10) r.varuint();
+        if (flags & 0x08) r.varuint();
+        if (flags & 0x04) readAttributeChanges(r, running);
+        assign(layer, first + i, 1, running);
+        for (const auto& ref : refs) labels.push_back({first + i, 1, ref.second, labelText(strings, ref.first)});
     }
 }
 // Purpose: share the existing envelope validation across vector and detailed content readers.
@@ -164,12 +219,14 @@ std::vector<std::uint8_t> readTileChapter(const std::uint8_t* data, std::size_t 
 VectorTile decodeVectorTile(const std::uint8_t* data, std::size_t size, unsigned zoom) {
     const auto chapters = readChapters(data, size);
     VectorTile tile;
+    std::vector<std::uint8_t> strings;
+    for (const auto& c : chapters) if (c.tag == 10) { strings = payload(data, size, c); break; }
     // The first chapter of each kind is used (same as the old app and the source it was ported from).
     for (const auto& c : chapters) {
         if (c.tag != 31) continue;
         const auto bytes = payload(data, size, c);
         readPool(data, size, chapters, bytes, zoom, tile.lines);
-        readLineFeatures(bytes, tile.lines);
+        readLineFeatures(bytes, tile.lines, strings, tile.roadLabels);
         break;
     }
     for (const auto& c : chapters) {
@@ -177,6 +234,12 @@ VectorTile decodeVectorTile(const std::uint8_t* data, std::size_t size, unsigned
         const auto bytes = payload(data, size, c);
         readPool(data, size, chapters, bytes, zoom, tile.polygons);
         readPolygonFeatures(bytes, tile.polygons);
+        break;
+    }
+    for (const auto& c : chapters) if (c.tag == 30) {
+        const auto bytes = payload(data, size, c);
+        readPool(data, size, chapters, bytes, zoom, tile.points);
+        readPointFeatures(bytes, tile.points, strings, tile.placeLabels);
         break;
     }
     return tile;

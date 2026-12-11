@@ -553,11 +553,18 @@ VkRenderer::Result VkRenderer::drawTiles(const std::vector<DrawItem>& items, int
                                          std::string& error, double& cpuMs, FrameStats& stats) {
     const auto start = std::chrono::steady_clock::now();
     stats = {};
+    auto stageAt = start;
+    const auto finishStage = [&](std::size_t index) {
+        const auto now = std::chrono::steady_clock::now();
+        stats.wallStages[index] = std::chrono::duration<double, std::milli>(now - stageAt).count();
+        stageAt = now;
+    };
     Frame& f = frames_[frame_];
     // Every call whose failure invalidates the next step is checked; a failure ends the renderer (the core recreates it on
     // the next surface event) instead of submitting a half-recorded or invalid command buffer.
     VkResult r = vkWaitForFences(device_, 1, &f.fence, VK_TRUE, UINT64_MAX);
     if (r != VK_SUCCESS) { error = vkError("vkWaitForFences", r); return Result::Failed; }
+    finishStage(0);
     destroyRetired(false);   // this slot's previous frame (frameNumber_ - 2) is done: its retired buffers can go
     std::uint32_t index = 0;
     r = vkAcquireNextImageKHR(device_, swapchain_, 1000000000ull, f.acquired, VK_NULL_HANDLE, &index);   // 1 s, never forever
@@ -565,6 +572,7 @@ VkRenderer::Result VkRenderer::drawTiles(const std::vector<DrawItem>& items, int
     if (r == VK_ERROR_OUT_OF_DATE_KHR) return Result::Recreate;
     if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) { error = vkError("vkAcquireNextImageKHR", r); return Result::Failed; }
     const bool suboptimal = r == VK_SUBOPTIMAL_KHR;
+    finishStage(1);
     if ((r = vkResetFences(device_, 1, &f.fence)) != VK_SUCCESS) { error = vkError("vkResetFences", r); return Result::Failed; }
     if ((r = vkResetCommandBuffer(f.cmd, 0)) != VK_SUCCESS) { error = vkError("vkResetCommandBuffer", r); return Result::Failed; }
     VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO}; begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
@@ -686,14 +694,17 @@ VkRenderer::Result VkRenderer::drawTiles(const std::vector<DrawItem>& items, int
     }
     vkCmdEndRenderPass(f.cmd);
     if ((r = vkEndCommandBuffer(f.cmd)) != VK_SUCCESS) { error = vkError("vkEndCommandBuffer", r); return Result::Failed; }
+    finishStage(2);
     const VkPipelineStageFlags wait = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     si.waitSemaphoreCount = 1; si.pWaitSemaphores = &f.acquired; si.pWaitDstStageMask = &wait;
     si.commandBufferCount = 1; si.pCommandBuffers = &f.cmd; si.signalSemaphoreCount = 1; si.pSignalSemaphores = &rendered_[index];
     if ((r = vkQueueSubmit(queue_, 1, &si, f.fence)) != VK_SUCCESS) { error = vkError("vkQueueSubmit", r); return Result::Failed; }
+    finishStage(3);
     VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
     pi.waitSemaphoreCount = 1; pi.pWaitSemaphores = &rendered_[index]; pi.swapchainCount = 1; pi.pSwapchains = &swapchain_; pi.pImageIndices = &index;
     r = vkQueuePresentKHR(queue_, &pi);
+    finishStage(4);
     frame_ = (frame_ + 1) % 2;
     ++frameNumber_;
     cpuMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();

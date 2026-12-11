@@ -40,7 +40,19 @@ struct MeshFeature {
     std::uint32_t source = 0;                       // feature number in the decoded tile (logs)
     std::uint32_t rings = 0;                        // positive = area rings; zero = line geometry (including base lines)
 };
-// The zoom-independent description styleMesh needs. Small (KB); kept with the GPU tile after the vertices are uploaded.
+// Purpose: persist source lettering and its path once, independently of zoom/style placement.
+// Invocation: tile builders, atomic cache, renderer. Contract: 4-byte XY points use TileMesh::quant;
+// attrs index the shared table, language/text/type stay source-authored; point distinguishes category-zero points from roads.
+// Verification: Actions label round trip/restyle immutability; no glyph raster or GPU payload lives here.
+struct LabelPoint { std::int16_t x, y; };
+static_assert(sizeof(LabelPoint) == 4, "two-byte label positions");
+struct MeshLabel {
+    std::string text;
+    std::uint32_t language = 0, attrs = 0, type = 0, rank = 99, minZoom = 0, point = 0;
+    std::int32_t style = -1;
+    ShapeRange path;  // range in MeshStyle::labelPoints; multilingual refs share the same source shape
+};
+// The zoom-independent description styleMesh needs. Kept with the GPU tile after the vertices are uploaded.
 struct MeshStyle {
     std::uint8_t kind = 0;                          // 0 = base, 1 = roads, 2 = flat style-58 detail
     std::shared_ptr<const style::Sheet> sheet;      // the sheet the style indices belong to
@@ -53,6 +65,8 @@ struct MeshStyle {
     // Verification: Actions detail fixture and real style-58 captures. Elevated rendering is a separate content path.
     std::vector<std::array<float, 4>> stripes;
     float tileMetres = 1;
+    std::vector<MeshLabel> labels;
+    std::vector<LabelPoint> labelPoints;
 };
 // Purpose: address arbitrarily large tiles with only UInt16 GPU indices.
 // Invocation: mesh construction partitions triangles once; disk and renderer retain these ranges.
@@ -93,7 +107,8 @@ struct StyledTile {
 // translucent ones get LineMask + LineCover over the same range.
 StyledTile styleMesh(const MeshStyle& mesh, int zoom);
 
-// Disk form ("IMC2", little-endian, version 2), including immutable UInt16 chunks. writeMesh flushes and synchronizes the
+// Disk form ("IMC2", little-endian, version 2), immutable UInt16 chunks plus required LBL1 for base/road labels-v1 producers.
+// Detail's existing payload stays compatible. writeMesh flushes and synchronizes the
 // temporary file before rename, then synchronizes the directory before acknowledging. readMesh validates ranges; mismatch
 // returns false with a reason (the caller deletes the file and fetches again). "missing" = no such file.
 bool writeMesh(const std::string& path, const TileMesh& mesh, std::string& error);

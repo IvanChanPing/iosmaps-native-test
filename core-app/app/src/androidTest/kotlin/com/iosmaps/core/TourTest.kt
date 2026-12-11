@@ -156,7 +156,12 @@ class TourTest {
                 for (block in 0 until 4) {
                     phase("z${zoom.toInt()}-$leg-$block", leg == "back") {
                         repeat(4) { map.swipe(dir, 0.8f, 8000) }
-                        map.fling(dir, 8000)
+                        // Purpose: inject the same fast physical gesture on this non-scrollable map SurfaceView.
+                        // Contract: UiAutomator2.4.1 fling uses swipeRect(reverse(dir),1,8000), then waits five seconds
+                        // for a scroll event this custom map does not emit. Preserve its direction, distance and speed
+                        // through the public swipe API; native camera receipts and all eight-second still checks remain.
+                        // Verification: CI48828818146 records24 such timeouts (120s); rerun the complete tour on Actions.
+                        map.swipe(Direction.reverse(dir), 1.0f, 8000)
                     }
                 }
             }

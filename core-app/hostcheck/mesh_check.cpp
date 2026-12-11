@@ -40,6 +40,15 @@ int main(int argc, char** argv) {
         }
         tile.lines.shapes = {{0, 40000}};
         tile.lines.shapeAttrs = {1};
+        // Purpose: require immutable multilingual source labels to survive chunking, restyle and disk reload.
+        // Invocation: this production mesh fixture on Actions. Contract: 4-byte XY paths, shared attrs, exact UTF-8/locale;
+        // point category zero stays distinct from a road. Verification: equality and truncated-extension rejection below.
+        tile.roadLabels = {{0, 1, 0, "Canal Street"}, {0, 1, 7, "Rue du Canal"}};
+        tile.points.xy = {-0.5f, 0.25f};
+        tile.points.shapes = {{0, 1}};
+        tile.points.shapeAttrs = {1};
+        tile.points.attrs = {{}, {{5, 3}, {6, 0}, {10, 4}, {85, 8}}};
+        tile.placeLabels = {{0, 1, 7, "Montréal"}};
         auto mesh = buildRoadMesh(tile, sheet, 14);
         require(mesh.vertices.size() >= 80000 && mesh.chunks.size() > 1, "oversized road not partitioned");
         require(mesh.vertices.size() <= 80004, "excessive road vertex duplication");
@@ -61,6 +70,13 @@ int main(int argc, char** argv) {
         require(triangles.size() == restored.size() &&
                 std::memcmp(triangles.data(), restored.data(), restored.size() * sizeof(MeshVertex)) == 0, "disk changed triangles");
         require(loaded.gpuBytes() == loaded.vertices.size() * 8 + loaded.indices.size() * 2, "GPU payload is not UInt16");
+        require(loaded.style->labels.size() == 2 && loaded.style->labels[1].text == "Rue du Canal" &&
+                loaded.style->labels[1].language == 7 && loaded.style->labels[0].path.count == 40000 &&
+                loaded.style->labels[0].path.start == loaded.style->labels[1].path.start &&
+                loaded.style->labelPoints.size() == 40000,
+                "road label disk metadata changed");
+        require(std::memcmp(loaded.style->labelPoints.data(), mesh.style->labelPoints.data(),
+                            40000 * sizeof(LabelPoint)) == 0, "disk changed compact label path");
         // Purpose: cover the formerly omitted style-1 lines through the same packed/disk owners as polygons.
         // Invocation: this Actions fixture; contract: an out-of-tile line extends the shared quantization box, both
         // geometry kinds survive chunking/restyling/reload, and casing/fill remain separate draw passes.
@@ -88,10 +104,25 @@ int main(int argc, char** argv) {
                 "mixed base disk changed triangles");
         require(loaded.style->features.size() == 2 && loaded.style->features[0].rings == 1 &&
                 loaded.style->features[1].rings == 0, "mixed base disk lost geometry kind");
+        require(loaded.style->labels.size() == 3, "base lost source labels");
+        const auto& place = loaded.style->labels.back();
+        require(place.point == 1 && place.type == 0 && place.text == "Montréal" && place.language == 7 &&
+                place.rank == 4 && place.minZoom == 8 && place.path.count == 1 &&
+                loaded.style->labelPoints.size() == 40001, "place source metadata changed");
+        const float px = loaded.style->labelPoints[place.path.start].x / 32767.f * loaded.quant[0] + loaded.quant[2];
+        require(px > -0.5001f && px < -0.4999f, "source point clipped by quantization");
+        { // A partial extension must never publish an otherwise valid geometry-only cache entry.
+            std::ifstream saved(argv[2], std::ios::binary);
+            std::vector<char> truncated{std::istreambuf_iterator<char>(saved), std::istreambuf_iterator<char>()};
+            saved.close(); truncated.pop_back();
+            std::ofstream partial(argv[2], std::ios::binary | std::ios::trunc);
+            partial.write(truncated.data(), truncated.size());
+        }
+        require(!readMesh(argv[2], 0, sheet, loaded, error), "truncated label extension accepted");
         { std::ofstream bad(argv[2], std::ios::binary | std::ios::trunc); bad << "IMC2"; }
         require(!readMesh(argv[2], 1, sheet, loaded, error), "truncated cache accepted");
         std::remove(argv[2]);
-        std::cout << "mesh: UInt16 partition, restyle identity, disk round trip and truncation passed\n";
+        std::cout << "mesh: UInt16 partition, restyle identity, source labels, disk round trip and truncation passed\n";
         return 0;
     } catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
 }

@@ -7,11 +7,12 @@
 //  - features carry running style attributes (start {5:1} lines / {5:2} polygons, max 32 keys, add/update then removals)
 //    that later features inherit.
 // What is NEW here vs the old app: no NXYP byte wire and no per-shape attribute copies — one attribute list per feature,
-// shapes point at it. Slice 1 reads lines + polygons only (labels, points, surfaces, trees come later).
+// shapes point at it. Labels retain source language/text and point/line ranges for the immutable mesh builder.
 #include "vertex_pool.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <utility>
+#include <string>
 #include <vector>
 
 namespace iosmaps::core {
@@ -25,8 +26,15 @@ struct ShapeLayer {
     std::vector<AttrList> attrs;                  // attrs[0] is always the empty list
 };
 struct VectorTile {
+    // Purpose: preserve Apple's label references rather than recover names from geometry.
+    // Invocation: decodeVectorTile -> mesh builders on local workers. Contract: text is tag-10 UTF-8;
+    // first/count address the corresponding pool, attrs stay inherited exactly as in tile_wire.cpp.
+    // Verification: Actions mesh and real-tile label checks; no UI work occurs in this decoder.
+    struct Label { std::uint32_t first, count, language; std::string text; };
     ShapeLayer lines;      // tag 31
     ShapeLayer polygons;   // tag 32 (each shape is one ring; holes are separate rings of the same feature)
+    ShapeLayer points;     // tag 30
+    std::vector<Label> roadLabels, placeLabels;
 };
 // zoom = tile key z (Apple flattens curves finer above z14). Throws DecodeError on malformed input.
 VectorTile decodeVectorTile(const std::uint8_t* data, std::size_t size, unsigned zoom);

@@ -329,9 +329,12 @@ std::string meshPath(const TileId& id, const apple::Manifest& svc) {
     std::string key = set.endpoint + ":" + set.query + ":" + set.version + ":" + std::to_string(set.style) + ":";
     for (const auto b : svc.stylesheetSha1) { char t[3]; std::snprintf(t, sizeof t, "%02x", b); key += t; }
     key += ":IMC2";
-    // Producer identity changes only for the base layer: old area-only meshes lack tag-31 geometry.
-    // Keep the compatible IMC2 layout and all road cache entries; old base files age out by the existing cache policy.
+    // Base-lines-v1 distinguishes the earlier area-only producer; labels-v1 below distinguishes geometry-only base/roads.
+    // Detail keeps its existing cache identity; obsolete producers age out by the existing cache policy.
     if (id.layer == 0) key += ":base-lines-v1";
+    // Source labels are required metadata, so old geometry-only artifacts cannot satisfy these producers.
+    // Invocation: both base/road disk identities; detail caches and immutable GPU geometry format stay unchanged.
+    if (id.layer < 2) key += ":labels-v1";
     if (id.layer == 2) key += ":flat-detail-v1";
     char name[128];
     std::snprintf(name, sizeof name, "/%s-%d-%u-%u-%016llx.imc", layerName(id.layer), id.key.z, id.key.x, id.key.y,
@@ -417,6 +420,11 @@ std::shared_ptr<TileMesh> buildMesh(const TileId& id, const std::vector<std::uin
               tile.polygons.shapes.size(), tile.polygons.xy.size() / 2, tile.polygons.attrs.size() - 1);
     const auto s0 = Clock::now();
     auto mesh = std::make_shared<TileMesh>(id.layer == 0 ? buildAreaMesh(tile, styles, id.key.z) : buildRoadMesh(tile, styles, id.key.z));
+    // Purpose: expose retained source-content counts through the existing bounded auto-uploader once per build.
+    // Invocation: local tile worker, never per frame. Contract: no label text/user data and no new upload channel.
+    // Verification: Actions tile logs distinguish road/place references from retained packed labels.
+    diag::log("labels [%s] roads=%zu places=%zu retained=%zu", name.c_str(), tile.roadLabels.size(),
+              tile.placeLabels.size(), mesh->style->labels.size());
     styled = styleMesh(*mesh->style, zoom);
     const double sceneMs = msSince(s0);
     ms = decodeMs + sceneMs;
@@ -785,6 +793,7 @@ void renderLoop() {
     // Per-second frame statistics (charter rule 4 / plan: frame time logged on the emulator and the phone).
     std::vector<double> secondCpu, secondLoop;
     std::array<std::size_t, 3> secondDetailDraws{};
+    std::array<double, 5> secondVkStages{};
     std::size_t secondFallbackMax = 0;
     auto secondStart = Clock::now();
     auto lastStatusAt = Clock::time_point{};
@@ -1144,6 +1153,8 @@ void renderLoop() {
         lastPresent = presentedAt;
         wasActive = active;
         secondCpu.push_back(cpuMs);
+        for (std::size_t i = 0; i < secondVkStages.size(); ++i)
+            secondVkStages[i] = std::max(secondVkStages[i], stats.wallStages[i]);
         secondDetailDraws[0] = std::max(secondDetailDraws[0], stats.detailSurfaces);
         secondDetailDraws[1] = std::max(secondDetailDraws[1], stats.detailLanes);
         secondDetailDraws[2] = std::max(secondDetailDraws[2], stats.detailCrosswalks);
@@ -1159,6 +1170,12 @@ void renderLoop() {
             std::sort(secondCpu.begin(), secondCpu.end());
             std::sort(secondLoop.begin(), secondLoop.end());
             // fallback = the most wanted-tile pieces drawn from another level in any one frame of this second.
+            // Purpose: identify the actual wall-time owner behind the observed software-Vulkan frame gaps.
+            // Invocation: existing once-per-second render diagnostics. Contract: maxima of disjoint frame intervals;
+            // existing bounded uploader, no new timer/UI update, no GPU timestamp or CPU attribution claim.
+            // Verification: next Actions tour and uploaded phone log; all frame/coverage acceptance stays intact.
+            diag::log("vk stage wall ms max fence=%.2f acquire=%.2f record=%.2f submit=%.2f present=%.2f",
+                      secondVkStages[0], secondVkStages[1], secondVkStages[2], secondVkStages[3], secondVkStages[4]);
             diag::log("frames n=%zu cpu ms p50=%.2f max=%.2f zoom=%.2f data z=%d wanted base=%zu roads=%zu drawn=%zu fallback=%zu "
                       "gpu tiles=%zu pending=%zu loop ms p50=%.2f max=%.2f gap max ms=%.0f hitches=%d", secondCpu.size(),
                       secondCpu[secondCpu.size() / 2], secondCpu.back(), cam.zoom, data.empty() ? -1 : data[0].z, wanted[0].size(),
@@ -1212,6 +1229,7 @@ void renderLoop() {
             lastCpuSeconds = cpuNow;
             lastCpuAt = Clock::now();
             secondCpu.clear();
+            secondVkStages.fill(0);
             secondDetailDraws.fill(0);
             secondLoop.clear();
             secondFallbackMax = 0;
