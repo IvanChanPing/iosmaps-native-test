@@ -1,0 +1,121 @@
+package com.iosmaps.core
+
+import android.annotation.TargetApi
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.RectF
+import android.graphics.fonts.Font
+import android.graphics.text.TextRunShaper
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.text.Bidi
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.math.ceil
+import kotlin.math.floor
+
+/** Purpose: return shaped source glyph IDs/positions/fonts, independently of any raster or atlas residency.
+ * Invocation: MapTextPlatform behind SDK>=31 only. Contract: Android selects fallback fonts and shapes each bidi
+ * run once at32px; native tiles retain metadata, while frame-owned glyph caches select the raster-size bucket.
+ * Visual: public platform glyph outlines and original colour glyphs; no substitute text/art.
+ * Verification: Actions API31+ platform assertions and map tour. API29-30 never load this implementation. */
+@TargetApi(31)
+internal object PlatformGlyphs {
+    private val nextFont = AtomicInteger()
+    private val fontIds = ConcurrentHashMap<Font, Int>()
+    private val fonts = ConcurrentHashMap<Int, Font>()
+    private val colour = ConcurrentHashMap<Int, Boolean>()
+    private data class Glyph(val font: Int, val id: Int, val x: Float, val y: Float)
+    private data class Run(val start: Int, val count: Int, val level: Int)
+
+    fun shape(text: String, paint: Paint): ByteBuffer? {
+        if(text.isEmpty()) return null
+        val chars=text.toCharArray();val bidi=Bidi(text,Bidi.DIRECTION_DEFAULT_LEFT_TO_RIGHT)
+        val logical=Array(bidi.runCount) { Run(bidi.getRunStart(it),bidi.getRunLimit(it)-bidi.getRunStart(it),bidi.getRunLevel(it)) }
+        val visual=logical.copyOf()
+        Bidi.reorderVisually(ByteArray(logical.size) { logical[it].level.toByte() },0,visual,0,visual.size)
+        val glyphs=ArrayList<Glyph>();var advance=0f
+        var ascent=paint.fontMetrics.ascent;var descent=paint.fontMetrics.descent
+        for(run in visual) {
+            val shaped=TextRunShaper.shapeTextRun(chars,run.start,run.count,run.start,run.count,0f,0f,run.level and 1 != 0,paint)
+            ascent=minOf(ascent,shaped.ascent);descent=maxOf(descent,shaped.descent)
+            for(i in 0 until shaped.glyphCount()) {
+                val font=shaped.getFont(i)
+                val token=fontIds.computeIfAbsent(font) { nextFont.incrementAndGet().also { id -> fonts[id]=font } }
+                glyphs.add(Glyph(token,shaped.getGlyphId(i),advance+shaped.getGlyphX(i),shaped.getGlyphY(i)))
+            }
+            advance+=shaped.advance
+        }
+        if(advance<=0||glyphs.isEmpty()) return null
+        require(advance.isFinite()&&glyphs.size<=4096)
+        val cuts=(listOf(0f)+glyphs.map { it.x.coerceIn(0f,advance) }+advance).distinct().sorted()
+        return ByteBuffer.allocateDirect(32+cuts.size*4+glyphs.size*16).order(ByteOrder.LITTLE_ENDIAN).apply {
+            putInt(0x314e5552);putInt(glyphs.size);putInt(cuts.size);putFloat(advance)
+            putFloat(descent-ascent);putFloat(-ascent);putFloat(paint.fontMetrics.top);putInt(0)
+            for(cut in cuts) putFloat(cut)
+            for(glyph in glyphs) { putInt(glyph.font);putInt(glyph.id);putFloat(glyph.x);putFloat(glyph.y) }
+            flip()
+        }
+    }
+
+    /** Purpose: render a single glyph at an iOS-selected bucket; both masks are FILL renders of the same glyph.
+     * Invocation: native glyph worker, not UI/render threads. Contract: return live bitmap buffers for one native
+     * interleave/SDF operation; caller closes them after native locks are released. No per-word pixel storage.
+     * Supersample/padding are explicit renderer parameters from the source-verified configuration.
+     * Verification: Actions glyph masks/SDF test, actual shared glyph raster counters and colour-glyph tour. */
+    fun raster(fontId: Int, glyphId: Int, bucket: Int, stretch: Float, supersample: Int, padding: Int): GlyphBitmap {
+        require(bucket in intArrayOf(16,32,48,64,96,128)&&supersample in 1..8&&padding in 1..32)
+        val font=requireNotNull(fonts[fontId]) { "glyph font not registered" }
+        val paint=Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+            textSize=bucket.toFloat();textScaleX=stretch;color=Color.WHITE
+        }
+        val bounds=RectF();val advance=font.getGlyphBounds(glyphId,paint,bounds)
+        val left=floor(bounds.left).toInt()-padding;val top=floor(bounds.top).toInt()-padding
+        val width=maxOf(1,ceil(bounds.right).toInt()-left+padding)
+        val height=maxOf(1,ceil(bounds.bottom).toInt()-top+padding)
+        require(width<=1022&&height<=512)
+        val colored=colour.computeIfAbsent(fontId) { hasColourTables(font) }
+        val low=Bitmap.createBitmap(width,height,if(colored) Bitmap.Config.ARGB_8888 else Bitmap.Config.ALPHA_8)
+        var high: Bitmap?=null
+        try {
+            val ids=intArrayOf(glyphId);val xy=floatArrayOf(-left.toFloat(),-top.toFloat())
+            Canvas(low).drawGlyphs(ids,0,xy,0,1,font,paint)
+            if(!colored) {
+                val supersampled=Bitmap.createBitmap(width*supersample,height*supersample,Bitmap.Config.ALPHA_8)
+                high=supersampled
+                Canvas(supersampled).apply {
+                    scale(supersample.toFloat(),supersample.toFloat())
+                    drawGlyphs(ids,0,xy,0,1,font,paint)
+                }
+            }
+            return GlyphBitmap(low,high,floatArrayOf(advance,left.toFloat(),top.toFloat(),bucket.toFloat(),padding.toFloat(),supersample.toFloat()))
+        } catch(failure: Exception) { low.recycle();high?.recycle();throw failure }
+    }
+
+    // OpenType font directory, including TTC offsets; table tags identify colour data without filename heuristics.
+    private fun hasColourTables(font: Font): Boolean {
+        val data=font.buffer.duplicate().order(ByteOrder.BIG_ENDIAN)
+        require(data.limit()>=12)
+        val offset=if(data.getInt(0)==0x74746366) {
+            require(font.ttcIndex>=0&&12L+font.ttcIndex*4L+4<=data.limit())
+            data.getInt(12+font.ttcIndex*4)
+        } else 0
+        require(offset>=0&&offset.toLong()+12<=data.limit())
+        val count=data.getShort(offset+4).toInt() and 65535
+        require(offset.toLong()+12+count*16L<=data.limit())
+        for(i in 0 until count) {
+            val tag=data.getInt(offset+12+i*16)
+            if(tag==0x434f4c52||tag==0x43424454||tag==0x73626978||tag==0x53564720) return true
+        }
+        return false
+    }
+}
+
+/** Direct bitmap-buffer ownership across JNI. Invocation: glyph worker.
+ * Contract: native locks/read only until close; deterministic recycling after the single native output write.
+ * Verification: Actions stride/pixel/SDF assertions and app glyph pipeline. */
+internal class GlyphBitmap(@JvmField val low: Bitmap,@JvmField val high: Bitmap?,@JvmField val metrics: FloatArray) : AutoCloseable {
+    override fun close() { low.recycle();high?.recycle() }
+}

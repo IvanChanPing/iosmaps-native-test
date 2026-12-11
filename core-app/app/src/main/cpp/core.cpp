@@ -669,6 +669,10 @@ void load() {
         pthread_setname_np(pthread_self(), "core-load");
         // Text assets/fonts load once here, before service publication and both worker pools, never on onCreate.
         initializeTextWorker();
+        // VectorKit24B156 normal WorldType0 padding is trunc(5*scale): settings0x1b68a7634,
+        // LabelManagerC2 scale0x1b68a74ec, renderer0x1b68a8160..8208. Android uses the same
+        // physical-pixels/point scale as text height. Configure before any tile/raster worker exists.
+        configureGlyphRaster(std::max(1,int(5*density)));
         if (!refreshService(sheetDigest)) return;
         trimDisk();   // size of what earlier runs left on disk (and the LRU trim if over budget)
         for (int i = 0; i < kFetchThreads; ++i) std::thread(netWorker).detach();
@@ -724,15 +728,16 @@ std::vector<TileKey> sourceKeys(const apple::Tileset& set,std::uint8_t layer,con
 void addPlaceItems(const TileKey& key,const CameraState& cam,const VkRenderer& renderer,const apple::Manifest& svc,
                    std::uint64_t revision,const std::vector<TileKey>& retained,std::vector<TileKey>& selected,
                    std::vector<VkRenderer::DrawItem>& items,Coverage& cov) {
-    const auto sources=[&](const TileKey& k){
+    const auto sourceIds=[&](const TileKey& k){
         std::vector<TileId> ids;
         for(std::uint8_t layer=0;layer<kMeshLayers;++layer)for(const auto& source:sourceKeys(tilesetFor(svc,layer),layer,k,cam))
             ids.push_back({layer,source,revision});
         return ids;
     };
+    const auto wanted=sourceIds(key);
+    const auto sources=[&](const TileKey& k){return requestedFamily(sourceIds(k),wanted);};
     const auto plan=planCoverage(key,[&](const TileKey& k){const auto ids=sources(k);
         return !ids.empty()&&std::all_of(ids.begin(),ids.end(),[&](const auto& id){return renderer.hasTile(id);});},retained);
-    const auto wanted=sources(key);
     for(const auto& p:plan.pieces){
         if(std::find(selected.begin(),selected.end(),p.source)==selected.end())selected.push_back(p.source);
         for(const auto& id:sources(p.source)){
@@ -1461,6 +1466,11 @@ void setResumed(bool value) {
     changed.notify_all();
     statusChanged.notify_one();
     diag::log("lifecycle resumed=%d seq=%llu", value ? 1 : 0, static_cast<unsigned long long>(seq));
+}
+
+void textRasterReady(){
+    {std::lock_guard<std::mutex> guard(mutex);dirty=true;}
+    changed.notify_all();
 }
 
 // Called on ConnectivityManager's callback thread, possibly often (capability updates); logs the first 20 only.

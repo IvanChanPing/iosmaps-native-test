@@ -10,7 +10,9 @@ from pathlib import Path
 from PIL import Image
 
 root = Path("core-app/app/src/main/assets")
-index = json.loads((root / "shield-index.json").read_text())
+index_bytes = (root / "shield-index.json").read_bytes()
+assert hashlib.sha256(index_bytes).hexdigest() == "7aa5cea5d50a8bd6c3a0e5f0ff6b91c2921d6ce0913c23bbd21548362a0162f1"
+index = json.loads(index_bytes)
 assert index["version"] == 1 and index["raster_scale"] == 2
 assert len(index["kinds"]) == 2673 and len(index["overrides"]) == 18
 

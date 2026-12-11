@@ -29,6 +29,10 @@ class ReportTest(unittest.TestCase):
         self.assertTrue(renamed["generation_changed"])
 
     def test_optional_fields(self):
+        glyphs = metrics(["glyph frame=1 size=1023 evictions=4 rasters=7 bytes=12345",
+                          "glyph frame=2 size=256 evictions=767 rasters=0 bytes=4000"])
+        self.assertEqual((glyphs["glyph_cache_max"], glyphs["glyph_evictions"], glyphs["glyph_rasters"],
+                          glyphs["glyph_native_bytes_max"]), (1023, 771, 7, 12345))
         off = metrics(["markings presented visible=0 lanes=0 crosswalks=0"])
         self.assertEqual((off["markings_visible_last"], off["markings_lanes_max"], off["markings_crosswalks_max"]), (0, 0, 0))
         values = metrics(["pipeline future=9 blank max=7 still=0", "frames n=3 cpu ms p50=2.5 max=4.5 gap max ms=91"])

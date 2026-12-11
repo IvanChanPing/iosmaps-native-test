@@ -18,6 +18,9 @@ void surfaceGone();
 std::string status();
 std::string awaitStatus(const std::string& previous);   // background only; latest changed snapshot while resumed
 void networkChanged();   // the default network became usable: a load waiting to retry tries again now
+// Purpose: glyph-worker completion -> existing demanded-frame condition. Invocation: raster worker.
+// Contract: release publication precedes wake, no polling/UI/tile work. Verification: Actions still-frame tour.
+void textRasterReady();
 void setResumed(bool resumed);   // activity onResume/onPause: network retries only start while resumed
 // Purpose: immediate persisted UI option -> next demanded frame, no tile work. Invocation: NativeCore switch.
 // Contract: atomic display flag and existing bounded uploader; Verification: Actions real UI off/on captures.

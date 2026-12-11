@@ -41,6 +41,10 @@ METRICS = {
     "label_cache_words_max": ("text tile ", r"cacheWords=(\d+)", max),
     "label_cache_looks_max": ("text tile ", r"cacheLooks=(\d+)", max),
     "label_cache_bytes_max": ("text tile ", r"cacheBytes=(\d+)", max),
+    "glyph_cache_max": ("glyph frame=", r"size=(\d+)", max),
+    "glyph_evictions": ("glyph frame=", r"evictions=(\d+)", sum),
+    "glyph_rasters": ("glyph frame=", r"rasters=(\d+)", sum),
+    "glyph_native_bytes_max": ("glyph frame=", r"bytes=(\d+)", max),
     "poi_icons_drawn_max": ("labels draw ", r"pois=(\d+)", max),
     "footprints_drawn_max": ("footprints draw ", r"parts=(\d+)", max),
     "oblique_presented_last": ("buildings presented ", r"oblique=(\d+)", lambda values: values[-1]),
@@ -198,6 +202,12 @@ def analyze(text, directory):
     if any("Fatal signal" in l or "FATAL EXCEPTION" in l for l in lines[start:]):
         errors.append("crash during tour (see raw logcat)")
     errors.extend(msg for _, msg in app if msg.startswith("ERROR"))
+    # Native policy is applied at each completed preparation, before this emitted cache receipt.
+    # Invocation: actual tour log. Contract: never accept a cache over the source1023-glyph ceiling.
+    for _, msg in app:
+        glyphs = re.match(r"glyph frame=\d+ size=(\d+)", msg)
+        if glyphs and int(glyphs[1]) > 1023:
+            errors.append(f"glyph cache exceeded1023 entries: {msg}")
     if not any(msg.startswith("TOUR_DONE ") for _, msg in own):
         errors.append("tour did not finish")
     uploads = set()
@@ -332,7 +342,13 @@ def render(report, directory):
                      f"{show(row.get('label_native_bytes'))} | {show(row.get('label_uploaded_bytes_max'))} | "
                      f"{show(row.get('label_cache_words_max'))}/{show(row.get('label_cache_looks_max'))} | "
                      f"{show(row.get('label_cache_bytes_max'))} | {show(row.get('road_shields_drawn_max'))} |")
-    lines.extend(["", "Background-colour pixels include legitimate land; compare the images with logged blanks.",
+    lines.extend(["", "## Glyph costs", "", "| Phase | Peak glyphs | Evictions | Rasters | Peak native glyph bytes |",
+                  "|---|---:|---:|---:|---:|"])
+    for row in report["phases"]:
+        lines.append(f"| {row['name']} | {show(row.get('glyph_cache_max'))} | {show(row.get('glyph_evictions'))} | "
+                     f"{show(row.get('glyph_rasters'))} | {show(row.get('glyph_native_bytes_max'))} |")
+    lines.extend(["", "Current text tiles retain shaped runs only; glyph rasters belong to the frame LRU. Cached bytes in the older label-cost columns cover Apple artwork.",
+                  "Background-colour pixels include legitimate land; compare the images with logged blanks.",
                   "Per-second counter attribution can cross phase boundaries by up to one second; raw events are separate.",
                   "Missing optional metrics are n/a and listed in JSON. Full per-thread samples are in JSON/logcat.", "",
                   "## Scenario checks", ""])

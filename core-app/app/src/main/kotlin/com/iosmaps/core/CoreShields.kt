@@ -26,8 +26,8 @@ internal object CoreShields {
 
     @Synchronized fun initialize(assets: AssetManager) {
         if (source != null) return
-        val index = JSONObject(CoreArtwork.verifiedAsset(assets, "shield-index.json",
-            "7aa5cea5d50a8bd6c3a0e5f0ff6b91c2921d6ce0913c23bbd21548362a0162f1").toString(Charsets.UTF_8))
+        // Packaged identities are checked in CI; boot only decodes the data needed by rendering.
+        val index = JSONObject(CoreArtwork.readAsset(assets, "shield-index.json").toString(Charsets.UTF_8))
         require(index.getInt("version") == 1 && index.getInt("raster_scale") == 2 &&
             index.getJSONObject("kinds").length() == 2673 && index.getJSONObject("overrides").length() == 18)
         val fonts = HashMap<String, Typeface>()
@@ -36,7 +36,6 @@ internal object CoreShields {
         for (name in names.keys()) {
             val path = names.getString(name)
             fonts[name] = loaded.getOrPut(path) {
-                CoreArtwork.verifiedAsset(assets, path, index.getJSONObject("font_hashes").getString(path.substringAfterLast('/')))
                 Typeface.createFromAsset(assets, path)
             }
         }
@@ -45,7 +44,7 @@ internal object CoreShields {
             val backgrounds = index.getJSONArray("backgrounds")
             for (i in 0 until backgrounds.length()) {
                 val row = backgrounds.getJSONObject(i)
-                val bytes = CoreArtwork.verifiedAsset(assets, row.getString("file"), row.getString("sha256"))
+                val bytes = CoreArtwork.readAsset(assets, row.getString("file"))
                 val bitmap = requireNotNull(BitmapFactory.decodeByteArray(bytes, 0, bytes.size,
                     BitmapFactory.Options().apply { inScaled = false })) { "shield background PNG" }
                 pages.add(bitmap)
@@ -57,7 +56,7 @@ internal object CoreShields {
             val parts = index.getJSONArray("styles")
             for (i in 0 until parts.length()) {
                 val part = parts.getJSONObject(i)
-                val records = JSONArray(CoreArtwork.verifiedAsset(assets, part.getString("file"), part.getString("sha256")).toString(Charsets.UTF_8))
+                val records = JSONArray(CoreArtwork.readAsset(assets, part.getString("file")).toString(Charsets.UTF_8))
                 require(records.length() == part.getInt("count"))
                 for (j in 0 until records.length()) {
                     val row = records.getJSONObject(j)

@@ -73,7 +73,18 @@ int main() {
         for(unsigned i=0;i<3;++i){layers[i].insert(root);const auto family=planCoverage(root,together,{root.parent()});
             require(family.missing.empty()&&family.pieces.size()==1,"joint family lost complete fallback");
             require(family.pieces[0].source==(i==2?root:root.parent()),"partial sibling arrival reached screen");}
-        std::cout << "coverage: mixed arrivals, five-level parent, empty, isolation and zoom-out passed\n";
+        // Invocation: production family filter. Contract: fallback cannot introduce an unrequested layer.
+        // Verification: source73's Apple minimum12, including both sides and an empty demand.
+        struct Source { unsigned layer;TileKey key; };
+        const TileKey coarse{11,602,769},fine=child(coarse,0);
+        const std::vector<Source> wanted={{0,coarse},{1,coarse},{2,coarse},{4,coarse}};
+        const std::vector<Source> fineIds={{0,fine},{1,fine},{2,fine},{3,fine},{4,fine}};
+        const auto filtered=requestedFamily(fineIds,wanted);
+        require(filtered.size()==4&&std::none_of(filtered.begin(),filtered.end(),[](auto id){return id.layer==3;}),
+                "unrequested building source survived below its advertised zoom");
+        require(requestedFamily(fineIds,fineIds).size()==5,"available building sibling was removed");
+        require(requestedFamily(fineIds,std::vector<Source>{}).empty(),"empty demand gained fallback content");
+        std::cout << "coverage: mixed arrivals, five-level parent, empty, isolation, zoom-out and source availability passed\n";
         return 0;
     } catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
 }

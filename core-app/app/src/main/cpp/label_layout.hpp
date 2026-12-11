@@ -55,9 +55,16 @@ public:
         columns_=std::max(1,static_cast<int>(std::ceil(width/cell_))); rows_=std::max(1,static_cast<int>(std::ceil(tall/cell_)));
         boxes_.clear();cells_.resize(columns_*rows_);for(auto& c:cells_)c.clear();
     }
-    bool admit(const Box& box) {
+    // Purpose: reject already blocked labels before raster requests. Invocation: glyph preparation.
+    // Contract: same strict overlap query as admission, without changing priority or reserving cells.
+    // Verification: existing Actions collision fixture and real label tour.
+    bool overlaps(const Box& box) const {
         for(int y=row(box[1]);y<=row(box[3]);++y)for(int x=col(box[0]);x<=col(box[2]);++x)
-            for(auto i:cells_[y*columns_+x]) { const auto& b=boxes_[i];if(box[0]<b[2]&&b[0]<box[2]&&box[1]<b[3]&&b[1]<box[3])return false; }
+            for(auto i:cells_[y*columns_+x]) { const auto& b=boxes_[i];if(box[0]<b[2]&&b[0]<box[2]&&box[1]<b[3]&&b[1]<box[3])return true; }
+        return false;
+    }
+    bool admit(const Box& box) {
+        if(overlaps(box))return false;
         const auto i=boxes_.size();boxes_.push_back(box);
         for(int y=row(box[1]);y<=row(box[3]);++y)for(int x=col(box[0]);x<=col(box[2]);++x)cells_[y*columns_+x].push_back(i);
         return true;

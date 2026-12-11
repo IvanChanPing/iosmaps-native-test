@@ -113,6 +113,10 @@ jobs:
           # Production coverage and mesh owners: regression checks run only on this runner.
           g++ $FLAGS -I"$C" core-app/hostcheck/coverage_check.cpp -o "$H/coverage_check"
           "$H/coverage_check" | tee capture/hostcheck/coverage-check.txt
+          # Production VectorKit glyph buckets/LRU and generic AA distance transform, on Actions only.
+          cc -std=c99 -O2 -c "$C/third_party/edtaa3/edtaa3func.c" -o "$H/edtaa3.o"
+          g++ $FLAGS -I"$C" core-app/hostcheck/glyph_check.cpp "$H/edtaa3.o" -o "$H/glyph_check"
+          "$H/glyph_check" | tee capture/hostcheck/glyph-check.txt
           g++ $FLAGS -I"$C" core-app/hostcheck/camera_check.cpp "$C/camera.cpp" -o "$H/camera_check"
           "$H/camera_check" | tee capture/hostcheck/camera-check.txt
           g++ $FLAGS -I"$C" core-app/hostcheck/mesh_check.cpp "$C/style.cpp" "$C/mesh.cpp" $MESH_DECODE $MESHOPT -lz -o "$H/mesh_check"

@@ -1,7 +1,7 @@
 #pragma once
 // Purpose: shared immutable words and appearances from LABEL_TEXT_SPEC.md; no translated bridge state.
 // Invocation: initTextBridge binds Java startup; initializeTextWorker loads on core-load; tile workers prepare, VkLabels draws.
-// Contract: one shape/raster per process key, RG8 text bytes retained once; colour artwork explicitly RGBA8.
+// Contract: live runs retain shape metadata only; frame-owned glyphs retain RG8 coverage/SDF or RGBA colour.
 // 24-row looks belong to the process cache; each label holds a shared reference and only distinct font words.
 // Verification: Actions JNI/appearance/mask assertions, tile/session cost counters and real content tour.
 #include "mesh.hpp"
@@ -14,13 +14,27 @@ namespace iosmaps::core {
 struct TextLook { int font=-1; float stretch=1,height=0; std::uint32_t fill=0,halo=0; };
 static_assert(sizeof(TextLook)==20,"shared appearance row ABI");
 using TextLooks=std::array<TextLook,24>;
+struct ManagedRun { jobject value=nullptr;~ManagedRun(); };
+struct PositionedGlyph { std::uint32_t font=0,id=0;float x=0,y=0; };
 struct Word {
     std::string key;
     int width=0,height=0,channels=2;
     float advance=0,left=0,top=0;
     std::vector<float> cuts;
     std::vector<std::uint8_t> pixels;
+    std::vector<PositionedGlyph> glyphs;
+    std::shared_ptr<ManagedRun> managed;
+    float lineHeight=0,baseline=0,stretch=1;
+    bool legacy=false;
 };
+// Purpose: worker-to-render publication. Contract: image writes precede release state1; state2 is an explicit
+// failed raster, never a partial image. Tile runs do not own these cells. Verification: Actions cache/bitmap tests.
+struct GlyphCell { std::atomic<int> state{0};Word image; };
+std::string glyphKey(const Word&,const PositionedGlyph&,int bucket);
+std::shared_ptr<GlyphCell> requestGlyph(std::shared_ptr<const Word>,PositionedGlyph,int bucket);
+std::size_t glyphRasterCount();
+int glyphPadding();
+void configureGlyphRaster(int padding); // worker boot, before first source publication
 struct TextVariant { int font;float stretch;std::shared_ptr<const Word> word; };
 struct PreparedLabel {
     std::shared_ptr<const TextLooks> looks;

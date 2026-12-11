@@ -641,7 +641,7 @@ VkRenderer::Result VkRenderer::drawTiles(const std::vector<DrawItem>& items, int
         text.transform[1]*=camera_.groundCos();text.transform[3]*=camera_.groundCos();
         if(item.clip){std::copy(item.rect,item.rect+4,text.clip.begin());text.clip[1]=(text.clip[1]-logical_.height/2.f)*camera_.groundCos()+logical_.height/2.f;
             text.clip[3]=(text.clip[3]-logical_.height/2.f)*camera_.groundCos()+logical_.height/2.f;}textTiles.push_back(text);}
-    if(!labels_->prepare(f.cmd,frame_,frameNumber_,textTiles,styleZoom,density_,logical_.width,logical_.height,stats.labels,error))return Result::Failed;
+    if(!labels_->prepare(f.cmd,frame_,frameNumber_,textTiles,camera_.zoom,density_,logical_.width,logical_.height,stats.labels,error))return Result::Failed;
     VkClearValue clears[2]{};
     float bg[4]; colorOf(background, bg);
     std::memcpy(clears[0].color.float32, bg, sizeof bg);

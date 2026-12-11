@@ -9,6 +9,18 @@ namespace iosmaps::core {
 struct CoveragePiece { TileKey source, region; };
 struct CoveragePlan { std::vector<CoveragePiece> pieces; std::vector<TileKey> missing; };
 
+// Purpose: restrict finer fallbacks to the sources advertised at the requested place/LOD.
+// Invocation: joint readiness and drawing. Contract: source73 cannot enter below its minimum12 through
+// retained detail, then disappear at a stationary camera. Available siblings still publish together.
+// Verification: coverage_check reproduces the build34 z12-building to z11-family boundary.
+template<class Id>
+std::vector<Id> requestedFamily(std::vector<Id> candidates,const std::vector<Id>& wanted) {
+    candidates.erase(std::remove_if(candidates.begin(),candidates.end(),[&](const auto& id){
+        return std::none_of(wanted.begin(),wanted.end(),[&](const auto& demand){return demand.layer==id.layer;});
+    }),candidates.end());
+    return candidates;
+}
+
 // Purpose: adapt the canonical Apple resident search into disjoint drawable regions.
 // Invocation: core frame planning and CI coverage_check use the same selector.
 // Contract: lookup is one layer/revision snapshot, including successful empty tiles.

@@ -4,11 +4,10 @@ import android.content.res.AssetManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import java.io.DataInputStream
-import java.security.MessageDigest
 import org.json.JSONObject
 
 /** Purpose: reuse the recovered Apple-only365-type artwork export, never alternate category art.
- * Invocation: MapTextPlatform on native tile/raster workers. Contract: hash-bound2x PNG/POI1 metadata; immutable decoded bitmap,
+ * Invocation: MapTextPlatform on native tile/raster workers. Contract: CI-verified2x PNG/POI1 metadata; immutable decoded bitmap,
  * no Activity/View, no per-frame asset IO. Unknown types use the icon map's original generic fallback.
  * Visual: original category glyphs, source badge colours/gradient/shadow; caption is separately platform-shaped.
  * Verification: Actions metadata/type/PNG identity checks and actual POI tour captures. */
@@ -17,21 +16,20 @@ internal object CoreArtwork {
     private data class Atlas(val bitmap: Bitmap, val rows: Map<Int, Row>)
     @Volatile private var atlas: Atlas? = null // publish immutable bitmap/table together to the independent raster worker
 
-    /** Shared bounded asset identity check for the POI and shield artwork owners; background callers only. */
-    fun verifiedAsset(assets: AssetManager, name: String, hash: String): ByteArray {
+    /** Purpose: bounded asset loading only; integrity is checked by core_artwork_check.py before packaging.
+     * Invocation: POI/shield boot on core-load. Contract: no startup digest/formatting pass; runtime schema and
+     * image-bound checks remain with their consumers. Verification: Actions asset hashes and platform loading. */
+    fun readAsset(assets: AssetManager, name: String): ByteArray {
         val bytes = assets.open(name).use { it.readBytes() }
         require(bytes.size <= 1 shl 20) { "artwork asset budget" }
-        val digest = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it.toInt() and 255) }
-        require(digest == hash) { "artwork identity: $name" }
         return bytes
     }
 
     @Synchronized fun initialize(assets: AssetManager) {
         if (atlas != null) return
-        fun read(name: String, hash: String) = verifiedAsset(assets, name, hash)
-        val pixels = read("poi-icons-ios-light.png", "6c63457746b277f6a4e65429b64983f27d89856e92b177d753197fabf7479356")
-        val table = read("poi-icons-ios-light.bin", "930184179f55089d73835e31bdde3febfdb478a6b10456bf5f21d43ffed63bbb")
-        val metadata = JSONObject(read("poi-ios-light-style.json", "654367440d6ed9713ae9497761192cd75db7862e59d35c524af70024de665790").toString(Charsets.UTF_8))
+        val pixels = readAsset(assets, "poi-icons-ios-light.png")
+        val table = readAsset(assets, "poi-icons-ios-light.bin")
+        val metadata = JSONObject(readAsset(assets, "poi-ios-light-style.json").toString(Charsets.UTF_8))
         require(metadata.getInt("raster_scale") == 2 && metadata.getJSONArray("omitted_types").length() == 0)
         val visual = HashMap<Int, Float>()
         val records = metadata.getJSONArray("records")

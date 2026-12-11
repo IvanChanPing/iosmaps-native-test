@@ -9,27 +9,33 @@ import org.json.JSONObject
 
 /** Purpose: interpret the hash-bound Apple appearance facts in LABEL_TEXT_SPEC.md, independently of tiles.
  * Invocation: MapTextPlatform.boot on the native startup worker, then appearance on tile workers.
- * Contract: immutable after construction; parents/conditions validated and flattened once. A returned 24-row
+ * Contract: JSON exists only during construction; profiles, sequences and clauses become plain primitive arrays.
+ * Parents/conditions are validated and flattened once. A returned 24-row
  * table is cached by the native owner, shared by every label in that group. No View/Activity or mutable Paint.
  * Visual: source zoom-specific font, height, ink and halo, including the owner's small-street substitution.
  * Verification: Actions platform assertions and actual road/place tour; no translated implementation used. */
 internal class LabelAppearanceBook(assets: AssetManager) {
     data class Face(val typeface: Typeface, val stretch: Float)
-    private val source = JSONObject(assets.open("ios_label_appearance.json").bufferedReader().use { it.readText() })
-    private val profiles = source.getJSONArray("profiles")
-    private val sequences = source.getJSONArray("sequences")
-    private val bases = source.getJSONArray("style_sequences")
-    private val conditions = source.getJSONArray("conditions")
+    private val profileFonts: IntArray
+    private val profileFill: IntArray
+    private val profileHalo: IntArray
+    private val profileHeight: FloatArray
+    private val profilePresent: ByteArray
+    private val sequences: Array<IntArray>
+    private val bases: IntArray
+    private val conditionSequences: IntArray
+    private val conditionClauses: Array<Array<IntArray>> // key followed by allowed values
     private val flattened: Array<IntArray>
     private val roadDefault = Face(Typeface.create("sans-serif", Typeface.NORMAL), 1f)
     private val placeDefault = Face(Typeface.create("sans-serif-medium", Typeface.NORMAL), .9f)
     val faces: List<Face>
-    val styleCount: Int get() = bases.length()
+    val styleCount: Int get() = bases.size
     private val small: Int
     private val fontIds: IntArray
     private val defaultIds: IntArray
 
     init {
+        val source = JSONObject(assets.open("ios_label_appearance.json").bufferedReader().use { it.readText() })
         require(source.getInt("version") == 2 && source.getString("source_sha256") ==
             "bf7ac8fa4471dd352d1aadc0fb8e71b7d9753fefe0dbe4f75005b8f51d5daa44") { "label appearance identity" }
         val names = source.getJSONArray("fonts")
@@ -46,23 +52,42 @@ internal class LabelAppearanceBook(assets: AssetManager) {
         fontIds = IntArray(faces.size) { i -> faces.indexOfFirst { it == faces[i] } }
         defaultIds = intArrayOf(faces.indexOf(roadDefault).let { if(it < 0) -1 else fontIds[it] },
             faces.indexOf(placeDefault).let { if(it < 0) -2 else fontIds[it] })
+        val profiles = source.getJSONArray("profiles")
+        profileFonts = IntArray(profiles.length())
+        profileFill = IntArray(profiles.length()); profileHalo = IntArray(profiles.length())
+        profileHeight = FloatArray(profiles.length()); profilePresent = ByteArray(profiles.length())
         for (i in 0 until profiles.length()) {
             val p = profiles.getJSONArray(i); require(p.length() == 5 && p.getInt(0) in -1 until faces.size)
-            for (field in 1..2) if (!p.isNull(field)) rgba(p.getString(field))
+            profileFonts[i] = p.getInt(0)
+            var present = 0
+            if (!p.isNull(1)) { profileFill[i] = rgba(p.getString(1)); present = present or 1 }
+            if (!p.isNull(2)) { profileHalo[i] = rgba(p.getString(2)); present = present or 2 }
             for (field in 3..4) if (!p.isNull(field)) require(p.getDouble(field).isFinite())
+            if (!p.isNull(4) || !p.isNull(3)) {
+                profileHeight[i] = if (!p.isNull(4)) p.getDouble(4).toFloat() else (p.getDouble(3) * 1.3).toFloat()
+                require(profileHeight[i].isFinite()); present = present or 4
+            }
+            profilePresent[i] = present.toByte()
         }
-        for (i in 0 until sequences.length()) {
-            val s = sequences.getJSONArray(i); require(s.length() == 24)
-            for (z in 0..23) require(s.getInt(z) in 0 until profiles.length())
+        fun ints(row: JSONArray) = IntArray(row.length()) { row.getInt(it) }
+        val sequenceRows = source.getJSONArray("sequences")
+        sequences = Array(sequenceRows.length()) { i ->
+            ints(sequenceRows.getJSONArray(i)).also { row ->
+                require(row.size == 24 && row.all { it in profileFonts.indices })
+            }
         }
-        for (i in 0 until bases.length()) require(bases.getInt(i) in 0 until sequences.length())
-        for (i in 0 until conditions.length()) {
-            val c = conditions.getJSONObject(i); require(c.getInt("sequence") in 0 until sequences.length())
+        bases = ints(source.getJSONArray("style_sequences"))
+        require(bases.all { it in sequences.indices })
+        val conditions = source.getJSONArray("conditions")
+        conditionSequences = IntArray(conditions.length())
+        conditionClauses = Array(conditions.length()) { i ->
+            val c = conditions.getJSONObject(i)
+            conditionSequences[i] = c.getInt("sequence").also { require(it in sequences.indices) }
             val clauses = c.getJSONArray("when")
-            for (j in 0 until clauses.length()) {
+            Array(clauses.length()) { j ->
                 val clause = clauses.getJSONArray(j); require(clause.length() == 2)
-                clause.getInt(0); val allowed = clause.getJSONArray(1)
-                for (k in 0 until allowed.length()) allowed.getInt(k)
+                val key = clause.getInt(0); val allowed = clause.getJSONArray(1)
+                IntArray(allowed.length() + 1) { k -> if (k == 0) key else allowed.getInt(k - 1) }
             }
         }
         val parents = source.getJSONArray("style_parents"); val own = source.getJSONArray("style_conditions")
@@ -73,19 +98,17 @@ internal class LabelAppearanceBook(assets: AssetManager) {
             rows[style]?.let { return it }
             visit[style] = 1
             val order = LinkedHashSet<Int>()
-            fun append(id: Int) { require(id in 0 until conditions.length()); order.remove(id); order.add(id) }
+            fun append(id: Int) { require(id in conditionSequences.indices); order.remove(id); order.add(id) }
             val p = parents.getJSONArray(style)
             for (i in 0 until p.length()) for (id in flatten(p.getInt(i))) append(id)
             val c = own.getJSONArray(style); for (i in 0 until c.length()) append(c.getInt(i))
             return order.toIntArray().also { rows[style] = it; visit[style] = 2 }
         }
         flattened = Array(styleCount) { flatten(it) }
-        small = (0 until profiles.length()).firstOrNull {
-            val p = profiles.getJSONArray(it)
-            p.getInt(0) >= 0 && names.getString(p.getInt(0)) == "%\$default,medium-g4,width=100" &&
-                !p.isNull(1) && rgba(p.getString(1)) == 0xff333333.toInt() &&
-                !p.isNull(2) && rgba(p.getString(2)) == 0xccf8f8f6.toInt() &&
-                !p.isNull(4) && p.getDouble(4) == 10.5
+        small = profileFonts.indices.firstOrNull {
+            profileFonts[it] >= 0 && names.getString(profileFonts[it]) == "%\$default,medium-g4,width=100" &&
+                profilePresent[it].toInt() == 7 && profileFill[it] == 0xff333333.toInt() &&
+                profileHalo[it] == 0xccf8f8f6.toInt() && profileHeight[it] == 10.5f
         } ?: error("required small-street profile missing")
     }
 
@@ -116,25 +139,22 @@ internal class LabelAppearanceBook(assets: AssetManager) {
         val halo = IntArray(24) { if(point) 0xccf8f8f6.toInt() else 0xb2ffffff.toInt() }
         val heights = FloatArray(24) { 10f }
         fun overlay(profile: Int, z: Int) {
-            val p = profiles.getJSONArray(profile)
-            if (p.getInt(0) >= 0) fonts[z] = p.getInt(0)
-            if (!p.isNull(1)) fill[z] = rgba(p.getString(1))
-            if (!p.isNull(2)) halo[z] = rgba(p.getString(2))
-            if (!p.isNull(4)) heights[z] = p.getDouble(4).toFloat()
-            else if (!p.isNull(3)) heights[z] = (p.getDouble(3) * 1.3).toFloat()
+            if (profileFonts[profile] >= 0) fonts[z] = profileFonts[profile]
+            val present = profilePresent[profile].toInt()
+            if ((present and 1) != 0) fill[z] = profileFill[profile]
+            if ((present and 2) != 0) halo[z] = profileHalo[profile]
+            if ((present and 4) != 0) heights[z] = profileHeight[profile]
         }
-        fun sequence(id: Int) { val row = sequences.getJSONArray(id); for(z in 0..23) overlay(row.getInt(z), z) }
+        fun sequence(id: Int) { val row = sequences[id]; for(z in 0..23) overlay(row[z], z) }
         if (type == 190) { for(z in 0..23) overlay(small,z) }
         else if (style in 0 until styleCount) {
-            sequence(bases.getInt(style))
+            sequence(bases[style])
             for (id in flattened[style]) {
-                val c = conditions.getJSONObject(id); val clauses = c.getJSONArray("when")
-                val match = (0 until clauses.length()).all { i ->
-                    val clause = clauses.getJSONArray(i); val value = attrs[clause.getInt(0)]
-                    val allowed = clause.getJSONArray(1)
-                    value != null && (0 until allowed.length()).any { allowed.getInt(it) == value }
+                val match = conditionClauses[id].all { clause ->
+                    val value = attrs[clause[0]]
+                    value != null && (1 until clause.size).any { clause[it] == value }
                 }
-                if(match) sequence(c.getInt("sequence"))
+                if(match) sequence(conditionSequences[id])
             }
         }
         if(!point) { for(z in 0..23) { if(luminance(fill[z]) > luminance(halo[z])) overlay(small,z) } }
@@ -144,7 +164,8 @@ internal class LabelAppearanceBook(assets: AssetManager) {
         }
     }
     private fun rgba(value: String): Int {
-        require(value.matches(Regex("#[0-9a-fA-F]{8}")))
+        require(value.length == 9 && value[0] == '#')
+        require((1..8).all { value[it] in '0'..'9' || value[it] in 'a'..'f' || value[it] in 'A'..'F' })
         val n = value.substring(1).toLong(16)
         return ((n ushr 8) or ((n and 255) shl 24)).toInt()
     }
