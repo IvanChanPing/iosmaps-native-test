@@ -267,7 +267,12 @@ bool VkLabels::prepare(VkCommandBuffer cmd,unsigned slot,std::uint64_t frame,con
             if(source.isShield){originX+=ready.captionOffset[0]*density;
                 if(ready.captionOffset[1]>0&&artwork){const float half=artwork->height*density/4;
                     baselineY=anchorY+std::clamp(ready.captionOffset[1]*density-half,-half+run->baseline*scale,half-(run->lineHeight-run->baseline)*scale);}}
-            else if(artwork)originX=anchorX+artwork->width*density/4+3*density;
+            // Purpose: place POI names beside the visible badge rather than outside its transparent shadow crop.
+            // Invocation: non-shield artwork caption layout; CoreArtwork.measure supplies advance=visible diameter at2x.
+            // Contract: convert that diameter to a screen radius once, retaining the existing3-point gap and full image.
+            // Visual: names sit close to their icons; shield captions and text-only anchors keep their own placement.
+            // Verification: actual365-row asset metrics and source parse checks; phone pixels require the next build.
+            else if(artwork)originX=anchorX+artwork->advance*density/4+3*density;
             // Metadata bounds reject blocked runs before asking for bitmap work; actual ink+halo bounds
             // still own final admission below. Transparent SDF padding is never collision geometry.
             std::array<float,4> rough={originX,baselineY-run->baseline*scale,
