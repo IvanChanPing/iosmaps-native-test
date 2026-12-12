@@ -10,6 +10,7 @@
 #include "scene.hpp"
 #include "label_gpu.hpp"
 #include "tile_fade.hpp"
+#include "draw_culling.hpp"
 #include <android/native_window.h>
 #include <volk.h>
 #include <chrono>
@@ -123,6 +124,7 @@ private:
     struct Live;
     std::vector<Live> live_;
     std::vector<std::pair<const Live*,const DrawBatch*>> run_;
+    std::vector<std::size_t> buildingSelection_; // render-owned scratch; grid order is restored before submission
     std::vector<TileId> solidDrawn_;
     CameraState layoutCamera_;
     bool labelRetry_=true,fadeWasActive_=false;double lastMidTile_=-1;
@@ -165,7 +167,7 @@ private:
         VkDeviceSize solidVertexOffset=0,solidIndexOffset=0;
         std::size_t solidIndexCount=0;
         float heightScale=1;
-        std::map<int, std::vector<DrawBatch>> styled;   // style zoom -> batches (index ranges); at most 4 kept
+        std::map<int, PreparedBatches> styled;   // exact style zoom -> retained batches and visibility; at most4 kept
         std::size_t vertexCount = 0, indexCount = 0;
         std::uint64_t lastFrame = 0;                // frame number that last drew it (set at upload: protected 2 frames)
     };
@@ -185,6 +187,7 @@ private:
     // Parts belong to the same worst record interval: setup, label preparation, map, label draw/end.
     // Verification: source parsing and interval-order checks; phone timing awaits an authorized build.
     std::array<double, 4> worstRecordParts_{};
+    std::array<std::size_t, 2> worstBuildingWork_{}; // candidate/total batch counts from the same worst-record frame
     double worstRecordMs_ = 0;
     std::size_t recordSamples_ = 0;
     bool worstRecordLayout_ = false;

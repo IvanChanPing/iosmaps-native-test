@@ -70,7 +70,7 @@ void colorOf(std::uint32_t argb, float out[4]) {
 }
 }  // namespace
 
-struct VkRenderer::Live { const GpuTile* tile;const DrawItem* item;VkRect2D scissor;const std::vector<DrawBatch>* batches; };
+struct VkRenderer::Live { const GpuTile* tile;const DrawItem* item;VkRect2D scissor;const std::vector<DrawBatch>* batches;const DrawCullingGrid* visibility; };
 VkRenderer::VkRenderer(ANativeWindow*window,FadeTotals& fades):window_(window),fades_(fades){}
 
 VkRenderer::~VkRenderer() {
@@ -470,7 +470,10 @@ bool VkRenderer::setStyle(const TileId& id, const MeshStyle* owner, int styleZoo
     const auto it = tiles_.find(id);
     if (it == tiles_.end() || it->second.style.get() != owner) return false;
     auto& styled = it->second.styled;
-    styled[styleZoom] = std::move(batches);
+    // Purpose: replace style and its4x4 building index as one generation, also on worker restyles.
+    // Invocation: render-thread upload completion; contract: nearest-zoom fallback and pruning keep them paired.
+    // Verification: content_check production selector/replacement parity and both upload entry points.
+    styled[styleZoom] = PreparedBatches(std::move(batches), id.layer == 3);
     while (styled.size() > 4) {   // keep the 4 style zooms nearest this one
         auto far = styled.begin();
         for (auto s = styled.begin(); s != styled.end(); ++s)
@@ -491,14 +494,15 @@ bool VkRenderer::uploadTile(const TileId& id, std::shared_ptr<TileMesh> mesh, in
     t.chunks = mesh->chunks;
     t.solidChunks=mesh->solid.chunks;t.solidIndexCount=mesh->solid.indices.size();t.heightScale=mesh->solid.heightScale;
     std::memcpy(t.quant, mesh->quant, sizeof t.quant);
-    t.styled[styleZoom] = std::move(batches);
+    // The same prepared owner is used after a disk reload; visibility never changes stored geometry.
+    t.styled[styleZoom] = PreparedBatches(std::move(batches), id.layer == 3);
     t.indexType = mesh->smallIndices() ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
     const VkDeviceSize vertexBytes = mesh->vertices.size() * sizeof(MeshVertex);   // multiple of 8: indices stay aligned
     t.indexOffset = vertexBytes;
     t.solidVertexOffset=mesh->solidOffset();t.solidIndexOffset=t.solidVertexOffset+mesh->solid.vertices.size()*sizeof(SolidVertex);
     const VkDeviceSize bytes = mesh->gpuBytes();
     std::size_t batchCount = 0;
-    for (const auto& [z, b] : t.styled) batchCount += b.size();
+    for (const auto& [z, b] : t.styled) batchCount += b.batches.size();
     if (bytes > 0) {
         VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
         bi.size = bytes; bi.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
@@ -668,6 +672,7 @@ VkRenderer::Result VkRenderer::drawTiles(const std::vector<DrawItem>& items, int
     if(!labels_->prepare(f.cmd,frame_,frameNumber_,textTiles_,camera_,clock_,fades_,layoutChanged,stats.labels,error))return Result::Failed;
     finishRecordPart(1);
     labelRetry_=stats.labels.retry;layoutCamera_=camera_;
+    std::array<std::size_t, 2> buildingWork{};
     VkClearValue clears[2]{};
     float bg[4]; colorOf(background, bg);
     std::memcpy(clears[0].color.float32, bg, sizeof bg);
@@ -703,7 +708,7 @@ VkRenderer::Result VkRenderer::drawTiles(const std::vector<DrawItem>& items, int
                     if (std::abs(s->first - styleZoom) < std::abs(pick->first - styleZoom)) pick = s;
             }
             it->second.lastFrame = frameNumber_;
-            live.push_back({&it->second, &item, sc, &pick->second});
+            live.push_back({&it->second, &item, sc, &pick->second.batches, &pick->second.visibility});
             ++stats.tiles;
         }
         const Live* current = nullptr;
@@ -810,8 +815,21 @@ VkRenderer::Result VkRenderer::drawTiles(const std::vector<DrawItem>& items, int
         // Invocation: retained style73 layer; in oblique mode keep its2D footprint when solid geometry is absent.
         // Contract: use existing batches until roofs/walls exist, no rebuild/download or global layer barrier.
         // Verification: Actions content counts and immediate2D/3D toggle screenshots.
-        for(const auto& l:live)if(l.item->paintStage==paintStage&&l.item->id.layer==3&&(!camera_.oblique||l.tile->solidChunks.empty()))
-            for(const auto& b:*l.batches)if(b.pass==0){use(l);if(drawBatch(b)&&b.kind==DrawBatch::Kind::Cover)++stats.footprints;}
+        // Purpose: query VectorKit's4x4 cell layout before per-building stencil/cover/stroke preparation.
+        // Invocation: each flat-building tile in each fade cohort, including3D's flat-content fallback.
+        // Contract: retain packed buffers and exact final scissors; ordered selection preserves courtyards,
+        // source clips, alpha and every draw sibling. Index lifetime matches the selected style generation.
+        // Verification: content_check compares final visible batch identities with the old linear pass;
+        // existing auto-uploaded record breakdown reports visited/total work from its correlated frame.
+        for(const auto& l:live)if(l.item->paintStage==paintStage&&l.item->id.layer==3&&(!camera_.oblique||l.tile->solidChunks.empty())) {
+            const auto view=buildingView(l.item->transform,l.tile->quant,l.item->clip?l.item->rect:nullptr,
+                                         w,h,density_,camera_.groundCos(),l.visibility->halfWidth());
+            buildingWork[1]+=l.batches->size();
+            l.visibility->each(view,buildingSelection_,[&](std::size_t index) {
+                ++buildingWork[0];const auto& b=(*l.batches)[index];
+                if(b.pass==0){use(l);if(drawBatch(b)&&b.kind==DrawBatch::Kind::Cover)++stats.footprints;}
+            });
+        }
         // Invocation: every frame's retained batch list. Contract: native PID104 sort spans BOTH sources; each keeps
         // its own resource clip and packed buffer, no extra upload or geometry build. Verification: mixed base CI/tour.
         for (std::uint8_t pass = 1; pass <= 5; ++pass) {
@@ -882,13 +900,15 @@ VkRenderer::Result VkRenderer::drawTiles(const std::vector<DrawItem>& items, int
     if (stats.wallStages[2] >= worstRecordMs_) {
         worstRecordMs_ = stats.wallStages[2];
         worstRecordParts_ = recordParts;
+        worstBuildingWork_ = buildingWork;
         worstRecordLayout_ = layoutChanged;
     }
     const auto reportAt = std::chrono::steady_clock::now();
     if (reportAt - lastRecordReport_ >= std::chrono::seconds(1)) {
-        diag::log("vk record breakdown samples=%zu worstMs=%.2f setupMs=%.2f labelPrepareMs=%.2f mapMs=%.2f labelDrawEndMs=%.2f layout=%d",
+        diag::log("vk record breakdown samples=%zu worstMs=%.2f setupMs=%.2f labelPrepareMs=%.2f mapMs=%.2f labelDrawEndMs=%.2f layout=%d buildingVisited=%zu buildingTotal=%zu",
                   recordSamples_, worstRecordMs_, worstRecordParts_[0], worstRecordParts_[1],
-                  worstRecordParts_[2], worstRecordParts_[3], worstRecordLayout_ ? 1 : 0);
+                  worstRecordParts_[2], worstRecordParts_[3], worstRecordLayout_ ? 1 : 0,
+                  worstBuildingWork_[0], worstBuildingWork_[1]);
         recordSamples_ = 0;
         worstRecordMs_ = 0;
         worstRecordParts_.fill(0);

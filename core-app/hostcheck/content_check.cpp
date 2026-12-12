@@ -5,11 +5,13 @@
 #include "label_layout.hpp"
 #include "caption_policy.hpp"
 #include "label_draw.hpp"
+#include "draw_culling.hpp"
 #include <tuple>
 #include <algorithm>
 #include <limits>
 #include <cmath>
 #include <cstring>
+#include <chrono>
 #include <fstream>
 #include <iostream>
 #include <iterator>
@@ -31,6 +33,67 @@ void roundtrip(const TileMesh& m,const char* path){
     require(std::memcmp(loaded.solid.vertices.data(),m.solid.vertices.data(),m.solid.vertices.size()*12)==0,"solid cache bytes");
     require(loaded.solid.runs.size()==m.solid.runs.size(),"solid materials lost");
     for(std::size_t i=0;i<m.solid.runs.size();++i)require(loaded.solid.runs[i].material==m.solid.runs[i].material,"solid material identity changed");
+}
+// Purpose: compare the production grid against the former per-batch screen-bound rejection on real buildings.
+// Invocation: content_check below, alongside cache checks and across style changes. Contract: unchanged batch identity/order,
+// conservative stroke/quantization padding and oblique/fallback clips; no substitute geometry or Vulkan mock.
+// Verification: every reference-visible index must survive selection; candidate visits are counted independently.
+void checkBuildingVisibility(const TileMesh& mesh,bool requireReduction) {
+    std::size_t total=0,visited=0,cases=0;
+    double linearUs=0,gridUs=0;
+    std::vector<std::size_t> scratch,expected,actual;
+    for(int zoom:{12,16,19}) {
+        PreparedBatches prepared(styleMesh(*mesh.style,zoom).batches,true);
+        require(prepared.visibility.size()==prepared.batches.size(),"building index generation mismatch");
+        for(float scale:{0.5f,2.f,8.f,32.f})for(float pan:{-1.6f,-.2f,.3f,1.5f})
+        for(float density:{1.f,3.5f})for(float groundCos:{1.f,.70710677f})for(bool clipped:{false,true})
+        for(const auto size:{std::array<float,2>{582,1280},std::array<float,2>{1280,582}})
+        for(float signX:{-1.f,1.f})for(float signY:{-1.f,1.f}) {
+            const float width=size[0],height=size[1],transform[]={scale*signX,scale*signY,pan,-pan};
+            const float clip[]={width*.15f,height*.2f,width*.7f,height*.85f};
+            // Independent former-draw oracle: transform each feature, then intersect its expanded rectangle
+            // with the fallback clip and physically visible ground. No grid/cell code participates here.
+            const auto visible=[&](const DrawBatch& b) {
+                if(!b.bounded)return true;
+                const float x0=(b.bounds[0]*transform[0]+transform[2]+1)*width/2;
+                const float x1=(b.bounds[2]*transform[0]+transform[2]+1)*width/2;
+                const float y0=(b.bounds[1]*transform[1]+transform[3]+1)*height/2;
+                const float y1=(b.bounds[3]*transform[1]+transform[3]+1)*height/2;
+                const float pad=2*b.halfWidthPt*density+1+std::max(std::abs(transform[0]*mesh.quant[0])*width,
+                    std::abs(transform[1]*mesh.quant[1])*height)/65534.f;
+                float a=std::min(x0,x1)-pad,bx=std::max(x0,x1)+pad,c=std::min(y0,y1)-pad,d=std::max(y0,y1)+pad;
+                if(clipped){a=std::max(a,clip[0]);c=std::max(c,clip[1]);bx=std::min(bx,clip[2]);d=std::min(d,clip[3]);}
+                return a<bx&&c<d&&bx>0&&a<width&&(d-height/2)*groundCos+height/2>0&&
+                       (c-height/2)*groundCos+height/2<height;
+            };
+            expected.clear();actual.clear();
+            const auto before=std::chrono::steady_clock::now();
+            for(std::size_t i=0;i<prepared.batches.size();++i)if(visible(prepared.batches[i]))expected.push_back(i);
+            const auto middle=std::chrono::steady_clock::now();
+            const auto view=buildingView(transform,mesh.quant,clipped?clip:nullptr,width,height,density,
+                                         groundCos,prepared.visibility.halfWidth());
+            prepared.visibility.each(view,scratch,[&](std::size_t i){++visited;if(visible(prepared.batches[i]))actual.push_back(i);});
+            const auto after=std::chrono::steady_clock::now();
+            linearUs+=std::chrono::duration<double,std::micro>(middle-before).count();
+            gridUs+=std::chrono::duration<double,std::micro>(after-middle).count();
+            require(actual==expected,"grid dropped/reordered visible stencil, fill or outline");
+            total+=prepared.batches.size();++cases;
+        }
+    }
+    if(requireReduction)require(visited<total,"building grid did not eliminate any per-feature preparation");
+    // Native cell bit winding, shared-edge conservatism, out-of-tile retention and generation replacement.
+    require(DrawCullingGrid::cellsForRect({.01f,.01f,.24f,.24f})==1,"native first cell bit");
+    require(DrawCullingGrid::cellsForRect({.76f,.76f,.99f,.99f})==0x400,"native last cell bit");
+    require(DrawCullingGrid::cellsForRect({.25f,.01f,.25f,.24f})==3,"grid edge lost neighbour");
+    DrawBatch edge{DrawBatch::Kind::Line,0,6,0xff000000,1};edge.bounded=true;edge.bounds={-.1f,.1f,.1f,.2f};
+    PreparedBatches replacement({edge},true);unsigned retained=0;
+    replacement.visibility.each({-2,-2,-1,-1},scratch,[&](std::size_t){++retained;});
+    require(retained==1,"out-of-tile geometry culled");
+    replacement=PreparedBatches({},true);retained=0;
+    replacement.visibility.each({0,0,1,1},scratch,[&](std::size_t){++retained;});
+    require(retained==0,"replaced style retained old grid indices");
+    std::cout<<"building visibility: cases="<<cases<<" candidate_batches="<<visited<<" linear_batches="<<total
+             <<" linear_us="<<linearUs<<" grid_us="<<gridUs<<"; exact visible order preserved\n";
 }
 }
 int main(int argc,char** argv){try{
@@ -66,6 +129,7 @@ int main(int argc,char** argv){try{
     const auto raw=bytes(argv[2]);const auto chapter=readTileChapter(raw.data(),raw.size(),142);require(!chapter.empty(),"real building chapter missing");
     const auto topology=iosmaps::building_topology(chapter.data(),chapter.size());const auto real=buildFootprintMesh(topology,sheet);
     require(real.rings>0&&real.segments>0,"real footprint content missing");roundtrip(real,argv[3]);
+    checkBuildingVisibility(mesh,false);checkBuildingVisibility(real,true);
     // Actual source roads must pass the native absent=true/interval/component-rank owner used by label workers.
     const auto roadBytes=bytes(argv[4]);const auto roadSource=decodeVectorTile(roadBytes.data(),roadBytes.size(),15);
     const auto roadMesh=buildRoadMesh(roadSource,sheet,15);unsigned eligible=0;
