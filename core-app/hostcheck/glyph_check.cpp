@@ -3,11 +3,33 @@
 // GPU/SDF/actual text are exercised by the Android platform test and real map tour, not simulated here.
 #include "glyph_policy.hpp"
 #include "glyph_sdf.hpp"
+#include "label_slots.hpp"
 #include <iostream>
 #include <stdexcept>
 using namespace iosmaps::core;
 void require(bool ok,const char* why){if(!ok)throw std::runtime_error(why);}
 int main(){try{
+    // Purpose: preserve GPU quad identities while eliminating linear searches in production label placement.
+    // Invocation: existing host glyph suite. Contract: exercise exhaustion, immediate reuse, churn and frame resets.
+    // Verification: compare each chosen index against an independent authoritative occupancy array.
+    std::array<bool,4096> occupied{};FreeLabelSlots<4096> slots;
+    slots.reset([&](unsigned i){return occupied[i];});
+    for(unsigned i=0;i<occupied.size();++i){require(slots.take()==i,"slot initial order");occupied[i]=true;}
+    require(slots.size()==0,"slot exhaustion count");
+    for(unsigned i=0;i<occupied.size();i+=2){occupied[i]=false;slots.release(i);}
+    std::uint32_t random=7;std::size_t scanVisits=0;
+    for(unsigned step=0;step<20000;++step){
+        random=random*1664525u+1013904223u;
+        const unsigned index=random%occupied.size();
+        if(occupied[index]){occupied[index]=false;slots.release(index);}
+        else if(slots.size()){
+            unsigned expected=0;while(occupied[expected]){++expected;++scanVisits;}++scanVisits;
+            const auto actual=slots.take();require(actual==expected,"slot reuse changed glyph index");occupied[actual]=true;
+        }
+        if(step%127==0){slots.reset([&](unsigned i){return occupied[i];});
+            require(slots.size()==std::size_t(std::count(occupied.begin(),occupied.end(),false)),"slot frame reset count");}
+    }
+    std::cout<<"label slots: exact lowest-index parity over20000 transitions; reference scan visits="<<scanVisits<<'\n';
     require(glyphBucket(10)==16&&glyphBucket(31.99f)==16&&glyphBucket(32)==32&&glyphBucket(63.99f)==48&&
         glyphBucket(64)==64&&glyphBucket(95.99f)==64&&glyphBucket(96)==96&&glyphBucket(160)==128,"native size buckets");
     FrameGlyphCache<int> cache;int rasters=0;std::vector<std::string> erased;

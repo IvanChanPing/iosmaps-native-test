@@ -195,6 +195,11 @@ bool VkLabels::prepare(VkCommandBuffer cmd,unsigned slot,std::uint64_t frame,con
         }}}
     if(!width||!height)return true;
     if(layoutChanged){
+    // Purpose: remove repeated4096-slot scans from the measured label-preparation hotspot.
+    // Invocation: after expired fades release their quads, once per actual layout.
+    // Contract: same lowest free slot and capacity decisions; shrinking units return slots immediately.
+    // Verification: production FreeLabelSlots parity/exhaustion tests; phone timing measures total effect.
+    freeSlots_.reset([&](unsigned index){return quads_[index].used;});
     const float boundedZoom=std::clamp(cameraZoom,0.f,23.f);
     const int zoom=int(std::floor(boundedZoom));const float zoomFraction=boundedZoom-zoom;
     struct Candidate { const Tile* tile;std::size_t index;unsigned rank; };
@@ -320,8 +325,7 @@ bool VkLabels::prepare(VkCommandBuffer cmd,unsigned slot,std::uint64_t frame,con
             if(!upload(cmd,slot,frame,*q.image,region,stats,error)){if(!error.empty())return false;uploaded=false;break;}regions.push_back(region);}
         if(!uploaded)continue;
         auto found=units_.find(identity);
-        std::size_t free=0;for(const auto& q:quads_)if(!q.used)++free;
-        if(free+(found==units_.end()?0:found->second.quads.size())<quads.size()){if(fading())stats.retry=true;continue;}
+        if(freeSlots_.size()+(found==units_.end()?0:found->second.quads.size())<quads.size()){if(fading())stats.retry=true;continue;}
         auto [unitIt,created]=units_.try_emplace(identity);auto& unit=unitIt->second;
         if(created){++totals.shows;unit.fade.started=clock.now;unit.fade.advance(0,cameraZoom,totals);
             unit.family=t.family;unit.revision=t.revision;unit.tileAlpha=t.opacity;unit.inheritTile=t.opacity<1;}
@@ -329,8 +333,8 @@ bool VkLabels::prepare(VkCommandBuffer cmd,unsigned slot,std::uint64_t frame,con
             if(unit.inheritTile){unit.family=t.family;unit.revision=t.revision;unit.tileAlpha=std::max(unit.tileAlpha,t.opacity);if(unit.tileAlpha>=1)unit.inheritTile=false;}}
         unit.wanted=true;unit.camera=camera;unit.anchorX=anchorX;unit.anchorY=anchorY;unit.images.clear();
         unit.kind=source.isShield?3:t.style->kind==4?2:source.point?1:0;
-        while(unit.quads.size()>quads.size()){quads_[unit.quads.back()].used=false;unit.quads.pop_back();}
-        while(unit.quads.size()<quads.size())for(unsigned i=0;i<quads_.size();++i)if(!quads_[i].used){quads_[i].used=true;quads_[i].dirty=3;unit.quads.push_back(i);break;}
+        while(unit.quads.size()>quads.size()){const auto i=unit.quads.back();quads_[i].used=false;freeSlots_.release(i);unit.quads.pop_back();}
+        while(unit.quads.size()<quads.size()){const auto i=freeSlots_.take();quads_[i].used=true;quads_[i].dirty=3;unit.quads.push_back(i);}
         for(std::size_t i=0;i<quads.size();++i){const auto& q=quads[i];const auto& r=regions[i];const auto index=unit.quads[i];auto& dest=quads_[index];
             std::array<Vertex,4> packed{};for(int j=0;j<4;++j)packed[j]=vertex(q.x[j],q.y[j],r.x+(j==1||j==2?q.u1:q.u0),r.y+(j>=2?q.v1:q.v0));
             if(std::memcmp(dest.vertices.data(),packed.data(),sizeof(packed))){dest.vertices=packed;dest.dirty=3;}

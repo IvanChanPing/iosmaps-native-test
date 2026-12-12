@@ -9,6 +9,7 @@
 #include "text_engine.hpp"
 #include "glyph_policy.hpp"
 #include "label_draw.hpp"
+#include "label_slots.hpp"
 #include "fade_state.hpp"
 #include "camera.hpp"
 #include <volk.h>
@@ -44,6 +45,7 @@ private:
     struct Unit { LabelFade fade;bool wanted=false,inheritTile=false;CameraState camera;TileKey family;std::uint64_t revision=0;float tileAlpha=1,anchorX=0,anchorY=0;std::vector<unsigned> quads;
         std::vector<std::string> images;unsigned kind=0; };
     std::array<QuadSlot,4096> quads_{};
+    FreeLabelSlots<4096> freeSlots_; // rebuilt from quads_.used once per layout; preserves lowest-index allocation
     std::map<std::string,Unit> units_;
     CameraState camera_;
     FrameClock* clock_=nullptr;FadeTotals* totals_=nullptr;
