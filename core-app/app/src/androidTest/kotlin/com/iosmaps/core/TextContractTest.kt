@@ -83,6 +83,15 @@ class TextContractTest {
         val pine=MapTextPlatform.appearance(94,intArrayOf(6,5),5,0,4).order(ByteOrder.LITTLE_ENDIAN)
         pine.position(15*20);pine.int;pine.float;assertEquals(10.5f,pine.float,.001f)
         assertEquals(0xff333333.toInt(),pine.int)
+        // Purpose: catch city-style substitution at the actual native-to-platform appearance boundary.
+        // Invocation: existing Actions Android contract suite, using the shipped Apple appearance asset.
+        // Contract: source4961 is14pt at z13; water6632 is12pt blue, even when rank is zero.
+        // Verification: these assertions fail with the former32pt fallback; device execution requires build.
+        val place=MapTextPlatform.appearance(4961,intArrayOf(6,4),4,0).order(ByteOrder.LITTLE_ENDIAN)
+        place.position(13*20);place.int;place.float;assertEquals(14f,place.float,.001f)
+        val water=MapTextPlatform.appearance(6632,intArrayOf(),3,0).order(ByteOrder.LITTLE_ENDIAN)
+        water.position(13*20);water.int;water.float;assertEquals(12f,water.float,.001f)
+        assertEquals(0xff4892d4.toInt(),water.int)
         for((original,upper) in listOf("New York" to "NEW YORK","Straße" to "STRASSE")) {
             assertArrayEquals(bytes(metadata(requireNotNull(MapTextPlatform.shape(-1,1f,upper,false)))),
                 bytes(metadata(requireNotNull(MapTextPlatform.shape(-1,1f,original,true)))))

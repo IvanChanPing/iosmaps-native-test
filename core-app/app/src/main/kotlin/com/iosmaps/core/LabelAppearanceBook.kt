@@ -126,12 +126,17 @@ internal class LabelAppearanceBook(assets: AssetManager) {
         val attrs = HashMap<Int, Int>()
         for (i in packedAttrs.indices step 2) attrs[packedAttrs[i]] = packedAttrs[i + 1]
         val rank = requestedRank.coerceIn(0, 100)
-        // POIs are source features with their own category/zoom styles. The city rank table applies only
-        // to geographic place names; routing POIs into it selected32pt city text and discarded category ink.
-        val style = if (!point || poi) requestedStyle else when (type) {
+        // Purpose: retain the source-matched geographic style as well as POI category styles.
+        // Invocation: native appearance cache miss after Sheet::match on the feature attributes.
+        // Contract: matched points keep their attributes/conditions; only an unmatched geographic point
+        // uses the legacy rank fallback. VectorKit PointLabelFeature::styleAttributes preserves source pairs.
+        // Visual: neighbourhood/water labels use their own sizes and ink, not a32pt city substitution.
+        // Verification: TextContractTest exercises matched place/water styles and existing POI/street rules.
+        val matched = requestedStyle in 0 until styleCount
+        val style = if (!point || poi || matched) requestedStyle else when (type) {
             2 -> 5199; 187 -> 5302; else -> 4112 + 13 * (rank.coerceIn(2, 13) - 2)
         }
-        if (point && !poi) {
+        if (point && !poi && !matched) {
             attrs.clear()
             for ((k,v) in arrayOf(65537 to 0,65605 to 2,65617 to 0,65536 to 0,5 to 3,65573 to 0,65671 to 0,85 to rank)) attrs[k] = v
             attrs[6] = when(type) { 2 -> 2; 187 -> 187; else -> 3 }
