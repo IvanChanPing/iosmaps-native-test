@@ -8,6 +8,7 @@
 #include <android/native_window.h>
 #include <string>
 #include <functional>
+#include <cstdint>
 
 namespace iosmaps::core {
 // tileCacheDir: folder for built tiles (2026-12-10 build-once disk cache, created if missing); empty = no disk cache.
@@ -15,6 +16,11 @@ void start(AAssetManager* assets, const std::string& device, const std::string& 
            const std::string& tileCacheDir,const std::function<void()>& initializeText);
 void surface(ANativeWindow* window, int width, int height);   // takes ownership of one window reference
 void surfaceGone();
+// Purpose: Callback2 redraw handshake. Invocation: request on UI, await on background only.
+// Contract: subsequent current-generation present, or explicit retirement; no JNI/Activity references retained.
+// Verification: Actions immediate toggle/recreation screenshots reject black map pixels.
+std::uint64_t requestSurfaceRedraw();
+void awaitSurfaceRedraw(std::uint64_t ticket);
 std::string status();
 std::string awaitStatus(const std::string& previous);   // background only; latest changed snapshot while resumed
 void networkChanged();   // the default network became usable: a load waiting to retry tries again now

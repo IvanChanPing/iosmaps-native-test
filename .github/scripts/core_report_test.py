@@ -12,6 +12,16 @@ from core_collect import command
 
 
 class ReportTest(unittest.TestCase):
+    def test_build35_real_black_recreation_frames(self):
+        # Purpose: regress actual CI35 black frames through the reporter on Actions, not fabricated pixel data.
+        # Contract: unchanged screenshots and original phase/frame receipt lines; missing historical images stay errors.
+        root = Path(__file__).parent / "fixtures" / "core-toggle-build35"
+        result = analyze((root / "logcat.txt").read_text(), root)
+        black = [error for error in result["errors"] if "black map frame" in error]
+        self.assertEqual(len(black), 2)
+        for name in ("markings-off", "buildings-3d"):
+            self.assertTrue(any(error.startswith(f"{name} moving: black map frame") for error in black))
+
     def test_cache_identity_change_and_reuse(self):
         manifest = "manifest parsed style=1 version=100 roads version=100 stylesheet=sheet.styl"
         warm = [manifest]

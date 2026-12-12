@@ -22,7 +22,7 @@ namespace {
 JavaVM* vm=nullptr; jclass platform=nullptr;jobject textAssets=nullptr;
 jmethodID bootMethod=nullptr,appearanceMethod=nullptr,rasterMethod=nullptr,shieldMethod=nullptr;
 jmethodID shapeMethod=nullptr,glyphMethod=nullptr,bitmapClose=nullptr;
-jfieldID runMetadata=nullptr,bitmapLow=nullptr,bitmapHigh=nullptr,bitmapMetrics=nullptr;
+jfieldID bitmapLow=nullptr,bitmapHigh=nullptr,bitmapMetrics=nullptr;
 int sourceStyleCount=0;
 int rasterPadding=0;
 std::atomic<std::size_t> rasterCount{0};
@@ -85,25 +85,23 @@ struct Runs {
 
 std::shared_ptr<const Word> shapeRun(JNIEnv* e,const std::string& key,int font,float stretch,const std::string& text,bool upper,bool& made){
     return runs.get(key,[&]()->std::shared_ptr<const Word>{
-        auto input=managed(e,text);auto result=e->CallStaticObjectMethod(platform,shapeMethod,font,stretch,input,upper?JNI_TRUE:JNI_FALSE);
-        e->DeleteLocalRef(input);checked(e,"platform shape run");if(!result)return {};
-        auto packet=e->GetObjectField(result,runMetadata);checked(e,"run metadata");
+        auto input=managed(e,text);auto packet=e->CallStaticObjectMethod(platform,shapeMethod,font,stretch,input,upper?JNI_TRUE:JNI_FALSE);
+        e->DeleteLocalRef(input);checked(e,"platform shape run");if(!packet)return {};
         const auto size=e->GetDirectBufferCapacity(packet);const auto* data=static_cast<const std::uint8_t*>(e->GetDirectBufferAddress(packet));
         if(!data||size<32)throw std::runtime_error("run metadata header");
         auto u32=[&](unsigned off){std::uint32_t v;std::memcpy(&v,data+off,4);return v;};
         auto f32=[&](unsigned off){float v;std::memcpy(&v,data+off,4);if(!std::isfinite(v))throw std::runtime_error("run float");return v;};
         const auto count=u32(4),cuts=u32(8);
-        if(u32(0)!=0x314e5552||count<1||count>4096||cuts<2||cuts>4097||size!=32+cuts*4ull+count*16ull||u32(28)>1)
+        if(u32(0)!=0x314e5552||count<1||count>4096||cuts<2||cuts>4097||size!=32+cuts*4ull+count*16ull||u32(28)!=0)
             throw std::runtime_error("run metadata bounds");
         auto out=std::make_shared<Word>();out->key=key;out->stretch=stretch;out->advance=f32(12);out->lineHeight=f32(16);
-        out->baseline=f32(20);out->legacy=u32(28)==1;out->height=int(std::ceil(out->lineHeight));
+        out->baseline=f32(20);out->height=int(std::ceil(out->lineHeight));
         if(out->advance<=0||out->lineHeight<=0||out->lineHeight>256)throw std::runtime_error("run metrics");
         for(unsigned i=0;i<cuts;++i){const auto cut=f32(32+i*4);
             if(cut<0||(!out->cuts.empty()&&cut<=out->cuts.back()))throw std::runtime_error("run cuts");out->cuts.push_back(cut);}
         if(out->cuts.front()!=0||std::abs(out->cuts.back()-out->advance)>.01f)throw std::runtime_error("run advance");
         for(unsigned i=0;i<count;++i){const auto off=32+cuts*4+i*16;out->glyphs.push_back({u32(off),u32(off+4),f32(off+8),f32(off+12)});}
-        out->managed=std::make_shared<ManagedRun>();out->managed->value=e->NewGlobalRef(result);checked(e,"retain shaped run");
-        e->DeleteLocalRef(packet);e->DeleteLocalRef(result);++wordCount;return out;
+        e->DeleteLocalRef(packet);++wordCount;return out;
     },made);
 }
 struct ShieldRecipe { int background,font;float height;std::uint32_t fill,halo;float x,baseline;int caption; };
@@ -176,10 +174,8 @@ void initTextBridge(JNIEnv* e,jobject assets){
     bootMethod=e->GetStaticMethodID(platform,"boot","(Landroid/content/res/AssetManager;)I");
     appearanceMethod=e->GetStaticMethodID(platform,"appearance","(I[III)Ljava/nio/ByteBuffer;");
     rasterMethod=e->GetStaticMethodID(platform,"raster","(IFLjava/lang/String;IZ)Ljava/nio/ByteBuffer;");checked(e,"text method signatures");
-    shapeMethod=e->GetStaticMethodID(platform,"shape","(IFLjava/lang/String;Z)Lcom/iosmaps/core/ShapedText;");
-    glyphMethod=e->GetStaticMethodID(platform,"rasterGlyph","(Lcom/iosmaps/core/ShapedText;IIIFII)Lcom/iosmaps/core/GlyphBitmap;");
-    auto runClass=e->FindClass("com/iosmaps/core/ShapedText");checked(e,"shaped run class");
-    runMetadata=e->GetFieldID(runClass,"metadata","Ljava/nio/ByteBuffer;");e->DeleteLocalRef(runClass);
+    shapeMethod=e->GetStaticMethodID(platform,"shape","(IFLjava/lang/String;Z)Ljava/nio/ByteBuffer;");
+    glyphMethod=e->GetStaticMethodID(platform,"rasterGlyph","(IIIFII)Lcom/iosmaps/core/GlyphBitmap;");
     auto bitmapClass=e->FindClass("com/iosmaps/core/GlyphBitmap");checked(e,"glyph bitmap class");
     bitmapLow=e->GetFieldID(bitmapClass,"low","Landroid/graphics/Bitmap;");bitmapHigh=e->GetFieldID(bitmapClass,"high","Landroid/graphics/Bitmap;");
     bitmapMetrics=e->GetFieldID(bitmapClass,"metrics","[F");bitmapClose=e->GetMethodID(bitmapClass,"close","()V");
@@ -192,7 +188,6 @@ void initializeTextWorker(){
     sourceStyleCount=e->CallStaticIntMethod(platform,bootMethod,textAssets);checked(e,"text assets initialization");
     diag::log("text engine ready styles=%d textFormat=RG8 artworkFormat=RGBA8",sourceStyleCount);
 }
-ManagedRun::~ManagedRun(){if(value){Environment attachment;attachment.env->DeleteGlobalRef(value);}}
 int glyphPadding(){return rasterPadding;}
 void configureGlyphRaster(int padding){
     if(padding<1||padding>32)throw std::runtime_error("glyph padding configuration");rasterPadding=padding;
@@ -200,7 +195,7 @@ void configureGlyphRaster(int padding){
 }
 std::size_t glyphRasterCount(){return rasterCount.load();}
 std::string glyphKey(const Word& run,const PositionedGlyph& glyph,int bucket){
-    return run.legacy?"compat:"+run.key:"glyph:"+std::to_string(glyph.font)+":"+std::to_string(glyph.id)+":"+
+    return "glyph:"+std::to_string(glyph.font)+":"+std::to_string(glyph.id)+":"+
         std::to_string(bucket)+":"+std::to_string(bits(run.stretch));
 }
 namespace {
@@ -215,10 +210,10 @@ struct BitmapLock {
     }
     ~BitmapLock(){if(data)AndroidBitmap_unlockPixels(env,bitmap);}
 };
-void rasterGlyph(JNIEnv* e,const std::shared_ptr<const Word>& run,PositionedGlyph glyph,int bucket,Word& image){
+void rasterGlyph(JNIEnv* e,float stretch,PositionedGlyph glyph,int bucket,Word& image){
     if(rasterPadding==0)throw std::runtime_error("glyph renderer not configured");
     const int ss=4; // VectorKit24B156 LabelManagerC2,0x1b68a8204 stores4 at renderer+0x68.
-    auto packet=e->CallStaticObjectMethod(platform,glyphMethod,run->managed->value,int(glyph.font),int(glyph.id),bucket,run->stretch,ss,rasterPadding);
+    auto packet=e->CallStaticObjectMethod(platform,glyphMethod,int(glyph.font),int(glyph.id),bucket,stretch,ss,rasterPadding);
     checked(e,"platform glyph raster");if(!packet)throw std::runtime_error("missing glyph bitmap");
     struct Close { JNIEnv* e;jobject value;~Close(){e->CallVoidMethod(value,bitmapClose);if(e->ExceptionCheck()){e->ExceptionDescribe();e->ExceptionClear();}} } close{e,packet};
     auto low=e->GetObjectField(packet,bitmapLow);auto high=e->GetObjectField(packet,bitmapHigh);
@@ -254,23 +249,23 @@ void rasterGlyph(JNIEnv* e,const std::shared_ptr<const Word>& run,PositionedGlyp
 // waking the existing core condition variable. Evicted queued cells cannot reinsert themselves into the cache.
 // Verification: Actions cache-bound/raster counters and still-frame tour, existing bounded upload diagnostics.
 struct GlyphWorker {
-    struct Job { std::shared_ptr<GlyphCell> cell;std::shared_ptr<const Word> run;PositionedGlyph glyph;int bucket; };
+    struct Job { std::shared_ptr<GlyphCell> cell;float stretch;PositionedGlyph glyph;int bucket; };
     std::mutex mutex;std::condition_variable wake;std::deque<Job> jobs;
     GlyphWorker(){std::thread([this]{Environment attachment;auto* e=attachment.env;
         for(;;){Job job;{std::unique_lock<std::mutex> guard(mutex);wake.wait(guard,[&]{return !jobs.empty();});job=std::move(jobs.front());jobs.pop_front();}
             if(e->PushLocalFrame(16)!=JNI_OK){if(e->ExceptionCheck())e->ExceptionClear();job.cell->state.store(2,std::memory_order_release);textRasterReady();continue;}
-            try{rasterGlyph(e,job.run,job.glyph,job.bucket,job.cell->image);job.cell->state.store(1,std::memory_order_release);}
+            try{rasterGlyph(e,job.stretch,job.glyph,job.bucket,job.cell->image);job.cell->state.store(1,std::memory_order_release);}
             catch(const std::exception& failure){if(e->ExceptionCheck()){e->ExceptionDescribe();e->ExceptionClear();}
-                diag::log("glyph raster failed bucket=%d legacy=%d reason=%s",job.bucket,job.run->legacy?1:0,failure.what());job.cell->state.store(2,std::memory_order_release);}
+                diag::log("glyph raster failed bucket=%d reason=%s",job.bucket,failure.what());job.cell->state.store(2,std::memory_order_release);}
             e->PopLocalFrame(nullptr);textRasterReady();
         }}).detach();}
 };
 }
-std::shared_ptr<GlyphCell> requestGlyph(std::shared_ptr<const Word> run,PositionedGlyph glyph,int bucket){
+std::shared_ptr<GlyphCell> requestGlyph(const Word& run,PositionedGlyph glyph,int bucket){
     static auto* worker=new GlyphWorker; // process-owned; no Activity/Surface lifetime or destructor race
     std::lock_guard<std::mutex> guard(worker->mutex);if(worker->jobs.size()>=256)return {};
-    auto cell=std::make_shared<GlyphCell>();cell->image.key=glyphKey(*run,glyph,bucket);
-    worker->jobs.push_back({cell,std::move(run),glyph,bucket});worker->wake.notify_one();return cell;
+    auto cell=std::make_shared<GlyphCell>();cell->image.key=glyphKey(run,glyph,bucket);
+    worker->jobs.push_back({cell,run.stretch,glyph,bucket});worker->wake.notify_one();return cell;
 }
 // Purpose: prepare only source-visible font variants once before publishing a tile, including disk restores.
 // Invocation: both core local-worker Build/Load paths. Contract: source digest/count gate, immutable shared

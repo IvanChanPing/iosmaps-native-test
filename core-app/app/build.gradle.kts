@@ -25,7 +25,7 @@ android {
 
     defaultConfig {
         applicationId = "com.iosmaps.core"
-        minSdk = 29          // Vulkan 1.1 is required on 64-bit devices from Android 10 (API 29)
+        minSdk = 31          // Android 12: public per-glyph shaping/drawing; the native engine requires Vulkan 1.1.
         targetSdk = 36
         versionCode = 1
         versionName = "0.1"

@@ -106,7 +106,6 @@ class MainActivity : ComponentActivity() {
             note.readLines().take(80).forEach { NativeCore.log("javacrash $it") }
             note.delete()
         }
-        if (Build.VERSION.SDK_INT < 30) return
         val prefs = getSharedPreferences("exitinfo", MODE_PRIVATE)
         val seen = prefs.getLong("lastTimestamp", 0L)
         val exits = getSystemService(ActivityManager::class.java).getHistoricalProcessExitReasons(null, 0, 5)
@@ -192,12 +191,18 @@ private fun CoreScreen() {
             SurfaceView(context).apply {
                 contentDescription = "Map"
                 setOnTouchListener { view, event -> forwardTouch(event); if (event.actionMasked == MotionEvent.ACTION_UP) view.performClick(); true }
-                holder.addCallback(object : SurfaceHolder.Callback {
+                // Purpose: synchronize new/resized map content with the window instead of declaring it ready at once.
+                // Contract: Callback2 completes off UI after native present/retirement; no snapshot or visible overlay.
+                // Verification: Actions retains immediate toggle/recreate captures and rejects black map regions.
+                holder.addCallback(object : SurfaceHolder.Callback2 {
                     override fun surfaceCreated(holder: SurfaceHolder) {}
                     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) =
                         NativeCore.surface(holder.surface, width, height)
                     // Blocks until the native render thread has let go of the surface (Android surface contract).
                     override fun surfaceDestroyed(holder: SurfaceHolder) = NativeCore.surfaceGone()
+                    override fun surfaceRedrawNeeded(holder: SurfaceHolder) = Unit // API31+ invokes the async override
+                    override fun surfaceRedrawNeededAsync(holder: SurfaceHolder, drawingFinished: Runnable) =
+                        NativeCore.redrawSurface(drawingFinished)
                 })
             }
         })

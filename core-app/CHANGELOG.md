@@ -4,6 +4,9 @@ Fresh C++ + Compose map app (applicationId com.iosmaps.core). Branch codex/nativ
 projects/iosmaps-core/JOURNAL.md on the build box. Times UTC.
 
 ## 2026-12-11
+- 2026-12-11 23:42 UTC — Source candidate replaces retained word pixels with API31+ real glyph/font identity, bounded frame LRU, fence-safe atlas retirement and pinned EDTAA3 RG8 coverage/SDF; API29-30 keeps bounded MeasuredText whole-run compatibility. Preserve artwork/fonts and minSdk29; compilation and runtime acceptance await owner relay Actions.
+- 2026-12-11 23:42 UTC — Review3/5/6 move asset hashes to CI, parse appearance JSON once and apply case inside shared producer shaping. Source-only parsing/size/whitespace checks passed; no new compiled artifact or release.
+- 2026-12-11 23:42 UTC — Correct requested-family fallback readiness/drawing to manifest source availability after build34 CI48888732253 failed only gesture coverage; preserve original thresholds. Build34 tour107/352 identities and0still drops are historical results; the corrected glyph/coverage candidate is not runtime-accepted.
 - 2026-12-11 22:07 UTC — Source candidate replaces translated label owners with fresh spec-driven shared RG8 text, process word cache and core-load font/asset boot; compilation/render acceptance awaits owner relay and Actions.
 - 2026-12-11 22:07 UTC — Integrate original Apple POI/category artwork and shield backgrounds with separate RG8 route captions; retain890shield IDs/761unique crops and explicit unavailable variants, without a worldwide/pixel parity claim.
 - 2026-12-11 22:07 UTC — Preserve libtess2 Include paths for CMake and host CI compilation after run48865648673 stopped before APK/tour; no new compiled or runtime result claimed.

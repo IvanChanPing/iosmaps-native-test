@@ -1,6 +1,5 @@
 package com.iosmaps.core
 
-import android.annotation.TargetApi
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
@@ -17,11 +16,10 @@ import kotlin.math.ceil
 import kotlin.math.floor
 
 /** Purpose: return shaped source glyph IDs/positions/fonts, independently of any raster or atlas residency.
- * Invocation: MapTextPlatform behind SDK>=31 only. Contract: Android selects fallback fonts and shapes each bidi
+ * Invocation: MapTextPlatform on every supported Android12+ device. Contract: Android selects fallback fonts and shapes each bidi
  * run once at32px; native tiles retain metadata, while frame-owned glyph caches select the raster-size bucket.
  * Visual: public platform glyph outlines and original colour glyphs; no substitute text/art.
- * Verification: Actions API31+ platform assertions and map tour. API29-30 never load this implementation. */
-@TargetApi(31)
+ * Verification: Actions platform assertions, including colour glyphs, and map tour. */
 internal object PlatformGlyphs {
     private val nextFont = AtomicInteger()
     private val fontIds = ConcurrentHashMap<Font, Int>()

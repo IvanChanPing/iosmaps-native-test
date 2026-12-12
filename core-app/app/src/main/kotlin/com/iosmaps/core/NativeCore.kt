@@ -39,6 +39,19 @@ object NativeCore {
     external fun surface(surface: Surface, width: Int, height: Int)
     /** Surface going away; returns after the render thread released it. */
     external fun surfaceGone()
+    /** Purpose: join Vulkan redraw to window synchronization without blocking UI.
+     * Invocation: Callback2 after surfaceChanged; issue ticket before scheduling the waiter.
+     * Contract: one temporary waiter per outstanding callback; presentation/retirement releases it, no polling.
+     * Verification: Actions immediate toggle/recreate PNG gate. */
+    fun redrawSurface(drawingFinished: Runnable) {
+        val ticket = requestSurfaceRedraw()
+        if (ticket == 0L) { drawingFinished.run(); return }
+        thread(name = "surface-redraw", isDaemon = true) {
+            try { awaitSurfaceRedraw(ticket) } finally { drawingFinished.run() }
+        }
+    }
+    private external fun requestSurfaceRedraw(): Long
+    private external fun awaitSurfaceRedraw(ticket: Long)
     /** Purpose: display-only lane/crosswalk switch; no geometry or network changes.
      * Invocation: restored preferences or the labelled map control. Contract: short native event/wake only.
      * Verification: Actions real toggle clicks and submitted detail counters. */

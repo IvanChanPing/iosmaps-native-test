@@ -1,0 +1,35 @@
+12-12 00:01:07.699  5941  5941 I coreci  : TOUR_START
+12-12 00:05:34.830  5955  6006 I coreci  : TOUR_BEGIN markings-off revisit=0 rect=0,0,1440,3120
+12-12 00:05:35.289  5955  6014 I iosmapscore: frame presented with scene vertices=208680 batches=3133 tiles=8 extent=1440x3120
+12-12 00:05:35.289  5955  6014 I iosmapscore: markings presented visible=0 lanes=0 crosswalks=0
+12-12 00:05:35.289  5955  6014 I iosmapscore: buildings presented oblique=0 triangles=0
+12-12 00:05:35.780  5955  5955 I iosmapscore: lifecycle resumed=0 seq=139
+12-12 00:05:35.814  5955  6014 I iosmapscore: vk surface detached retained tiles=190
+12-12 00:05:35.814  5955  6014 I iosmapscore: render surface released
+12-12 00:05:36.015  5955  5955 I iosmapscore: lifecycle resumed=1 seq=140
+12-12 00:05:36.360  5955  5955 I iosmapscore: surface 1440x2892 window=0x782dc333fd50
+12-12 00:05:36.592  5955  6014 I iosmapscore: vk surface attached retained tiles=190
+12-12 00:05:36.977  5955  6014 I iosmapscore: frame presented with scene vertices=202473 batches=2964 tiles=8 extent=1440x2892
+12-12 00:05:36.977  5955  6014 I iosmapscore: buildings presented oblique=0 triangles=0
+12-12 00:05:38.488  5955  6006 I coreci  : TOUR_STILL markings-off camera=16.004,0.2945087,0.375885
+12-12 00:05:47.104  5955  6006 I coreci  : TOUR_END markings-off camera=16.004,0.2945087,0.375885
+12-12 00:05:58.244  5955  6006 I coreci  : TOUR_BEGIN buildings-3d revisit=0 rect=0,144,1440,3036
+12-12 00:05:58.567  5955  6014 I iosmapscore: buildings presented oblique=1 triangles=28017
+12-12 00:05:58.577  5955  6014 I iosmapscore: buildings presented oblique=1 triangles=28017
+12-12 00:05:59.463  5955  6014 I iosmapscore: frame presented with scene vertices=283281 batches=796 tiles=8 extent=1440x2892
+12-12 00:05:59.597  5955  5955 I iosmapscore: lifecycle resumed=0 seq=151
+12-12 00:05:59.959  5955  6014 I iosmapscore: buildings presented oblique=1 triangles=28017
+12-12 00:06:00.321  5955  6014 I iosmapscore: vk surface detached retained tiles=192
+12-12 00:06:00.321  5955  6014 I iosmapscore: render surface released
+12-12 00:06:00.386  5955  5955 I iosmapscore: lifecycle resumed=1 seq=152
+12-12 00:06:00.641  5955  5955 I iosmapscore: surface 1440x2892 window=0x782dc33c3d30
+12-12 00:06:01.013  5955  6014 I iosmapscore: vk surface attached retained tiles=192
+12-12 00:06:01.206  5955  6014 I iosmapscore: frame presented with scene vertices=440340 batches=944 tiles=12 extent=1440x2892
+12-12 00:06:01.206  5955  6014 I iosmapscore: buildings presented oblique=1 triangles=48030
+12-12 00:06:02.449  5955  6014 I iosmapscore: frame presented with scene vertices=482607 batches=1275 tiles=12 extent=1440x2892
+12-12 00:06:02.450  5955  6014 I iosmapscore: buildings presented oblique=1 triangles=48030
+12-12 00:06:03.386  5955  6006 I coreci  : TOUR_STILL buildings-3d camera=16.004,0.2945087,0.375885
+12-12 00:06:03.453  5955  6014 I iosmapscore: frame presented with scene vertices=610884 batches=1365 tiles=18 extent=1440x2892
+12-12 00:06:03.896  5955  6014 I iosmapscore: buildings presented oblique=1 triangles=66734
+12-12 00:06:11.987  5955  6006 I coreci  : TOUR_END buildings-3d camera=16.004,0.2945087,0.375885
+12-12 00:15:32.165  5955  6006 I coreci  : TOUR_DONE pid=5955

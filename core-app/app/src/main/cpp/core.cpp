@@ -13,8 +13,8 @@
 #include "vk_renderer.hpp"
 #include "vmp4.hpp"
 #include <android/configuration.h>
+#include <android/thermal.h>
 #include <dirent.h>
-#include <dlfcn.h>
 #include <fcntl.h>
 #include <openssl/sha.h>
 #include <pthread.h>
@@ -72,6 +72,17 @@ double msSince(Clock::time_point t) { return std::chrono::duration<double, std::
 
 std::mutex mutex;
 std::condition_variable changed, released, statusChanged;
+std::condition_variable surfaceRedrawn;
+std::uint64_t surfaceGeneration = 0, redrawRequested = 0, redrawCompleted = 0; // guarded by mutex
+// Purpose: central redraw completion gate for frame/retirement/error paths; caller holds mutex.
+// Contract: monotonic tickets, explicit reason, no timeout. Verification: uploaded receipts and Actions pixels.
+void completeSurfaceRedrawLocked(std::uint64_t ticket, const char* reason) {
+    if (ticket <= redrawCompleted) return;
+    redrawCompleted = ticket;
+    diag::log("surface redraw complete ticket=%llu generation=%llu reason=%s", static_cast<unsigned long long>(ticket),
+              static_cast<unsigned long long>(surfaceGeneration), reason);
+    surfaceRedrawn.notify_all();
+}
 bool started = false;
 bool renderRunning = false;   // the render thread exists (guarded by mutex)
 // Status (guarded by mutex).
@@ -162,6 +173,7 @@ void fail(const std::string& what) {
     diag::log("ERROR %s", what.c_str());
     std::lock_guard<std::mutex> l(mutex);
     errorLine = what; stage = "failed";
+    completeSurfaceRedrawLocked(redrawRequested, "error");
     publishStatusLocked();
 }
 
@@ -833,21 +845,14 @@ std::string threadCpu(std::map<int, double>& last, double seconds) {
     }
     return out.empty() ? "idle" : out;
 }
-// Thermal status (AThermal, API 30+) looked up at run time: minSdk is 29. -1 = not available.
+// Purpose: read platform thermal diagnostics on every supported Android12+ device.
+// Invocation: existing five-second render summary. Contract: typed NDK API; acquire/release stay on the
+// render owner, with null-manager failure reported as before. Verification: Actions startup/tour diagnostics.
 struct Thermal {
-    void* manager = nullptr;
-    int (*status)(void*) = nullptr;
-    float (*headroom)(void*, int) = nullptr;
-    Thermal() {
-        void* lib = dlopen("libandroid.so", RTLD_NOW);
-        if (!lib) return;
-        const auto acquire = reinterpret_cast<void* (*)()>(dlsym(lib, "AThermal_acquireManager"));
-        status = reinterpret_cast<int (*)(void*)>(dlsym(lib, "AThermal_getCurrentThermalStatus"));
-        headroom = reinterpret_cast<float (*)(void*, int)>(dlsym(lib, "AThermal_getThermalHeadroom"));
-        if (acquire) manager = acquire();
-    }
-    int now() const { return manager && status ? status(manager) : -1; }
-    float room() const { return manager && headroom ? headroom(manager, 0) : -1.f; }
+    AThermalManager* manager = AThermal_acquireManager();
+    ~Thermal() { if(manager) AThermal_releaseManager(manager); }
+    int now() const { return manager ? int(AThermal_getCurrentThermalStatus(manager)) : -1; }
+    float room() const { return manager ? AThermal_getThermalHeadroom(manager, 0) : -1.f; }
 };
 
 // Results the render thread cannot use (no renderer): their tiles go back to None and reload from disk when wanted again.
@@ -907,6 +912,7 @@ void renderLoop() {
         ANativeWindow* newWindow = nullptr;
         ANativeWindow* oldWindow = nullptr;   // replaced window; released after the renderer that used it is gone
         bool takeResize = false, takeGone = false;
+        std::uint64_t frameGeneration = 0, frameRedrawTicket = 0;
         {
             std::unique_lock<std::mutex> l(mutex);
             // Purpose: retain the presented map without planning/sorting/GPU work while idle, while preserving CI's
@@ -931,6 +937,8 @@ void renderLoop() {
             takeResize = resized; resized = false;
             takeGone = goneRequested; goneRequested = false;
             dirty = false;
+            frameGeneration = surfaceGeneration;
+            frameRedrawTicket = redrawRequested;
             for (auto& b : built) pendingUploads.push_back(std::move(b));   // results move to this thread
             built.clear();
         }
@@ -944,6 +952,7 @@ void renderLoop() {
             if (currentWindow) ANativeWindow_release(currentWindow);
             currentWindow = nullptr;
             goneDone = true;
+            completeSurfaceRedrawLocked(redrawRequested, "detached");
             released.notify_all();
             diag::log("render surface released");
             redraw = false;
@@ -1207,6 +1216,8 @@ void renderLoop() {
         // show this camera; treating it as presented would compare rectangles from two different views as stationary.
         {
             std::lock_guard<std::mutex> lock(mutex);
+            if (frameGeneration == surfaceGeneration && !goneRequested)
+                completeSurfaceRedrawLocked(frameRedrawTicket, "presented");
             for(const auto& id:shown){auto it=store.find(id);if(it==store.end()||!it->second.waiting)continue;
                 it->second.waiting=false;const double waited=msSince(it->second.wantedSince);++secShown;secWaitMax=std::max(secWaitMax,waited);
                 if(waited>1000&&slowLogs<10){++slowLogs;diag::log("slow tile %s on screen after ms=%.0f builds=%u",tileName(id).c_str(),waited,it->second.builds);}
@@ -1417,6 +1428,8 @@ void surface(ANativeWindow* window, int width, int height) {
         ANativeWindow_release(window);
         return;
     }
+    ++surfaceGeneration;
+    completeSurfaceRedrawLocked(redrawRequested, "superseded");
     if (window == currentWindow || window == pendingWindow) {
         ANativeWindow_release(window);   // same window: only the size changed
         resized = true;
@@ -1430,6 +1443,7 @@ void surface(ANativeWindow* window, int width, int height) {
 void surfaceGone() {
     std::unique_lock<std::mutex> l(mutex);
     if (!renderRunning || (!currentWindow && !pendingWindow)) return;
+    ++surfaceGeneration; // invalidate any in-flight acknowledgement before requesting actual release
     goneRequested = true; goneDone = false;
     changed.notify_all();
     // Android: after surfaceDestroyed returns the surface must not be touched, so this waits for the real release (no
@@ -1437,6 +1451,25 @@ void surfaceGone() {
     // in teardown have no timeout (a hung GPU would hang here, which is logged every second, rather than use a dead surface).
     for (int seconds = 1; !released.wait_for(l, std::chrono::seconds(1), [] { return goneDone; }); ++seconds)
         diag::log("surfaceGone still waiting for the render thread (%d s)", seconds);
+}
+
+std::uint64_t requestSurfaceRedraw() {
+    std::lock_guard<std::mutex> lock(mutex);
+    if (!renderRunning || goneRequested || (!currentWindow && !pendingWindow)) {
+        diag::log("surface redraw skipped: no live render surface");
+        return 0;
+    }
+    const auto ticket = ++redrawRequested;
+    dirty = true;
+    changed.notify_all();
+    diag::log("surface redraw requested ticket=%llu generation=%llu", static_cast<unsigned long long>(ticket),
+              static_cast<unsigned long long>(surfaceGeneration));
+    return ticket;
+}
+
+void awaitSurfaceRedraw(std::uint64_t ticket) {
+    std::unique_lock<std::mutex> lock(mutex);
+    surfaceRedrawn.wait(lock, [&] { return redrawCompleted >= ticket; });
 }
 
 std::string status() {

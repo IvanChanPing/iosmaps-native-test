@@ -34,6 +34,15 @@ extern "C" JNIEXPORT void JNICALL Java_com_iosmaps_core_NativeCore_surface(JNIEn
 
 extern "C" JNIEXPORT void JNICALL Java_com_iosmaps_core_NativeCore_surfaceGone(JNIEnv*, jobject) { iosmaps::core::surfaceGone(); }
 
+// Purpose: Callback2 scalar ticket bridge. Invocation: UI request then background wait; no JNI objects retained.
+// Contract: retirement releases waits; Verification: Actions immediate toggle/recreation pixel gate.
+extern "C" JNIEXPORT jlong JNICALL Java_com_iosmaps_core_NativeCore_requestSurfaceRedraw(JNIEnv*, jobject) {
+    return static_cast<jlong>(iosmaps::core::requestSurfaceRedraw());
+}
+extern "C" JNIEXPORT void JNICALL Java_com_iosmaps_core_NativeCore_awaitSurfaceRedraw(JNIEnv*, jobject, jlong ticket) {
+    iosmaps::core::awaitSurfaceRedraw(static_cast<std::uint64_t>(ticket));
+}
+
 extern "C" JNIEXPORT void JNICALL Java_com_iosmaps_core_NativeCore_networkChanged(JNIEnv*, jobject) {
     iosmaps::core::networkChanged();
 }

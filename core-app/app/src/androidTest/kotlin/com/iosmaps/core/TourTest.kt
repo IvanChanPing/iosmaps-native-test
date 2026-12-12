@@ -114,6 +114,13 @@ class TourTest {
         Log.i("coreci", "TOUR_END $name camera=${camera().joinToString(",")}")
     }
 
+    // Purpose: inspect physical toggle separately from retained recreation/moving/still observations.
+    // Contract: immediate system screenshot after checked-state receipt, no delay/readiness hook; collector exports it.
+    // Verification: reporter rejects black pixels in this image as well as both existing phase captures.
+    private fun captureToggle(name: String) {
+        check(device.takeScreenshot(File(context.filesDir, "tour-$name-toggle.png"))) { "toggle screenshot failed" }
+    }
+
     // Purpose: identify Java/UI method stacks behind the existing per-thread CPU measurements.
     // Invocation: AFTER TOUR_DONE, so sampling overhead never enters the named comparison phases.
     // Contract: platform sampling, 8 MiB bound, 1 ms interval, one active pan sequence plus an eight-second still window;
@@ -170,12 +177,14 @@ class TourTest {
                     check(control.isChecked) { "lane/crosswalk option not initially on" }
                     control.click()
                     check(device.wait(Until.hasObject(By.desc("Lanes & crosswalks").checked(false)), 30_000))
+                    captureToggle("markings-off")
                     activity.getScenario().recreate()
                     check(device.wait(Until.hasObject(By.desc("Lanes & crosswalks").checked(false)), 30_000)) { "option did not restore" }
                 }
                 phase("markings-on") {
                     checkNotNull(device.findObject(By.desc("Lanes & crosswalks").pkg(context.packageName))).click()
                     check(device.wait(Until.hasObject(By.desc("Lanes & crosswalks").checked(true)), 30_000))
+                    captureToggle("markings-on")
                 }
                 check(camera() == before) { "switch touches reached the map gesture path" }
                 // Purpose: capture compact roofs/walls and exercise persisted mode through real UI actions.
@@ -184,12 +193,14 @@ class TourTest {
                 phase("buildings-3d") {
                     checkNotNull(device.findObject(By.desc("3D buildings").pkg(context.packageName))).click()
                     check(device.wait(Until.hasObject(By.desc("3D buildings").checked(true)), 30_000))
+                    captureToggle("buildings-3d")
                     activity.getScenario().recreate()
                     check(device.wait(Until.hasObject(By.desc("3D buildings").checked(true)), 30_000))
                 }
                 phase("buildings-2d") {
                     checkNotNull(device.findObject(By.desc("3D buildings").pkg(context.packageName))).click()
                     check(device.wait(Until.hasObject(By.desc("3D buildings").checked(false)), 30_000))
+                    captureToggle("buildings-2d")
                 }
                 check(camera() == before) { "3D switch touches reached map gestures" }
             }

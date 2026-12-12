@@ -1,0 +1,30 @@
+{
+  "purpose": "Actual build35 regression: native frames accepted but recreated Surface is black in immediate captures. Screenshots byte-exact; selected original log lines byte-exact, no fabricated pixels or logs. Original still/toggle captures are not included; missing-image errors are retained and assertions select black-map errors only.",
+  "run": "https://github.com/IvanChanPing/iosmaps-native-test/actions/runs/48900438445",
+  "commit": "7ee1ff18b2bdb9803ebd5856e23fdb9be3e6d51b",
+  "release": "core-48900438445-1-7ee1ff1",
+  "artifact_id": 16585337271,
+  "artifact_zip_sha256": "4f8e1136e7043c59932a7a2fb706cd5a8aeb0788c84b7d5c8dc6a30c8c686198",
+  "files": [
+    {
+      "file": "tour-markings-off-moving.png",
+      "artifact_member": "capture/tour-markings-off-moving.png",
+      "bytes": 91685,
+      "sha256": "6b8ce7fc3826ea061243433d270c5029d35623377470f94a746bf0b8c6b4fe36"
+    },
+    {
+      "file": "tour-buildings-3d-moving.png",
+      "artifact_member": "capture/tour-buildings-3d-moving.png",
+      "bytes": 91587,
+      "sha256": "dde5fa76e753aa985a17143dcfde6f6d2035b321d9ac62e35580682b19a27bb2"
+    },
+    {
+      "file": "logcat.txt",
+      "artifact_member": "capture/logcat4.txt",
+      "selection": "original TOUR_START/TOUR_DONE, original phase BEGIN/STILL/END markers plus PID5955 surface/lifecycle/frame/mode receipts within markings-off/buildings-3d; each line byte-exact and ordered, unrelated log lines omitted",
+      "source_sha256": "98bd9d6c5280527f2bdb88d7f3de5fe36ffb44541eb7caa62bad3fd40541412a",
+      "bytes": 3241,
+      "sha256": "77563f5de7896ece3ca837131cf0b9b3b56570a9b409d4f8a43806913a8530b9"
+    }
+  ]
+}

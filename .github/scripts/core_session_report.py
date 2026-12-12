@@ -160,8 +160,9 @@ def metrics(messages):
 
 def image_fraction(path, rect):
     """Purpose: quantify background-colour pixels in the actual Map area, not system bars or status text.
-    Invocation: both immediate and still PNGs. Contract: crop to visible bounds, inset sides 5%, top 30%, bottom 5%;
+    Invocation: immediate toggle, moving and still PNGs. Contract: crop to visible bounds, inset sides 5%, top 30%, bottom 5%;
     exact #F9F5ED plus RGB tolerance 3 reported separately. This proxy includes legitimately background-coloured land.
+    Black <=3/channel is separate: CI35 lost surfaces are >99% black despite native draw submissions.
     Verification: fixture with known crop and colours; original screenshots preserved for human interpretation.
     """
     with Image.open(path) as source:
@@ -177,8 +178,10 @@ def image_fraction(path, rect):
         target = (249, 245, 237)
         exact = sum(n for n, rgb in colours if rgb == target)
         near = sum(n for n, rgb in colours if max(abs(a - b) for a, b in zip(rgb, target)) <= 3)
+        black = sum(n for n, rgb in colours if max(rgb) <= 3)
         total = crop.width * crop.height
-        return {"file": path.name, "crop": box, "pixels": total, "exact": exact / total, "near": near / total}
+        return {"file": path.name, "crop": box, "pixels": total, "exact": exact / total, "near": near / total,
+                "black": black / total}
 
 
 def analyze(text, directory):
@@ -270,10 +273,17 @@ def analyze(text, directory):
         row["main_cpu_pct_max"] = max((max(v) for key, v in threads.items() if key.endswith(":MAIN")), default=None)
         row["native_threads"] = [t for t in messages if t.startswith("threads cpu %")]
         row["images"] = []
-        for mode in ("moving", "still"):
+        # Purpose: reject lost map surfaces using actual PNGs, including immediate pre-recreation toggle captures.
+        # Contract: >99% black allows tiny UI overlays (CI35 bad crops99.34/99.32%, matching stills0%). No delay added.
+        # Verification: retained actual CI35 images/log spans exercise this acceptance path on Actions.
+        modes = ("toggle", "moving", "still") if name in {"markings-off", "markings-on", "buildings-3d", "buildings-2d"} else ("moving", "still")
+        for mode in modes:
             path = directory / f"tour-{row['name']}-{mode}.png"
             try:
-                row["images"].append(image_fraction(path, tuple(map(int, m.group(3, 4, 5, 6)))))
+                image = image_fraction(path, tuple(map(int, m.group(3, 4, 5, 6))))
+                row["images"].append(image)
+                if image["black"] > 0.99:
+                    errors.append(f"{row['name']} {mode}: black map frame ({image['black']:.2%})")
             except (OSError, ValueError) as failure:
                 errors.append(f"{row['name']} {mode} image: {failure}")
         row["missing_optional_metrics"] = [key for key, value in row.items() if value is None]
@@ -310,7 +320,7 @@ def render(report, directory):
     """
     lines = ["# iOS Maps Core session results", "", report.get("frame_timing_environment", "tour absent"), "",
              f"Distinct tile/layer identities: {report['tile_layer_identities']}; geographic tiles: {report.get('geographic_tiles', 0)}.",
-             "", "| Phase | New tiles/layers | Still drops | Blank max | Background moving/still | Gap ms | Slow tile ms | GPU MB | RSS MB | CPU % | Main % | Rebuild/fetch repeats |",
+             "", "| Phase | New tiles/layers | Still drops | Blank max | Background by capture | Gap ms | Slow tile ms | GPU MB | RSS MB | CPU % | Main % | Rebuild/fetch repeats |",
              "|---|---:|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|"]
     thumbs = []
     def show(value):

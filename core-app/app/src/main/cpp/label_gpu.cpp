@@ -150,7 +150,7 @@ bool VkLabels::upload(VkCommandBuffer cmd,unsigned slot,std::uint64_t frame,cons
 // Purpose: place shared glyph quads from immutable Android-shaped runs.
 // Invocation: demanded frame after the slot fence. Contract: frame LRU stamps every glyph use; default
 // VectorKit256/1023/200 eviction releases CPU images and retires individual atlas slots. Road baseline is
-// baseline-.5*lineHeight. API29-30 uses bounded canonical32px MeasuredText strips, never an immortal word image.
+// baseline-.5*lineHeight. Every supported device uses actual glyph IDs, including colour glyphs.
 // Verification: Actions production glyph/coverage/platform fixtures and actual tour screenshots/counters.
 bool VkLabels::prepare(VkCommandBuffer cmd,unsigned slot,std::uint64_t frame,const std::vector<Tile>& tiles,float cameraZoom,float density,unsigned width,unsigned height,Stats& stats,std::string& error){
     for(auto& b:staging_[slot])release(b);staging_[slot].clear();release(vertices_[slot]);batches_.clear();receipts_.clear();retirementPending_=false;
@@ -208,7 +208,7 @@ bool VkLabels::prepare(VkCommandBuffer cmd,unsigned slot,std::uint64_t frame,con
         if(seen.count(identity))continue;
         std::vector<Quad> quads;std::vector<std::shared_ptr<GlyphCell>> held;bool pending=false;
         if(artwork){const float s=density/2;quads.push_back(rect(anchorX-artwork->width*s/2,anchorY-artwork->height*s/2,artwork->width*s,artwork->height*s,artwork,.5f));}
-        if(run){const int bucket=run->legacy?32:glyphBucket(scale*32);const float pixelScale=scale*32/bucket;
+        if(run){const int bucket=glyphBucket(scale*32);const float pixelScale=scale*32/bucket;
             float originX=anchorX-run->advance*scale/2;
             float baselineY=anchorY+(run->baseline-run->lineHeight*.5f)*scale;
             if(source.isShield){originX+=ready.captionOffset[0]*density;
@@ -225,22 +225,13 @@ bool VkLabels::prepare(VkCommandBuffer cmd,unsigned slot,std::uint64_t frame,con
             if(collision.overlaps(rough))continue;
             const float edge=std::max(1.f/255.f,.5f-(1.5f*bucket/32)/(2*std::max(1,glyphPadding())));
             for(const auto& glyph:run->glyphs){const auto key=glyphKey(*run,glyph,bucket);
-                auto cell=glyphs_.use(key,frame,[&]{return requestGlyph(run,glyph,bucket);});
+                auto cell=glyphs_.use(key,frame,[&]{return requestGlyph(*run,glyph,bucket);});
                 if(!cell||cell->state.load(std::memory_order_acquire)==0){++stats.pending;pending=true;continue;}
                 if(cell->state.load(std::memory_order_acquire)!=1){pending=true;continue;}
                 held.push_back(cell);const auto& image=cell->image;
                 if(letters.empty())quads.push_back(rect(originX+glyph.x*scale+image.left*pixelScale,
                     baselineY+glyph.y*scale+image.top*pixelScale,image.width*pixelScale,image.height*pixelScale,&image,edge));
-                else if(run->legacy){const float pad=-image.left;
-                    for(std::size_t i=0;i<letters.size();++i){const float start=i?pad+run->cuts[i]:0,end=i+1<letters.size()?pad+run->cuts[i+1]:float(image.width);
-                        const float mid=pad+(run->cuts[i]+run->cuts[i+1])/2;
-                        const float top=(run->baseline-.5f*run->lineHeight+image.top)*scale;
-                        float xs[]={(start-mid)*scale,(end-mid)*scale,(end-mid)*scale,(start-mid)*scale};
-                        float ys[]={top,top,top+image.height*scale,top+image.height*scale};
-                        Quad q{{},{},start,end,0,float(image.height),&image,edge};
-                        for(int j=0;j<4;++j){q.x[j]=letters[i].x+letters[i].tx*xs[j]-letters[i].ty*ys[j];q.y[j]=letters[i].y+letters[i].ty*xs[j]+letters[i].tx*ys[j];}quads.push_back(q);
-                    }
-                }else{const auto upper=std::upper_bound(run->cuts.begin(),run->cuts.end(),glyph.x);
+                else{const auto upper=std::upper_bound(run->cuts.begin(),run->cuts.end(),glyph.x);
                     const auto i=std::min(letters.size()-1,std::size_t(std::max<std::ptrdiff_t>(0,upper-run->cuts.begin()-1)));
                     const float mid=(run->cuts[i]+run->cuts[i+1])/2;
                     const float left=(glyph.x-mid)*scale+image.left*pixelScale;
@@ -255,8 +246,8 @@ bool VkLabels::prepare(VkCommandBuffer cmd,unsigned slot,std::uint64_t frame,con
         if(pending||quads.empty()||stats.quads+quads.size()>4096)continue;
         std::array<float,4> bounds={std::numeric_limits<float>::max(),std::numeric_limits<float>::max(),-std::numeric_limits<float>::max(),-std::numeric_limits<float>::max()};
         for(const auto& q:quads){
-            const bool glyph=q.image->key.rfind("glyph:",0)==0||q.image->key.rfind("compat:",0)==0;
-            const float margin=glyph?std::max(0.f,float(glyphPadding())-1.5f*(run&&run->legacy?32:glyphBucket(scale*32))/32):0;
+            const bool glyph=q.image->key.rfind("glyph:",0)==0;
+            const float margin=glyph?std::max(0.f,float(glyphPadding())-1.5f*glyphBucket(scale*32)/32):0;
             const float u0=std::max(q.u0,margin),u1=std::min(q.u1,float(q.image->width)-margin);
             const float v0=std::max(q.v0,margin),v1=std::min(q.v1,float(q.image->height)-margin);
             if(u1<=u0||v1<=v0)continue;
