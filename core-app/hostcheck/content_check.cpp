@@ -34,6 +34,79 @@ void roundtrip(const TileMesh& m,const char* path){
     require(loaded.solid.runs.size()==m.solid.runs.size(),"solid materials lost");
     for(std::size_t i=0;i<m.solid.runs.size();++i)require(loaded.solid.runs[i].material==m.solid.runs[i].material,"solid material identity changed");
 }
+// Purpose: pin the former road walker as an independent search-order oracle for the production optimisation.
+// Invocation: real decoded road paths and edge cases below. Contract: keep the original linear segment
+// search and all float operations; compare accepted/rejected output and every position/tangent bit.
+// Verification: content_check runs the oracle beside the production roadLetters, never a renderer mock.
+bool linearRoadLetters(const std::vector<std::array<float,2>>& path,const std::vector<float>& cuts,
+                       float scale,std::vector<Letter>& letters,float fraction){
+    letters.clear();
+    if(path.size()<2||cuts.size()<2)return false;
+    std::vector<float> cum(path.size());
+    for(std::size_t i=1;i<path.size();++i)cum[i]=cum[i-1]+std::hypot(path[i][0]-path[i-1][0],path[i][1]-path[i-1][1]);
+    const float width=cuts.back()*scale,mid=cum.back()*fraction,start=mid-width/2,end=mid+width/2;
+    if(!(width>0)||start<0||end>cum.back())return false;
+    auto sample=[&](float distance){
+        std::size_t k=0;
+        while(k+2<path.size()&&(cum[k+1]<=distance||cum[k+1]==cum[k]))++k;
+        while(k&&cum[k+1]==cum[k])--k;
+        const float len=cum[k+1]-cum[k];
+        if(!(len>0))return Letter{path[k][0],path[k][1],0,0};
+        const float t=(distance-cum[k])/len,dx=path[k+1][0]-path[k][0],dy=path[k+1][1]-path[k][1];
+        return Letter{path[k][0]+dx*t,path[k][1]+dy*t,dx/len,dy/len};
+    };
+    const auto a=sample(start),b=sample(mid),c=sample(end);
+    const float chord=std::hypot(c.x-a.x,c.y-a.y);
+    if(!(chord>0))return false;
+    const float dx=a.tx+b.tx+c.tx+3*(c.x-a.x)/chord,dy=a.ty+b.ty+c.ty+3*(c.y-a.y)/chord;
+    if(dx==0&&dy==0)return false;
+    const bool reverse=dx<0||(std::abs(dx)<0.01f&&dy>0);
+    float minDot=1;
+    for(std::size_t i=0;i+1<cuts.size();++i){
+        const float d=(cuts[i]+cuts[i+1])*scale/2;
+        auto p=sample(reverse?end-d:start+d);
+        if(reverse){p.tx=-p.tx;p.ty=-p.ty;}
+        if(!letters.empty())minDot=std::min(minDot,p.tx*letters.back().tx+p.ty*letters.back().ty);
+        letters.push_back(p);
+    }
+    return std::clamp(minDot,0.f,1.f)>=(letters.size()<=3?0.8f:0.6f);
+}
+// Purpose: cover duplicate endpoints, plateaus, reverse reading, bends and exact arc boundaries with
+// real joined road geometry, then retain a host cost comparison without a timing-dependent pass threshold.
+// Invocation: content_check after buildRoadMesh. Contract: source geometry and font-independent cuts only;
+// no path simplification or tolerance can conceal a changed layout. Verification: exact parity assertions.
+void checkRoadSearch(const MeshStyle& roads){
+    std::size_t cases=0,realPaths=0;std::vector<Letter> expected,actual;
+    auto check=[&](const std::vector<std::array<float,2>>& path){
+        float length=0;for(std::size_t i=1;i<path.size();++i)length+=std::hypot(path[i][0]-path[i-1][0],path[i][1]-path[i-1][1]);
+        for(unsigned count:{1u,2u,3u,16u,64u})for(float fraction:{0.f,.25f,.5f,.75f,1.f})for(float fit:{.25f,1.f,2.f}){
+            std::vector<float> cuts(count+1);for(unsigned i=0;i<=count;++i)cuts[i]=length*fit*i/count;
+            const bool before=linearRoadLetters(path,cuts,1,expected,fraction),after=roadLetters(path,cuts,1,actual,fraction);
+            require(before==after&&expected.size()==actual.size(),"road search acceptance changed");
+            for(std::size_t i=0;i<actual.size();++i)require(std::memcmp(&actual[i],&expected[i],sizeof(Letter))==0,"road search position/tangent changed");
+            ++cases;
+        }
+    };
+    for(const auto& label:roads.labels){if(label.isShield)continue;
+        std::vector<std::array<float,2>> path;
+        for(unsigned i=0;i<label.path.count;++i){const auto& p=roads.labelPoints.at(label.path.start+i);path.push_back({float(p.x),float(p.y)});}
+        check(path);std::reverse(path.begin(),path.end());check(path);++realPaths;
+    }
+    require(realPaths>0,"road search has no captured source paths");
+    for(const auto& path:std::vector<std::vector<std::array<float,2>>>{{},{ {0,0} },{{0,0},{0,0}},
+            {{0,0},{0,0},{1,0},{1,0},{2,0},{2,0}},{{0,0},{1,0},{1,1},{1,1},{2,1}}})check(path);
+    std::vector<std::array<float,2>> longPath;
+    for(unsigned i=0;i<4096;++i)longPath.push_back({float(i/2),float((i/2)%3)*.125f});
+    check(longPath);std::reverse(longPath.begin(),longPath.end());check(longPath);
+    std::vector<float> cuts(129);for(unsigned i=0;i<cuts.size();++i)cuts[i]=float(i)*4;
+    auto cost=[&](bool reference){const auto start=std::chrono::steady_clock::now();std::size_t accepted=0;
+        for(unsigned i=0;i<1000;++i){const float fraction=.25f+float(i%101)/202;
+            accepted+=reference?linearRoadLetters(longPath,cuts,1,expected,fraction):roadLetters(longPath,cuts,1,actual,fraction);}
+        require(accepted>0,"road search benchmark has no accepted labels");
+        return std::chrono::duration<double,std::micro>(std::chrono::steady_clock::now()-start).count();};
+    const auto before=cost(true),after=cost(false);
+    std::cout<<"road search: real_paths="<<realPaths<<" parity_cases="<<cases<<" linear_us="<<before<<" production_us="<<after<<"; exact output preserved\n";
+}
 // Purpose: compare the production grid against the former per-batch screen-bound rejection on real buildings.
 // Invocation: content_check below, alongside cache checks and across style changes. Contract: unchanged batch identity/order,
 // conservative stroke/quantization padding and oblique/fallback clips; no substitute geometry or Vulkan mock.
@@ -136,6 +209,7 @@ int main(int argc,char** argv){try{
     for(const auto& label:roadMesh.style->labels){if(label.isShield)continue;const auto bounds=sheet->labelBounds(label.style,roadMesh.style->attrs[label.attrs]);
         if(label.language<=1&&bounds[0]<=15&&15<bounds[1])++eligible;}
     require(eligible>0,"all real road names hidden by native eligibility");
+    checkRoadSearch(*roadMesh.style);
     // Real Apple point source exercises metadata-only tile allocation and the exact durable label extension.
     // Invocation: this runner's source13 fixture; no hand-seeded POIs or alternate category art.
     const auto poiBytes=bytes(argv[5]);const auto poiSource=decodeVectorTile(poiBytes.data(),poiBytes.size(),15);

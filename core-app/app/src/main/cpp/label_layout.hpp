@@ -18,8 +18,13 @@ inline bool roadLetters(const std::vector<std::array<float,2>>& path, const std:
     const float width = cuts.back()*scale, mid = cum.back()*fraction, start = mid-width/2, end = mid+width/2;
     if (!(width > 0) || start < 0 || end > cum.back()) return false;
     auto sample = [&](float distance) {
-        std::size_t k = 0;
-        while (k+2 < path.size() && (cum[k+1] <= distance || cum[k+1] == cum[k])) ++k;
+        // Purpose: avoid rescanning the road prefix for every glyph during map layout.
+        // Invocation: start/mid/end and glyph samples on the existing cumulative-distance vector.
+        // Contract: nondecreasing finite distances; upper_bound skips equal-distance plateaus exactly
+        // like the former <= walk. Exclude the final endpoint and retain its zero-length backtrack.
+        // Visual: identical positions, tangents, reading direction and bend/off-path rejection.
+        // Verification: content_check compares every output bit on real roads and degenerate endpoints.
+        std::size_t k = std::size_t(std::upper_bound(cum.begin()+1,cum.end()-1,distance)-cum.begin()-1);
         while (k && cum[k+1] == cum[k]) --k;
         const float len = cum[k+1]-cum[k];
         if (!(len > 0)) return Letter{path[k][0],path[k][1],0,0};

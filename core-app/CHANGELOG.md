@@ -3,6 +3,9 @@
 Fresh C++ + Compose map app (applicationId com.iosmaps.core). Branch codex/native-map-build2-vulkan. Task journal:
 projects/iosmaps-core/JOURNAL.md on the build box. Times UTC.
 
+## 2026-12-12
+- 2026-12-12 21:12 UTC — Replace repeated road-prefix scans with cumulative-distance upper_bound; preserve exact road layout across6825cases including42captured paths. Long-road host stress262141us to31281.9us; existing content checks pass. Host results only; Android/phone execution awaits build authorization, Build45 unchanged.
+
 ## 2026-12-11
 - 2026-12-11 23:42 UTC — Source candidate replaces retained word pixels with API31+ real glyph/font identity, bounded frame LRU, fence-safe atlas retirement and pinned EDTAA3 RG8 coverage/SDF; API29-30 keeps bounded MeasuredText whole-run compatibility. Preserve artwork/fonts and minSdk29; compilation and runtime acceptance await owner relay Actions.
 - 2026-12-11 23:42 UTC — Review3/5/6 move asset hashes to CI, parse appearance JSON once and apply case inside shared producer shaping. Source-only parsing/size/whitespace checks passed; no new compiled artifact or release.
