@@ -50,11 +50,16 @@ class TextContractTest {
     }
     @Test fun platformTextAndAppleArtwork() {
         val assets=InstrumentationRegistry.getInstrumentation().targetContext.assets
+        // Purpose: catch compressed-font packaging at the actual installed-APK boundary before text boot.
+        // Invocation: platform contract; openFd rejects compressed assets, unlike a source-tree file check.
+        // Contract: unchanged source font bytes are directly mappable. Verification: this assertion plus boot below.
+        assets.openFd("map-fonts/SFUI.ttf").use { assertEquals(7872452L,it.declaredLength) }
         assertEquals(11572,MapTextPlatform.boot(assets))
         // Purpose: catch substituted or geometrically squeezed default place fonts at Android's shaping boundary.
         // Invocation: existing platform contract test. Contract: actual asset Font has wdth60/wght600; scale stays1.
         // Verification: TextRunShaper must return the configured variation axes for the Latin place name.
-        val sourceFace=LabelAppearanceBook(assets).face(14)
+        val sourceBook=LabelAppearanceBook(assets)
+        val sourceFace=sourceBook.face(14)
         assertEquals(1f,sourceFace.stretch,0f)
         val sourcePaint=Paint().apply { typeface=sourceFace.typeface;textSize=32f;textScaleX=sourceFace.stretch }
         val sourceChars="East Village".toCharArray()
@@ -62,6 +67,13 @@ class TextContractTest {
         val sourceAxes=requireNotNull(sourceRun.getFont(0).axes).associate { it.tag to it.styleValue }
         assertEquals(60f,requireNotNull(sourceAxes["wdth"]),.001f)
         assertEquals(600f,requireNotNull(sourceAxes["wght"]),.001f)
+        // Distinct real axis instances must retain the same native data identity, avoiding Font byte comparisons.
+        // Verification: width90 and width60 remain distinct glyph layouts over one shared source owner.
+        val widerPaint=Paint(sourcePaint).apply { typeface=sourceBook.face(10).typeface }
+        val widerRun=TextRunShaper.shapeTextRun(sourceChars,0,sourceChars.size,0,sourceChars.size,0f,0f,false,widerPaint)
+        assertEquals(sourceRun.getFont(0).sourceIdentifier,widerRun.getFont(0).sourceIdentifier)
+        assertEquals(90f,requireNotNull(widerRun.getFont(0).axes).first { it.tag=="wdth" }.styleValue,.001f)
+        assertTrue("source width axis must still change advance",widerRun.advance>sourceRun.advance)
         assertEquals(.034f,SfProTracking.em(1f),.000001f)
         assertEquals(.009f,SfProTracking.em(10.5f),.000001f)
         assertEquals(-.026f,SfProTracking.em(17f),.000001f)

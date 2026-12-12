@@ -2,6 +2,9 @@ package com.iosmaps.core
 
 import android.content.res.AssetManager
 import android.graphics.Typeface
+import android.graphics.fonts.Font
+import android.graphics.fonts.FontFamily
+import android.graphics.fonts.FontStyle
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import org.json.JSONArray
@@ -26,8 +29,15 @@ internal class LabelAppearanceBook(assets: AssetManager) {
     private val conditionSequences: IntArray
     private val conditionClauses: Array<Array<IntArray>> // key followed by allowed values
     private val flattened: Array<IntArray>
-    private val roadDefault = sourceUprightFace(assets, 400, 100f)
-    private val placeDefault = sourceUprightFace(assets, 500, 90f)
+    // Purpose: share one mapped SF data owner across every axis variant and repeated descriptor.
+    // Invocation: startup worker before defaults/appearance tables. Contract: Font.Builder(Font) retains
+    // source identity; Font.equals can use its native identity shortcut instead of comparing7.8MB buffers.
+    // Verification: TextContractTest compares real shaped fonts' source IDs across different width axes.
+    private val sourceFont = Font.Builder(assets, "map-fonts/SFUI.ttf")
+        .setWeight(400).setSlant(FontStyle.FONT_SLANT_UPRIGHT).build()
+    private val sourceFaces = HashMap<Pair<Int, Float>, Face>()
+    private val roadDefault = sourceUprightFace(400, 100f)
+    private val placeDefault = sourceUprightFace(500, 90f)
     val faces: List<Face>
     val styleCount: Int get() = bases.size
     private val small: Int
@@ -46,7 +56,7 @@ internal class LabelAppearanceBook(assets: AssetManager) {
             val width = if("width=" in name) name.substringAfter("width=").substringBefore(',').toFloat()/100 else 1f
             require(width.isFinite() && width > 0) { "font width" }
             if (name.startsWith("%\$default") && "italic" !in name && "rounded" !in name)
-                sourceUprightFace(assets, weight, width * 100)
+                sourceUprightFace(weight, width * 100)
             else Face(Typeface.create(Typeface.create(family, Typeface.NORMAL), weight, "italic" in name), width)
         }
         // Descriptors with different source suffixes can select the same Android face/stretch. Canonical IDs
@@ -116,17 +126,20 @@ internal class LabelAppearanceBook(assets: AssetManager) {
 
     /** Purpose: render upright default map labels with the retained iOS SF UI outlines and designed width axis.
      * Invocation: startup worker constructs immutable faces; shaping and raster workers share those faces.
-     * Contract: SFUI.ttf from24B156; wght/width are the existing resolved descriptor values, opsz32 matches
-     * the canonical shaping size. No second horizontal stretch; named/italic/rounded routes remain separate.
+     * Contract: SFUI.ttf from24B156; all variants clone one Font data owner and identical(weight,width)
+     * descriptors reuse one Face. wght/width remain resolved values, opsz32 is the canonical shaping size;
+     * sans-serif remains the system fallback. Named/italic/rounded routes remain separate.
      * Visual: narrow place labels keep designed stroke proportions rather than squeezing an Android font.
      * Verification: retained font axes/advance probes and Android TextContractTest checks the shaping font axes. */
-    private fun sourceUprightFace(assets: AssetManager, weight: Int, width: Float): Face {
+    private fun sourceUprightFace(weight: Int, width: Float): Face {
         require(width in 30f..150f)
-        val face = requireNotNull(Typeface.Builder(assets, "map-fonts/SFUI.ttf")
-            .setWeight(weight).setItalic(false)
-            .setFontVariationSettings("'wght' $weight, 'wdth' $width, 'opsz' 32")
-            .build()) { "source SF UI font unavailable" }
-        return Face(face, 1f)
+        return sourceFaces.getOrPut(weight to width) {
+            val font = Font.Builder(sourceFont).setWeight(weight).setSlant(FontStyle.FONT_SLANT_UPRIGHT)
+                .setFontVariationSettings("'wght' $weight, 'wdth' $width, 'opsz' 32").build()
+            val face = Typeface.CustomFallbackBuilder(FontFamily.Builder(font).build())
+                .setStyle(FontStyle(weight, FontStyle.FONT_SLANT_UPRIGHT)).setSystemFallback("sans-serif").build()
+            Face(face, 1f)
+        }
     }
 
     fun face(index: Int): Face = when (index) {

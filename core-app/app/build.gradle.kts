@@ -39,6 +39,11 @@ android {
     // Native code is always optimised (CMakeLists.txt sets -O2 for Debug too; the old app measured -O0 decode at 7x slower).
     buildTypes { release { isMinifyEnabled = false } }
     buildFeatures { compose = true; buildConfig = true }
+    // Purpose: let Android map packaged font data once instead of inflating separate asset buffers.
+    // Invocation: APK resource packaging; Font.Builder(AssetManager, path) opens these assets on startup.
+    // Contract: retain original font bytes, storing only font extensions uncompressed; no extraction/cache copy.
+    // Verification: TextContractTest opens the packaged SF asset FD before boot and checks shared font sources.
+    androidResources { noCompress += listOf("ttf", "otf", "ttc") }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17

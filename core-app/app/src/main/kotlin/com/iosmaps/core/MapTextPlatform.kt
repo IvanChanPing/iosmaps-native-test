@@ -14,9 +14,19 @@ import java.nio.ByteOrder
 internal object MapTextPlatform {
     @Volatile private lateinit var book: LabelAppearanceBook
     private fun worker() { check(Looper.myLooper()!=Looper.getMainLooper()) { "text work on UI thread" } }
+    /** Purpose: deliver the actual font/artwork startup exception through the existing automatic collector.
+     * Invocation: native load worker before service publication. Contract: bounded NativeCore.log output,
+     * original exception is rethrown; no fallback font, swallowed failure or extra uploader/thread.
+     * Verification: existing loader still owns failure; Actions startup and platform contract exercise boot. */
     @JvmStatic fun boot(assets: AssetManager): Int {
-        worker();book=LabelAppearanceBook(assets);CoreArtwork.initialize(assets);CoreShields.initialize(assets)
-        return book.styleCount
+        worker()
+        try {
+            book=LabelAppearanceBook(assets);CoreArtwork.initialize(assets);CoreShields.initialize(assets)
+            return book.styleCount
+        } catch(failure: Exception) {
+            NativeCore.log("text assets initialization failed: ${failure.stackTraceToString()}")
+            throw failure
+        }
     }
     /** Source-kind boundary: POI categories retain their matching style and original attributes.
      * Invocation: shared native look-cache miss. Contract: no density or city-rank substitution for POIs.
