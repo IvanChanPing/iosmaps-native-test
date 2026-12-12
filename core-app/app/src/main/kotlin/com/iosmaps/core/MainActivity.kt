@@ -44,6 +44,10 @@ import kotlinx.coroutines.withContext
  * Status: slice 1 (one Apple tile), CI-emulator checked only.
  */
 class MainActivity : ComponentActivity() {
+    // Purpose: own first-window readiness before asynchronous preference composition can draw a status-only frame.
+    // Invocation: onCreate -> CoreScreen -> MapSurface's UI-ready callback; close in onDestroy.
+    // Contract: Activity-local gate, no renderer/cache ownership. Verification: unchanged Actions recreate captures.
+    private lateinit var firstMapDraw: FirstMapDraw
     // networkWatch — tells the native core when the default network is usable (connected, or validated = DNS and internet
     // checked by the system), so a tile load that failed offline or before DNS was ready retries at once instead of
     // waiting out its back-off. Callbacks arrive on ConnectivityManager's own handler thread (one thread, so no locking);
@@ -73,7 +77,8 @@ class MainActivity : ComponentActivity() {
         installJavaCrashNote()
         if (savedInstanceState == null) Thread({ reportPreviousExits() }, "exit-report").start()
         getSystemService(ConnectivityManager::class.java).registerDefaultNetworkCallback(networkWatch)
-        setContent { CoreScreen() }
+        firstMapDraw=FirstMapDraw(window.decorView)
+        setContent { CoreScreen { firstMapDraw.ready() } }
     }
 
     // Retry admission follows the activity lifecycle (resumed = in front of the user), not the surface: screen-off can
@@ -89,6 +94,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        firstMapDraw.close()
         getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(networkWatch)
         super.onDestroy()
     }
@@ -161,7 +167,7 @@ private fun forwardTouch(event: MotionEvent) {
 }
 
 @Composable
-private fun CoreScreen() {
+private fun CoreScreen(firstMapReady: () -> Unit) {
     val app = LocalContext.current.applicationContext
     var preferences by remember { mutableStateOf<SharedPreferences?>(null) }
     var markingsVisible by remember { mutableStateOf(true) }
@@ -186,7 +192,7 @@ private fun CoreScreen() {
         // Invocation: GestureTest selects "Map" through UiAutomator. Contract: identity only; touch/surface ownership unchanged.
         // Visual: full-screen map below the status text; no visible label added. Verification: scenario 3 in core-app.yml (CI).
         if (preferences != null) AndroidView(modifier = Modifier.fillMaxSize(), factory = { context ->
-            MapSurface(context).apply {
+            MapSurface(context,firstMapReady).apply {
                 contentDescription = "Map"
                 setOnTouchListener { view, event -> forwardTouch(event); if (event.actionMasked == MotionEvent.ACTION_UP) view.performClick(); true }
             }

@@ -3,15 +3,59 @@
 Contract: synthetic threadtime logs and real PNG fixtures, no Android/native build here.
 Verification: assertions exercise optional fields, PID scope, CPU deltas, repeat identities and precise crop counts.
 """
+import contextlib
+import io
+import json
+import os
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 from PIL import Image
-from core_session_report import analyze, cache_check, image_fraction, metrics, fade_evidence, label_look_evidence
+from core_session_report import analyze, cache_check, image_fraction, metrics, fade_evidence, label_look_evidence, main
 from core_collect import command
 
 
 class ReportTest(unittest.TestCase):
+    def test_main_keeps_tour_pid_fade_and_appearance_evidence(self):
+        # Purpose: reproduce CI39's real entry-point PID conversion, missed by helper-only fixtures.
+        # Contract: present/idle/size gates stay enabled; non-tour PID/tag receipts must be rejected.
+        # Invocation: Actions host report suite; unrelated tiny-workload failures are retained explicitly.
+        def line(message, pid=5719, tag="iosmapscore"):
+            return f"12-12 03:32:26.623 {pid} 5786 I {tag}: {message}"
+        messages=[line("TOUR_START", tag="coreci"),
+            line("TOUR_BEGIN first revisit=0 rect=0,0,100,100", tag="coreci"),
+            line("fade sample label alpha=0.36 elapsedMs=40 configuredMs=400"),
+            line("fade sample tile alpha=0.5 configuredMs=500"),
+            line("label fade completed direction=show elapsedMs=240 configuredMs=400"),
+            line("tile fade completed count=1 elapsedMs=516 configuredMs=500"),
+            line("fade session shows=2 hides=1 tiles=4 peak=3 zoomCuts=1 midLabels=1 midTiles=1 active=0")]
+        for kind in ("poi","road","place"):
+            messages.append(line(f"label look class={kind} type=5 style=48 z=15 pt=11 density=3 px=33 fill=ff333333 halo=ccffffff haloPt=1.2 font=8 width=1"))
+        messages += [line("TOUR_STILL first camera=16,0.2,0.3",tag="coreci"),
+            line("TOUR_END first camera=16,0.2,0.3",tag="coreci"),line("TOUR_DONE pid=5719",tag="coreci"),
+            line("fade session shows=999 hides=999 tiles=999 peak=999 active=999",pid=1983),
+            line("fade session shows=998 hides=998 tiles=998 peak=998 active=998",tag="other")]
+        with tempfile.TemporaryDirectory() as temp:
+            root=Path(temp)
+            for mode in ("moving","still"):
+                Image.new("RGB",(100,100),(249,245,237)).save(root/f"tour-first-{mode}.png")
+            (root/"s4-instrument.txt").write_text("OK (1 test)")
+            (root/"collection.json").write_text(json.dumps({name:{"status":"success"} for name in ("startup","recovery","gestures","tour")}))
+            def report(log):
+                (root/"logcat4.txt").write_text("\n".join(log))
+                with patch("sys.argv",["core_session_report.py",str(root)]), patch.dict(os.environ,{"REQUIRE_CORE_FADES":"1","REQUIRE_CORE_TEXT_SIZE":"1","GITHUB_STEP_SUMMARY":str(root/"step-summary.md")}), contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(main(),1) # the tiny fixture still fails the original workload gates
+                return json.loads((root/"results.json").read_text())
+            result=report(messages)
+            self.assertEqual(result["fades"]["errors"],[])
+            self.assertEqual(result["label_looks"]["errors"],[])
+            self.assertEqual(result["fades"]["shows"],2)
+            self.assertEqual(len(result["label_looks"]["rows"]),3)
+            absent=report([s for s in messages if "I iosmapscore:" not in s or " 1983 " in s])
+            self.assertIn("fade evidence missing: shows",absent["errors"])
+            self.assertIn("no submitted poi appearance evidence",absent["errors"])
+
     def test_presented_fade_evidence_cannot_pass_without_midpoints_or_completion(self):
         missing=fade_evidence(["fade session shows=2 hides=1 tiles=4 peak=3 zoomCuts=0 midLabels=0 midTiles=0 active=0"])
         self.assertIn("no successfully presented label midpoint alpha",missing["errors"])

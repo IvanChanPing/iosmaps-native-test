@@ -515,8 +515,11 @@ def main():
             report["errors"].append("buildings-3d: no presented oblique roofs/walls")
         if flat.get("oblique_presented_last") != 0 or flat.get("solid_triangles_last") != 0:
             report["errors"].append("buildings-2d: no presented flat frame without solids")
+    # Purpose: scope evidence to the same tour process as analyze(), across the JSON integer/log string boundary.
+    # Invocation: the real report entry point. Contract: keep exact native tag/PID and every acceptance threshold;
+    # earlier process sessions cannot supply a missing tour receipt. Verification: main-entry integration fixture.
     records = [m[4] for line in (path.read_text(errors="replace") if path.exists() else "").splitlines()
-               for m in [LINE.match(line)] if m and m[1] == report.get("pid") and m[3] == "iosmapscore"]
+               for m in [LINE.match(line)] if m and m[1] == str(report.get("pid")) and m[3] == "iosmapscore"]
     report["fades"] = fade_evidence(records)
     report["label_looks"] = label_look_evidence(records)
     if os.environ.get("REQUIRE_CORE_TEXT_SIZE") == "1":
