@@ -140,6 +140,8 @@ jobs:
             "$C/vertex_pool.cpp" renderer-core/dv3d.cpp renderer-core/tmesh.cpp renderer-core/bldg142.cpp $MESHOPT -lz -o "$H/detail_check"
           "$H/detail_check" "$H/style-fixture.styl" "$H/sheet.styl" capture/hostcheck/tile-s58-14-4823-6158.vmp4 \
             capture/hostcheck/tile-s58-17-38592-49264.vmp4 "$H/detail-roundtrip.imc" | tee capture/hostcheck/detail-check.txt
+          # Captured phone road disappeared under green at high zoom; retain real source geometry in the gate.
+          "$H/detail_check" --road-cover "$H/sheet.styl" core-app/hostcheck/fixtures/road-cover-z17.vmp4 | tee capture/hostcheck/road-cover-check.txt
           PREV=a71475cd8677bb6fd7a572f5a8d6bb400faa54c2
           mkdir -p "$H/prev"
           git fetch --no-tags --depth=1 origin "$PREV"

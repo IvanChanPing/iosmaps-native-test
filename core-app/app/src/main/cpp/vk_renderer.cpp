@@ -796,6 +796,15 @@ VkRenderer::Result VkRenderer::drawTiles(const std::vector<DrawItem>& items, int
             if (l.item->id.layer != 0) continue;
             for (const auto& b : *l.batches) if (b.pass == 0) { use(l); drawBatch(b); }
         }
+        // Purpose: detailed land cover replaces coarse land colours without covering streets at high zoom.
+        // Invocation: every fade cohort, after base fills and before footprints/casing/road surfaces.
+        // Contract: pass6 is a semantic layer, not a numerically later street pass; existing clips and
+        // tile alpha remain shared with the source family. No new geometry, upload or frame scheduling.
+        // Verification: real-tile --road-cover host gate plus source pass-order check; phone render follows build.
+        for (const auto& l : live) {
+            if (l.item->paintStage != paintStage || l.item->id.layer != 2) continue;
+            for (const auto& b : *l.batches) if (b.pass == 6) { use(l); drawBatch(b); }
+        }
         // Purpose: include style-1 lines as well as style-20 roads in the existing casing/fill passes.
         // Footprint stencil fills/outlines sit above land-use and below streets/text; all resources keep their own clips.
         // Invocation: retained style73 layer; in oblique mode keep its2D footprint when solid geometry is absent.

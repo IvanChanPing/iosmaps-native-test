@@ -1,5 +1,6 @@
 // Purpose: validate flat detail retention through the actual Apple decoder, compact builder, styling and disk owner.
-// Invocation: Actions only: detail_check fixture.styl live.styl z14.vmp4 z17.vmp4 output.imc.
+// Invocation: Actions detail_check fixture.styl live.styl z14.vmp4 z17.vmp4 output.imc;
+// host-only --road-cover live.styl screenshot.vmp4 also exercises the captured road/land-cover regression.
 // Contract: preserve source triangles/mappings; lane geometry and disk bytes never depend on display zoom.
 // Verification: synthetic material/unit assertions and real style-58 content/packing checks below; pixels via tour.
 #include "mesh.hpp"
@@ -62,6 +63,35 @@ void roundtrip(const TileMesh& mesh, const char* path) {
 }
 int main(int argc, char** argv) {
     try {
+        // Purpose: prevent land-cover PID104 values from sorting above road beds in the shared street pass.
+        // Invocation: --road-cover with retained17/38676/49274; production decoder, builder and restyler.
+        // Contract: grass remains present in its separate pre-road pass; source geometry/colours stay intact.
+        // Verification: baseline fails this real-tile case; all four restyle zooms must preserve separation.
+        if (argc == 4 && std::string(argv[1]) == "--road-cover") {
+            const auto raw = bytes(argv[3]);
+            const auto chapter = readTileChapter(raw.data(), raw.size(), 100);
+            const auto decoded = iosmaps::read_surface_meshes(chapter.data(), chapter.size());
+            require(decoded.size() == 26, "screenshot fixture identity/count changed");
+            const auto mesh = buildDetailMesh(decoded, sheet(argv[2]), 17, 231);
+            for (int zoom : {16, 17, 18, 19}) {
+                const auto styled = styleMesh(*mesh.style, zoom);
+                std::size_t land = 0, road = 0;
+                for (const auto& feature : mesh.style->features) {
+                    if (!feature.rings) continue;
+                    const auto material = attrValue(mesh.style->attrs[feature.attrs], 100);
+                    if (!material || (*material != 0 && *material != 10)) continue;
+                    const auto found = std::find_if(styled.batches.begin(), styled.batches.end(), [&](const auto& b) {
+                        return b.first == feature.firstIndex && b.count == feature.indexCount && (b.argb >> 24);
+                    });
+                    require(found != styled.batches.end(), "road/land-cover geometry was dropped");
+                    if (*material == 10) { ++land; require(found->pass == 6, "land cover still paints in the road pass"); }
+                    else { ++road; require(found->pass == 3, "road bed left its street pass"); }
+                }
+                require(land == 6 && road == 2, "screenshot road/land-cover coverage changed");
+            }
+            std::cout << "road-cover: six land-cover surfaces precede two road beds at zoom16..19\n";
+            return 0;
+        }
         require(argc == 6, "usage: detail_check fixture live z14 z17 output");
         std::vector<iosmaps::SurfaceMesh> input(4);
         for (unsigned i = 0; i < 3; ++i) {

@@ -581,7 +581,8 @@ StyledTile styleMesh(const MeshStyle& mesh, int zoom) {
     }
     if (mesh.kind == 2) {
         // Purpose: reproduce MapFlatLayers' flat detail passes without its per-frame style/geometry work.
-        // Contract: terrain below base, then surfaces, lanes, crosswalks; native PID104 within a pass. PINEMarkingColor
+        // Contract: terrain below base, land cover above base but below roads, then surfaces, lanes, crosswalks;
+        // native PID104 sorts only within its semantic pass. PINEMarkingColor
         // attr101 selects the retained Apple palette (the lane PID92 is a placeholder), width PID94 is in metres.
         // Crosswalk white/1:1 affine stripe matches the existing flat reference; DvMt textures/3D are separate work.
         // Verification: detail_check exercises all passes, width units, mappings and identical post-cache batches.
@@ -609,6 +610,12 @@ StyledTile styleMesh(const MeshStyle& mesh, int zoom) {
                 } else {
                     value.colour(style::kFillColour, color);
                     if (material && *material == 3) pass = 0;
+                    // Purpose: prevent high-order PINE land-cover fills from painting over low-order road beds.
+                    // Invocation: detailed-tile build/restyle; renderer consumes pass6 before all road passes.
+                    // Contract: preserve source triangles, colour, and within-land-cover PID104 order.
+                    // Visual: roads remain visible inside parks when zooming into detailed tiles.
+                    // Verification: captured17/38676/49274 --road-cover regression at zoom16..19.
+                    else if (material && *material == 10) pass = 6;
                 }
             }
             if (!visible(color)) { ++out.invisible; continue; }
