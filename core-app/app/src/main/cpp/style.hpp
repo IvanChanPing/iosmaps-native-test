@@ -44,6 +44,10 @@ public:
     // Invocation: tile-worker label preparation and Actions real-tile checks. Contract: first/end ranges for91/123,
     // component0/non-alternate PID120 minimum rank; upper252 means unbounded. No geometry or glyph work.
     std::array<float,2> labelBounds(int style, const Attrs& attrs) const;
+    // Purpose: share LabelStyle::styleQueryForComponent's ordinary-text attribute boundary with looks.
+    // Invocation: tile label preparation/road eligibility. Contract: preserve supplied component65612,
+    // otherwise0; nonalternate65594=0. Verification: source primary component query and Actions real tiles.
+    static Attrs textAttributes(const Attrs&);
 
     std::size_t styleCount() const { return styles_.size(); }
     std::size_t nodeCount() const { return nodes_.size(); }

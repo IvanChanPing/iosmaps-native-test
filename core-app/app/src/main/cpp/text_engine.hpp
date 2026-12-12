@@ -13,7 +13,8 @@
 namespace iosmaps::core {
 struct TextLook { int font=-1; float stretch=1,height=0; std::uint32_t fill=0,halo=0; };
 static_assert(sizeof(TextLook)==20,"shared appearance row ABI");
-using TextLooks=std::array<TextLook,24>;
+// Halo radius stays separate from the20-byte platform row ABI; it comes from the same parsed Apple sheet.
+struct TextLooks : std::array<TextLook,24> { std::array<float,24> haloWidth{}; };
 struct PositionedGlyph { std::uint32_t font=0,id=0;float x=0,y=0; };
 struct Word {
     std::string key;
@@ -39,6 +40,7 @@ struct PreparedLabel {
     std::shared_ptr<const Word> artwork;
     float minZoom=0,endZoom=252;
     std::array<float,2> captionOffset{};
+    int resolvedStyle=-1;
 };
 struct LabelData {
     std::vector<PreparedLabel> labels;

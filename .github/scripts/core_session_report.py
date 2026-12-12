@@ -158,6 +158,61 @@ def metrics(messages):
     return result
 
 
+def fade_evidence(messages):
+    """Purpose: require successful-presentation opacity evidence, never timer or queued-only counters.
+    Invocation: tour acceptance; Contract:400ms is native configured duration; the0.9/0.1 snaps finish earlier.
+    Tile completion reports actual500ms linear elapsed time. Verification: production native policy fixture/tour.
+    """
+    sessions = [dict((key, int(value)) for key, value in re.findall(r"(\w+)=(\d+)", msg))
+                for msg in messages if msg.startswith("fade session ")]
+    labels = [float(m[1]) for msg in messages for m in [re.match(r"fade sample label alpha=([\d.]+)", msg)] if m]
+    tiles = [float(m[1]) for msg in messages for m in [re.match(r"fade sample tile alpha=([\d.]+)", msg)] if m]
+    durations = [float(m[1]) for msg in messages for m in [re.match(r"tile fade completed count=\d+ elapsedMs=([\d.]+)", msg)] if m]
+    label_durations = [{"direction": m[1], "elapsed_ms": float(m[2])} for msg in messages
+                       for m in [re.match(r"label fade completed direction=(show|hide) elapsedMs=([\d.]+)", msg)] if m]
+    summary = {key: max((row.get(key, 0) for row in sessions), default=0)
+               for key in ("shows", "hides", "tiles", "zoomCuts", "peak", "midLabels", "midTiles")}
+    errors = []
+    for key in ("shows", "hides", "tiles", "peak"):
+        if summary[key] <= 0:
+            errors.append(f"fade evidence missing: {key}")
+    if not any(.15 <= alpha <= .85 for alpha in labels):
+        errors.append("no successfully presented label midpoint alpha")
+    if not any(.15 <= alpha <= .85 for alpha in tiles):
+        errors.append("no successfully presented tile midpoint alpha")
+    if not any(row["elapsed_ms"] > 0 for row in label_durations):
+        errors.append("no successfully presented label completion duration")
+    if not durations or min(durations) < 495:
+        errors.append("joint tile fade lacks a completed500ms presentation interval")
+    if not sessions or sessions[-1].get("active") != 0:
+        errors.append("fade clock did not become idle")
+    return {**summary, "label_alphas": labels, "tile_alphas": tiles, "tile_elapsed_ms": durations, "label_elapsed": label_durations, "errors": errors}
+
+
+def label_look_evidence(messages):
+    """Purpose: expose the final native source-points to physical-pixels boundary by class.
+    Invocation: tour acceptance; Contract: evidence comes from actual admitted production labels, not a
+    test override. Source em height is pt*density once; source/font/halo/category colours remain in JSON.
+    Verification: real Android tour, platform source-style regression and reference comparison crop.
+    """
+    rows = []
+    for msg in messages:
+        if not msg.startswith("label look "):
+            continue
+        values = dict(re.findall(r"(\w+)=([^ ]+)", msg))
+        rows.append({**values, **{key: float(values[key]) for key in ("pt", "density", "px", "haloPt", "width")}})
+    errors = []
+    for row in rows:
+        if abs(row["px"] - row["pt"] * row["density"]) > .15 and row["class"] != "shield":
+            errors.append(f"label density applied incorrectly: {row}")
+        if row["class"] == "poi" and not 7 <= row["pt"] <= 16:
+            errors.append(f"POI height outside iOS caption range7..16pt: {row}")
+    for kind in ("poi", "road", "place"):
+        if not any(row["class"] == kind for row in rows):
+            errors.append(f"no submitted {kind} appearance evidence")
+    return {"rows": rows, "errors": errors}
+
+
 def image_fraction(path, rect):
     """Purpose: quantify background-colour pixels in the actual Map area, not system bars or status text.
     Invocation: immediate toggle, moving and still PNGs. Contract: crop to visible bounds, inset sides 5%, top 30%, bottom 5%;
@@ -356,6 +411,36 @@ def render(report, directory):
             draw.text((x + 5, y + 5), name.replace("tour-", "").replace(".png", ""), fill="black")
             sheet.paste(thumb, (x + 5, y + 30))
         sheet.save(directory / "contact.png")
+    if report.get("label_looks"):
+        lines.extend(["", "## Text appearance", "", "| Class | Type/style/zoom | Source pt | Density | Final px | Fill/halo ARGB | Halo pt | Font/width |",
+                      "|---|---|---:|---:|---:|---|---:|---|"])
+        for row in report["label_looks"]["rows"]:
+            lines.append(f"| {row['class']} | {row['type']}/{row['style']}/{row['z']} | {row['pt']:.2f} | {row['density']:.2f} | {row['px']:.2f} | {row['fill']}/{row['halo']} | {row['haloPt']:.2f} | {row['font']}/{row['width']:.2f} |")
+        frame = next((directory / f"tour-{phase}-still.png" for phase in ("z16-anchor", "z16-out-0")
+                      if (directory / f"tour-{phase}-still.png").exists()), None)
+        if frame:
+            reference = Path(__file__).parent / "fixtures" / "core-label-ios" / "ios-midtown.png"
+            with Image.open(reference) as ios, Image.open(frame) as android:
+                current = android.convert("RGB")
+                current = current.crop((0, int(current.height * .25), current.width, int(current.height * .85)))
+                current.thumbnail((528, 660))
+                comparison = Image.new("RGB", (1080, 700), "white")
+                draw = ImageDraw.Draw(comparison)
+                draw.text((8, 8), "iOS26 reference (Midtown)", fill="black")
+                draw.text((548, 8), "Current Actions z16 map", fill="black")
+                comparison.paste(ios.convert("RGB"), (0, 30));comparison.paste(current, (540, 30))
+                comparison.save(directory / "label-comparison.png")
+            comparison_url = "label-comparison.png"
+            if os.environ.get("GITHUB_REPOSITORY") and report.get("run_id") and report.get("source_commit"):
+                tag = f"core-{report['run_id']}-{os.environ.get('GITHUB_RUN_ATTEMPT', '1')}-{report['source_commit'][:7]}"
+                comparison_url = f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/releases/download/{tag}/label-comparison.png"
+            lines.extend(["", f"![iOS/current label comparison]({comparison_url})",
+                          "Reference and tour cover different blocks; compare typography, scale and halo rather than POI density."])
+    if report.get("fades"):
+        fade = report["fades"]
+        lines.extend(["", "## Fades", "", f"Shows {fade['shows']}; hides {fade['hides']}; tile families {fade['tiles']}; zoom cuts {fade['zoomCuts']}; peak active {fade['peak']}.",
+                      f"Presented label alpha samples: {fade['label_alphas']}; tile samples: {fade['tile_alphas']}.",
+                      f"Joint tile elapsed ms: {fade['tile_elapsed_ms']}; label completions: {fade['label_elapsed']}. Labels use native400ms QuadOut/QuadIn with the native0.9/0.1 completion snaps (show can finish near234ms)."])
     lines.extend(["", "## Label costs", "", "| Phase | Shaped/rasterised words | New native bytes | Uploaded bytes (cumulative) | Cached words/looks | Cached bytes | Shields |",
                   "|---|---:|---:|---:|---:|---:|---:|"])
     for row in report["phases"]:
@@ -430,6 +515,14 @@ def main():
             report["errors"].append("buildings-3d: no presented oblique roofs/walls")
         if flat.get("oblique_presented_last") != 0 or flat.get("solid_triangles_last") != 0:
             report["errors"].append("buildings-2d: no presented flat frame without solids")
+    records = [m[4] for line in (path.read_text(errors="replace") if path.exists() else "").splitlines()
+               for m in [LINE.match(line)] if m and m[1] == report.get("pid") and m[3] == "iosmapscore"]
+    report["fades"] = fade_evidence(records)
+    report["label_looks"] = label_look_evidence(records)
+    if os.environ.get("REQUIRE_CORE_TEXT_SIZE") == "1":
+        report["errors"].extend(report["label_looks"]["errors"])
+    if os.environ.get("REQUIRE_CORE_FADES") == "1":
+        report["errors"].extend(report["fades"]["errors"])
     report["schema_version"] = 1
     report["source_commit"] = os.environ.get("GITHUB_SHA")
     report["run_id"] = os.environ.get("GITHUB_RUN_ID")

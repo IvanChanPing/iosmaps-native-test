@@ -18,8 +18,11 @@ internal object MapTextPlatform {
         worker();book=LabelAppearanceBook(assets);CoreArtwork.initialize(assets);CoreShields.initialize(assets)
         return book.styleCount
     }
-    @JvmStatic fun appearance(style: Int,attrs: IntArray,type: Int,rank: Int): ByteBuffer {
-        worker();return book.resolve(style,attrs,type,rank)
+    /** Source-kind boundary: POI categories retain their matching style and original attributes.
+     * Invocation: shared native look-cache miss. Contract: no density or city-rank substitution for POIs.
+     * Verification: platform POI/base-style sizes and actual per-class presented appearance receipts. */
+    @JvmStatic fun appearance(style: Int,attrs: IntArray,type: Int,rank: Int,kind: Int = 0): ByteBuffer {
+        worker();return book.resolve(style,attrs,type,rank,kind == 4)
     }
     @JvmStatic fun shieldStyle(payload: String): ByteBuffer? { worker();return CoreShields.recipe(payload) }
     /** Shape once per live run key, including case expansion; metadata only. Invocation: tile workers.

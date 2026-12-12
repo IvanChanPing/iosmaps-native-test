@@ -41,8 +41,8 @@ internal class LabelAppearanceBook(assets: AssetManager) {
         val names = source.getJSONArray("fonts")
         faces = List(names.length()) { index ->
             val name = names.getString(index).lowercase(java.util.Locale.ROOT)
-            val weight = when { "semibold" in name -> 600; "bold" in name -> 700; "medium" in name -> 500; else -> 400 }
-            val family = when { "rounded" in name -> "sans-serif-rounded"; weight >= 500 -> "sans-serif-medium"; else -> "sans-serif" }
+            val weight = when { "black" in name -> 900; "heavy" in name -> 800; "semibold" in name -> 600; "bold" in name -> 700; "medium" in name -> 500; else -> 400 }
+            val family = when { "rounded" in name -> "sans-serif-rounded"; "%\$compact" in name -> "sans-serif-condensed"; else -> "sans-serif" }
             val width = if("width=" in name) name.substringAfter("width=").substringBefore(',').toFloat()/100 else 1f
             require(width.isFinite() && width > 0) { "font width" }
             Face(Typeface.create(Typeface.create(family, Typeface.NORMAL), weight, "italic" in name), width)
@@ -120,16 +120,18 @@ internal class LabelAppearanceBook(assets: AssetManager) {
 
     /** Native-framed 24 x {font:i32,stretch:f32,height:f32,fill:ARGB32,halo:ARGB32}; little endian.
      * Invocation: native appearance cache miss only. Contract: field-wise null inheritance, ordered all-clause matches. */
-    fun resolve(requestedStyle: Int, packedAttrs: IntArray, type: Int, requestedRank: Int): ByteBuffer {
+    fun resolve(requestedStyle: Int, packedAttrs: IntArray, type: Int, requestedRank: Int, poi: Boolean = false): ByteBuffer {
         require(packedAttrs.size % 2 == 0)
         val point = type != 0
         val attrs = HashMap<Int, Int>()
         for (i in packedAttrs.indices step 2) attrs[packedAttrs[i]] = packedAttrs[i + 1]
         val rank = requestedRank.coerceIn(0, 100)
-        val style = if (!point) requestedStyle else when (type) {
+        // POIs are source features with their own category/zoom styles. The city rank table applies only
+        // to geographic place names; routing POIs into it selected32pt city text and discarded category ink.
+        val style = if (!point || poi) requestedStyle else when (type) {
             2 -> 5199; 187 -> 5302; else -> 4112 + 13 * (rank.coerceIn(2, 13) - 2)
         }
-        if (point) {
+        if (point && !poi) {
             attrs.clear()
             for ((k,v) in arrayOf(65537 to 0,65605 to 2,65617 to 0,65536 to 0,5 to 3,65573 to 0,65671 to 0,85 to rank)) attrs[k] = v
             attrs[6] = when(type) { 2 -> 2; 187 -> 187; else -> 3 }
@@ -146,7 +148,7 @@ internal class LabelAppearanceBook(assets: AssetManager) {
             if ((present and 4) != 0) heights[z] = profileHeight[profile]
         }
         fun sequence(id: Int) { val row = sequences[id]; for(z in 0..23) overlay(row[z], z) }
-        if (type == 190) { for(z in 0..23) overlay(small,z) }
+        if (type == 190 && !poi) { for(z in 0..23) overlay(small,z) }
         else if (style in 0 until styleCount) {
             sequence(bases[style])
             for (id in flattened[style]) {

@@ -1,0 +1,24 @@
+{
+  "source": "iOS26 simulator Maps, iPhone17ProMax light,010_H_esb20w34_card_low.png",
+  "source_sha256": "fab97eaeafabe150505050dbc3cfa85f8bb6130953536f2017d813725202ce17",
+  "source_dimensions": [
+    1320,
+    2868
+  ],
+  "source_scale": 3,
+  "crop": [
+    0,
+    390,
+    1320,
+    2040
+  ],
+  "fixture_sha256": "57e76d1b8e55004a2de0250c73e80e61af9f50126e38e4861505a382f3b679a0",
+  "ink_samples": {
+    "food": "ac460d",
+    "shopping": "8f6900",
+    "transit": "2665c4",
+    "street": "575c6b",
+    "neighbourhood": "626666"
+  },
+  "boundary": "Reference screenshot/samples are validation only; production styling must come from Apple stylesheet. Distinct iOS versions are identified explicitly."
+}

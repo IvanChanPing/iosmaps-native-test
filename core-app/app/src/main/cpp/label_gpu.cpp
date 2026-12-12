@@ -15,7 +15,7 @@ const std::uint32_t fragmentCode[] =
 #include "label.frag.inc"
 ;
 bool ok(VkResult result,const char* operation,std::string& error){if(result==VK_SUCCESS)return true;error=std::string(operation)+": "+std::to_string(result);return false;}
-struct Push { float rotation[4],fill[4],halo[4],sdf[4]; };
+struct Push { float rotation[4],fill[4],halo[4],sdf[4],retained[4]; };
 void rgba(std::uint32_t c,float* out){out[0]=float((c>>16)&255)/255;out[1]=float((c>>8)&255)/255;out[2]=float(c&255)/255;out[3]=float(c>>24)/255;}
 }
 std::uint32_t VkLabels::memoryType(std::uint32_t bits,VkMemoryPropertyFlags flags){
@@ -23,7 +23,7 @@ std::uint32_t VkLabels::memoryType(std::uint32_t bits,VkMemoryPropertyFlags flag
     for(unsigned i=0;i<properties.memoryTypeCount;++i)if((bits&(1u<<i))&&(properties.memoryTypes[i].propertyFlags&flags)==flags)return i;
     throw std::runtime_error("label GPU memory type");
 }
-void VkLabels::release(Buffer& b){if(b.buffer)vkDestroyBuffer(device_,b.buffer,nullptr);if(b.memory)vkFreeMemory(device_,b.memory,nullptr);b={};}
+void VkLabels::release(Buffer& b){if(b.mapped)vkUnmapMemory(device_,b.memory);if(b.buffer)vkDestroyBuffer(device_,b.buffer,nullptr);if(b.memory)vkFreeMemory(device_,b.memory,nullptr);b={};}
 bool VkLabels::makeBuffer(Buffer& b,VkDeviceSize bytes,VkBufferUsageFlags usage,const void* source,std::string& error){
     VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};info.size=bytes;info.usage=usage;
     if(!ok(vkCreateBuffer(device_,&info,nullptr,&b.buffer),"label buffer",error))return false;
@@ -82,7 +82,12 @@ bool VkLabels::init(std::string& error){
     if(!ok(vkCreateGraphicsPipelines(device_,VK_NULL_HANDLE,1,&pipeline,nullptr,&pipeline_),"label pipeline",error))return false;
     std::vector<std::uint16_t> indices;indices.reserve(4096*6);
     for(unsigned i=0;i<4096;++i)for(unsigned j:{0,1,2,2,3,0})indices.push_back(std::uint16_t(4*i+j));
-    return makeBuffer(indices_,indices.size()*2,VK_BUFFER_USAGE_INDEX_BUFFER_BIT,indices.data(),error);
+    if(!makeBuffer(indices_,indices.size()*2,VK_BUFFER_USAGE_INDEX_BUFFER_BIT,indices.data(),error))return false;
+    for(auto& buffer:vertices_){
+        if(!makeBuffer(buffer,4096*4*sizeof(Vertex),VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,nullptr,error))return false;
+        if(!ok(vkMapMemory(device_,buffer.memory,0,4096*4*sizeof(Vertex),0,&buffer.mapped),"label retained map",error))return false;
+    }
+    return true;
 }
 bool VkLabels::makePage(int channels,std::string& error){
     Page p;p.channels=channels;
@@ -152,8 +157,28 @@ bool VkLabels::upload(VkCommandBuffer cmd,unsigned slot,std::uint64_t frame,cons
 // VectorKit256/1023/200 eviction releases CPU images and retires individual atlas slots. Road baseline is
 // baseline-.5*lineHeight. Every supported device uses actual glyph IDs, including colour glyphs.
 // Verification: Actions production glyph/coverage/platform fixtures and actual tour screenshots/counters.
-bool VkLabels::prepare(VkCommandBuffer cmd,unsigned slot,std::uint64_t frame,const std::vector<Tile>& tiles,float cameraZoom,float density,unsigned width,unsigned height,Stats& stats,std::string& error){
-    for(auto& b:staging_[slot])release(b);staging_[slot].clear();release(vertices_[slot]);batches_.clear();receipts_.clear();retirementPending_=false;
+bool VkLabels::prepare(VkCommandBuffer cmd,unsigned slot,std::uint64_t frame,const std::vector<Tile>& tiles,const CameraState& camera,FrameClock& clock,FadeTotals& totals,bool layoutChanged,Stats& stats,std::string& error){
+    const float cameraZoom=float(camera.zoom),density=camera.density;
+    const auto width=unsigned(camera.widthPx),height=unsigned(camera.heightPx);
+    camera_=camera;clock_=&clock;totals_=&totals;completedShowMs_=completedHideMs_=-1;
+    for(auto& b:staging_[slot])release(b);staging_[slot].clear();receipts_.clear();retirementPending_=false;
+    // Purpose: tick retained units without layout/raster/buffer work on animation-only frames.
+    // Invocation: the same acquired-frame clock as tiles. Contract: one unit alpha, source zoom cutoff,
+    // active glyph/page references stamped before LRU retirement. Verification: presented fade receipts/CI.
+    for(auto it=units_.begin();it!=units_.end();){auto& unit=it->second;
+        if(unit.inheritTile){for(const auto& tile:tiles)if(tile.family==unit.family&&tile.revision==unit.revision){unit.tileAlpha=tile.opacity;break;}
+            if(unit.tileAlpha>=1)unit.inheritTile=false;}
+        const bool active=unit.fade.active();unit.fade.advance(clock.dt,cameraZoom,totals);
+        if(active&&!unit.fade.active()){
+            auto& duration=unit.fade.state==LabelFade::State::Visible?completedShowMs_:completedHideMs_;
+            duration=std::max(duration,(clock.now-unit.fade.started)*1000);
+        }
+        if(unit.fade.state==LabelFade::State::Hidden){for(auto q:unit.quads)quads_[q].used=false;it=units_.erase(it);continue;}
+        if(layoutChanged)unit.wanted=false;
+        for(const auto& key:unit.images){if(key.rfind("glyph:",0)==0&&!glyphs_.touch(key,frame))layoutChanged=true;auto region=regions_.find(key);if(region==regions_.end())layoutChanged=true;else pages_[region->second.page].last=frame;}
+        ++it;
+    }
+    if(layoutChanged)for(auto& [key,unit]:units_)unit.wanted=false;
     bool releasedSlots=false;
     for(auto it=retired_.begin();it!=retired_.end();)if(it->frame+2<frame){
         const auto r=it->region;pages_[r.page].free.push_back({r.x-1,r.y-1,r.w+2,r.h+2});it=retired_.erase(it);
@@ -168,13 +193,15 @@ bool VkLabels::prepare(VkCommandBuffer cmd,unsigned slot,std::uint64_t frame,con
             else continue;
             p.free[i]=a;p.free.erase(p.free.begin()+j);merged=true;break;
         }}}
-    if(!width||!height)return true;cameraZoom=std::clamp(cameraZoom,0.f,23.f);
-    const int zoom=int(std::floor(cameraZoom));const float zoomFraction=cameraZoom-zoom;
+    if(!width||!height)return true;
+    if(layoutChanged){
+    const float boundedZoom=std::clamp(cameraZoom,0.f,23.f);
+    const int zoom=int(std::floor(boundedZoom));const float zoomFraction=boundedZoom-zoom;
     struct Candidate { const Tile* tile;std::size_t index;unsigned rank; };
     std::vector<Candidate> candidates;
     for(const auto& t:tiles)if(t.style->text)for(std::size_t i=0;i<t.style->labels.size();++i)candidates.push_back({&t,i,t.style->labels[i].rank});
     std::stable_sort(candidates.begin(),candidates.end(),[](auto& a,auto& b){return a.rank<b.rank;});
-    LabelCollision collision;collision.reset(12*density,int(width),int(height));std::vector<Vertex> vertices;vertices.reserve(4096*4);
+    LabelCollision collision;collision.reset(12*density,int(width),int(height));
     struct Quad { float x[4],y[4],u0,u1,v0,v1;const Word* image;float edge; };
     auto vertex=[&](float x,float y,float u,float v){
         return Vertex{std::int16_t(std::lround(std::clamp(x/width-.5f,-1.f,1.f)*32767)),std::int16_t(std::lround(std::clamp(y/height-.5f,-1.f,1.f)*32767)),
@@ -204,8 +231,12 @@ bool VkLabels::prepare(VkCommandBuffer cmd,unsigned slot,std::uint64_t frame,con
             anchorX=letters[letters.size()/2].x;anchorY=letters[letters.size()/2].y;
         }
         if(anchorX<t.clip[0]||anchorY<t.clip[1]||anchorX>=t.clip[2]||anchorY>=t.clip[3])continue;
-        const std::string identity=std::to_string(source.point)+":"+std::to_string(source.isShield)+":"+source.text+":"+std::to_string(source.type)+":"+std::to_string(source.shield);
-        if(seen.count(identity))continue;
+        const std::string displayIdentity=std::to_string(source.point)+":"+std::to_string(source.isShield)+":"+source.text+":"+std::to_string(source.type)+":"+std::to_string(source.shield);
+        if(seen.count(displayIdentity))continue;
+        // A shared word is not a label identity: two branches of the same business must not teleport one
+        // retained unit between anchors. Immutable source/candidate identity survives identical reuploads.
+        const std::string identity=displayIdentity+"@"+std::to_string(t.source.z)+"/"+std::to_string(t.source.x)+"/"+
+            std::to_string(t.source.y)+":"+std::to_string(t.style->kind)+":"+std::to_string(t.revision)+":"+std::to_string(candidate.index);
         std::vector<Quad> quads;std::vector<std::shared_ptr<GlyphCell>> held;bool pending=false;
         if(artwork){const float s=density/2;quads.push_back(rect(anchorX-artwork->width*s/2,anchorY-artwork->height*s/2,artwork->width*s,artwork->height*s,artwork,.5f));}
         if(run){const int bucket=glyphBucket(scale*32);const float pixelScale=scale*32/bucket;
@@ -223,7 +254,8 @@ bool VkLabels::prepare(VkCommandBuffer cmd,unsigned slot,std::uint64_t frame,con
                 for(const auto& l:letters){rough[0]=std::min(rough[0],l.x-radius);rough[1]=std::min(rough[1],l.y-radius);
                     rough[2]=std::max(rough[2],l.x+radius);rough[3]=std::max(rough[3],l.y+radius);}}
             if(collision.overlaps(rough))continue;
-            const float edge=std::max(1.f/255.f,.5f-(1.5f*bucket/32)/(2*std::max(1,glyphPadding())));
+            const float haloPoints=ready.looks?ready.looks->haloWidth[zoom]:0;
+            const float edge=std::max(1.f/255.f,.5f-(haloPoints*density/pixelScale)/(2*std::max(1,glyphPadding())));
             for(const auto& glyph:run->glyphs){const auto key=glyphKey(*run,glyph,bucket);
                 auto cell=glyphs_.use(key,frame,[&]{return requestGlyph(*run,glyph,bucket);});
                 if(!cell||cell->state.load(std::memory_order_acquire)==0){++stats.pending;pending=true;continue;}
@@ -247,7 +279,7 @@ bool VkLabels::prepare(VkCommandBuffer cmd,unsigned slot,std::uint64_t frame,con
         std::array<float,4> bounds={std::numeric_limits<float>::max(),std::numeric_limits<float>::max(),-std::numeric_limits<float>::max(),-std::numeric_limits<float>::max()};
         for(const auto& q:quads){
             const bool glyph=q.image->key.rfind("glyph:",0)==0;
-            const float margin=glyph?std::max(0.f,float(glyphPadding())-1.5f*glyphBucket(scale*32)/32):0;
+            const float margin=glyph?std::max(0.f,float(glyphPadding())-(ready.looks?ready.looks->haloWidth[zoom]:0)*density/(scale*32/glyphBucket(scale*32))):0;
             const float u0=std::max(q.u0,margin),u1=std::min(q.u1,float(q.image->width)-margin);
             const float v0=std::max(q.v0,margin),v1=std::min(q.v1,float(q.image->height)-margin);
             if(u1<=u0||v1<=v0)continue;
@@ -260,14 +292,49 @@ bool VkLabels::prepare(VkCommandBuffer cmd,unsigned slot,std::uint64_t frame,con
         for(const auto& q:quads){Region region{};
             if(!upload(cmd,slot,frame,*q.image,region,stats,error)){if(!error.empty())return false;uploaded=false;break;}regions.push_back(region);}
         if(!uploaded)continue;
-        for(std::size_t i=0;i<quads.size();++i){const auto& q=quads[i];const auto& r=regions[i];const auto first=unsigned(stats.quads*6);
-            for(int j=0;j<4;++j)vertices.push_back(vertex(q.x[j],q.y[j],r.x+(j==1||j==2?q.u1:q.u0),r.y+(j>=2?q.v1:q.v0)));
-            ++stats.quads;batches_.push_back({first,6,r.page,look.fill,look.halo,q.image->channels==4,q.edge});}
-        seen.insert(identity);
+        auto found=units_.find(identity);
+        std::size_t free=0;for(const auto& q:quads_)if(!q.used)++free;
+        if(free+(found==units_.end()?0:found->second.quads.size())<quads.size()){if(fading())stats.retry=true;continue;}
+        auto [unitIt,created]=units_.try_emplace(identity);auto& unit=unitIt->second;
+        if(created){++totals.shows;unit.fade.started=clock.now;unit.fade.advance(0,cameraZoom,totals);
+            unit.family=t.family;unit.revision=t.revision;unit.tileAlpha=t.opacity;unit.inheritTile=t.opacity<1;}
+        else {unit.fade.target(true,cameraZoom,clock.now,totals);
+            if(unit.inheritTile){unit.family=t.family;unit.revision=t.revision;unit.tileAlpha=std::max(unit.tileAlpha,t.opacity);if(unit.tileAlpha>=1)unit.inheritTile=false;}}
+        unit.wanted=true;unit.camera=camera;unit.anchorX=anchorX;unit.anchorY=anchorY;unit.images.clear();
+        unit.kind=source.isShield?3:t.style->kind==4?2:source.point?1:0;
+        while(unit.quads.size()>quads.size()){quads_[unit.quads.back()].used=false;unit.quads.pop_back();}
+        while(unit.quads.size()<quads.size())for(unsigned i=0;i<quads_.size();++i)if(!quads_[i].used){quads_[i].used=true;quads_[i].dirty=3;unit.quads.push_back(i);break;}
+        for(std::size_t i=0;i<quads.size();++i){const auto& q=quads[i];const auto& r=regions[i];const auto index=unit.quads[i];auto& dest=quads_[index];
+            std::array<Vertex,4> packed{};for(int j=0;j<4;++j)packed[j]=vertex(q.x[j],q.y[j],r.x+(j==1||j==2?q.u1:q.u0),r.y+(j>=2?q.v1:q.v0));
+            if(std::memcmp(dest.vertices.data(),packed.data(),sizeof(packed))){dest.vertices=packed;dest.dirty=3;}
+            // New/reused slots must update both fenced buffers even when their bytes equal a previous owner.
+            if(created)dest.dirty=3;
+            dest.batch={index*6,6,r.page,look.fill,look.halo,q.image->channels==4,q.edge};
+            unit.images.push_back(q.image->key);++stats.quads;}
+        seen.insert(displayIdentity);
+        // Purpose: expose the final point->pixel boundary by class through the existing auto-uploader.
+        // Invocation: admitted label/new look, bounded by finite style/type/zoom identities. Contract: no
+        // density in32px shaping; physical em height = source points*density exactly once. CI compares
+        // these actual submitted colours/heights against the iOS reference with explicit tolerances.
+        const unsigned labelClass=source.isShield?3:t.style->kind==4?2:source.point?1:0;
+        if(run&&appearanceReceipts_.size()<2048&&appearanceReceipts_.insert({labelClass,unsigned(ready.resolvedStyle),unsigned(zoom),source.type}).second)
+            diag::log("label look class=%s type=%u style=%d z=%d pt=%.3f density=%.3f px=%.3f fill=%08x halo=%08x haloPt=%.3f font=%d width=%.3f iconPt=%.3f iconPx=%.3f",
+                labelClass==3?"shield":labelClass==2?"poi":labelClass==1?"place":"road",source.type,ready.resolvedStyle,zoom,look.height,density,
+                scale*32,look.fill,look.halo,ready.looks?ready.looks->haloWidth[zoom]:0,look.font,look.stretch,artwork?artwork->advance/2:0,artwork?artwork->advance*density/2:0);
         auto receipt=std::find_if(receipts_.begin(),receipts_.end(),[&](const auto& r){return r.text==t.style->text;});
         if(receipt==receipts_.end())receipts_.push_back({t.style->text,stats.uploadedBytes-beforeBytes});else receipt->bytes+=stats.uploadedBytes-beforeBytes;
         if(source.isShield)++stats.shields;else if(t.style->kind==4)++stats.pois;else if(source.point)++stats.places;else ++stats.roads;
     }
+    for(auto it=units_.begin();it!=units_.end();){auto& unit=it->second;
+        if(!unit.wanted){unit.fade.target(false,float(unit.camera.zoom),clock.now,totals);unit.fade.advance(0,cameraZoom,totals);}
+        if(unit.fade.state==LabelFade::State::Hidden){for(auto q:unit.quads)quads_[q].used=false;it=units_.erase(it);}else ++it;
+    }
+    } // Layout is event-driven; alpha-only frames never enter candidate placement.
+    stats.roads=stats.places=stats.pois=stats.shields=stats.quads=0;
+    for(const auto& [key,unit]:units_){if(unit.kind==3)++stats.shields;else if(unit.kind==2)++stats.pois;else if(unit.kind==1)++stats.places;else ++stats.roads;
+        stats.quads+=unit.quads.size();}
+    for(unsigned i=0;i<quads_.size();++i){auto& q=quads_[i];if(q.used&&(q.dirty&(1u<<slot))){
+        std::memcpy(static_cast<Vertex*>(vertices_[slot].mapped)+4*i,q.vertices.data(),sizeof(q.vertices));q.dirty&=~(1u<<slot);}}
     stats.evictions=glyphs_.finishFrame(frame,[&](const auto& key,const auto&){auto found=regions_.find(key);
         if(found!=regions_.end()){retired_.push_back({found->second,frame});regions_.erase(found);}});
     stats.glyphs=glyphs_.size();
@@ -277,19 +344,46 @@ bool VkLabels::prepare(VkCommandBuffer cmd,unsigned slot,std::uint64_t frame,con
     if(retirementPending_&&std::any_of(pages_.begin(),pages_.end(),[&](const auto& p){return p.last<frame;}))stats.retry=true;
     uploadedTotal_+=stats.uploadedBytes;stats.uploadedBytes=uploadedTotal_;
     for(auto& p:pages_)stats.atlasBytes+=p.bytes;stats.gpuBytes=stats.atlasBytes+indices_.bytes;
-    if(!vertices.empty()&&!makeBuffer(vertices_[slot],vertices.size()*sizeof(Vertex),VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,vertices.data(),error))return false;
     for(const auto& b:vertices_)stats.gpuBytes+=b.bytes;for(const auto& s:staging_)for(const auto& b:s)stats.gpuBytes+=b.bytes;
     return true;
 }
+// Purpose: submit retained quads with one premultiplied alpha per label unit.
+// Invocation: after geometry, same frame clock. Contract: no allocation or vertex rewrite; hidden labels
+// retain their ground-camera position under pan/pitch/surface rotation. Verification: fade/tour image gates.
+std::size_t VkLabels::activeCount()const{std::size_t count=0;for(const auto& [key,unit]:units_)if(unit.fade.active())++count;return count;}
+bool VkLabels::fading()const{return activeCount()!=0;}
 void VkLabels::draw(VkCommandBuffer cmd,unsigned slot,const float rotation[4]){
-    if(batches_.empty())return;
+    if(units_.empty()||camera_.widthPx<=0||camera_.heightPx<=0)return;
     vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,pipeline_);VkDeviceSize offset=0;
     vkCmdBindVertexBuffers(cmd,0,1,&vertices_[slot].buffer,&offset);vkCmdBindIndexBuffer(cmd,indices_.buffer,0,VK_INDEX_TYPE_UINT16);
-    for(const auto& b:batches_){Push push{};std::copy(rotation,rotation+4,push.rotation);rgba(b.fill,push.fill);rgba(b.halo,push.halo);push.sdf[0]=b.haloEdge;if(b.artwork)push.fill[3]=-1;
-        vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,layout_,0,1,&pages_[b.page].set,0,nullptr);
-        vkCmdPushConstants(cmd,layout_,VK_SHADER_STAGE_VERTEX_BIT|VK_SHADER_STAGE_FRAGMENT_BIT,0,sizeof push,&push);vkCmdDrawIndexed(cmd,b.count,1,b.first,0,0);}
+    for(const auto& [key,unit]:units_){if(unit.fade.alpha<=0)continue;
+        const auto& old=unit.camera;
+        const double worldX=old.cx+(unit.anchorX-old.widthPx/2)/old.pixelsPerWorld();
+        const double worldY=old.cy+(unit.anchorY-old.heightPx/2)/(old.pixelsPerWorld()*old.groundCos());
+        const double anchorX=(worldX-camera_.cx)*camera_.pixelsPerWorld()+camera_.widthPx/2;
+        const double anchorY=(worldY-camera_.cy)*camera_.pixelsPerWorld()*camera_.groundCos()+camera_.heightPx/2;
+        for(auto index:unit.quads){const auto& b=quads_[index].batch;Push push{};
+            std::copy(rotation,rotation+4,push.rotation);rgba(b.fill,push.fill);rgba(b.halo,push.halo);push.sdf[0]=b.haloEdge;push.sdf[1]=unit.fade.alpha*unit.tileAlpha;
+            // Only the world anchor moves. Glyph/icon pixel sizes stay fixed, including during hides;
+            // viewport normalization compensates dimensions and is never a time-based scale channel.
+            push.retained[0]=old.widthPx/camera_.widthPx;push.retained[1]=old.heightPx/camera_.heightPx;
+            push.retained[2]=float((anchorX-unit.anchorX)*2/camera_.widthPx+(old.widthPx-camera_.widthPx)/camera_.widthPx);
+            push.retained[3]=float((anchorY-unit.anchorY)*2/camera_.heightPx+(old.heightPx-camera_.heightPx)/camera_.heightPx);
+            if(b.artwork)push.fill[3]=-1;
+            vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,layout_,0,1,&pages_[b.page].set,0,nullptr);
+            vkCmdPushConstants(cmd,layout_,VK_SHADER_STAGE_VERTEX_BIT|VK_SHADER_STAGE_FRAGMENT_BIT,0,sizeof push,&push);vkCmdDrawIndexed(cmd,b.count,1,b.first,0,0);
+        }
+    }
 }
 void VkLabels::presented(){
+    if(clock_->now-lastCompletionSample_>=1&&(completedShowMs_>=0||completedHideMs_>=0)){
+        lastCompletionSample_=clock_->now;
+        if(completedShowMs_>=0)diag::log("label fade completed direction=show elapsedMs=%.1f configuredMs=400",completedShowMs_);
+        if(completedHideMs_>=0)diag::log("label fade completed direction=hide elapsedMs=%.1f configuredMs=400",completedHideMs_);
+    }
+    // Receipt is emitted only after presentation, never merely after a queued animation update.
+    for(const auto& [key,unit]:units_)if(unit.fade.alpha*unit.tileAlpha>=.15f&&unit.fade.alpha*unit.tileAlpha<=.85f){
+        ++totals_->midLabels;if(clock_->now-lastMidSample_>=1){lastMidSample_=clock_->now;diag::log("fade sample label alpha=%.4f elapsedMs=%.1f configuredMs=400",unit.fade.alpha*unit.tileAlpha,(clock_->now-unit.fade.started)*1000);}break;}
     for(const auto& receipt:receipts_)if(!receipt.text->reported.exchange(true)){
         const auto& text=*receipt.text;
         diag::log("text visible tile=%s labels=%zu words=%zu shaped=%zu rasterised=%zu uploadedBytes=%zu snapshot=first-presentation",

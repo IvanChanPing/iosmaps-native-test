@@ -9,6 +9,7 @@
 #include "mesh.hpp"
 #include "scene.hpp"
 #include "label_gpu.hpp"
+#include "tile_fade.hpp"
 #include <android/native_window.h>
 #include <volk.h>
 #include <chrono>
@@ -21,7 +22,7 @@
 namespace iosmaps::core {
 class VkRenderer {
 public:
-    explicit VkRenderer(ANativeWindow* window);   // the window must stay valid until the renderer is destroyed
+    explicit VkRenderer(ANativeWindow* window,FadeTotals& fades);   // render-loop session owns cumulative fade counters
     ~VkRenderer();
     VkRenderer(const VkRenderer&) = delete;
     VkRenderer& operator=(const VkRenderer&) = delete;
@@ -34,6 +35,8 @@ public:
     bool detachSurface(std::string& error);
     bool attachSurface(ANativeWindow* window, std::string& error);
     bool hasSurface() const { return swapchain_ != VK_NULL_HANDLE; }
+    bool fading() const { return tileFades_.active()||(labels_&&labels_->fading()); }
+    void pauseFades() { clock_.pause(); }
     void setMarkingsVisible(bool visible) { markingsVisible_ = visible; }
     void setCamera(const CameraState& camera) { camera_=camera; }
     enum class Result { Presented, Retry, Recreate, Failed };
@@ -73,7 +76,11 @@ public:
     // Invocation: core sets the complete frame dependency set; verification: CI coverage/gesture checks.
     void pin(std::set<TileId> ids) { pinned_ = std::move(ids); }
     struct DrawItem {
+        using Identity=TileId;
         TileId id;
+        TileKey family,region; // joint selection identity and exact dyadic world clip
+        float opacity=1;
+        std::uint64_t paintStage=0;
         float transform[4];   // tile -> logical clip (camera.cpp tileTransform)
         bool clip;            // fallback ancestor: draw only inside `rect` (iOS fallback node for one missing tile)
         float rect[4];        // logical pixels x0, y0, x1, y1
@@ -93,7 +100,7 @@ public:
     // Areas tile by tile, then road casing and road fill, each pass stable-sorted by Apple order over all drawn tiles.
     // Each tile draws with its batches for `styleZoom`, or the nearest style zoom it has until the restyle arrives.
     Result drawTiles(const std::vector<DrawItem>& items, int styleZoom, std::uint32_t background, std::string& error,
-                     double& cpuMs, FrameStats& stats);
+                     double& cpuMs, FrameStats& stats,bool sceneChanged=true);
 
 private:
     bool createSwapchain(std::string& error);
@@ -106,6 +113,19 @@ private:
 
     ANativeWindow* window_;
     CameraState camera_;
+    // Purpose: one acquired-frame clock and reusable draw scratch for both fade owners.
+    // Invocation: render thread only. Contract: source geometry remains immutable; alpha-only frames
+    // change pushes, not retained buffers. Session counters outlive this device. Actions verifies receipts.
+    FrameClock clock_;FadeTotals& fades_;FadeTotals loggedFades_;
+    TileFades<DrawItem> tileFades_;
+    std::vector<DrawItem> paintItems_;
+    std::vector<VkLabels::Tile> textTiles_;
+    struct Live;
+    std::vector<Live> live_;
+    std::vector<std::pair<const Live*,const DrawBatch*>> run_;
+    std::vector<TileId> solidDrawn_;
+    CameraState layoutCamera_;
+    bool labelRetry_=true,fadeWasActive_=false;double lastMidTile_=-1;
     bool markingsVisible_ = true; // render-owned display option; skips only style58 lane/crosswalk passes
     VkInstance instance_ = VK_NULL_HANDLE;
     VkSurfaceKHR surface_ = VK_NULL_HANDLE;

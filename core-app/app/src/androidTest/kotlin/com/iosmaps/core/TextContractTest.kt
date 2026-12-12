@@ -54,6 +54,14 @@ class TextContractTest {
             assertTrue(small.int>=0);assertEquals(1f,small.float,0f);assertEquals(10.5f,small.float,0f)
             assertEquals(0xff333333.toInt(),small.int);assertEquals(0xccf8f8f6.toInt(),small.int)
         }
+        // A genuine source POI style must never become a32-point rank2 city label. Keep the existing
+        // platform font/colour/glyph assertions and add the producing-boundary regression.
+        val poi=MapTextPlatform.appearance(48,intArrayOf(6,5),5,0,4).order(ByteOrder.LITTLE_ENDIAN)
+        poi.position(15*20);poi.int;poi.float;assertEquals(11f,poi.float,.001f)
+        poi.int;assertEquals(0xccffffff.toInt(),poi.int)
+        val pine=MapTextPlatform.appearance(94,intArrayOf(6,5),5,0,4).order(ByteOrder.LITTLE_ENDIAN)
+        pine.position(15*20);pine.int;pine.float;assertEquals(10.5f,pine.float,.001f)
+        assertEquals(0xff333333.toInt(),pine.int)
         for((original,upper) in listOf("New York" to "NEW YORK","Straße" to "STRASSE")) {
             assertArrayEquals(bytes(metadata(requireNotNull(MapTextPlatform.shape(-1,1f,upper,false)))),
                 bytes(metadata(requireNotNull(MapTextPlatform.shape(-1,1f,original,true)))))

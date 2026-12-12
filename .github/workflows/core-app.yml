@@ -119,6 +119,8 @@ jobs:
           "$H/glyph_check" | tee capture/hostcheck/glyph-check.txt
           g++ $FLAGS -I"$C" core-app/hostcheck/camera_check.cpp "$C/camera.cpp" -o "$H/camera_check"
           "$H/camera_check" | tee capture/hostcheck/camera-check.txt
+          g++ $FLAGS -I"$C" core-app/hostcheck/fade_check.cpp "$C/camera.cpp" -o "$H/fade_check"
+          "$H/fade_check" | tee capture/hostcheck/fade-check.txt
           g++ $FLAGS -I"$C" core-app/hostcheck/mesh_check.cpp "$C/style.cpp" "$C/mesh.cpp" $MESH_DECODE $MESHOPT -lz -o "$H/mesh_check"
           "$H/mesh_check" "$H/style-fixture.styl" "$H/roundtrip.imc" | tee capture/hostcheck/mesh-check.txt
           # Timing A/B on THIS runner (emulator timings vary several-fold per run): style.cpp/scene.cpp of a71475c (before
@@ -360,6 +362,8 @@ jobs:
           REQUIRE_CORE_CONTENT: "1"
           REQUIRE_MARKINGS: "1"
           REQUIRE_BUILDINGS_3D: "1"
+          REQUIRE_CORE_FADES: "1"
+          REQUIRE_CORE_TEXT_SIZE: "1"
         run: python3 .github/scripts/core_session_report.py capture
 
       # Purpose: make pictures visible from the summary without searching log files.
@@ -374,6 +378,7 @@ jobs:
           TAG="core-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${GITHUB_SHA::7}"
           ASSETS=(capture/results.json capture/results.md)
           if [ -f capture/contact.png ]; then ASSETS+=(capture/contact.png); fi
+          if [ -f capture/label-comparison.png ]; then ASSETS+=(capture/label-comparison.png); fi
           gh release upload "$TAG" "${ASSETS[@]}" --repo "$GITHUB_REPOSITORY"
           URL="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$TAG"
           echo "[Results JSON]($URL/results.json) · [Full table]($URL/results.md) · [Screenshots]($URL/contact.png)" >> "$GITHUB_STEP_SUMMARY"

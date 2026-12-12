@@ -144,22 +144,28 @@ std::shared_ptr<const Word> word(JNIEnv* e,int font,float stretch,const std::str
         e->DeleteLocalRef(packet);++artworkCount;retainedBytes+=out->pixels.size();return out;
     },made);
 }
-std::shared_ptr<const TextLooks> looks(JNIEnv* e,int styleIndex,const style::Attrs& attrs,unsigned type,unsigned rank){
-    std::string key=std::to_string(styleIndex)+":"+std::to_string(type)+":"+std::to_string(rank);
+std::shared_ptr<const TextLooks> looks(JNIEnv* e,const style::Sheet& sheet,int styleIndex,const style::Attrs& attrs,unsigned type,unsigned rank,unsigned kind){
+    std::string key=std::to_string(styleIndex)+":"+std::to_string(type)+":"+std::to_string(rank)+":"+std::to_string(kind);
     for(auto [k,v]:attrs)key+=":"+std::to_string(k)+"="+std::to_string(v);
     bool made=false;
     return appearances.get(key,[&](){
         std::vector<jint> packed;packed.reserve(attrs.size()*2);for(auto [k,v]:attrs){packed.push_back(jint(k));packed.push_back(jint(v));}
         auto a=e->NewIntArray(jsize(packed.size()));if(!a)throw std::runtime_error("text attrs allocation");
         e->SetIntArrayRegion(a,0,jsize(packed.size()),packed.data());
-        auto packet=e->CallStaticObjectMethod(platform,appearanceMethod,styleIndex,a,int(type),int(rank));e->DeleteLocalRef(a);checked(e,"appearance resolution");
+        auto packet=e->CallStaticObjectMethod(platform,appearanceMethod,styleIndex,a,int(type),int(rank),int(kind));e->DeleteLocalRef(a);checked(e,"appearance resolution");
         const auto* data=static_cast<const std::uint8_t*>(e->GetDirectBufferAddress(packet));
         if(!data||e->GetDirectBufferCapacity(packet)!=480)throw std::runtime_error("appearance packet");
         auto out=std::make_shared<TextLooks>();
         for(unsigned z=0;z<24;++z){auto& row=(*out)[z];const auto* p=data+20*z;
             std::memcpy(&row.font,p,4);std::memcpy(&row.stretch,p+4,4);std::memcpy(&row.height,p+8,4);
             std::memcpy(&row.fill,p+12,4);std::memcpy(&row.halo,p+16,4);
-            if(!std::isfinite(row.stretch)||row.stretch<=0||!std::isfinite(row.height))throw std::runtime_error("appearance values");}
+            if(!std::isfinite(row.stretch)||row.stretch<=0||!std::isfinite(row.height))throw std::runtime_error("appearance values");
+            // LabelTextStyleGroup::update reads PID109 into its scaled halo field+0x68. The SDF
+            // remains shared; only the threshold uses this source radius in points, not another raster.
+            float radius=1.5f;const auto values=sheet.resolve(styleIndex,attrs,int(z));
+            values.number(109,radius);if(!std::isfinite(radius)||radius<0)throw std::runtime_error("source halo radius");
+            out->haloWidth[z]=radius;
+        }
         e->DeleteLocalRef(packet);++lookCount;return out;
     },made);
 }
@@ -172,7 +178,7 @@ void initTextBridge(JNIEnv* e,jobject assets){
     e->GetJavaVM(&vm);auto local=e->FindClass("com/iosmaps/core/MapTextPlatform");checked(e,"MapTextPlatform class");
     platform=static_cast<jclass>(e->NewGlobalRef(local));e->DeleteLocalRef(local);
     bootMethod=e->GetStaticMethodID(platform,"boot","(Landroid/content/res/AssetManager;)I");
-    appearanceMethod=e->GetStaticMethodID(platform,"appearance","(I[III)Ljava/nio/ByteBuffer;");
+    appearanceMethod=e->GetStaticMethodID(platform,"appearance","(I[IIII)Ljava/nio/ByteBuffer;");
     rasterMethod=e->GetStaticMethodID(platform,"raster","(IFLjava/lang/String;IZ)Ljava/nio/ByteBuffer;");checked(e,"text method signatures");
     shapeMethod=e->GetStaticMethodID(platform,"shape","(IFLjava/lang/String;Z)Ljava/nio/ByteBuffer;");
     glyphMethod=e->GetStaticMethodID(platform,"rasterGlyph","(IIIFII)Lcom/iosmaps/core/GlyphBitmap;");
@@ -278,7 +284,7 @@ void prepareLabels(MeshStyle& mesh,const std::array<std::uint8_t,20>& digest,con
     Environment attachment;auto* e=attachment.env;auto ready=std::make_shared<LabelData>();ready->labels.resize(mesh.labels.size());ready->tileId=tileId;
     if(e->PushLocalFrame(64)!=JNI_OK){checked(e,"tile text local frame");throw std::runtime_error("tile text local frame");}
     struct Locals { JNIEnv* env;~Locals(){env->PopLocalFrame(nullptr);} } locals{e};
-    std::set<const Word*> distinct;std::size_t shaped=0,bytes=0;
+    std::set<const Word*> distinct;std::size_t shaped=0,bytes=0,styleMisses=0;
     for(std::size_t i=0;i<mesh.labels.size();++i){const auto& source=mesh.labels[i];auto& dest=ready->labels[i];
         if(source.attrs>=mesh.attrs.size())throw std::runtime_error("label attrs range");
         const auto& attrs=mesh.attrs[source.attrs];
@@ -292,7 +298,7 @@ void prepareLabels(MeshStyle& mesh,const std::array<std::uint8_t,20>& digest,con
             if(recipe->caption&&recipe->height>0&&!source.text.empty()){
                 bool made=false;
                 dest.looks=appearances.get("shield:"+std::to_string(recipe->background),[&](){
-                    auto rows=std::make_shared<TextLooks>();for(auto& row:*rows)row={recipe->font,1,recipe->height,recipe->fill,recipe->halo};++lookCount;return rows;
+                    auto rows=std::make_shared<TextLooks>();rows->haloWidth.fill(1.5f);for(auto& row:*rows)row={recipe->font,1,recipe->height,recipe->fill,recipe->halo};++lookCount;return rows;
                 },made);
                 dest.variants.push_back({recipe->font,1,retain(recipe->font,1,source.text,0)});
             }
@@ -307,7 +313,13 @@ void prepareLabels(MeshStyle& mesh,const std::array<std::uint8_t,20>& digest,con
             dest.minZoom=std::max(dest.minZoom,(*interval)[0]);dest.endZoom=(*interval)[1];
         }
         if(dest.minZoom>=std::min(24.f,dest.endZoom))continue;
-        dest.looks=looks(e,source.style,attrs,source.point?(source.type?source.type:3):0,source.rank);
+        const auto textAttrs=style::Sheet::textAttributes(attrs);
+        const int matchedText=mesh.sheet->match(textAttrs);
+        dest.resolvedStyle=matchedText>=0?matchedText:source.style;
+        if(dest.resolvedStyle<0&&++styleMisses<=3){std::string observed;
+            for(const auto& [key,value]:textAttrs)observed+=(observed.empty()?"":",")+std::to_string(key)+"="+std::to_string(value);
+            diag::log("text style miss tile=%s kind=%u type=%u attrs=%s",tileId.c_str(),unsigned(mesh.kind),source.type,observed.c_str());}
+        dest.looks=looks(e,*mesh.sheet,dest.resolvedStyle,textAttrs,source.point?(source.type?source.type:3):0,source.rank,mesh.kind);
         for(int z=0;z<24;++z){const auto& row=(*dest.looks)[z];
             if(z<dest.minZoom||z>=dest.endZoom||row.height<=0||!(row.fill>>24))continue;
             bool exists=false;for(const auto& v:dest.variants)if(v.font==row.font&&v.stretch==row.stretch){exists=true;break;}
@@ -315,7 +327,7 @@ void prepareLabels(MeshStyle& mesh,const std::array<std::uint8_t,20>& digest,con
     }
     ready->distinctWords=distinct.size();ready->shaped=shaped;ready->nativeBytes=bytes;
     mesh.text=std::move(ready);
-    diag::log("text tile id=%s kind=%u labels=%zu words=%zu shaped=%zu rasterised=%zu nativeBytes=%zu shapeRunsTotal=%zu cacheLooks=%zu cacheBytes=%zu cacheArtwork=%zu",
-        tileId.c_str(),unsigned(mesh.kind),mesh.labels.size(),distinct.size(),shaped,std::size_t(0),bytes,wordCount.load(),lookCount.load(),retainedBytes.load(),artworkCount.load());
+    diag::log("text tile id=%s kind=%u labels=%zu words=%zu shaped=%zu rasterised=%zu nativeBytes=%zu shapeRunsTotal=%zu cacheLooks=%zu cacheBytes=%zu cacheArtwork=%zu styleMisses=%zu",
+        tileId.c_str(),unsigned(mesh.kind),mesh.labels.size(),distinct.size(),shaped,std::size_t(0),bytes,wordCount.load(),lookCount.load(),retainedBytes.load(),artworkCount.load(),styleMisses);
 }
 }

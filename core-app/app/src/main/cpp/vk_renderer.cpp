@@ -70,7 +70,8 @@ void colorOf(std::uint32_t argb, float out[4]) {
 }
 }  // namespace
 
-VkRenderer::VkRenderer(ANativeWindow* window) : window_(window) {}
+struct VkRenderer::Live { const GpuTile* tile;const DrawItem* item;VkRect2D scissor;const std::vector<DrawBatch>* batches; };
+VkRenderer::VkRenderer(ANativeWindow*window,FadeTotals& fades):window_(window),fades_(fades){}
 
 VkRenderer::~VkRenderer() {
     if (device_) {
@@ -404,7 +405,7 @@ bool VkRenderer::createPipelines(std::string& error) {
         // Apple's style colours carry alpha (state borders #b3009e at 70 %, casing 35 %): standard "over" blending.
         // Without it Vulkan writes the colour unmodified (run 48599350941: opaque magenta border). UNORM swapchain = blend in
         // encoded sRGB values. Shader output is straight RGBA; alpha itself uses ONE, preserving opaque destination alpha.
-        if (mode == 1 || mode == 2) {
+        if (mode == 1 || mode == 2 || mode == 4) {
             blend.blendEnable = VK_TRUE;
             blend.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
             blend.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
@@ -567,7 +568,7 @@ std::vector<VkRenderer::Evicted> VkRenderer::evict(std::size_t keep, const std::
     if (!anyOver()) return out;
     std::vector<std::pair<std::uint64_t, TileId>> order;
     for (const auto& [id, t] : tiles_)
-        if (!pinned_.count(id) && t.lastFrame + 2 <= frameNumber_) order.push_back({t.lastFrame, id});
+        if (!pinned_.count(id) && !tileFades_.retains(id) && t.lastFrame + 2 <= frameNumber_) order.push_back({t.lastFrame, id});
     std::sort(order.begin(), order.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
     for (const auto& [frame, id] : order) {
         if (!anyOver()) break;
@@ -602,7 +603,7 @@ bool VkRenderer::physicalScissor(const float rect[4], VkRect2D& out) const {
 }
 
 VkRenderer::Result VkRenderer::drawTiles(const std::vector<DrawItem>& items, int styleZoom, std::uint32_t background,
-                                         std::string& error, double& cpuMs, FrameStats& stats) {
+                                         std::string& error, double& cpuMs, FrameStats& stats,bool sceneChanged) {
     const auto start = std::chrono::steady_clock::now();
     stats = {};
     auto stageAt = start;
@@ -629,19 +630,30 @@ VkRenderer::Result VkRenderer::drawTiles(const std::vector<DrawItem>& items, int
     if ((r = vkResetCommandBuffer(f.cmd, 0)) != VK_SUCCESS) { error = vkError("vkResetCommandBuffer", r); return Result::Failed; }
     VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO}; begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     if ((r = vkBeginCommandBuffer(f.cmd, &begin)) != VK_SUCCESS) { error = vkError("vkBeginCommandBuffer", r); return Result::Failed; }
-    // Purpose: prepare only display quads/first-use word transfers before the map render pass.
+    // Purpose: prepare event-driven display layout/first-use glyph and artwork transfers before map drawing.
     // Invocation: demanded frame after its fence. Contract: source packed paths stay immutable;
     // platform shaping is worker-owned; raster callbacks demand another frame, no UI work/full-screen bitmap.
     // Verification: Actions label draw counters, atlas budget and actual pan/zoom screenshots.
-    std::vector<VkLabels::Tile> textTiles;
-    for(const auto& item:items){auto it=tiles_.find(item.id);if(it==tiles_.end()||!it->second.style->text)continue;
-        const auto& t=it->second;VkLabels::Tile text{t.style.get(),{t.quant[0],t.quant[1],t.quant[2],t.quant[3]},
-            {item.transform[0],item.transform[1],item.transform[2],item.transform[3]},
-            {0,0,static_cast<float>(logical_.width),static_cast<float>(logical_.height)}};
-        text.transform[1]*=camera_.groundCos();text.transform[3]*=camera_.groundCos();
-        if(item.clip){std::copy(item.rect,item.rect+4,text.clip.begin());text.clip[1]=(text.clip[1]-logical_.height/2.f)*camera_.groundCos()+logical_.height/2.f;
-            text.clip[3]=(text.clip[3]-logical_.height/2.f)*camera_.groundCos()+logical_.height/2.f;}textTiles.push_back(text);}
-    if(!labels_->prepare(f.cmd,frame_,frameNumber_,textTiles,camera_.zoom,density_,logical_.width,logical_.height,stats.labels,error))return Result::Failed;
+    clock_.tick();
+    const bool selectionChanged=sceneChanged&&tileFades_.changed(items);
+    if(sceneChanged)tileFades_.select(items,camera_,clock_.now,fades_);
+    const auto completedTiles=tileFades_.advance(camera_,clock_.now);
+    paintItems_.clear();paintItems_.reserve(tileFades_.size());
+    tileFades_.each([&](const DrawItem& item){paintItems_.push_back(item);});
+    const bool cameraChanged=layoutCamera_.cx!=camera_.cx||layoutCamera_.cy!=camera_.cy||layoutCamera_.zoom!=camera_.zoom||
+        layoutCamera_.widthPx!=camera_.widthPx||layoutCamera_.heightPx!=camera_.heightPx||layoutCamera_.oblique!=camera_.oblique;
+    const bool layoutChanged=sceneChanged||selectionChanged||cameraChanged||labelRetry_;
+    if(layoutChanged){textTiles_.clear();textTiles_.reserve(items.size());
+        for(const auto& item:items){auto it=tiles_.find(item.id);if(it==tiles_.end()||!it->second.style->text)continue;
+            const auto& t=it->second;VkLabels::Tile text{t.style.get(),{t.quant[0],t.quant[1],t.quant[2],t.quant[3]},
+                {item.transform[0],item.transform[1],item.transform[2],item.transform[3]},
+                {0,0,static_cast<float>(logical_.width),static_cast<float>(logical_.height)}};
+            text.transform[1]*=camera_.groundCos();text.transform[3]*=camera_.groundCos();
+            if(item.clip){std::copy(item.rect,item.rect+4,text.clip.begin());text.clip[1]=(text.clip[1]-logical_.height/2.f)*camera_.groundCos()+logical_.height/2.f;
+                text.clip[3]=(text.clip[3]-logical_.height/2.f)*camera_.groundCos()+logical_.height/2.f;}text.family=item.family;text.source=item.id.key;text.revision=item.id.revision;textTiles_.push_back(text);}}
+    for(auto& text:textTiles_)text.opacity=tileFades_.opacity(text.family,text.revision);
+    if(!labels_->prepare(f.cmd,frame_,frameNumber_,textTiles_,camera_,clock_,fades_,layoutChanged,stats.labels,error))return Result::Failed;
+    labelRetry_=stats.labels.retry;layoutCamera_=camera_;
     VkClearValue clears[2]{};
     float bg[4]; colorOf(background, bg);
     std::memcpy(clears[0].color.float32, bg, sizeof bg);
@@ -663,9 +675,8 @@ VkRenderer::Result VkRenderer::drawTiles(const std::vector<DrawItem>& items, int
         // Resolve each item to its GPU tile once; items whose tile is not on the GPU (or whose clip is empty) are skipped.
         // Each item uses its tile's batches for this style zoom, or the nearest style zoom it has (restyle still on its way):
         // a tile never disappears because its colours for the new zoom are not computed yet.
-        struct Live { const GpuTile* tile; const DrawItem* item; VkRect2D scissor; const std::vector<DrawBatch>* batches; };
-        std::vector<Live> live;
-        for (const auto& item : items) {
+        auto& live=live_;live.clear();live.reserve(paintItems_.size());
+        for (const auto& item : paintItems_) {
             auto it = tiles_.find(item.id);
             if (it == tiles_.end() || !it->second.buffer || it->second.styled.empty()) continue;
             VkRect2D sc = full;
@@ -684,7 +695,7 @@ VkRenderer::Result VkRenderer::drawTiles(const std::vector<DrawItem>& items, int
         const Live* current = nullptr;
         const auto use = [&](const Live& l) {
             if (current == &l) return;
-            current = &l;
+            current = &l;push.line[3]=l.item->opacity;
             VkDeviceSize offset = 0;
             vkCmdBindVertexBuffers(f.cmd, 0, 1, &l.tile->buffer, &offset);
             vkCmdBindIndexBuffer(f.cmd, l.tile->buffer, l.tile->indexOffset, l.tile->indexType);
@@ -713,7 +724,7 @@ VkRenderer::Result VkRenderer::drawTiles(const std::vector<DrawItem>& items, int
                 b.kind == DrawBatch::Kind::Cover || b.kind == DrawBatch::Kind::LineCover ? coverPipe_ :
                 b.kind == DrawBatch::Kind::LineMask ? lineMaskPipe_ : linePipe_;
             if (pipe != bound) { vkCmdBindPipeline(f.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe); bound = pipe; }
-            colorOf(b.argb, push.color);
+            colorOf(b.argb, push.color);push.color[3]*=current->item->opacity;
             const bool line = b.kind == DrawBatch::Kind::Line || b.kind == DrawBatch::Kind::LineMask || b.kind == DrawBatch::Kind::LineCover;
             // Purpose: reuse the flat shader for metre-width lane paint and source-mapped crosswalk stripes.
             // Invocation: each retained batch. Contract: tile-local width scales with its original tile, including
@@ -750,13 +761,24 @@ VkRenderer::Result VkRenderer::drawTiles(const std::vector<DrawItem>& items, int
         };
         // Purpose: source terrain sits below base land-use fills, exactly as MapFlatLayers orders the flat reference.
         // Contract: independent resource clips; all geometry stays retained. Verification: Actions park/street captures.
+        // Purpose: painter-order geographic cohorts over actual previous content, with shared shader alpha.
+        // Invocation: acquired frames. Contract: clear only depth between cohorts; never colour or a fade rectangle.
+        // Verification: Actions bidirectional fallback/midpoint/flat-colour toggle gates.
+        for(std::size_t stageBegin=0;stageBegin<live.size();){
+            const auto paintStage=live[stageBegin].item->paintStage;
+            std::size_t stageEnd=stageBegin;while(stageEnd<live.size()&&live[stageEnd].item->paintStage==paintStage)++stageEnd;
+            if(stageBegin){VkClearAttachment depth{};depth.aspectMask=VK_IMAGE_ASPECT_DEPTH_BIT;depth.clearValue.depthStencil={1,0};
+                VkClearRect rectangle{full,0,1};vkCmdClearAttachments(f.cmd,1,&depth,1,&rectangle);}
+            current=nullptr;bound=VK_NULL_HANDLE;
         for (const auto& l : live) {
+            if(l.item->paintStage!=paintStage)continue;
             if (l.item->id.layer != 2) continue;
             for (const auto& b : *l.batches) if (b.pass == 0) { use(l); drawBatch(b); }
         }
         // Pass 0: areas, tile by tile in item order (tiles do not overlap; a fallback ancestor comes first so the tiles it
         // stands in for are not hidden - core puts ancestors before real tiles).
         for (const auto& l : live) {
+            if(l.item->paintStage!=paintStage)continue;
             if (l.item->id.layer != 0) continue;
             for (const auto& b : *l.batches) if (b.pass == 0) { use(l); drawBatch(b); }
         }
@@ -765,33 +787,36 @@ VkRenderer::Result VkRenderer::drawTiles(const std::vector<DrawItem>& items, int
         // Invocation: retained style73 layer; in oblique mode keep its2D footprint when solid geometry is absent.
         // Contract: use existing batches until roofs/walls exist, no rebuild/download or global layer barrier.
         // Verification: Actions content counts and immediate2D/3D toggle screenshots.
-        for(const auto& l:live)if(l.item->id.layer==3&&(!camera_.oblique||l.tile->solidChunks.empty()))
+        for(const auto& l:live)if(l.item->paintStage==paintStage&&l.item->id.layer==3&&(!camera_.oblique||l.tile->solidChunks.empty()))
             for(const auto& b:*l.batches)if(b.pass==0){use(l);if(drawBatch(b)&&b.kind==DrawBatch::Kind::Cover)++stats.footprints;}
         // Invocation: every frame's retained batch list. Contract: native PID104 sort spans BOTH sources; each keeps
         // its own resource clip and packed buffer, no extra upload or geometry build. Verification: mixed base CI/tour.
         for (std::uint8_t pass = 1; pass <= 5; ++pass) {
-            std::vector<std::pair<const Live*, const DrawBatch*>> run;
+            auto& run=run_;run.clear();
             for (const auto& l : live) {
+            if(l.item->paintStage!=paintStage)continue;
                 if(l.item->id.layer==3)continue; // footprint batches belong solely to pass0;3D has its own indexed pass
                 // Display-only switch: retain source beds/kerbs, skip lane/crosswalk masks AND colour submissions.
                 if (!markingsVisible_ && l.item->id.layer == 2 && (pass == 4 || pass == 5)) continue;
                 for (const auto& b : *l.batches) if (b.pass == pass) run.push_back({&l, &b});
             }
-            std::stable_sort(run.begin(), run.end(), [](const auto& a, const auto& b) { return a.second->order < b.second->order; });
+            std::sort(run.begin(),run.end(),[](const auto& a,const auto& b){
+                if(a.second->order!=b.second->order)return a.second->order<b.second->order;
+                return a.first!=b.first?a.first<b.first:a.second<b.second;});
             for (const auto& [l, b] : run) { use(*l); drawBatch(*b); }
         }
         // Purpose: draw whole border buildings once per retained source, after streets and before billboard names.
         // Invocation:3D frame. Contract: one existing tile buffer, depth-tested roofs/walls, no upload/style/tessellation;
         // source physical heights use this latitude's ground metre scale. Verification: actual presented triangle log/tour.
         if(camera_.oblique) {
-            std::set<TileId> drawn;double depthRange=std::max(w,h)*8.0;
+            auto& drawn=solidDrawn_;drawn.clear();double depthRange=std::max(w,h)*8.0;
             const auto pixelsPerMetre=[&](const TileId& id){const double n=std::exp2(id.key.z);
                 const double metres=40075016.686/n/std::cosh(3.141592653589793*(1-2*(id.key.y+0.5)/n));
                 return camera_.pixelsPerWorld()/n/metres;};
-            for(const auto& l:live)if(l.item->id.layer==3)depthRange=std::max(depthRange,l.tile->heightScale*pixelsPerMetre(l.item->id)*4);
+            for(const auto& l:live)if(l.item->paintStage==paintStage&&l.item->id.layer==3)depthRange=std::max(depthRange,l.tile->heightScale*pixelsPerMetre(l.item->id)*4);
             vkCmdBindPipeline(f.cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,solidPipe_);vkCmdSetScissor(f.cmd,0,1,&full);
-            for(const auto& l:live)if(l.item->id.layer==3&&l.tile->solidIndexCount&&drawn.insert(l.item->id).second){
-                use(l);vkCmdSetScissor(f.cmd,0,1,&full);
+            for(const auto& l:live)if(l.item->paintStage==paintStage&&l.item->id.layer==3&&l.tile->solidIndexCount&&std::find(drawn.begin(),drawn.end(),l.item->id)==drawn.end()){
+                drawn.push_back(l.item->id);use(l);vkCmdSetScissor(f.cmd,0,1,&full);
                 vkCmdBindVertexBuffers(f.cmd,0,1,&l.tile->buffer,&l.tile->solidVertexOffset);
                 vkCmdBindIndexBuffer(f.cmd,l.tile->buffer,l.tile->solidIndexOffset,VK_INDEX_TYPE_UINT16);
                 push.view[2]=static_cast<float>(l.tile->heightScale*pixelsPerMetre(l.item->id));push.view[3]=static_cast<float>(1/depthRange);
@@ -800,6 +825,8 @@ VkRenderer::Result VkRenderer::drawTiles(const std::vector<DrawItem>& items, int
                 colorOf(color,push.color);vkCmdPushConstants(f.cmd,layout_,VK_SHADER_STAGE_VERTEX_BIT|VK_SHADER_STAGE_FRAGMENT_BIT,0,sizeof push,&push);
                 for(const auto& c:l.tile->solidChunks){vkCmdDrawIndexed(f.cmd,c.count,1,c.first,static_cast<std::int32_t>(c.vertexOffset),0);++stats.batches;stats.vertices+=c.count;stats.solidTriangles+=c.count/3;}
             }
+        }
+            stageBegin=stageEnd;
         }
     }
     const VkRect2D textScissor{{0,0},extent_};vkCmdSetScissor(f.cmd,0,1,&textScissor);
@@ -823,7 +850,18 @@ VkRenderer::Result VkRenderer::drawTiles(const std::vector<DrawItem>& items, int
     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR || suboptimal) return Result::Recreate;
     if (r != VK_SUCCESS) { error = vkError("vkQueuePresentKHR", r); return Result::Failed; }
     // First-visible label cost receipts are emitted only after the actual successful presentation.
-    labels_->presented();
+    labels_->presented();tileFades_.presented();
+    const auto activeFades=tileFades_.active()+labels_->activeCount();fades_.peak=std::max(fades_.peak,std::uint64_t(activeFades));
+    float midTile=0;for(const auto& item:paintItems_)if(item.opacity>=.15f&&item.opacity<=.85f){midTile=item.opacity;break;}
+    if(midTile){++fades_.midTiles;if(clock_.now-lastMidTile_>=1){lastMidTile_=clock_.now;diag::log("fade sample tile alpha=%.4f configuredMs=500",midTile);}}
+    if(completedTiles)diag::log("tile fade completed count=%zu elapsedMs=%.1f configuredMs=500",completedTiles,tileFades_.completedMs());
+    const bool countersChanged=fades_.shows!=loggedFades_.shows||fades_.hides!=loggedFades_.hides||fades_.tiles!=loggedFades_.tiles||
+        fades_.zoomCuts!=loggedFades_.zoomCuts||fades_.peak!=loggedFades_.peak;
+    if(countersChanged||selectionChanged||(!fading()&&fadeWasActive_))
+        diag::log("fade session shows=%llu hides=%llu tiles=%llu zoomCuts=%llu peak=%llu midLabels=%llu midTiles=%llu active=%zu showMs=400 hideMs=400 tileMs=500",
+            (unsigned long long)fades_.shows,(unsigned long long)fades_.hides,(unsigned long long)fades_.tiles,
+            (unsigned long long)fades_.zoomCuts,(unsigned long long)fades_.peak,(unsigned long long)fades_.midLabels,(unsigned long long)fades_.midTiles,activeFades);
+    loggedFades_=fades_;fadeWasActive_=fading();
     // Purpose: prove same-generation HOME/resume reused the actual presented GPU resources, without an upload.
     // Invocation: once per attached Surface after a successful frame. Contract: deduplicated IDs, existing auto-upload,
     // no per-frame/per-tile logging. Verification: startup cache checks require both exact start-source identities.

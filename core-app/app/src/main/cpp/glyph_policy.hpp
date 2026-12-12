@@ -29,6 +29,9 @@ template<class Value> class FrameGlyphCache {
 public:
     explicit FrameGlyphCache(bool alternate=false):alternate_(alternate){}
     std::size_t size() const { return index_.size(); }
+    // Existing retained quads stamp without constructing a key or keeping pixels alive outside this owner.
+    bool touch(const std::string& key,std::uint64_t frame){auto found=index_.find(key);if(found==index_.end())return false;
+        found->second->frame=frame;lru_.splice(lru_.end(),lru_,found->second);return true;}
     template<class Factory> std::shared_ptr<Value> use(const std::string& key,std::uint64_t frame,Factory factory) {
         auto found=index_.find(key);
         if(found!=index_.end()) {found->second->frame=frame;lru_.splice(lru_.end(),lru_,found->second);return found->second->value;}

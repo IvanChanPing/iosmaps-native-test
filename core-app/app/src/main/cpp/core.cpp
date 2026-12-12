@@ -753,11 +753,13 @@ void addPlaceItems(const TileKey& key,const CameraState& cam,const VkRenderer& r
     for(const auto& p:plan.pieces){
         if(std::find(selected.begin(),selected.end(),p.source)==selected.end())selected.push_back(p.source);
         for(const auto& id:sources(p.source)){
-            VkRenderer::DrawItem item{};item.id=id;tileTransform(cam,id.key,item.transform);
+            VkRenderer::DrawItem item{};item.id=id;item.family=p.source;item.region=id.key.z>p.region.z?id.key:p.region;tileTransform(cam,id.key,item.transform);
             tileScreenRect(cam,p.region,item.rect);
             if(id.key.z>p.region.z){float sourceRect[4];tileScreenRect(cam,id.key,sourceRect);
                 item.rect[0]=std::max(item.rect[0],sourceRect[0]);item.rect[1]=std::max(item.rect[1],sourceRect[1]);
                 item.rect[2]=std::min(item.rect[2],sourceRect[2]);item.rect[3]=std::min(item.rect[3],sourceRect[3]);}
+            // Exact dyadic intersection owns fade retention too; off-region source73 children contribute nothing.
+            if(item.rect[0]>=item.rect[2]||item.rect[1]>=item.rect[3])continue;
             item.clip=true;items.push_back(item);
             if(std::find(wanted.begin(),wanted.end(),id)!=wanted.end())++cov.exact;
             else if(p.source.z>key.z)++cov.descendants;else++cov.ancestorRegions;
@@ -894,6 +896,9 @@ void renderLoop() {
     std::size_t secUploads = 0, secRestyled = 0, secEvicted = 0, secDrops = 0, secDropsStill = 0, secShown = 0, secBlankMax = 0;
     double secUploadMs = 0, secWaitMax = 0;
     Coverage lastCov;
+    FadeTotals fadeTotals; // session lifetime exceeds Surface/device replacement
+    std::vector<VkRenderer::DrawItem> frameItems;
+    bool refreshFadeScene=true;
     std::vector<TileKey> committedPlaces; // last presented complete families, independent of each source's level
     std::uint64_t committedRevision = 0;
     using Rect = std::array<double, 4>;
@@ -911,7 +916,7 @@ void renderLoop() {
     for (;;) {
         ANativeWindow* newWindow = nullptr;
         ANativeWindow* oldWindow = nullptr;   // replaced window; released after the renderer that used it is gone
-        bool takeResize = false, takeGone = false;
+        bool takeResize = false, takeGone = false,sceneChanged=false;
         std::uint64_t frameGeneration = 0, frameRedrawTicket = 0;
         {
             std::unique_lock<std::mutex> l(mutex);
@@ -921,8 +926,8 @@ void renderLoop() {
             // resource coverage; this thread alone changes GPU residency, so no frame means it has not changed.
             // No frame counter, camera, coverage baseline, UI status or GPU state is changed by this observation.
             // Paused/no-surface loops wait indefinitely. Verification: unchanged CI hold and whole-view assertions.
-            const auto needsFrame = [&] { return pendingWindow || resized || goneRequested || dirty || redraw; };
-            if (!resumed || !currentWindow) changed.wait(l, needsFrame);
+            const auto needsFrame = [&] { return pendingWindow || resized || goneRequested || (resumed&&currentWindow&&(dirty||redraw)); };
+            if (!resumed || !currentWindow){if(renderer)renderer->pauseFades();changed.wait(l,needsFrame);}
             else if (!changed.wait_for(l, std::chrono::seconds(1), needsFrame)) {
                 if (haveLastCam)
                     diag::log("coverage base pct=%.4f roads pct=%.4f lost still px=%.3f revision=%llu pending=%zu touch=%d idle=1",
@@ -936,6 +941,8 @@ void renderLoop() {
             if (newWindow) { oldWindow = currentWindow; currentWindow = newWindow; }
             takeResize = resized; resized = false;
             takeGone = goneRequested; goneRequested = false;
+            sceneChanged=dirty||!built.empty()||!pendingUploads.empty()||takeResize||newWindow||refreshFadeScene;
+            refreshFadeScene=false;
             dirty = false;
             frameGeneration = surfaceGeneration;
             frameRedrawTicket = redrawRequested;
@@ -970,7 +977,7 @@ void renderLoop() {
             const auto t0 = Clock::now();
             if(!renderer){
                 committedPlaces.clear();lastCover.clear();
-                auto r=std::make_unique<VkRenderer>(newWindow);
+                auto r=std::make_unique<VkRenderer>(newWindow,fadeTotals);
                 if(!r->init(error)){fail("vulkan: "+error);continue;}renderer=std::move(r);
             }
             renderer->setDensity(density);
@@ -990,6 +997,19 @@ void renderLoop() {
         camera.setViewport(renderer->logicalWidth(), renderer->logicalHeight(), density);
         const CameraState cam = camera.snapshot();
         const int targetZoom = styleZoom(cam.zoom);
+        // Purpose: animate retained display state without tile selection/queues/geometry/coverage allocations.
+        // Invocation: only a fade requested this frame. Contract: normal arrivals/touches still wake dirty; only
+        // successful presentation acknowledges Android redraw. Verification: idle/fade/gesture/recreate tour gates.
+        if(!sceneChanged&&pendingUploads.empty()&&renderer->fading()){
+            std::string error;double cpu=0;VkRenderer::FrameStats stats;
+            const auto result=renderer->drawTiles(frameItems,targetZoom,0xFFF9F5EDu,error,cpu,stats,false);
+            redraw=renderer->fading()||stats.labels.retry;
+            if(result==VkRenderer::Result::Failed){fail("fade draw: "+error);renderer.reset();releaseResults(pendingUploads);}
+            else if(result==VkRenderer::Result::Recreate){refreshFadeScene=true;if(!renderer->recreateSwapchain(error)){fail("fade swapchain: "+error);renderer.reset();}redraw=true;}
+            else if(result==VkRenderer::Result::Retry)redraw=true;
+            else {std::lock_guard<std::mutex> lock(mutex);if(frameGeneration==surfaceGeneration&&!goneRequested)completeSurfaceRedrawLocked(frameRedrawTicket,"presented");}
+            continue;
+        }
         const auto data = dataTiles(cam);
         std::shared_ptr<const apple::Manifest> svc;
         std::uint64_t revision;
@@ -1202,12 +1222,14 @@ void renderLoop() {
         double cpuMs = 0;
         VkRenderer::FrameStats stats;
         const bool frameMarkings=markingsVisible.load();renderer->setMarkingsVisible(frameMarkings);renderer->setCamera(cam);
-        const auto result = renderer->drawTiles(fallback, targetZoom, 0xFFF9F5EDu, error, cpuMs, stats);
+        frameItems=fallback;
+        const auto result = renderer->drawTiles(frameItems, targetZoom, 0xFFF9F5EDu, error, cpuMs, stats);
         // Upload backlog draws another frame; all other arrivals and touches wake the condition variable.
-        redraw = !pendingUploads.empty() || stats.labels.retry; // bounded atlas transfer/retirement backlog; rasters wake by event
+        redraw = !pendingUploads.empty() || stats.labels.retry || renderer->fading(); // bounded atlas transfer/retirement backlog; rasters wake by event
         if (result == VkRenderer::Result::Failed) { fail("draw: " + error); renderer.reset(); releaseResults(pendingUploads); continue; }
         if (result == VkRenderer::Result::Retry) { redraw = true; continue; }
         if (result == VkRenderer::Result::Recreate) {
+            refreshFadeScene=true; // physical extent/pre-rotation may have changed; reproject retained world content
             if (!renderer->recreateSwapchain(error)) { fail("swapchain: " + error); renderer.reset(); releaseResults(pendingUploads); continue; }
             redraw = true;
             continue;
