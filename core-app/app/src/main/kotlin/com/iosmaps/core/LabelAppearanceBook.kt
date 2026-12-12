@@ -26,8 +26,8 @@ internal class LabelAppearanceBook(assets: AssetManager) {
     private val conditionSequences: IntArray
     private val conditionClauses: Array<Array<IntArray>> // key followed by allowed values
     private val flattened: Array<IntArray>
-    private val roadDefault = Face(Typeface.create("sans-serif", Typeface.NORMAL), 1f)
-    private val placeDefault = Face(Typeface.create("sans-serif-medium", Typeface.NORMAL), .9f)
+    private val roadDefault = sourceUprightFace(assets, 400, 100f)
+    private val placeDefault = sourceUprightFace(assets, 500, 90f)
     val faces: List<Face>
     val styleCount: Int get() = bases.size
     private val small: Int
@@ -45,7 +45,9 @@ internal class LabelAppearanceBook(assets: AssetManager) {
             val family = when { "rounded" in name -> "sans-serif-rounded"; "%\$compact" in name -> "sans-serif-condensed"; else -> "sans-serif" }
             val width = if("width=" in name) name.substringAfter("width=").substringBefore(',').toFloat()/100 else 1f
             require(width.isFinite() && width > 0) { "font width" }
-            Face(Typeface.create(Typeface.create(family, Typeface.NORMAL), weight, "italic" in name), width)
+            if (name.startsWith("%\$default") && "italic" !in name && "rounded" !in name)
+                sourceUprightFace(assets, weight, width * 100)
+            else Face(Typeface.create(Typeface.create(family, Typeface.NORMAL), weight, "italic" in name), width)
         }
         // Descriptors with different source suffixes can select the same Android face/stretch. Canonical IDs
         // ensure that equivalent faces share a process word rather than causing duplicate shaping/rasterisation.
@@ -110,6 +112,21 @@ internal class LabelAppearanceBook(assets: AssetManager) {
                 profilePresent[it].toInt() == 7 && profileFill[it] == 0xff333333.toInt() &&
                 profileHalo[it] == 0xccf8f8f6.toInt() && profileHeight[it] == 10.5f
         } ?: error("required small-street profile missing")
+    }
+
+    /** Purpose: render upright default map labels with the retained iOS SF UI outlines and designed width axis.
+     * Invocation: startup worker constructs immutable faces; shaping and raster workers share those faces.
+     * Contract: SFUI.ttf from24B156; wght/width are the existing resolved descriptor values, opsz32 matches
+     * the canonical shaping size. No second horizontal stretch; named/italic/rounded routes remain separate.
+     * Visual: narrow place labels keep designed stroke proportions rather than squeezing an Android font.
+     * Verification: retained font axes/advance probes and Android TextContractTest checks the shaping font axes. */
+    private fun sourceUprightFace(assets: AssetManager, weight: Int, width: Float): Face {
+        require(width in 30f..150f)
+        val face = requireNotNull(Typeface.Builder(assets, "map-fonts/SFUI.ttf")
+            .setWeight(weight).setItalic(false)
+            .setFontVariationSettings("'wght' $weight, 'wdth' $width, 'opsz' 32")
+            .build()) { "source SF UI font unavailable" }
+        return Face(face, 1f)
     }
 
     fun face(index: Int): Face = when (index) {
