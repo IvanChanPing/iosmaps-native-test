@@ -179,6 +179,16 @@ private:
     bool retainedPresentation_ = false; // report actual reused resources only after their first new-surface presentation
     std::chrono::steady_clock::time_point lastPresentLog_{};
     bool justPresentedScene_ = false;
+    // Purpose: locate in-app recording stalls without an external phone connection.
+    // Invocation: every successfully presented drawTiles call, including fade-only frames.
+    // Contract: render-thread-owned, constant storage; one auto-uploaded report per second of drawing.
+    // Parts belong to the same worst record interval: setup, label preparation, map, label draw/end.
+    // Verification: source parsing and interval-order checks; phone timing awaits an authorized build.
+    std::array<double, 4> worstRecordParts_{};
+    double worstRecordMs_ = 0;
+    std::size_t recordSamples_ = 0;
+    bool worstRecordLayout_ = false;
+    std::chrono::steady_clock::time_point lastRecordReport_{};
     float density_ = 1.f;
     std::string description_;
 };

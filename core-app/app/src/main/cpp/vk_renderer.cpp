@@ -626,6 +626,18 @@ VkRenderer::Result VkRenderer::drawTiles(const std::vector<DrawItem>& items, int
     if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) { error = vkError("vkAcquireNextImageKHR", r); return Result::Failed; }
     const bool suboptimal = r == VK_SUBOPTIMAL_KHR;
     finishStage(1);
+    // Purpose: split the existing record wall interval without changing its public five-stage contract.
+    // Invocation: both ordinary and fade-only drawTiles callers, on the render thread.
+    // Contract: four steady-clock boundaries, no GPU wait/allocation/logging per frame; elapsed time
+    // includes scheduling and driver waits, so it is not CPU sample attribution or GPU execution time.
+    // Verification: interval-order/source parse checks; actual timings require the next phone build.
+    std::array<double, 4> recordParts{};
+    auto recordPartAt = stageAt;
+    const auto finishRecordPart = [&](std::size_t part) {
+        const auto now = std::chrono::steady_clock::now();
+        recordParts[part] = std::chrono::duration<double, std::milli>(now - recordPartAt).count();
+        recordPartAt = now;
+    };
     if ((r = vkResetFences(device_, 1, &f.fence)) != VK_SUCCESS) { error = vkError("vkResetFences", r); return Result::Failed; }
     if ((r = vkResetCommandBuffer(f.cmd, 0)) != VK_SUCCESS) { error = vkError("vkResetCommandBuffer", r); return Result::Failed; }
     VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO}; begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
@@ -652,7 +664,9 @@ VkRenderer::Result VkRenderer::drawTiles(const std::vector<DrawItem>& items, int
             if(item.clip){std::copy(item.rect,item.rect+4,text.clip.begin());text.clip[1]=(text.clip[1]-logical_.height/2.f)*camera_.groundCos()+logical_.height/2.f;
                 text.clip[3]=(text.clip[3]-logical_.height/2.f)*camera_.groundCos()+logical_.height/2.f;}text.family=item.family;text.source=item.id.key;text.revision=item.id.revision;textTiles_.push_back(text);}}
     for(auto& text:textTiles_)text.opacity=tileFades_.opacity(text.family,text.revision);
+    finishRecordPart(0);
     if(!labels_->prepare(f.cmd,frame_,frameNumber_,textTiles_,camera_,clock_,fades_,layoutChanged,stats.labels,error))return Result::Failed;
+    finishRecordPart(1);
     labelRetry_=stats.labels.retry;layoutCamera_=camera_;
     VkClearValue clears[2]{};
     float bg[4]; colorOf(background, bg);
@@ -829,10 +843,12 @@ VkRenderer::Result VkRenderer::drawTiles(const std::vector<DrawItem>& items, int
             stageBegin=stageEnd;
         }
     }
+    finishRecordPart(2);
     const VkRect2D textScissor{{0,0},extent_};vkCmdSetScissor(f.cmd,0,1,&textScissor);
     float textRotation[4];rotationFor(transform_,textRotation);labels_->draw(f.cmd,frame_,textRotation,stats.labels);
     vkCmdEndRenderPass(f.cmd);
     if ((r = vkEndCommandBuffer(f.cmd)) != VK_SUCCESS) { error = vkError("vkEndCommandBuffer", r); return Result::Failed; }
+    finishRecordPart(3);
     finishStage(2);
     const VkPipelineStageFlags wait = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
@@ -849,6 +865,26 @@ VkRenderer::Result VkRenderer::drawTiles(const std::vector<DrawItem>& items, int
     cpuMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR || suboptimal) return Result::Recreate;
     if (r != VK_SUCCESS) { error = vkError("vkQueuePresentKHR", r); return Result::Failed; }
+    // Purpose: automatically deliver a correlated slow-frame breakdown through the existing bounded uploader.
+    // Invocation: successful presentation only, including the caller's fade-only early-continue path.
+    // Contract: numeric timing data only; no new thread, timer, permission, endpoint or per-frame log.
+    // Verification: review both callers and report reset; delivery uses the already observed diag sink.
+    ++recordSamples_;
+    if (stats.wallStages[2] >= worstRecordMs_) {
+        worstRecordMs_ = stats.wallStages[2];
+        worstRecordParts_ = recordParts;
+        worstRecordLayout_ = layoutChanged;
+    }
+    const auto reportAt = std::chrono::steady_clock::now();
+    if (reportAt - lastRecordReport_ >= std::chrono::seconds(1)) {
+        diag::log("vk record breakdown samples=%zu worstMs=%.2f setupMs=%.2f labelPrepareMs=%.2f mapMs=%.2f labelDrawEndMs=%.2f layout=%d",
+                  recordSamples_, worstRecordMs_, worstRecordParts_[0], worstRecordParts_[1],
+                  worstRecordParts_[2], worstRecordParts_[3], worstRecordLayout_ ? 1 : 0);
+        recordSamples_ = 0;
+        worstRecordMs_ = 0;
+        worstRecordParts_.fill(0);
+        lastRecordReport_ = reportAt;
+    }
     // First-visible label cost receipts are emitted only after the actual successful presentation.
     labels_->presented();tileFades_.presented();
     const auto activeFades=tileFades_.active()+labels_->activeCount();fades_.peak=std::max(fades_.peak,std::uint64_t(activeFades));
