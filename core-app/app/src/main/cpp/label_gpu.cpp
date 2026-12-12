@@ -213,9 +213,20 @@ bool VkLabels::prepare(VkCommandBuffer cmd,unsigned slot,std::uint64_t frame,con
             std::uint16_t(std::lround(u/1024*65535)),std::uint16_t(std::lround(v/1024*65535))};};
     auto rect=[](float x,float y,float w,float h,const Word* image,float edge){return Quad{{x,x+w,x+w,x},{y,y,y+h,y+h},0,float(image->width),0,float(image->height),image,edge};};
     std::set<std::string> seen;
+    // Purpose: reuse candidate scratch storage instead of allocating it for every label during gestures.
+    // Invocation: one prepare layout pass, on the render thread. Contract: clear elements before each
+    // candidate; only copied vertices/regions/keys escape. Glyph references release on clear, and all
+    // capacity releases at the end of this layout, so no persistent cache or cross-frame growth is added.
+    // Verification: existing road/collision/glyph checks and source lifetime review; phone timing via upload.
+    std::vector<std::array<float,2>> path;
+    std::vector<Letter> letters;
+    std::vector<Quad> quads;
+    std::vector<std::shared_ptr<GlyphCell>> held;
+    std::vector<Region> regions;
     for(const auto& candidate:candidates){const auto& t=*candidate.tile;const auto& source=t.style->labels[candidate.index];const auto& ready=t.style->text->labels[candidate.index];
+        path.clear();letters.clear();quads.clear();held.clear();regions.clear();
         if(float(zoom)<std::max(float(source.minZoom),ready.minZoom)||float(zoom)>=ready.endZoom||source.path.start+std::uint64_t(source.path.count)>t.style->labelPoints.size()||!source.path.count)continue;
-        std::vector<std::array<float,2>> path;path.reserve(source.path.count);
+        path.reserve(source.path.count);
         for(unsigned j=0;j<source.path.count;++j){const auto p=t.style->labelPoints[source.path.start+j];
             path.push_back({((p.x/32767.f*t.quant[0]+t.quant[2])*t.transform[0]+t.transform[2]+1)*width/2,
                             ((p.y/32767.f*t.quant[1]+t.quant[3])*t.transform[1]+t.transform[3]+1)*height/2});}
@@ -251,7 +262,6 @@ bool VkLabels::prepare(VkCommandBuffer cmd,unsigned slot,std::uint64_t frame,con
         if(source.isShield&&artwork&&run)scale=std::min(scale,std::min(
             std::max(1.f,artwork->width*density/2-4*density)/run->advance,
             std::max(1.f,artwork->height*density/2-2*density)/run->lineHeight));
-        std::vector<Letter> letters;
         if(run&&!source.point&&!source.isShield){
             if(run->lines!=1)continue; // a multi-paragraph caption cannot be laid along a single road baseline
             if(!roadLetters(path,run->cuts,scale,letters))continue;
@@ -264,7 +274,7 @@ bool VkLabels::prepare(VkCommandBuffer cmd,unsigned slot,std::uint64_t frame,con
         // retained unit between anchors. Immutable source/candidate identity survives identical reuploads.
         const std::string identity=displayIdentity+"@"+std::to_string(t.source.z)+"/"+std::to_string(t.source.x)+"/"+
             std::to_string(t.source.y)+":"+std::to_string(t.style->kind)+":"+std::to_string(t.revision)+":"+std::to_string(candidate.index);
-        std::vector<Quad> quads;std::vector<std::shared_ptr<GlyphCell>> held;bool pending=false;
+        bool pending=false;
         if(artwork){const float s=density/2;quads.push_back(rect(anchorX-artwork->width*s/2,anchorY-artwork->height*s/2,artwork->width*s,artwork->height*s,artwork,.5f));}
         if(run){const int bucket=glyphBucket(scale*32);const float pixelScale=scale*32/bucket;
             float originX=anchorX-run->advance*scale/2;
@@ -320,7 +330,7 @@ bool VkLabels::prepare(VkCommandBuffer cmd,unsigned slot,std::uint64_t frame,con
                 bounds[0]=std::min(bounds[0],x);bounds[1]=std::min(bounds[1],y);bounds[2]=std::max(bounds[2],x);bounds[3]=std::max(bounds[3],y);}}
         if(bounds[0]>bounds[2]||bounds[1]>bounds[3])continue;
         if(!collision.admit(bounds))continue;
-        const auto beforeBytes=stats.uploadedBytes;std::vector<Region> regions;bool uploaded=true;
+        const auto beforeBytes=stats.uploadedBytes;bool uploaded=true;
         for(const auto& q:quads){Region region{};
             if(!upload(cmd,slot,frame,*q.image,region,stats,error)){if(!error.empty())return false;uploaded=false;break;}regions.push_back(region);}
         if(!uploaded)continue;
