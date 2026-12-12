@@ -163,6 +163,7 @@ def image_fraction(path, rect):
     Invocation: immediate toggle, moving and still PNGs. Contract: crop to visible bounds, inset sides 5%, top 30%, bottom 5%;
     exact #F9F5ED plus RGB tolerance 3 reported separately. This proxy includes legitimately background-coloured land.
     Black <=3/channel is separate: CI35 lost surfaces are >99% black despite native draw submissions.
+    A second middle-map crop (30..80% height) excludes both overlays and detects ANY flat colour after toggles.
     Verification: fixture with known crop and colours; original screenshots preserved for human interpretation.
     """
     with Image.open(path) as source:
@@ -180,8 +181,14 @@ def image_fraction(path, rect):
         near = sum(n for n, rgb in colours if max(abs(a - b) for a, b in zip(rgb, target)) <= 3)
         black = sum(n for n, rgb in colours if max(rgb) <= 3)
         total = crop.width * crop.height
+        flat_box = (box[0], box[1], box[2], min(source.height, bottom - h // 5))
+        if flat_box[3] <= flat_box[1]:
+            raise ValueError(f"invalid flat-map crop {flat_box}")
+        probe = source.crop(flat_box)
+        dominant, rgb = max(probe.getcolors(probe.width * probe.height))
         return {"file": path.name, "crop": box, "pixels": total, "exact": exact / total, "near": near / total,
-                "black": black / total}
+                "black": black / total, "flat_crop": flat_box, "dominant_rgb": rgb,
+                "flat": dominant / (probe.width * probe.height)}
 
 
 def analyze(text, directory):
@@ -275,8 +282,10 @@ def analyze(text, directory):
         row["images"] = []
         # Purpose: reject lost map surfaces using actual PNGs, including immediate pre-recreation toggle captures.
         # Contract: >99% black allows tiny UI overlays (CI35 bad crops99.34/99.32%, matching stills0%). No delay added.
-        # Verification: retained actual CI35 images/log spans exercise this acceptance path on Actions.
-        modes = ("toggle", "moving", "still") if name in {"markings-off", "markings-on", "buildings-3d", "buildings-2d"} else ("moving", "still")
+        # Verification: original CI35 black and CI36 grey PNG/log fixtures exercise actual report acceptance.
+        # Flat-colour gate applies to dense-street control phases; ordinary pans over uniform water remain valid.
+        toggled = name in {"markings-off", "markings-on", "buildings-3d", "buildings-2d"}
+        modes = ("toggle", "moving", "still") if toggled else ("moving", "still")
         for mode in modes:
             path = directory / f"tour-{row['name']}-{mode}.png"
             try:
@@ -284,6 +293,8 @@ def analyze(text, directory):
                 row["images"].append(image)
                 if image["black"] > 0.99:
                     errors.append(f"{row['name']} {mode}: black map frame ({image['black']:.2%})")
+                if toggled and image["flat"] > 0.99:
+                    errors.append(f"{row['name']} {mode}: flat-colour map frame ({image['flat']:.2%}, RGB {image['dominant_rgb']})")
             except (OSError, ValueError) as failure:
                 errors.append(f"{row['name']} {mode} image: {failure}")
         row["missing_optional_metrics"] = [key for key, value in row.items() if value is None]

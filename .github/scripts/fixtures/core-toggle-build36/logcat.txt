@@ -1,0 +1,26 @@
+12-12 00:57:11.973  5920  5920 I coreci  : TOUR_START
+12-12 01:01:22.374  5937  5994 I coreci  : TOUR_BEGIN buildings-3d revisit=0 rect=0,144,1440,3036
+12-12 01:01:22.729  5937  6003 I iosmapscore: buildings presented oblique=1 triangles=29090
+12-12 01:01:22.729  5937  6003 I iosmapscore: buildings presented oblique=1 triangles=29090
+12-12 01:01:23.743  5937  6003 I iosmapscore: frame presented with scene vertices=331377 batches=973 tiles=16 extent=1440x2892
+12-12 01:01:23.743  5937  6003 I iosmapscore: buildings presented oblique=1 triangles=29090
+12-12 01:01:24.793  5937  5937 I iosmapscore: lifecycle resumed=0 seq=177
+12-12 01:01:24.900  5937  6003 I iosmapscore: frame presented with scene vertices=331377 batches=973 tiles=16 extent=1440x2892
+12-12 01:01:24.903  5937  6003 I iosmapscore: buildings presented oblique=1 triangles=29090
+12-12 01:01:25.052  5937  6003 I iosmapscore: vk surface detached retained tiles=209
+12-12 01:01:25.052  5937  6003 I iosmapscore: render surface released
+12-12 01:01:25.071  5937  5937 I iosmapscore: lifecycle resumed=1 seq=178
+12-12 01:01:25.246  5937  5937 I iosmapscore: surface 1440x2892 window=0x7727cf546580
+12-12 01:01:25.302  5937  5937 I iosmapscore: surface redraw requested ticket=3 generation=5
+12-12 01:01:25.408  5937  6003 I iosmapscore: vk surface attached retained tiles=209
+12-12 01:01:25.427  5937  6003 I iosmapscore: frame presented with scene vertices=331377 batches=973 tiles=16 extent=1440x2892
+12-12 01:01:25.840  5937  6003 I iosmapscore: surface redraw complete ticket=3 generation=5 reason=presented
+12-12 01:01:26.244  5937  6003 I iosmapscore: buildings presented oblique=1 triangles=49103
+12-12 01:01:26.757  5937  6003 I iosmapscore: frame presented with scene vertices=655878 batches=1740 tiles=24 extent=1440x2892
+12-12 01:01:27.789  5937  5994 I coreci  : TOUR_STILL buildings-3d camera=16.004,0.2945137,0.375885
+12-12 01:01:27.845  5937  6003 I iosmapscore: frame presented with scene vertices=780186 batches=1888 tiles=29 extent=1440x2892
+12-12 01:01:27.845  5937  6003 I iosmapscore: buildings presented oblique=1 triangles=76903
+12-12 01:01:29.197  5937  6003 I iosmapscore: frame presented with scene vertices=774354 batches=2036 tiles=32 extent=1440x2892
+12-12 01:01:29.198  5937  6003 I iosmapscore: buildings presented oblique=1 triangles=77379
+12-12 01:01:36.204  5937  5994 I coreci  : TOUR_END buildings-3d camera=16.004,0.2945137,0.375885
+12-12 01:09:54.990  5937  5994 I coreci  : TOUR_DONE pid=5937

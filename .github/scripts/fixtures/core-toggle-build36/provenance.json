@@ -1,0 +1,23 @@
+{
+  "purpose": "Actual build36 RGB48 grey3D moving frame missed by black-only acceptance. PNG byte-exact; original ordered phase/frame/redraw/lifecycle lines only. Missing historical phase/toggle/still errors remain; regression selects the flat-colour error.",
+  "run": "https://github.com/IvanChanPing/iosmaps-native-test/actions/runs/48907035053/attempts/2",
+  "release": "core-48907035053-2-9e6103c",
+  "commit": "9e6103cd620c84295e9bc67eebff76999bcbe758",
+  "artifact_id": 16588298312,
+  "artifact_zip_sha256": "c182428530603693a562df5fecf0bab0d0c51b77f49fa5899dfddc6a3a8e2e23",
+  "files": [
+    {
+      "file": "tour-buildings-3d-moving.png",
+      "bytes": 103554,
+      "sha256": "b286b0d7a54f8af94d85d3f7904805682b463a4f44cb54963a2ae518ac6e0aff",
+      "source_member": "capture/tour-buildings-3d-moving.png"
+    },
+    {
+      "file": "logcat.txt",
+      "bytes": 2497,
+      "sha256": "605345500f140eb0f2dad3a47e04291afd686d7442a73427c06844055d407baa",
+      "source_member": "capture/logcat4.txt",
+      "source_sha256": "bb13c82828fb051620086fd9cbd5e4a5503f06c1a1a61b49caeff32e215771e1"
+    }
+  ]
+}

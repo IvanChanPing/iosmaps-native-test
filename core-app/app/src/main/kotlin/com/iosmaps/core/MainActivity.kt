@@ -11,8 +11,6 @@ import android.os.Build
 import android.os.Bundle
 import android.util.Base64
 import android.view.MotionEvent
-import android.view.SurfaceHolder
-import android.view.SurfaceView
 import android.widget.Switch
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -188,22 +186,9 @@ private fun CoreScreen() {
         // Invocation: GestureTest selects "Map" through UiAutomator. Contract: identity only; touch/surface ownership unchanged.
         // Visual: full-screen map below the status text; no visible label added. Verification: scenario 3 in core-app.yml (CI).
         if (preferences != null) AndroidView(modifier = Modifier.fillMaxSize(), factory = { context ->
-            SurfaceView(context).apply {
+            MapSurface(context).apply {
                 contentDescription = "Map"
                 setOnTouchListener { view, event -> forwardTouch(event); if (event.actionMasked == MotionEvent.ACTION_UP) view.performClick(); true }
-                // Purpose: synchronize new/resized map content with the window instead of declaring it ready at once.
-                // Contract: Callback2 completes off UI after native present/retirement; no snapshot or visible overlay.
-                // Verification: Actions retains immediate toggle/recreate captures and rejects black map regions.
-                holder.addCallback(object : SurfaceHolder.Callback2 {
-                    override fun surfaceCreated(holder: SurfaceHolder) {}
-                    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) =
-                        NativeCore.surface(holder.surface, width, height)
-                    // Blocks until the native render thread has let go of the surface (Android surface contract).
-                    override fun surfaceDestroyed(holder: SurfaceHolder) = NativeCore.surfaceGone()
-                    override fun surfaceRedrawNeeded(holder: SurfaceHolder) = Unit // API31+ invokes the async override
-                    override fun surfaceRedrawNeededAsync(holder: SurfaceHolder, drawingFinished: Runnable) =
-                        NativeCore.redrawSurface(drawingFinished)
-                })
             }
         })
         CoreStatus(Modifier.align(Alignment.TopStart))

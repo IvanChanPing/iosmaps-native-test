@@ -12,6 +12,19 @@ from core_collect import command
 
 
 class ReportTest(unittest.TestCase):
+    def test_build36_real_grey_recreation_frame(self):
+        # Purpose: reject the actual RGB48 frame missed by the old black-only gate; Actions host invocation.
+        # Contract: byte-exact CI36 PNG and original ordered log markers, no fabricated pixels or timing delays.
+        root = Path(__file__).parent / "fixtures" / "core-toggle-build36"
+        result = analyze((root / "logcat.txt").read_text(), root)
+        flat = [error for error in result["errors"] if "flat-colour map frame" in error]
+        self.assertEqual(len(flat), 1)
+        self.assertTrue(flat[0].startswith("buildings-3d moving: flat-colour map frame"))
+        image = result["phases"][0]["images"][0]
+        self.assertEqual(image["dominant_rgb"], (48, 48, 48))
+        self.assertEqual(image["flat"], 1.0)
+        self.assertEqual(image["black"], 0.0)
+
     def test_build35_real_black_recreation_frames(self):
         # Purpose: regress actual CI35 black frames through the reporter on Actions, not fabricated pixel data.
         # Contract: unchanged screenshots and original phase/frame receipt lines; missing historical images stay errors.

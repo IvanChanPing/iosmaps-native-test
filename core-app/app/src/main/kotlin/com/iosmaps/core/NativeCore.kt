@@ -41,13 +41,13 @@ object NativeCore {
     external fun surfaceGone()
     /** Purpose: join Vulkan redraw to window synchronization without blocking UI.
      * Invocation: Callback2 after surfaceChanged; issue ticket before scheduling the waiter.
-     * Contract: one temporary waiter per outstanding callback; presentation/retirement releases it, no polling.
+     * Contract: one temporary waiter per callback; presentation/retirement releases it, no polling.
+     * Framework completion stays off UI even for a missing/failed surface: it may itself wait for a BLAST transaction.
      * Verification: Actions immediate toggle/recreate PNG gate. */
     fun redrawSurface(drawingFinished: Runnable) {
         val ticket = requestSurfaceRedraw()
-        if (ticket == 0L) { drawingFinished.run(); return }
         thread(name = "surface-redraw", isDaemon = true) {
-            try { awaitSurfaceRedraw(ticket) } finally { drawingFinished.run() }
+            try { if (ticket != 0L) awaitSurfaceRedraw(ticket) } finally { drawingFinished.run() }
         }
     }
     private external fun requestSurfaceRedraw(): Long

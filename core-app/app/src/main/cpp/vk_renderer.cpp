@@ -762,8 +762,11 @@ VkRenderer::Result VkRenderer::drawTiles(const std::vector<DrawItem>& items, int
         }
         // Purpose: include style-1 lines as well as style-20 roads in the existing casing/fill passes.
         // Footprint stencil fills/outlines sit above land-use and below streets/text; all resources keep their own clips.
-        // Invocation: retained style73 layer; Verification: Actions content counts and city tour screenshots.
-        if(!camera_.oblique)for(const auto& l:live)if(l.item->id.layer==3)for(const auto& b:*l.batches)if(b.pass==0){use(l);if(drawBatch(b)&&b.kind==DrawBatch::Kind::Cover)++stats.footprints;}
+        // Invocation: retained style73 layer; in oblique mode keep its2D footprint when solid geometry is absent.
+        // Contract: use existing batches until roofs/walls exist, no rebuild/download or global layer barrier.
+        // Verification: Actions content counts and immediate2D/3D toggle screenshots.
+        for(const auto& l:live)if(l.item->id.layer==3&&(!camera_.oblique||l.tile->solidChunks.empty()))
+            for(const auto& b:*l.batches)if(b.pass==0){use(l);if(drawBatch(b)&&b.kind==DrawBatch::Kind::Cover)++stats.footprints;}
         // Invocation: every frame's retained batch list. Contract: native PID104 sort spans BOTH sources; each keeps
         // its own resource clip and packed buffer, no extra upload or geometry build. Verification: mixed base CI/tour.
         for (std::uint8_t pass = 1; pass <= 5; ++pass) {
