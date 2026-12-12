@@ -4,6 +4,8 @@
 #include "mesh.hpp"
 #include "label_layout.hpp"
 #include "caption_policy.hpp"
+#include "label_draw.hpp"
+#include <tuple>
 #include <algorithm>
 #include <limits>
 #include <cmath>
@@ -122,6 +124,22 @@ int main(int argc,char** argv){try{
     require(!roadLetters({{{0,0}},{{50,0}},{{50,50}}},{0,40,80},1,letters),"sharp-bend name accepted");
     LabelCollision collision;collision.reset(12,100,100);
     require(collision.admit({0,0,10,10})&&collision.admit({10,0,20,10})&&!collision.admit({9,0,11,10}),"strict label collision");
+    // Production draw owner must preserve every ordered index/material across holes and mixed atlas/style state.
+    std::array<LabelBatch,9> quads{};
+    for(unsigned i=0;i<quads.size();++i)quads[i]={i*6,6,0,0xff333333,0xccffffff,false,.5f};
+    quads[3].page=1;quads[4].artwork=true;quads[5].fill=0xff112233;quads[6].halo=0xff445566;
+    quads[7].haloEdge=quads[8].haloEdge=.25f;
+    const std::vector<unsigned> slots={0,1,2,3,4,7,8,5,6};
+    using Submitted=std::tuple<unsigned,unsigned,std::uint32_t,std::uint32_t,bool,float>;
+    std::vector<Submitted> before,after;
+    const auto expand=[](const LabelBatch& b,std::vector<Submitted>& output){
+        for(unsigned i=0;i<b.count;++i)output.emplace_back(b.first+i,b.page,b.fill,b.halo,b.artwork,b.haloEdge);};
+    for(auto slot:slots)expand(quads[slot],before);
+    const auto drawCalls=drawLabelRanges(slots,[&](unsigned slot)->const LabelBatch&{return quads[slot];},
+        [&](const LabelBatch& b){expand(b,after);});
+    require(drawCalls==6&&before==after,"label batching changed indices/material/order or did not merge");
+    require(drawLabelRanges(std::vector<unsigned>{},[&](unsigned slot)->const LabelBatch&{return quads[slot];},
+        [&](const LabelBatch&){throw std::runtime_error("empty label submitted");})==0,"empty label draw count");
     // The full shipped preferred tables are checked through the native policy, including their exclusions.
     CaptionPolicy captions;captions.current={1,1,9};captions.primaryPosition=9;captions.allowed=0x1ff;
     const auto horizontal=captionAlternates(captions);

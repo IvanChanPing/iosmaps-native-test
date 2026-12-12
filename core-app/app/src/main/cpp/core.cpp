@@ -1306,8 +1306,9 @@ void renderLoop() {
             diag::log("vk stage wall ms max fence=%.2f acquire=%.2f record=%.2f submit=%.2f present=%.2f",
                       secondVkStages[0], secondVkStages[1], secondVkStages[2], secondVkStages[3], secondVkStages[4]);
             // Existing bounded upload/cadence, no extra timer or per-frame logging; counts prove submitted labels.
-            diag::log("labels draw roads=%zu places=%zu pois=%zu shields=%zu quads=%zu pending=%zu atlas MB=%.2f uploadedBytes=%zu",stats.labels.roads,
-                      stats.labels.places,stats.labels.pois,stats.labels.shields,stats.labels.quads,stats.labels.pending,stats.labels.atlasBytes/1048576.0,stats.labels.uploadedBytes);
+            // Actual command/quad counts expose batching through the existing bounded auto-uploader.
+            diag::log("labels draw roads=%zu places=%zu pois=%zu shields=%zu quads=%zu pending=%zu atlas MB=%.2f uploadedBytes=%zu drawCalls=%zu submittedQuads=%zu",stats.labels.roads,
+                      stats.labels.places,stats.labels.pois,stats.labels.shields,stats.labels.quads,stats.labels.pending,stats.labels.atlasBytes/1048576.0,stats.labels.uploadedBytes,stats.labels.drawCalls,stats.labels.submittedQuads);
             diag::log("footprints draw parts=%zu",stats.footprints);
             diag::log("buildings presented oblique=%d triangles=%zu",cam.oblique?1:0,stats.solidTriangles);
             diag::log("frames n=%zu cpu ms p50=%.2f max=%.2f zoom=%.2f data z=%d wanted base=%zu roads=%zu drawn=%zu fallback=%zu "

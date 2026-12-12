@@ -371,30 +371,35 @@ bool VkLabels::prepare(VkCommandBuffer cmd,unsigned slot,std::uint64_t frame,con
 }
 // Purpose: submit retained quads with one premultiplied alpha per label unit.
 // Invocation: after geometry, same frame clock. Contract: no allocation or vertex rewrite; hidden labels
-// retain their ground-camera position under pan/pitch/surface rotation. Verification: fade/tour image gates.
+// retain their ground-camera position under pan/pitch/surface rotation. Adjacent equal-material quads share
+// one indexed draw; no merging across unit alpha/camera boundaries. Zero combined alpha has no colour/depth
+// effect in this depth-disabled pass and submits nothing. Verification: range equivalence/fade/tour image gates.
 std::size_t VkLabels::activeCount()const{std::size_t count=0;for(const auto& [key,unit]:units_)if(unit.fade.active())++count;return count;}
 bool VkLabels::fading()const{return activeCount()!=0;}
-void VkLabels::draw(VkCommandBuffer cmd,unsigned slot,const float rotation[4]){
+void VkLabels::draw(VkCommandBuffer cmd,unsigned slot,const float rotation[4],Stats& stats){
+    stats.drawCalls=stats.submittedQuads=0;
     if(units_.empty()||camera_.widthPx<=0||camera_.heightPx<=0)return;
     vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,pipeline_);VkDeviceSize offset=0;
     vkCmdBindVertexBuffers(cmd,0,1,&vertices_[slot].buffer,&offset);vkCmdBindIndexBuffer(cmd,indices_.buffer,0,VK_INDEX_TYPE_UINT16);
-    for(const auto& [key,unit]:units_){if(unit.fade.alpha<=0)continue;
+    for(const auto& [key,unit]:units_){const float alpha=unit.fade.alpha*unit.tileAlpha;if(alpha<=0)continue;
         const auto& old=unit.camera;
         const double worldX=old.cx+(unit.anchorX-old.widthPx/2)/old.pixelsPerWorld();
         const double worldY=old.cy+(unit.anchorY-old.heightPx/2)/(old.pixelsPerWorld()*old.groundCos());
         const double anchorX=(worldX-camera_.cx)*camera_.pixelsPerWorld()+camera_.widthPx/2;
         const double anchorY=(worldY-camera_.cy)*camera_.pixelsPerWorld()*camera_.groundCos()+camera_.heightPx/2;
-        for(auto index:unit.quads){const auto& b=quads_[index].batch;Push push{};
-            std::copy(rotation,rotation+4,push.rotation);rgba(b.fill,push.fill);rgba(b.halo,push.halo);push.sdf[0]=b.haloEdge;push.sdf[1]=unit.fade.alpha*unit.tileAlpha;
-            // Only the world anchor moves. Glyph/icon pixel sizes stay fixed, including during hides;
-            // viewport normalization compensates dimensions and is never a time-based scale channel.
-            push.retained[0]=old.widthPx/camera_.widthPx;push.retained[1]=old.heightPx/camera_.heightPx;
-            push.retained[2]=float((anchorX-unit.anchorX)*2/camera_.widthPx+(old.widthPx-camera_.widthPx)/camera_.widthPx);
-            push.retained[3]=float((anchorY-unit.anchorY)*2/camera_.heightPx+(old.heightPx-camera_.heightPx)/camera_.heightPx);
+        Push base{};std::copy(rotation,rotation+4,base.rotation);base.sdf[1]=alpha;
+        // Only the world anchor moves. Glyph/icon pixel sizes stay fixed, including during hides;
+        // viewport normalization compensates dimensions and is never a time-based scale channel.
+        base.retained[0]=old.widthPx/camera_.widthPx;base.retained[1]=old.heightPx/camera_.heightPx;
+        base.retained[2]=float((anchorX-unit.anchorX)*2/camera_.widthPx+(old.widthPx-camera_.widthPx)/camera_.widthPx);
+        base.retained[3]=float((anchorY-unit.anchorY)*2/camera_.heightPx+(old.heightPx-camera_.heightPx)/camera_.heightPx);
+        stats.submittedQuads+=unit.quads.size();
+        stats.drawCalls+=drawLabelRanges(unit.quads,[&](unsigned index)->const Batch&{return quads_[index].batch;},[&](const Batch& b){
+            Push push=base;rgba(b.fill,push.fill);rgba(b.halo,push.halo);push.sdf[0]=b.haloEdge;
             if(b.artwork)push.fill[3]=-1;
             vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,layout_,0,1,&pages_[b.page].set,0,nullptr);
             vkCmdPushConstants(cmd,layout_,VK_SHADER_STAGE_VERTEX_BIT|VK_SHADER_STAGE_FRAGMENT_BIT,0,sizeof push,&push);vkCmdDrawIndexed(cmd,b.count,1,b.first,0,0);
-        }
+        });
     }
 }
 void VkLabels::presented(){

@@ -87,3 +87,7 @@ projects/iosmaps-core/JOURNAL.md on the build box. Times UTC.
 - 2026-12-12 03:12 UTC — Apply Apple's published SF Pro tracking by source point size using Android system fonts and shared glyph images.
 - 2026-12-12 03:12 UTC — Preserve source-authored U+001E caption paragraphs through shaping and rendering.
 - 2026-12-12 03:12 UTC — Correct the fade reversal fixture and add source-byte-checked caption-order and locale-break policies; automatic caption placement and wrapping remain in progress.
+
+- 2026-12-12 03:57 UTC — Source candidate gates the first Activity/recreation frame before asynchronous preferences, releasing through the existing map/UI-ready callback so map and controls can appear together; compilation and rendered correction await owner relay Actions.
+- 2026-12-12 03:57 UTC — Reporter accepts existing fade/appearance receipts for the exact tour PID by correcting the string/integer boundary; native tag and all acceptance gates remain unchanged.
+- 2026-12-12 03:57 UTC — Add a main-entry integration fixture covering the PID/tag boundary and missing receipts; source syntax/whitespace checks passed, fixture execution awaits Actions. Existing CI39 release core-48923856099-1-f5be1fb remains the only artifact.

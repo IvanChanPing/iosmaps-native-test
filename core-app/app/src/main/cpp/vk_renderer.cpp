@@ -830,7 +830,7 @@ VkRenderer::Result VkRenderer::drawTiles(const std::vector<DrawItem>& items, int
         }
     }
     const VkRect2D textScissor{{0,0},extent_};vkCmdSetScissor(f.cmd,0,1,&textScissor);
-    float textRotation[4];rotationFor(transform_,textRotation);labels_->draw(f.cmd,frame_,textRotation);
+    float textRotation[4];rotationFor(transform_,textRotation);labels_->draw(f.cmd,frame_,textRotation,stats.labels);
     vkCmdEndRenderPass(f.cmd);
     if ((r = vkEndCommandBuffer(f.cmd)) != VK_SUCCESS) { error = vkError("vkEndCommandBuffer", r); return Result::Failed; }
     finishStage(2);

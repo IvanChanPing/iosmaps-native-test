@@ -8,6 +8,7 @@
 // Verification: Actions shader/native/platform checks and actual road/place/POI/shield tour screenshots.
 #include "text_engine.hpp"
 #include "glyph_policy.hpp"
+#include "label_draw.hpp"
 #include "fade_state.hpp"
 #include "camera.hpp"
 #include <volk.h>
@@ -19,14 +20,14 @@ class VkLabels {
 public:
     struct Tile { const MeshStyle* style;std::array<float,4> quant,transform,clip;TileKey family,source;std::uint64_t revision=0;float opacity=1; };
     struct Stats { std::size_t roads=0,places=0,pois=0,shields=0,pending=0,quads=0,atlasBytes=0,gpuBytes=0,uploadedBytes=0,
-        glyphs=0,evictions=0,rasters=0,glyphBytes=0;bool retry=false; };
+        glyphs=0,evictions=0,rasters=0,glyphBytes=0,drawCalls=0,submittedQuads=0;bool retry=false; };
     VkLabels(VkPhysicalDevice physical,VkDevice device,VkRenderPass pass):physical_(physical),device_(device),pass_(pass),lastRasterCount_(glyphRasterCount()){}
     ~VkLabels();
     bool init(std::string&);
     bool prepare(VkCommandBuffer,unsigned,std::uint64_t,const std::vector<Tile>&,const CameraState&,FrameClock&,FadeTotals&,bool,Stats&,std::string&);
     bool fading() const;
     std::size_t activeCount() const;
-    void draw(VkCommandBuffer,unsigned,const float[4]);
+    void draw(VkCommandBuffer,unsigned,const float[4],Stats&);
     void presented(); // called only after successful vkQueuePresentKHR, emits first-visible tile cost receipts
 private:
     struct Buffer { VkBuffer buffer=VK_NULL_HANDLE;VkDeviceMemory memory=VK_NULL_HANDLE;VkDeviceSize bytes=0;void* mapped=nullptr; };
@@ -36,7 +37,7 @@ private:
     struct Region { unsigned page;int x,y,w,h; };
     struct Vertex { std::int16_t x,y;std::uint16_t u,v; };
     static_assert(sizeof(Vertex)==8,"compact label vertex");
-    struct Batch { unsigned first,count,page;std::uint32_t fill,halo;bool artwork;float haloEdge=.5f; };
+    using Batch=LabelBatch;
     // Fixed compact quad slots; only changed geometry is copied after the corresponding slot fence.
     // A unit owns all of its artwork/text/shield quads and one fade. Fade ticks change no vertex bytes.
     struct QuadSlot { std::array<Vertex,4> vertices{};Batch batch{};bool used=false;unsigned dirty=3; };

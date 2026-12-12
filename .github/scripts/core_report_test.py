@@ -154,11 +154,12 @@ class ReportTest(unittest.TestCase):
         self.assertEqual((solid["oblique_presented_last"], solid["solid_triangles_max"]), (1, 123))
         # All five owners participate in one frame's total; emitted draws differ from prepared content.
         values = metrics(["pipeline gpu MB base=2 roads=3 detail MB=7 buildings MB=4 text MB=16.5",
-                          "labels draw roads=12 places=3 pending=5 quads=80",
+                          "labels draw roads=12 places=3 pending=5 quads=80 drawCalls=12 submittedQuads=80",
                           "footprints draw parts=47"])
         self.assertEqual(values["gpu_total_mb_max"], 32.5)
         self.assertEqual(values["gpu_buildings_mb_max"], 4)
         self.assertEqual(values["gpu_text_mb_max"], 16.5)
+        self.assertEqual((values["label_draw_calls_max"],values["label_submitted_quads_max"]),(12,80))
         self.assertEqual((values["labels_roads_drawn_max"], values["labels_places_drawn_max"],
                           values["footprints_drawn_max"]), (12, 3, 47))
         historical = metrics(["pipeline gpu MB base=2 roads=3"])
