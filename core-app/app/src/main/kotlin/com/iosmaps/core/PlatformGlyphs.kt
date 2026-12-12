@@ -28,30 +28,49 @@ internal object PlatformGlyphs {
     private data class Glyph(val font: Int, val id: Int, val x: Float, val y: Float)
     private data class Run(val start: Int, val count: Int, val level: Int)
 
+    /** Purpose: honour source-authored paragraphs before shaping, including VectorKit's U+001E.
+     * Invocation: tile-worker shape. Contract: one Bidi paragraph per source segment; each segment is
+     * centred in the widest advance, with shared line metrics and baseline-relative glyph positions.
+     * No invented wrap width or line-count limit. Visual: authored caption lines stay together around
+     * one anchor. Verification: Actions paragraph/Bidi/colour-glyph metadata assertions. */
     fun shape(text: String, paint: Paint): ByteBuffer? {
         if(text.isEmpty()) return null
-        val chars=text.toCharArray();val bidi=Bidi(text,Bidi.DIRECTION_DEFAULT_LEFT_TO_RIGHT)
-        val logical=Array(bidi.runCount) { Run(bidi.getRunStart(it),bidi.getRunLimit(it)-bidi.getRunStart(it),bidi.getRunLevel(it)) }
-        val visual=logical.copyOf()
-        Bidi.reorderVisually(ByteArray(logical.size) { logical[it].level.toByte() },0,visual,0,visual.size)
-        val glyphs=ArrayList<Glyph>();var advance=0f
+        val paragraphs=SourceLineBreaks.paragraphs(text)
+        val glyphs=ArrayList<Glyph>();val widths=FloatArray(paragraphs.size);val starts=IntArray(paragraphs.size)
         var ascent=paint.fontMetrics.ascent;var descent=paint.fontMetrics.descent
-        for(run in visual) {
-            val shaped=TextRunShaper.shapeTextRun(chars,run.start,run.count,run.start,run.count,0f,0f,run.level and 1 != 0,paint)
-            ascent=minOf(ascent,shaped.ascent);descent=maxOf(descent,shaped.descent)
-            for(i in 0 until shaped.glyphCount()) {
-                val font=shaped.getFont(i)
-                val token=fontIds.computeIfAbsent(font) { nextFont.incrementAndGet().also { id -> fonts[id]=font } }
-                glyphs.add(Glyph(token,shaped.getGlyphId(i),advance+shaped.getGlyphX(i),shaped.getGlyphY(i)))
+        for((line,paragraph) in paragraphs.withIndex()) {
+            starts[line]=glyphs.size
+            if(paragraph.isEmpty()) continue
+            val chars=paragraph.toCharArray();val bidi=Bidi(paragraph,Bidi.DIRECTION_DEFAULT_LEFT_TO_RIGHT)
+            val logical=Array(bidi.runCount) { Run(bidi.getRunStart(it),bidi.getRunLimit(it)-bidi.getRunStart(it),bidi.getRunLevel(it)) }
+            val visual=logical.copyOf()
+            Bidi.reorderVisually(ByteArray(logical.size) { logical[it].level.toByte() },0,visual,0,visual.size)
+            for(run in visual) {
+                val shaped=TextRunShaper.shapeTextRun(chars,run.start,run.count,run.start,run.count,0f,0f,run.level and 1 != 0,paint)
+                ascent=minOf(ascent,shaped.ascent);descent=maxOf(descent,shaped.descent)
+                for(i in 0 until shaped.glyphCount()) {
+                    val font=shaped.getFont(i)
+                    val token=fontIds.computeIfAbsent(font) { nextFont.incrementAndGet().also { id -> fonts[id]=font } }
+                    glyphs.add(Glyph(token,shaped.getGlyphId(i),widths[line]+shaped.getGlyphX(i),shaped.getGlyphY(i)))
+                }
+                widths[line]+=shaped.advance
             }
-            advance+=shaped.advance
         }
+        val advance=widths.maxOrNull()?:0f
         if(advance<=0||glyphs.isEmpty()) return null
         require(advance.isFinite()&&glyphs.size<=4096)
+        val lineHeight=descent-ascent
+        for(line in paragraphs.indices) {
+            val end=if(line+1<starts.size) starts[line+1] else glyphs.size
+            for(i in starts[line] until end) {
+                val glyph=glyphs[i]
+                glyphs[i]=glyph.copy(x=glyph.x+(advance-widths[line])/2,y=glyph.y+line*lineHeight)
+            }
+        }
         val cuts=(listOf(0f)+glyphs.map { it.x.coerceIn(0f,advance) }+advance).distinct().sorted()
         return ByteBuffer.allocateDirect(32+cuts.size*4+glyphs.size*16).order(ByteOrder.LITTLE_ENDIAN).apply {
             putInt(0x314e5552);putInt(glyphs.size);putInt(cuts.size);putFloat(advance)
-            putFloat(descent-ascent);putFloat(-ascent);putFloat(paint.fontMetrics.top);putInt(0)
+            putFloat(lineHeight*paragraphs.size);putFloat(-ascent);putFloat(paint.fontMetrics.top);putInt(paragraphs.size)
             for(cut in cuts) putFloat(cut)
             for(glyph in glyphs) { putInt(glyph.font);putInt(glyph.id);putFloat(glyph.x);putFloat(glyph.y) }
             flip()

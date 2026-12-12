@@ -24,6 +24,7 @@ struct Word {
     std::vector<std::uint8_t> pixels;
     std::vector<PositionedGlyph> glyphs;
     float lineHeight=0,baseline=0,stretch=1;
+    unsigned lines=1; // source-authored paragraphs; glyph y already includes the shared line leading
 };
 // Purpose: worker-to-render publication. Contract: image writes precede release state1; state2 is an explicit
 // failed raster, never a partial image. Tile runs do not own these cells. Verification: Actions cache/bitmap tests.
@@ -33,7 +34,8 @@ std::shared_ptr<GlyphCell> requestGlyph(const Word&,PositionedGlyph,int bucket);
 std::size_t glyphRasterCount();
 int glyphPadding();
 void configureGlyphRaster(int padding); // worker boot, before first source publication
-struct TextVariant { int font;float stretch;std::shared_ptr<const Word> word; };
+// Metadata variants include the optical point bucket; glyph pixels remain keyed by actual font/glyph/raster size.
+struct TextVariant { int font;float stretch;std::shared_ptr<const Word> word;int trackingBucket=12; };
 struct PreparedLabel {
     std::shared_ptr<const TextLooks> looks;
     std::vector<TextVariant> variants;

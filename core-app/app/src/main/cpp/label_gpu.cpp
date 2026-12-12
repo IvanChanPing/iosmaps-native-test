@@ -214,9 +214,30 @@ bool VkLabels::prepare(VkCommandBuffer cmd,unsigned slot,std::uint64_t frame,con
         for(unsigned j=0;j<source.path.count;++j){const auto p=t.style->labelPoints[source.path.start+j];
             path.push_back({((p.x/32767.f*t.quant[0]+t.quant[2])*t.transform[0]+t.transform[2]+1)*width/2,
                             ((p.y/32767.f*t.quant[1]+t.quant[3])*t.transform[1]+t.transform[3]+1)*height/2});}
-        TextLook look;std::shared_ptr<const Word> run;
+        TextLook look;std::shared_ptr<const Word> lowerRun,upperRun;Word tracked;const Word* run=nullptr;
         if(ready.looks){look=(*ready.looks)[zoom];look.height+=((*ready.looks)[std::min(23,zoom+1)].height-look.height)*zoomFraction;
-            if(look.height>0&&(look.fill>>24))for(const auto& v:ready.variants)if(v.font==look.font&&v.stretch==look.stretch){run=v.word;break;}}
+            const int lower=source.isShield?12:std::clamp(int(std::floor(look.height)),7,23);
+            if(look.height>0&&(look.fill>>24))for(const auto& v:ready.variants)if(v.font==look.font&&v.stretch==look.stretch){
+                if(v.trackingBucket==lower)lowerRun=v.word;
+                if(v.trackingBucket==lower+1)upperRun=v.word;}
+            run=lowerRun.get();
+            // Purpose: interpolate only compatible neighbouring optical shapes, on actual layout changes.
+            // Contract: glyph/font identities must agree; a ligature change selects a complete platform run.
+            // No JNI, raster or fade-only buffer rebuild. Verification: Actions tracking and real tour.
+            if(run&&upperRun&&!source.isShield){
+                const float fraction=std::clamp(look.height-float(lower),0.f,1.f);
+                bool compatible=run->lines==upperRun->lines&&run->glyphs.size()==upperRun->glyphs.size()&&run->cuts.size()==upperRun->cuts.size();
+                if(compatible)for(std::size_t g=0;g<run->glyphs.size();++g)
+                    if(run->glyphs[g].font!=upperRun->glyphs[g].font||run->glyphs[g].id!=upperRun->glyphs[g].id){compatible=false;break;}
+                if(compatible&&fraction>0){
+                    auto mix=[&](float a,float b){return a+(b-a)*fraction;};
+                    tracked.stretch=run->stretch;tracked.lines=run->lines;tracked.advance=mix(run->advance,upperRun->advance);
+                    tracked.lineHeight=mix(run->lineHeight,upperRun->lineHeight);tracked.baseline=mix(run->baseline,upperRun->baseline);
+                    tracked.cuts.reserve(run->cuts.size());for(std::size_t c=0;c<run->cuts.size();++c)tracked.cuts.push_back(mix(run->cuts[c],upperRun->cuts[c]));
+                    tracked.glyphs.reserve(run->glyphs.size());for(std::size_t g=0;g<run->glyphs.size();++g){const auto& a=run->glyphs[g];const auto& b=upperRun->glyphs[g];tracked.glyphs.push_back({a.font,a.id,mix(a.x,b.x),mix(a.y,b.y)});}
+                    run=&tracked;
+                }else if(!compatible&&fraction>=.5f)run=upperRun.get();
+            }}
         const Word* artwork=ready.artwork.get();if(!run&&!artwork)continue;
         float anchorX=path[0][0],anchorY=path[0][1];
         if(source.isShield){float total=0;for(std::size_t i=1;i<path.size();++i)total+=std::hypot(path[i][0]-path[i-1][0],path[i][1]-path[i-1][1]);
@@ -227,6 +248,7 @@ bool VkLabels::prepare(VkCommandBuffer cmd,unsigned slot,std::uint64_t frame,con
             std::max(1.f,artwork->height*density/2-2*density)/run->lineHeight));
         std::vector<Letter> letters;
         if(run&&!source.point&&!source.isShield){
+            if(run->lines!=1)continue; // a multi-paragraph caption cannot be laid along a single road baseline
             if(!roadLetters(path,run->cuts,scale,letters))continue;
             anchorX=letters[letters.size()/2].x;anchorY=letters[letters.size()/2].y;
         }
@@ -318,9 +340,9 @@ bool VkLabels::prepare(VkCommandBuffer cmd,unsigned slot,std::uint64_t frame,con
         // these actual submitted colours/heights against the iOS reference with explicit tolerances.
         const unsigned labelClass=source.isShield?3:t.style->kind==4?2:source.point?1:0;
         if(run&&appearanceReceipts_.size()<2048&&appearanceReceipts_.insert({labelClass,unsigned(ready.resolvedStyle),unsigned(zoom),source.type}).second)
-            diag::log("label look class=%s type=%u style=%d z=%d pt=%.3f density=%.3f px=%.3f fill=%08x halo=%08x haloPt=%.3f font=%d width=%.3f iconPt=%.3f iconPx=%.3f",
+            diag::log("label look class=%s type=%u style=%d z=%d pt=%.3f density=%.3f px=%.3f fill=%08x halo=%08x haloPt=%.3f font=%d width=%.3f iconPt=%.3f iconPx=%.3f trackingBucket=%d",
                 labelClass==3?"shield":labelClass==2?"poi":labelClass==1?"place":"road",source.type,ready.resolvedStyle,zoom,look.height,density,
-                scale*32,look.fill,look.halo,ready.looks?ready.looks->haloWidth[zoom]:0,look.font,look.stretch,artwork?artwork->advance/2:0,artwork?artwork->advance*density/2:0);
+                scale*32,look.fill,look.halo,ready.looks?ready.looks->haloWidth[zoom]:0,look.font,look.stretch,artwork?artwork->advance/2:0,artwork?artwork->advance*density/2:0,source.isShield?12:std::clamp(int(std::floor(look.height)),7,23));
         auto receipt=std::find_if(receipts_.begin(),receipts_.end(),[&](const auto& r){return r.text==t.style->text;});
         if(receipt==receipts_.end())receipts_.push_back({t.style->text,stats.uploadedBytes-beforeBytes});else receipt->bytes+=stats.uploadedBytes-beforeBytes;
         if(source.isShield)++stats.shields;else if(t.style->kind==4)++stats.pois;else if(source.point)++stats.places;else ++stats.roads;

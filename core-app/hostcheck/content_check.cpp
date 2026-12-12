@@ -3,6 +3,7 @@
 // no mocked renderer, unchanged packed geometry across zoom/cache reload. Verification: assertions below, pixels by tour.
 #include "mesh.hpp"
 #include "label_layout.hpp"
+#include "caption_policy.hpp"
 #include <algorithm>
 #include <limits>
 #include <cmath>
@@ -121,5 +122,29 @@ int main(int argc,char** argv){try{
     require(!roadLetters({{{0,0}},{{50,0}},{{50,50}}},{0,40,80},1,letters),"sharp-bend name accepted");
     LabelCollision collision;collision.reset(12,100,100);
     require(collision.admit({0,0,10,10})&&collision.admit({10,0,20,10})&&!collision.admit({9,0,11,10}),"strict label collision");
+    // The full shipped preferred tables are checked through the native policy, including their exclusions.
+    CaptionPolicy captions;captions.current={1,1,9};captions.primaryPosition=9;captions.allowed=0x1ff;
+    const auto horizontal=captionAlternates(captions);
+    const std::uint8_t expectedHorizontal[]={8,6,0,4,2,1,7,5,3}; // position9 has no occupied bit
+    require(horizontal.count==9,"horizontal caption count");
+    for(unsigned i=0;i<9;++i)require(horizontal.values[i].position==expectedHorizontal[i],"horizontal caption order");
+    captions.current.orientation=captions.primaryOrientation=4;
+    const auto upward=captionAlternates(captions);const std::uint8_t expectedUp[]={8,1,5,0,2,4,6};
+    require(upward.count==7,"upward caption anchor filter");
+    for(unsigned i=0;i<7;++i)require(upward.values[i].position==expectedUp[i],"upward caption order");
+    captions.current.orientation=captions.primaryOrientation=8;
+    const auto downward=captionAlternates(captions);const std::uint8_t expectedDown[]={8,7,3,0,6,4,2};
+    require(downward.count==7,"downward caption anchor filter");
+    for(unsigned i=0;i<7;++i)require(downward.values[i].position==expectedDown[i],"downward caption order");
+    captions.current.orientation=captions.primaryOrientation=1;captions.rtl=true;
+    const auto mirrored=captionAlternates(captions);const std::uint8_t expectedMirror[]={8,6,4,0,2,3,5,7,1};
+    require(mirrored.count==9,"mirrored caption count");
+    for(unsigned i=0;i<9;++i)require(mirrored.values[i].position==expectedMirror[i],"mirrored caption order");
+    captions.rtl=false;captions.allowed=0x8000;captions.current.position=captions.primaryPosition=0;
+    require(captionAlternates(captions).count==0,"default caption mask requires icon or alternate mode");
+    captions.hasIcon=true;require(captionAlternates(captions).count==7,"default caption icon mask");
+    captions.current.position=captions.primaryPosition=1;captions.hasIcon=false;
+    const auto diagonalOnly=captionAlternates(captions);
+    require(diagonalOnly.count==3&&diagonalOnly.values[0].position==7&&diagonalOnly.values[1].position==5&&diagonalOnly.values[2].position==3,"default diagonal caption mask");
     std::remove(argv[3]);std::cout<<"content: source footprints rings="<<real.rings<<" vertices="<<real.vertices.size()<<" gpu_bytes="<<real.gpuBytes()<<" eligible_roads="<<eligible<<"; courtyard/cache/layout/collision passed\n";return 0;
 }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}

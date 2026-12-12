@@ -19,9 +19,9 @@ class TextContractTest {
     private fun glyphs(run: ByteBuffer): List<IntArray> {
         val b=metadata(run);assertEquals(0x314e5552,b.int)
         val count=b.int;val cuts=b.int;val advance=b.float;val lineHeight=b.float;val baseline=b.float
-        b.float;val reserved=b.int
+        b.float;val lines=b.int
         assertTrue(count>0&&cuts>=2&&advance>0&&lineHeight>0&&baseline>=0)
-        assertEquals(0,reserved)
+        assertTrue(lines>=1)
         val positions=FloatArray(cuts) { b.float }
         assertEquals(0f,positions.first(),0f);assertEquals(advance,positions.last(),.01f)
         for(i in 1 until cuts) assertTrue(positions[i]>positions[i-1])
@@ -49,6 +49,27 @@ class TextContractTest {
     @Test fun platformTextAndAppleArtwork() {
         val assets=InstrumentationRegistry.getInstrumentation().targetContext.assets
         assertEquals(11572,MapTextPlatform.boot(assets))
+        assertEquals(.034f,SfProTracking.em(1f),.000001f)
+        assertEquals(.009f,SfProTracking.em(10.5f),.000001f)
+        assertEquals(-.026f,SfProTracking.em(17f),.000001f)
+        assertEquals(.003f,SfProTracking.em(40f),.000001f)
+        assertTrue(SourceLineBreaks.flags(' ',null,0) and 8 != 0)
+        for(c in '\u2000'..'\u200b') assertTrue(SourceLineBreaks.flags(c,null,0) and 8 != 0)
+        assertEquals(0,SourceLineBreaks.flags('\u200c',null,0) and 8)
+        assertEquals(0,SourceLineBreaks.flags('\u00a0',null,0) and 8)
+        assertEquals(0,SourceLineBreaks.flags('(',null,1) and 1)
+        assertEquals(0,SourceLineBreaks.flags('\u3001',null,2) and 2)
+        assertTrue(SourceLineBreaks.flags('A','\u6f22',2) and 4 != 0)
+        assertEquals(0,SourceLineBreaks.flags('A','\u6f22',0) and 4)
+        assertEquals(listOf("A","","B"),SourceLineBreaks.paragraphs("A\u001e\u001eB"))
+        val tight=metadata(requireNotNull(MapTextPlatform.shape(-1,1f,"BROADWAY",false,17)))
+        val wide=metadata(requireNotNull(MapTextPlatform.shape(-1,1f,"BROADWAY",false,7)))
+        assertTrue("source point size must affect shaped spacing",wide.getFloat(12)>tight.getFloat(12))
+        val paragraph=metadata(requireNotNull(MapTextPlatform.shape(-1,1f,"230 Fifth\u001eRooftop Bar",false)))
+        glyphs(paragraph)
+        assertEquals(2,paragraph.getInt(28))
+        val single=metadata(requireNotNull(MapTextPlatform.shape(-1,1f,"230 Fifth",false)))
+        assertTrue("source paragraph leading must reach the native metadata",paragraph.getFloat(16)>single.getFloat(16))
         val small=MapTextPlatform.appearance(-1,intArrayOf(),190,50).order(ByteOrder.LITTLE_ENDIAN)
         repeat(24) {
             assertTrue(small.int>=0);assertEquals(1f,small.float,0f);assertEquals(10.5f,small.float,0f)

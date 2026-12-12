@@ -83,20 +83,20 @@ struct Runs {
     }
 } runs;
 
-std::shared_ptr<const Word> shapeRun(JNIEnv* e,const std::string& key,int font,float stretch,const std::string& text,bool upper,bool& made){
+std::shared_ptr<const Word> shapeRun(JNIEnv* e,const std::string& key,int font,float stretch,const std::string& text,bool upper,int pointBucket,bool& made){
     return runs.get(key,[&]()->std::shared_ptr<const Word>{
-        auto input=managed(e,text);auto packet=e->CallStaticObjectMethod(platform,shapeMethod,font,stretch,input,upper?JNI_TRUE:JNI_FALSE);
+        auto input=managed(e,text);auto packet=e->CallStaticObjectMethod(platform,shapeMethod,font,stretch,input,upper?JNI_TRUE:JNI_FALSE,pointBucket);
         e->DeleteLocalRef(input);checked(e,"platform shape run");if(!packet)return {};
         const auto size=e->GetDirectBufferCapacity(packet);const auto* data=static_cast<const std::uint8_t*>(e->GetDirectBufferAddress(packet));
         if(!data||size<32)throw std::runtime_error("run metadata header");
         auto u32=[&](unsigned off){std::uint32_t v;std::memcpy(&v,data+off,4);return v;};
         auto f32=[&](unsigned off){float v;std::memcpy(&v,data+off,4);if(!std::isfinite(v))throw std::runtime_error("run float");return v;};
         const auto count=u32(4),cuts=u32(8);
-        if(u32(0)!=0x314e5552||count<1||count>4096||cuts<2||cuts>4097||size!=32+cuts*4ull+count*16ull||u32(28)!=0)
+        if(u32(0)!=0x314e5552||count<1||count>4096||cuts<2||cuts>4097||size!=32+cuts*4ull+count*16ull||u32(28)<1||u32(28)>4096)
             throw std::runtime_error("run metadata bounds");
         auto out=std::make_shared<Word>();out->key=key;out->stretch=stretch;out->advance=f32(12);out->lineHeight=f32(16);
-        out->baseline=f32(20);out->height=int(std::ceil(out->lineHeight));
-        if(out->advance<=0||out->lineHeight<=0||out->lineHeight>256)throw std::runtime_error("run metrics");
+        out->baseline=f32(20);out->height=int(std::ceil(out->lineHeight));out->lines=u32(28);
+        if(out->advance<=0||out->lineHeight<=0||out->lineHeight/out->lines>256)throw std::runtime_error("run metrics");
         for(unsigned i=0;i<cuts;++i){const auto cut=f32(32+i*4);
             if(cut<0||(!out->cuts.empty()&&cut<=out->cuts.back()))throw std::runtime_error("run cuts");out->cuts.push_back(cut);}
         if(out->cuts.front()!=0||std::abs(out->cuts.back()-out->advance)>.01f)throw std::runtime_error("run advance");
@@ -120,10 +120,10 @@ std::shared_ptr<const ShieldRecipe> shieldRecipe(JNIEnv* e,const std::string& pa
     },made);
 }
 std::uint32_t bits(float f){std::uint32_t v;std::memcpy(&v,&f,4);return v;}
-// Case mode belongs to the word key; only its producer enters Kotlin, including Unicode uppercase conversion.
-std::shared_ptr<const Word> word(JNIEnv* e,int font,float stretch,const std::string& text,int kind,bool& made,bool uppercase){
-    const std::string key=std::to_string(kind)+":"+std::to_string(font)+":"+std::to_string(bits(stretch))+":"+(uppercase?"upper:":"source:")+text;
-    if(kind==0)return shapeRun(e,key,font,stretch,text,uppercase,made);
+// Case and optical point bucket belong to the run key; only its worker producer enters Kotlin.
+std::shared_ptr<const Word> word(JNIEnv* e,int font,float stretch,const std::string& text,int kind,bool& made,bool uppercase,int pointBucket){
+    const std::string key=std::to_string(kind)+":"+std::to_string(font)+":"+std::to_string(bits(stretch))+":"+std::to_string(pointBucket)+":"+(uppercase?"upper:":"source:")+text;
+    if(kind==0)return shapeRun(e,key,font,stretch,text,uppercase,pointBucket,made);
     return artworkImages.get(key,[&]()->std::shared_ptr<const Word>{
         jstring input=managed(e,text);
         jobject packet=e->CallStaticObjectMethod(platform,rasterMethod,font,stretch,input,kind,uppercase?JNI_TRUE:JNI_FALSE);e->DeleteLocalRef(input);checked(e,"platform word raster");
@@ -180,7 +180,7 @@ void initTextBridge(JNIEnv* e,jobject assets){
     bootMethod=e->GetStaticMethodID(platform,"boot","(Landroid/content/res/AssetManager;)I");
     appearanceMethod=e->GetStaticMethodID(platform,"appearance","(I[IIII)Ljava/nio/ByteBuffer;");
     rasterMethod=e->GetStaticMethodID(platform,"raster","(IFLjava/lang/String;IZ)Ljava/nio/ByteBuffer;");checked(e,"text method signatures");
-    shapeMethod=e->GetStaticMethodID(platform,"shape","(IFLjava/lang/String;Z)Ljava/nio/ByteBuffer;");
+    shapeMethod=e->GetStaticMethodID(platform,"shape","(IFLjava/lang/String;ZI)Ljava/nio/ByteBuffer;");
     glyphMethod=e->GetStaticMethodID(platform,"rasterGlyph","(IIIFII)Lcom/iosmaps/core/GlyphBitmap;");
     auto bitmapClass=e->FindClass("com/iosmaps/core/GlyphBitmap");checked(e,"glyph bitmap class");
     bitmapLow=e->GetFieldID(bitmapClass,"low","Landroid/graphics/Bitmap;");bitmapHigh=e->GetFieldID(bitmapClass,"high","Landroid/graphics/Bitmap;");
@@ -288,7 +288,7 @@ void prepareLabels(MeshStyle& mesh,const std::array<std::uint8_t,20>& digest,con
     for(std::size_t i=0;i<mesh.labels.size();++i){const auto& source=mesh.labels[i];auto& dest=ready->labels[i];
         if(source.attrs>=mesh.attrs.size())throw std::runtime_error("label attrs range");
         const auto& attrs=mesh.attrs[source.attrs];
-        auto retain=[&](int font,float stretch,const std::string& text,int kind,bool uppercase=false){bool made=false;auto w=word(e,font,stretch,text,kind,made,uppercase);
+        auto retain=[&](int font,float stretch,const std::string& text,int kind,bool uppercase=false,int pointBucket=12){bool made=false;auto w=word(e,font,stretch,text,kind,made,uppercase,pointBucket);
             if(w){if(kind==0)distinct.insert(w.get());if(made){if(kind==0)++shaped;bytes+=w->pixels.size();}}return w;};
         if(source.isShield){
             const auto recipe=shieldRecipe(e,std::to_string(source.shield)+"\n"+source.text);
@@ -322,8 +322,15 @@ void prepareLabels(MeshStyle& mesh,const std::array<std::uint8_t,20>& digest,con
         dest.looks=looks(e,*mesh.sheet,dest.resolvedStyle,textAttrs,source.point?(source.type?source.type:3):0,source.rank,mesh.kind);
         for(int z=0;z<24;++z){const auto& row=(*dest.looks)[z];
             if(z<dest.minZoom||z>=dest.endZoom||row.height<=0||!(row.fill>>24))continue;
-            bool exists=false;for(const auto& v:dest.variants)if(v.font==row.font&&v.stretch==row.stretch){exists=true;break;}
-            if(!exists)dest.variants.push_back({row.font,row.stretch,retain(row.font,row.stretch,source.text,0,source.type==2||source.type==187)});}
+            // Prepare only integer neighbours reachable between this source look and its next zoom row.
+            // VectorKit FontTrackingCache clamps the lower bucket7..23 and measures its upper neighbour.
+            const auto& next=(*dest.looks)[std::min(23,z+1)];
+            const float nextHeight=next.height;
+            const int first=std::clamp(int(std::floor(std::min(row.height,nextHeight))),7,23);
+            const int last=std::clamp(int(std::floor(std::max(row.height,nextHeight))),7,23)+1;
+            for(int bucket=first;bucket<=last;++bucket){
+                bool exists=false;for(const auto& v:dest.variants)if(v.font==row.font&&v.stretch==row.stretch&&v.trackingBucket==bucket){exists=true;break;}
+                if(!exists)dest.variants.push_back({row.font,row.stretch,retain(row.font,row.stretch,source.text,0,source.type==2||source.type==187,bucket),bucket});}}
     }
     ready->distinctWords=distinct.size();ready->shaped=shaped;ready->nativeBytes=bytes;
     mesh.text=std::move(ready);

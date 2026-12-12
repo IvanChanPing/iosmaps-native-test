@@ -25,14 +25,17 @@ internal object MapTextPlatform {
         worker();return book.resolve(style,attrs,type,rank,kind == 4)
     }
     @JvmStatic fun shieldStyle(payload: String): ByteBuffer? { worker();return CoreShields.recipe(payload) }
-    /** Shape once per live run key, including case expansion; metadata only. Invocation: tile workers.
-     * All supported devices use the glyph shaper. Verification: Actions Bidi/case/font reuse fixtures. */
-    @JvmStatic fun shape(font: Int,stretch: Float,source: String,uppercase: Boolean): ByteBuffer? {
+    /** Purpose: shape once per live font/width/case/tracking-bucket key; metadata only.
+     * Invocation: tile workers. Contract: canonical32px outlines, source-point optical tracking exactly
+     * once in Paint; integer neighbours are interpolated by the renderer without platform work on zoom.
+     * Visual: source-size spacing, no extra glyph rasters. Verification: Actions Bidi/tracking/font fixtures. */
+    @JvmStatic fun shape(font: Int,stretch: Float,source: String,uppercase: Boolean,pointBucket: Int=12): ByteBuffer? {
         worker();val text=if(uppercase) source.uppercase(java.util.Locale.ROOT) else source
         if(text.isEmpty()) return null
         val face=if(font>=10000) LabelAppearanceBook.Face(CoreShields.face(font),1f) else book.face(font)
         val paint=Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
             typeface=face.typeface;textSize=32f;textScaleX=stretch;color=Color.WHITE
+            letterSpacing=if(font>=10000) 0f else SfProTracking.em(pointBucket.toFloat())
         }
         return PlatformGlyphs.shape(text,paint)
     }

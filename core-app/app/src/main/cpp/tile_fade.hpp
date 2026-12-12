@@ -29,7 +29,10 @@ template<class Item> class TileFades {
 public:
     bool changed(const std::vector<Item>& items)const{
         if(items.size()!=wanted_.size())return true;
-        for(std::size_t i=0;i<items.size();++i)if(!same(items[i],wanted_[i]))return true;return false;
+        for(std::size_t i=0;i<items.size();++i){
+            if(!same(items[i],wanted_[i]))return true;
+        }
+        return false;
     }
     bool retains(const typename Item::Identity& id)const{for(const auto& p:paint_)if(p.enabled&&p.item.id==id)return true;return false;}
     void select(const std::vector<Item>& items,const CameraState& camera,double now,FadeTotals& totals){
@@ -55,8 +58,14 @@ public:
                 if(tileContains(item.region,region)){cover=groupFor(item);break;}
                 if(tileContains(region,item.region))subdivide=true;
             }
-            if(cover==none&&subdivide){for(unsigned y=0;y<2;++y)for(unsigned x=0;x<2;++x)
-                self(self,old,{region.z+1,region.x*2+x,region.y*2+y});return;}
+            if(cover==none&&subdivide){
+                for(unsigned y=0;y<2;++y){
+                    for(unsigned x=0;x<2;++x){
+                        self(self,old,{region.z+1,region.x*2+x,region.y*2+y});
+                    }
+                }
+                return;
+            }
             // A continuing source may now be split into smaller clips. Replace its old foreground
             // representation in those regions, while keeping the actual older underlays beneath it.
             if(cover!=none&&old.group!=none&&next[cover].stage==old.item.paintStage&&

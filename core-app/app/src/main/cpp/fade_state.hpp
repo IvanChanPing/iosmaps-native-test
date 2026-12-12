@@ -1,7 +1,8 @@
 #pragma once
 // Purpose: VectorKit24B156 label progress rules and the owner's joint tile transition clock.
 // Invocation: render thread after acquire, shared by labels and tiles; never a UI timer.
-// Contract: progress survives reversals; hidden names expire beyond their own0.4 zoom window.
+// Contract: progress survives active reversals; native alpha thresholds snap both progress and alpha
+// to their terminal endpoints. Hidden names expire beyond their own0.4 zoom window.
 // Verification: Actions production-policy fixture and successful-presentation fade receipts.
 #include <algorithm>
 #include <chrono>
@@ -32,11 +33,11 @@ struct LabelFade {
     }
     void advance(double dt,float zoom,FadeTotals& totals){
         if(state==State::Showing){p=std::min(1.f,std::max(p,.1f)+float(dt)/(showDuration>0?showDuration:.4f));alpha=1-(1-p)*(1-p);
-            if(p>=1||alpha>=.9f){alpha=1;state=State::Visible;}}
+            if(p>=1||alpha>=.9f){p=alpha=1;state=State::Visible;}}
         else if(state==State::Hiding){
             if(std::abs(zoom-hideZoom)>=.4f){p=alpha=0;state=State::Hidden;++totals.zoomCuts;return;}
             p=std::max(0.f,std::min(p,.9f)-float(dt)/(hideDuration>0?hideDuration:.4f));alpha=p*p;
-            if(p<=0||alpha<=.1f){alpha=0;state=State::Hidden;}
+            if(p<=0||alpha<=.1f){p=alpha=0;state=State::Hidden;}
         }
     }
 };

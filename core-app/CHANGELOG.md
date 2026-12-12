@@ -76,3 +76,14 @@ projects/iosmaps-core/JOURNAL.md on the build box. Times UTC.
 - 2026-12-12 00:35 UTC — Source candidate adds SurfaceHolder.Callback2 redraw tickets completed only by subsequent current-generation native presentation; supersession, detach and errors release waits. Add four immediate physical-toggle captures and original-pixel acceptance rejecting more than99% black, retaining moving/recreation/still coverage and actual build35 bad-PNG provenance.15source owners parsed and diff checks passed; compilation and rendered correction await owner relay Actions. Prior build35 passed CI but contains two black recreation captures; no new APK or release is claimed.
 
 - 2026-12-12 01:23 UTC — Build36/9e6103c attempt2 compiled production/instrumentation and passed every CI step with unchanged Compose2.4.0 and minSdk31; actual3D moving PNG remains flat RGB48, so green CI is not visual closure. Prepare attach-scoped window pre-draw ordering after Android transparent-region update, stale-generation guards and background framework completion; retain2D footprints when oblique tiles lack solid chunks. Add any-colour>99% flat-frame acceptance for all toggle/moving/still dense-street controls and original build36 grey-PNG provenance, preserving black regressions/full tour. Six source owners parse clean; current correction compilation/rendered acceptance await owner relay Actions. No new candidate APK, dependency/version/SDK/font/asset/workflow/manifest change, local build/test/install, commit/push or finalize.
+
+- 2026-12-12 02:40 UTC — Source candidate adds joint tile-family fades over the existing map in both zoom directions; current compile/render acceptance awaits relay Actions.
+- 2026-12-12 02:40 UTC — Source candidate adds unit name/icon/shield show/hide fades with retained geometry; current fade/runtime acceptance awaits relay Actions.
+- 2026-12-12 02:40 UTC — Source candidate gives POIs their own matched styles instead of city sizing; the full typography request remains partial.
+- 2026-12-12 02:40 UTC — Source candidate uses source halo widths beneath label fill in physical pixels; current compile/render acceptance is pending.
+- 2026-12-12 02:40 UTC — Source candidate corrects Android compact/heavy/black system-face mapping; noSF fonts added and case/tracking remain unresolved.
+
+- 2026-12-12 03:12 UTC — Snap completed label fades to their native progress endpoints so later reversals start from the completed state.
+- 2026-12-12 03:12 UTC — Apply Apple's published SF Pro tracking by source point size using Android system fonts and shared glyph images.
+- 2026-12-12 03:12 UTC — Preserve source-authored U+001E caption paragraphs through shaping and rendering.
+- 2026-12-12 03:12 UTC — Correct the fade reversal fixture and add source-byte-checked caption-order and locale-break policies; automatic caption placement and wrapping remain in progress.

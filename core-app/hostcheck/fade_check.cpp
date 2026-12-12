@@ -15,11 +15,19 @@ Item source(TileKey key){Item item;item.id.key=item.family=item.region=key;retur
 int main(){try{
     FadeTotals totals;LabelFade label;label.advance(0,16,totals);
     require(std::abs(label.p-.1f)<.0001f&&std::abs(label.alpha-.19f)<.0001f,"native show floor/QuadOut");
-    label.advance(.08,16,totals);const auto progress=label.p;
+    // Keep this reversal above sqrt(.1), otherwise the native hide-completion snap is the result.
+    label.advance(.12,16,totals);const auto progress=label.p;
     label.target(false,16,0,totals);label.advance(0,16,totals);
     require(label.p==progress&&std::abs(label.alpha-progress*progress)<.0001f,"hide reversal restarted progress");
-    label.target(true,16,.08,totals);require(label.p==progress,"show reversal restarted progress");
-    label.advance(.4,16,totals);require(label.alpha==1&&!label.active(),"show snap completion");
+    label.target(true,16,.12,totals);label.advance(0,16,totals);
+    require(label.p==progress&&label.state==LabelFade::State::Showing,"show reversal restarted progress");
+    label.advance(.4,16,totals);require(label.p==1&&label.alpha==1&&!label.active(),"show snap completion");
+    LabelFade terminal;terminal.advance(.08,16,totals);terminal.target(false,16,0,totals);terminal.advance(0,16,totals);
+    require(terminal.p==0&&terminal.alpha==0&&terminal.state==LabelFade::State::Hidden,"hide alpha threshold did not snap progress to zero");
+    LabelFade nearEnd;nearEnd.advance(.24,16,totals);
+    require(nearEnd.p==1&&nearEnd.alpha==1,"show alpha threshold did not snap progress to one");
+    nearEnd.target(false,16,0,totals);nearEnd.advance(0,16,totals);
+    require(std::abs(nearEnd.p-.9f)<.0001f&&std::abs(nearEnd.alpha-.81f)<.0001f,"visible-to-hide progress clamp");
     label.target(false,16,1,totals);label.advance(0,16.399f,totals);require(label.state==LabelFade::State::Hiding,"zoom cutoff early");
     label.advance(0,16.401f,totals);require(label.alpha==0&&totals.zoomCuts==1,"own-zoom cutoff");
     CameraState camera{.5,.5,4,1024,1024,1,false};
