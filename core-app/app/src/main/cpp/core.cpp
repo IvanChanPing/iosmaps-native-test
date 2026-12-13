@@ -57,8 +57,8 @@ constexpr double START_ZOOM = 15.0;
 // bytes, ~10-50 KB each). GPU keep count IS iOS-sourced: World::purge keep ~ (9 + w/512) * (9 + h/512), per layer.
 constexpr int kFetchThreads = 3;
 constexpr std::size_t kRawStoreLimit = 512;
-// Build-once change 2026-12-10, all OURS (labelled): 2 local workers for disk loads, builds and restyles, so on-screen tiles
-// that are already built never wait behind network downloads; 256 MB of built tiles on disk (least recently used removed);
+// Build-once counts are OURS: two local workers, one for geometry/cache/restyling and one for optional text;
+// drawable geometry never waits behind font work or network downloads. 256 MB built-tile disk cache (least recently used removed);
 // at most ~6 ms of GPU uploads per frame (the rest waits for the next frame); per-layer GPU byte budgets. iOS has per-layer
 // byte budgets too (md::World::purge: 10/30/40/60/90 MB by layer type, REA 2026-12-08); which iOS layer type matches our
 // two layers was not read, so the values here are ours.
@@ -101,21 +101,21 @@ Camera camera((START_X + 0.5) / (1 << START_Z), (START_Y + 0.5) / (1 << START_Z)
 // it never has to be built again"): a tile is downloaded once, built once into a compact mesh (mesh.hpp) and written to the
 // disk cache; every later need (revisit, zoom back, new surface, GPU eviction) loads the built file - no download, no decode,
 // no build. A new style zoom only restyles (a small batch list), never rebuilds or re-uploads geometry. Raw bytes are kept
-// only between download and build (or when the disk write failed). Each tile has at most ONE job at a time, from queueing
-// until the render thread consumed its result (Sol review: a finished build waiting for upload was queued again).
+// only between download and build (or when the disk write failed). Each tile has at most ONE geometry/style job at a time,
+// through result consumption; optional text has an independent metadata-owner claim, never a second geometry build.
 using Raw = std::shared_ptr<const std::vector<std::uint8_t>>;
 using TileId = VkRenderer::TileId;
 std::shared_ptr<const apple::Manifest> service;          // current manifest (tilesets + auth); replaced on refresh
 std::shared_ptr<const style::Sheet> sheet;               // parsed stylesheet
 std::uint64_t serviceRevision = 1;   // content identity, not credentials or camera zoom
 bool manifestRefreshWanted = false;                      // a tile was refused kTileRefusalsBeforeNewManifest times in a row
-enum class Work : std::uint8_t { None, Load, Fetch, Build, Restyle };
+enum class Work : std::uint8_t { None, Load, Fetch, Build, Restyle, Text };
 const char* workName(Work w) {
     switch (w) { case Work::Load: return "disk"; case Work::Fetch: return "fetch"; case Work::Build: return "net";
-                 case Work::Restyle: return "restyle"; default: return "none"; }
+                 case Work::Restyle: return "restyle"; case Work::Text: return "text"; default: return "none"; }
 }
 struct Entry {
-    Work work = Work::None;          // the one job of this tile: queued, running, or result waiting for the render thread
+    Work work = Work::None;          // geometry/style job: queued, running, or result waiting for the render thread
     bool failed = false;             // failed for this manifest (cleared when a new manifest arrives)
     bool diskMiss = false;           // no usable built file: the next need downloads it
     Raw raw;                         // downloaded, not built yet (or the disk write failed)
@@ -128,6 +128,15 @@ struct Entry {
 std::map<TileId, Entry> store;
 struct Job { TileId id; Work work; int zoom; std::shared_ptr<const MeshStyle> style; };
 std::vector<Job> netJobs, localJobs;   // downloads / disk loads + builds + restyles
+// Purpose: isolate optional lettering from required geometry using the existing two local workers.
+// Invocation: render-thread admission for resident sources; one local worker owns each role.
+// Contract: one text claim per live metadata owner, independent of Entry.work; immutable results
+// return through the same mutex/dirty wake pattern. Stale jobs release no geometry/cache state.
+// Verification: real upload-before-text traces, queue staleness review and Android lifecycle tour.
+std::vector<Job> textJobs;
+std::set<const MeshStyle*> textPending;
+struct TextResult { TileId id; std::shared_ptr<const MeshStyle> owner; std::shared_ptr<const LabelData> data; std::string error; };
+std::vector<TextResult> readyText;
 struct Built {
     TileId id; Work work;
     std::shared_ptr<TileMesh> mesh;            // null for a restyle
@@ -504,6 +513,18 @@ bool dropStale(const Job& j) {
 }
 std::size_t rankOf(const Job& j) { return store[j.id].rank; }
 
+// Purpose: reuse the existing two-frame demand lease for optional jobs without releasing geometry claims.
+// Invocation: render admission and label-role job picking, under mutex. Contract: shared job/result owners
+// keep pointer identities alive; revision/absence/staleness removes only the text claim. No artifact deletion.
+// Verification: actual source generations and surface/pan/recovery tour; takeBestJob retains its tested erase/rank order.
+bool dropTextJob(const Job& job) {
+    const auto entry = store.find(job.id);
+    if (job.id.revision == serviceRevision && entry != store.end() && entry->second.lastWanted + 2 >= renderFrame) return false;
+    textPending.erase(job.style.get());
+    ++counters.staleDropped;
+    return true;
+}
+
 // Network worker (kFetchThreads): downloads one wanted tile, then hands the bytes to a local worker for the one build.
 void netWorker() {
     pthread_setname_np(pthread_self(), "core-net");
@@ -570,8 +591,13 @@ void netWorker() {
 
 // Local worker (kLocalThreads): disk loads, the one build per tile (decode + mesh + write the built file), and restyles.
 // Never waits on the network, so built tiles reach the screen while downloads are slow.
-void localWorker() {
-    pthread_setname_np(pthread_self(), "core-build");
+// Purpose: keep required mesh/cache work independent of potentially long optional font preparation.
+// Invocation: existing local-worker pair, one geometry role and one label role; total thread count unchanged.
+// Contract: geometry persists/publishes before text is queued. Label jobs never take Entry.work, mutate
+// live source fields or invalidate saved geometry on failure. Completed text waits for render-thread admission.
+// Verification: real upload-before-text trace gate, unchanged cache/gesture/tour acceptance and auto-uploaded errors.
+void localWorker(bool textOnly) {
+    pthread_setname_np(pthread_self(), textOnly ? "core-label" : "core-build");
     for (;;) {
         Job job;
         std::shared_ptr<const apple::Manifest> svc;
@@ -579,8 +605,8 @@ void localWorker() {
         Raw raw;
         {
             std::unique_lock<std::mutex> l(mutex);
-            changed.wait(l, [] { return !localJobs.empty() && service && sheet; });
-            const auto next = takeBestJob(localJobs, dropStale, rankOf);
+            changed.wait(l, [&] { return !(textOnly ? textJobs : localJobs).empty() && service && sheet && (!textOnly || resumed); });
+            const auto next = textOnly ? takeBestJob(textJobs, dropTextJob, rankOf) : takeBestJob(localJobs, dropStale, rankOf);
             if (!next) continue;
             job = *next;
             svc = service; styles = sheet; raw = store[job.id].raw;
@@ -588,6 +614,16 @@ void localWorker() {
         const int zoom = job.work == Work::Restyle ? job.zoom : styleZoom(camera.snapshot().zoom);
         const auto t0 = Clock::now();
         try {
+            if (job.work == Work::Text) {
+                auto data = prepareLabels(*job.style, svc->stylesheetSha1, tileName(job.id));
+                {
+                    std::lock_guard<std::mutex> l(mutex);
+                    readyText.push_back({job.id, job.style, std::move(data), {}});
+                    dirty = true;
+                }
+                changed.notify_all();
+                continue;
+            }
             if (job.work == Work::Restyle) {
                 StyledTile styled = styleMesh(*job.style, zoom);
                 {
@@ -622,8 +658,6 @@ void localWorker() {
                     continue;
                 }
                 utimensat(AT_FDCWD, path.c_str(), nullptr, 0);   // least-recently-used order: this file was just used
-                // Prepare immutable platform text metadata before publishing this tile to the renderer.
-                prepareLabels(*std::const_pointer_cast<MeshStyle>(mesh->style),svc->stylesheetSha1,tileName(job.id));
                 StyledTile styled = styleMesh(*mesh->style, zoom);
                 {
                     std::lock_guard<std::mutex> l(mutex);
@@ -641,7 +675,6 @@ void localWorker() {
             StyledTile styled;
             double ms = 0;
             auto mesh = buildMesh(job.id, *raw, styles, zoom, styled, ms);
-            prepareLabels(*std::const_pointer_cast<MeshStyle>(mesh->style),svc->stylesheetSha1,tileName(job.id));
             bool saved = false;
             const std::string path = meshPath(job.id, *svc);
             if (!path.empty()) {
@@ -665,6 +698,16 @@ void localWorker() {
             changed.notify_all();
             if (trim) trimDisk();
         } catch (const std::exception& ex) {
+            if (job.work == Work::Text) {
+                diag::log("ERROR text %s: %s", tileName(job.id).c_str(), ex.what());
+                {
+                    std::lock_guard<std::mutex> l(mutex);
+                    readyText.push_back({job.id, job.style, nullptr, ex.what()});
+                    dirty = true;
+                }
+                changed.notify_all();
+                continue;
+            }
             diag::log("ERROR tile %s %s: %s", tileName(job.id).c_str(), workName(job.work), ex.what());
             std::lock_guard<std::mutex> l(mutex);
             Entry& e = store[job.id];
@@ -688,7 +731,8 @@ void load() {
         if (!refreshService(sheetDigest)) return;
         trimDisk();   // size of what earlier runs left on disk (and the LRU trim if over budget)
         for (int i = 0; i < kFetchThreads; ++i) std::thread(netWorker).detach();
-        for (int i = 0; i < kLocalThreads; ++i) std::thread(localWorker).detach();
+        static_assert(kLocalThreads >= 2, "geometry and optional labels require independent roles");
+        for (int i = 0; i < kLocalThreads; ++i) std::thread(localWorker, i == kLocalThreads - 1).detach();
         diag::log("tile workers started count=%d local=%d disk cache=%s", kFetchThreads, kLocalThreads,
                   cacheDir.empty() ? "off" : cacheDir.c_str());
         // From here this thread only renews the manifest + token when workers report repeated refusals (process lifetime).
@@ -939,6 +983,20 @@ void renderLoop() {
             sceneChanged=dirty||!built.empty()||!pendingUploads.empty()||takeResize||newWindow||refreshFadeScene;
             refreshFadeScene=false;
             dirty = false;
+            // Purpose: one writer publishes optional label payloads without changing drawable geometry.
+            // Invocation: render admission, before every surface/lifecycle branch. Contract: job owner
+            // identity plus revision fences late results; workers never read/write these mutable slots.
+            // Completed payloads survive pause and need no GPU context; failed text preserves the map/cache.
+            // Verification: actual upload-before-text order and surface/recovery tour; errors auto-upload and show here.
+            for (auto& result : readyText) {
+                if (result.id.revision == serviceRevision) {
+                    result.owner->text = std::move(result.data);
+                    result.owner->textFailed = !result.error.empty();
+                    if (!result.error.empty()) { errorLine = "labels: " + result.error; publishStatusLocked(); }
+                }
+                textPending.erase(result.owner.get());
+            }
+            readyText.clear();
             frameGeneration = surfaceGeneration;
             frameRedrawTicket = redrawRequested;
             for (auto& b : built) pendingUploads.push_back(std::move(b));   // results move to this thread
@@ -1112,9 +1170,10 @@ void renderLoop() {
         std::vector<TileKey> coarse[kMeshLayers];
         if (svc && cov.blankRegions) for (std::uint8_t layer = 0; layer < kMeshLayers; ++layer) {
             const auto& set = tilesetFor(*svc, layer);
-            for (const auto& gap : cov.gaps) {
-                if(!gap.requiredMissing.test(layer))continue;
-                TileKey up = gap.region;
+            for (const auto& key : data) {
+                if(std::none_of(cov.gaps.begin(),cov.gaps.end(),[&](const auto& gap){
+                    return gap.requiredMissing.test(layer)&&coverageContains(key,gap.region);}))continue;
+                TileKey up = key;
                 for (int n = 0; n < 2 && up.z > 1; ++n) up = up.parent();
                 int z; std::uint32_t x, y;
                 if (apple::resourceTile(set, up.z, up.x, up.y, z, x, y)) {
@@ -1187,6 +1246,10 @@ void renderLoop() {
                     e.rank = i;
                     const bool onGpu = renderer->hasTile(id);
                     if (onGpu) {
+                        if (auto owner = renderer->styleOf(id); owner && !owner->labels.empty() && !owner->text && !owner->textFailed && textPending.insert(owner.get()).second) {
+                            textJobs.push_back({id, Work::Text, targetZoom, std::move(owner)});
+                            queued = true;
+                        }
                         // On screen: only its colours/widths for a new style zoom may be missing - restyle, never rebuild.
                         if (e.work == Work::None && !renderer->hasStyle(id, targetZoom))
                             if (auto st = renderer->styleOf(id)) {
@@ -1205,6 +1268,8 @@ void renderLoop() {
                     if (e.work != Work::None) ++pending;
                 }
             }
+            // Release stale queued label owners promptly even while another label tile is being prepared.
+            textJobs.erase(std::remove_if(textJobs.begin(),textJobs.end(),dropTextJob),textJobs.end());
             // Store bound: drop the least recently wanted entries that no frame needs and that have no job.
             if (store.size() > kRawStoreLimit) {
                 std::vector<std::pair<std::uint64_t, TileId>> idle;
@@ -1330,20 +1395,21 @@ void renderLoop() {
                 diag::log("blank tiles (nothing above or below on the GPU): %s", names.c_str());
             }
             Counters c;
-            std::size_t netQ, localQ;
+            std::size_t netQ, localQ, textQ;
             {
                 std::lock_guard<std::mutex> l(mutex);
                 c = counters;
                 counters = Counters{};
                 netQ = netJobs.size();
                 localQ = localJobs.size();
+                textQ = textPending.size();
             }
             diag::log("loading net queue=%zu local queue=%zu fetch started=%llu done=%llu KB=%.0f failed=%llu ms max=%.0f disk hit=%llu "
                       "miss=%llu bad=%llu write=%llu KB=%.0f fail=%llu builds=%llu duplicate=%llu ms max=%.0f loads=%llu ms max=%.0f "
-                      "restyles=%llu ms max=%.1f stale dropped=%llu", netQ, localQ, c.fetchStarted, c.fetched, c.fetchBytes / 1024.0,
+                      "restyles=%llu ms max=%.1f stale dropped=%llu text pending=%zu", netQ, localQ, c.fetchStarted, c.fetched, c.fetchBytes / 1024.0,
                       c.fetchFailed, c.fetchMsMax, c.diskHits, c.diskMisses, c.diskBad, c.diskWrites, c.diskWriteBytes / 1024.0,
                       c.diskWriteFails, c.builds, c.duplicateBuilds, c.buildMsMax, c.loads, c.loadMsMax, c.restyles, c.restyleMsMax,
-                      c.staleDropped);
+                      c.staleDropped, textQ);
             const double cpuNow = processCpuSeconds();
             const double cpuPct = (cpuNow - lastCpuSeconds) / std::max(1e-3, std::chrono::duration<double>(Clock::now() - lastCpuAt).count()) * 100.0;
             diag::log("process rss MB=%.0f cpu %%=%.0f thermal=%d headroom=%.2f log dropped=%llu log posts failed=%llu", rssMb(), cpuPct,

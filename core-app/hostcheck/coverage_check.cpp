@@ -1,5 +1,5 @@
 // Purpose: check production admission using real Android GPU uploads and the actual manifest.
-// Invocation: coverage_check manifest.pb logcat4.txt tour-pid after the Actions tour or on its capture.
+// Invocation: coverage_check manifest.pb logcat4.txt tour-pid [--geometry-first] after the tour or on its capture.
 // Contract: use the canonical session report's tour PID; require one generation and no eviction/restart.
 // Replay every actual upload prefix independently at every actually uploaded road region, including
 // final residency. This checks planner inputs, not reconstructed camera frames. No fabricated availability.
@@ -18,7 +18,8 @@ using namespace iosmaps::core;
 namespace {
 void require(bool ok, const char* message) { if (!ok) throw std::runtime_error(message); }
 struct Upload { CoverageSource source; std::uint64_t revision; };
-struct Process { std::vector<Upload> uploads; bool evicted=false; unsigned starts=0; };
+struct Process { std::vector<Upload> uploads; std::array<std::set<TileKey>,coverageLayers> uploaded;
+    bool evicted=false; unsigned starts=0,textPrepared=0,textBeforeGeometry=0; };
 double area(TileKey key) { return std::ldexp(1.0, -2 * key.z); }
 std::array<std::vector<TileKey>,coverageLayers> demands(const apple::Manifest& manifest, TileKey region) {
     std::array<std::vector<TileKey>,coverageLayers> out;
@@ -32,7 +33,7 @@ std::array<std::vector<TileKey>,coverageLayers> demands(const apple::Manifest& m
 }
 int main(int argc,char** argv) {
     try {
-        require(argc==4,"usage: coverage_check manifest.pb logcat4.txt tour-pid");
+        require(argc==4||(argc==5&&std::string(argv[4])=="--geometry-first"),"usage: coverage_check manifest.pb logcat4.txt tour-pid [--geometry-first]");
         std::ifstream mf(argv[1],std::ios::binary);
         std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(mf)),{});
         require(!bytes.empty(),"captured manifest absent");
@@ -41,6 +42,7 @@ int main(int argc,char** argv) {
         const std::map<std::string,std::uint8_t> layers={{"base",0},{"roads",1},{"detail",2},{"buildings",3},{"pois",4}};
         const std::regex prefix(R"(^\S+\s+\S+\s+(\d+)\s+\d+\s+\S+\s+iosmapscore\s*:\s*(.*)$)");
         const std::regex upload(R"(vk upload tile (\d+)/(\d+)/(\d+) (base|roads|detail|buildings|pois) .*revision=(\d+))");
+        const std::regex text(R"(text tile id=(\d+)/(\d+)/(\d+) (base|roads|detail|buildings|pois) kind=)");
         const std::regex evicted(R"(evicted=([1-9][0-9]*))");
         std::map<unsigned,Process> processes;
         std::string line;std::smatch match;
@@ -48,13 +50,24 @@ int main(int argc,char** argv) {
             auto& process=processes[std::stoul(match[1])];const std::string body=match[2];
             if(body.find("session start ")!=std::string::npos)++process.starts;
             if(std::regex_search(body,evicted))process.evicted=true;
-            if(std::regex_search(body,match,upload))process.uploads.push_back({
-                {layers.at(match[4]),{std::stoi(match[1]),std::uint32_t(std::stoul(match[2])),std::uint32_t(std::stoul(match[3]))}},std::stoull(match[5])});
+            if(std::regex_search(body,match,upload)) {
+                const Upload event{{layers.at(match[4]),{std::stoi(match[1]),std::uint32_t(std::stoul(match[2])),std::uint32_t(std::stoul(match[3]))}},std::stoull(match[5])};
+                process.uploads.push_back(event);process.uploaded[event.source.layer].insert(event.source.key);
+            }
+            if(std::regex_search(body,match,text)) {
+                ++process.textPrepared;
+                if(!process.uploaded[layers.at(match[4])].count({std::stoi(match[1]),std::uint32_t(std::stoul(match[2])),std::uint32_t(std::stoul(match[3]))}))++process.textBeforeGeometry;
+            }
         }
         const auto chosen=processes.find(std::stoul(argv[3]));
         require(chosen!=processes.end()&&!chosen->second.uploads.empty(),"no real GPU uploads parsed");
         const auto& process=chosen->second;
         require(!process.evicted&&process.starts<=1,"trace residency needs eviction/restart reconciliation");
+        // Purpose: catch the actual worker/publication gate that held a built coarse tile for font shaping.
+        // Invocation: new-build Actions trace. Contract: real text preparations must follow their actual GPU
+        // upload in the same process/generation; old captures deliberately fail this additional ordering gate.
+        // Verification: Build48 capture is the red reference; the new Android run must supply the green evidence.
+        if(argc==5)require(process.textPrepared>0&&process.textBeforeGeometry==0,"optional text preparation preceded drawable geometry");
         const auto revision=process.uploads.front().revision;
         std::set<TileKey> roadRegions;
         for(const auto& event:process.uploads) {
@@ -71,6 +84,15 @@ int main(int argc,char** argv) {
             const auto wanted=demands(manifest,region);
             const auto on=[&](const CoverageSource& source){return resident[source.layer].count(source.key)!=0;};
             auto plan=planCoverage(region,wanted,required,on,previous);
+            // Purpose: catch optional refinement multiplying unchanged structural draw work.
+            // Invocation: every real upload-prefix case. Contract: exact resident ground/roads covering
+            // this cell each need one clip, independent of optional finer resources. Verification: real captures.
+            const bool exactStructure=std::all_of(wanted.begin(),wanted.begin()+2,[&](const auto& keys){
+                const auto layer=std::size_t(&keys-wanted.data());
+                return keys.size()==1&&coverageContains(keys.front(),region)&&on({std::uint8_t(layer),keys.front()});});
+            if(exactStructure)for(unsigned layer=0;layer<2;++layer)
+                require(std::count_if(plan.pieces.begin(),plan.pieces.end(),[&](const auto& p){return p.source.layer==layer;})==1,
+                        "optional refinement multiplied exact structural draw pieces");
             for(std::size_t i=0;i<plan.pieces.size();++i) {
                 const auto& piece=plan.pieces[i];
                 require(on(piece.source),"published source not uploaded in this process/generation");
@@ -78,7 +100,7 @@ int main(int argc,char** argv) {
                 for(std::size_t j=0;j<i;++j) if(plan.pieces[j].source.layer==piece.source.layer)
                     require(!coverageContains(piece.region,plan.pieces[j].region)&&!coverageContains(plan.pieces[j].region,piece.region),"same-layer regions overlap");
                 for(unsigned layer=0;layer<2;++layer) if(!wanted[layer].empty()) {
-                    const auto partner=std::find_if(plan.pieces.begin(),plan.pieces.end(),[&](const auto& p){return p.source.layer==layer&&p.region==piece.region;});
+                    const auto partner=std::find_if(plan.pieces.begin(),plan.pieces.end(),[&](const auto& p){return p.source.layer==layer&&coverageContains(p.region,piece.region);});
                     require(partner!=plan.pieces.end(),"region admitted without required geometry");
                     mixedLod+=partner->source.key.z!=piece.source.key.z;
                 }
@@ -105,7 +127,8 @@ int main(int argc,char** argv) {
         require(publishedWithoutOptional>0,"capture did not exercise optional-independent publication");
         require(mixedLod>0,"capture did not exercise distinct actual resource LODs");
         std::cout<<"real regional coverage: pid="<<chosen->first<<" uploads="<<process.uploads.size()<<" checks="<<checks
-                 <<" road regions="<<roadRegions.size()<<" optional-independent="<<publishedWithoutOptional<<" mixed-LOD="<<mixedLod<<'\n';
+                 <<" road regions="<<roadRegions.size()<<" optional-independent="<<publishedWithoutOptional<<" mixed-LOD="<<mixedLod
+                 <<" text prepared="<<process.textPrepared<<" text-before-geometry="<<process.textBeforeGeometry<<'\n';
         return 0;
     } catch(const std::exception& e) {std::cerr<<e.what()<<'\n';return 1;}
 }

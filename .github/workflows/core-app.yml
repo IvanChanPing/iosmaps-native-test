@@ -370,13 +370,13 @@ jobs:
 
       # Purpose: check admission against this Android run's actual manifest and GPU uploads.
       # Contract: reuse the session report's tour PID, one generation; no cross-process superset.
-      # Verification: sources, required masks, disjoint clips and upload-prefix continuity.
+      # Verification: sources, masks, clips, continuity, structural work isolation and geometry-before-text order.
       - name: Check regional admission on the real tour
         if: ${{ !cancelled() && hashFiles('capture/results.json') != '' }}
         run: |
           set -euo pipefail
           PID=$(python3 -c 'import json; print(json.load(open("capture/results.json"))["pid"])')
-          "$RUNNER_TEMP/hostcheck/coverage_check" capture/hostcheck/manifest.pb capture/logcat4.txt "$PID" | tee capture/hostcheck/coverage-check.txt
+          "$RUNNER_TEMP/hostcheck/coverage_check" capture/hostcheck/manifest.pb capture/logcat4.txt "$PID" --geometry-first | tee capture/hostcheck/coverage-check.txt
 
       # Purpose: make pictures visible from the summary without searching log files.
       # Contract: append only this run's report assets to its unique release; never replace any existing asset/release.

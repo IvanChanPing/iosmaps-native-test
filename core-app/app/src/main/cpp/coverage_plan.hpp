@@ -56,7 +56,8 @@ std::vector<TileKey> residentFallback(const CoverageSource& wanted, Lookup resid
 // requires ground/roads, with detail/buildings/POIs optional. Each region needs its complete required
 // mask; available optional pieces share its stable structural family. Exact resources outrank fallback;
 // otherwise retain the finest source. Previously presented overlapping sources remain eligible for
-// advertised layers only (OUR continuity policy). Partition at candidate boundaries. Keep source
+// advertised layers only (OUR continuity policy). Partition required coverage once; refine each optional
+// layer separately inside admitted regions, so optional detail cannot multiply structural draw work. Keep source
 // coordinates separate from clips. No I/O, geometry rebuild, upload, delay or Java policy dependency.
 // Verification: coverage_check replays real tour upload prefixes and manifest; CI exercises the UI.
 template<class Lookup>
@@ -82,21 +83,37 @@ CoveragePlan planCoverage(const TileKey& requested,
     for (const auto& source : retained)
         if (!demands[source.layer].empty() && resident(source)) add(source, false);
     CoveragePlan plan;
-    const auto visit = [&](const auto& self, const TileKey& region) -> void {
+    const auto choose = [&](const TileKey& region) {
         std::array<const Candidate*, coverageLayers> chosen{};
-        CoverageMask ready;
         for (const auto& candidate : candidates) {
             if (!coverageContains(candidate.source.key, region)) continue;
             auto& previous = chosen[candidate.source.layer];
             if (!previous || (candidate.exact && !previous->exact) ||
                 (candidate.exact == previous->exact && candidate.source.key.z > previous->source.key.z)) previous = &candidate;
-            ready.set(candidate.source.layer);
         }
-        const bool subdivide = std::any_of(candidates.begin(), candidates.end(), [&](const auto& candidate) {
-            const auto* previous = chosen[candidate.source.layer];
-            return candidate.source.key.z > region.z && coverageContains(region, candidate.source.key) &&
+        return chosen;
+    };
+    const auto finer = [&](const TileKey& region, std::size_t layer, const Candidate* previous) {
+        return std::any_of(candidates.begin(), candidates.end(), [&](const auto& candidate) {
+            return candidate.source.layer == layer && candidate.source.key.z > region.z && coverageContains(region, candidate.source.key) &&
                    (!previous || !previous->exact);
         });
+    };
+    const auto optional = [&](const auto& self, const TileKey& region, std::size_t layer, const TileKey& family) -> void {
+        const auto* selected = choose(region)[layer];
+        if (finer(region, layer, selected)) {
+            for (std::uint32_t q = 0; q < 4; ++q)
+                self(self, {region.z + 1, region.x * 2 + (q >> 1), region.y * 2 + (q & 1)}, layer, family);
+        } else if (selected) plan.pieces.push_back({selected->source, region, family});
+    };
+    const auto visit = [&](const auto& self, const TileKey& region) -> void {
+        const auto chosen = choose(region);
+        CoverageMask ready;
+        bool subdivide = false;
+        for (std::size_t layer = 0; layer < coverageLayers; ++layer) if (required.test(layer)) {
+            if (chosen[layer]) ready.set(layer);
+            subdivide |= finer(region, layer, chosen[layer]);
+        }
         if (subdivide) {
             for (std::uint32_t q = 0; q < 4; ++q)
                 self(self, {region.z + 1, region.x * 2 + (q >> 1), region.y * 2 + (q & 1)});
@@ -109,8 +126,12 @@ CoveragePlan planCoverage(const TileKey& requested,
         for (std::size_t layer = 0; layer < coverageLayers; ++layer)
             if (required.test(layer) && chosen[layer] && (!family || chosen[layer]->source.key.z > family->z))
                 family = &chosen[layer]->source.key;
-        for (const auto* candidate : chosen) if (candidate)
-            plan.pieces.push_back({candidate->source, region, family ? *family : candidate->source.key});
+        for (std::size_t layer = 0; layer < coverageLayers; ++layer) {
+            if (required.test(layer) && chosen[layer])
+                plan.pieces.push_back({chosen[layer]->source, region, *family});
+            else if (!required.test(layer) && !demands[layer].empty())
+                optional(optional, region, layer, family ? *family : region);
+        }
     };
     visit(visit, requested);
     return plan;

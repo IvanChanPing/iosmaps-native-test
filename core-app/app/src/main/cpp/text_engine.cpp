@@ -273,13 +273,14 @@ std::shared_ptr<GlyphCell> requestGlyph(const Word& run,PositionedGlyph glyph,in
     auto cell=std::make_shared<GlyphCell>();cell->image.key=glyphKey(run,glyph,bucket);
     worker->jobs.push_back({cell,run.stretch,glyph,bucket});worker->wake.notify_one();return cell;
 }
-// Purpose: prepare only source-visible font variants once before publishing a tile, including disk restores.
-// Invocation: both core local-worker Build/Load paths. Contract: source digest/count gate, immutable shared
-// appearances and per-key words; eligibility is cached process-wide, source geometry/cache bytes remain unchanged.
-// Verification: Actions platform/real-source cache assertions plus first-presentation and session byte receipts.
-void prepareLabels(MeshStyle& mesh,const std::array<std::uint8_t,20>& digest,const std::string& tileId){
+// Purpose: prepare source-visible font variants without holding back required ground/road geometry.
+// Invocation: core's label-role worker after geometry upload, including disk restores. Contract: source
+// digest/count gate, immutable input/shared appearances/words, immutable returned payload. The render
+// thread alone publishes the result; geometry/cache bytes stay unchanged. No GPU or UI-thread work.
+// Verification: actual upload-before-text trace gate, platform contracts and real UI tour.
+std::shared_ptr<const LabelData> prepareLabels(const MeshStyle& mesh,const std::array<std::uint8_t,20>& digest,const std::string& tileId){
     static constexpr std::array<std::uint8_t,20> expected={0x6c,0xa4,0x2c,0x4a,0xf1,0xf1,0xc5,0x2e,0xa3,0xcf,0xb4,0x9c,0xa5,0xfe,0xb8,0x6c,0x47,0xf8,0xb6,0xd4};
-    if(mesh.labels.empty())return;
+    if(mesh.labels.empty())return {};
     if(digest!=expected||!mesh.sheet||mesh.sheet->styleCount()!=std::size_t(sourceStyleCount))throw std::runtime_error("label stylesheet identity/count");
     Environment attachment;auto* e=attachment.env;auto ready=std::make_shared<LabelData>();ready->labels.resize(mesh.labels.size());ready->tileId=tileId;
     if(e->PushLocalFrame(64)!=JNI_OK){checked(e,"tile text local frame");throw std::runtime_error("tile text local frame");}
@@ -333,8 +334,8 @@ void prepareLabels(MeshStyle& mesh,const std::array<std::uint8_t,20>& digest,con
                 if(!exists)dest.variants.push_back({row.font,row.stretch,retain(row.font,row.stretch,source.text,0,source.type==2||source.type==187,bucket),bucket});}}
     }
     ready->distinctWords=distinct.size();ready->shaped=shaped;ready->nativeBytes=bytes;
-    mesh.text=std::move(ready);
     diag::log("text tile id=%s kind=%u labels=%zu words=%zu shaped=%zu rasterised=%zu nativeBytes=%zu shapeRunsTotal=%zu cacheLooks=%zu cacheBytes=%zu cacheArtwork=%zu styleMisses=%zu",
         tileId.c_str(),unsigned(mesh.kind),mesh.labels.size(),distinct.size(),shaped,std::size_t(0),bytes,wordCount.load(),lookCount.load(),retainedBytes.load(),artworkCount.load(),styleMisses);
+    return ready;
 }
 }

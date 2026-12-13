@@ -72,7 +72,12 @@ struct MeshStyle {
     std::vector<std::array<float,4>> bounds; // kind3 only: one immutable tile-space bounding box per feature
     std::vector<MeshLabel> labels;
     std::vector<LabelPoint> labelPoints;
-    std::shared_ptr<const LabelData> text; // platform metrics/looks, prepared on workers after build or disk reload
+    // Purpose: publish optional platform lettering after drawable geometry, without a shared-field race.
+    // Invocation: core's text result queue; only the render thread reads/writes these two members.
+    // Contract: workers read immutable source metadata and return LabelData; no worker mutates this slot.
+    // Verification: actual upload-before-text trace gate and Android surface/recovery/tour checks.
+    mutable std::shared_ptr<const LabelData> text;
+    mutable bool textFailed = false;
 };
 // Purpose: address arbitrarily large tiles with only UInt16 GPU indices.
 // Invocation: mesh construction partitions triangles once; disk and renderer retain these ranges.
