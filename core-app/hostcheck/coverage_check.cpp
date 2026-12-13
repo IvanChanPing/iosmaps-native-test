@@ -1,90 +1,111 @@
-// Purpose: exercise the production selector on delayed/out-of-order resident arrivals.
-// Invocation: core-app.yml on GitHub Actions only. Contract: synthetic residency, real selector;
-// disjoint coverage, no stationary loss. Verification: distant parents, mixed descendants,
-// valid-empty success, zoom reversals and layer isolation are asserted below.
+// Purpose: check production admission using real Android GPU uploads and the actual manifest.
+// Invocation: coverage_check manifest.pb logcat4.txt tour-pid after the Actions tour or on its capture.
+// Contract: use the canonical session report's tour PID; require one generation and no eviction/restart.
+// Replay every actual upload prefix independently at every actually uploaded road region, including
+// final residency. This checks planner inputs, not reconstructed camera frames. No fabricated availability.
+// Verification: source provenance, required masks, optional independence, sparse LOD, disjoint clips
+// and stationary continuity. Actual presentation remains the separate Android UI tour's responsibility.
 #include "coverage_plan.hpp"
-#include <array>
+#include "apple_tiles.hpp"
+#include <cmath>
+#include <fstream>
 #include <iostream>
+#include <map>
+#include <regex>
 #include <set>
 #include <stdexcept>
 using namespace iosmaps::core;
 namespace {
-void require(bool ok, const char* text) { if (!ok) throw std::runtime_error(text); }
-TileKey child(TileKey k, unsigned q) { return {k.z + 1, k.x * 2 + (q & 1), k.y * 2 + (q >> 1)}; }
-using Cells = std::array<unsigned, 64 * 64>;
-Cells cells(const TileKey& root, const CoveragePlan& plan) {
-    Cells out{};
-    for (const auto& p : plan.pieces) {
-        const unsigned scale = 1u << (p.region.z - root.z);
-        const unsigned x = p.region.x - root.x * scale, y = p.region.y - root.y * scale;
-        for (unsigned ix = x * 64 / scale; ix < (x + 1) * 64 / scale; ++ix)
-            for (unsigned iy = y * 64 / scale; iy < (y + 1) * 64 / scale; ++iy) {
-                require(ix < 64 && iy < 64, "clip escaped requested region");
-                require(++out[ix * 64 + iy] == 1, "overlapping vector fallback");
-            }
+void require(bool ok, const char* message) { if (!ok) throw std::runtime_error(message); }
+struct Upload { CoverageSource source; std::uint64_t revision; };
+struct Process { std::vector<Upload> uploads; bool evicted=false; unsigned starts=0; };
+double area(TileKey key) { return std::ldexp(1.0, -2 * key.z); }
+std::array<std::vector<TileKey>,coverageLayers> demands(const apple::Manifest& manifest, TileKey region) {
+    std::array<std::vector<TileKey>,coverageLayers> out;
+    const apple::Tileset* sets[]={&manifest.base,&manifest.roads,&manifest.detail,&manifest.buildings,&manifest.pois};
+    for (std::size_t layer=0;layer<coverageLayers;++layer) {
+        int z;std::uint32_t x,y;
+        if (apple::resourceTile(*sets[layer],region.z,region.x,region.y,z,x,y)) out[layer].push_back({z,x,y});
     }
     return out;
 }
 }
-int main() {
+int main(int argc,char** argv) {
     try {
-        const TileKey root{14, 4823, 6158};
-        std::set<TileKey> resident;
-        const auto on = [&](const TileKey& k) { return resident.count(k) != 0; };
-        std::vector<TileKey> retained;
-        require(planCoverage(root, on, retained).pieces.empty(), "missing must not count as empty success");
-        auto distant = root;
-        for (int n = 0; n < 5; ++n) distant = distant.parent();
-        resident.insert(distant);
-        auto plan = planCoverage(root, on, retained);
-        require(plan.missing.empty() && plan.pieces.front().source == distant, "Apple five-level ancestor search");
-        resident.clear();
-        const auto deep = child(child(root, 0), 3);
-        resident.insert(deep);
-        plan = planCoverage(root, on, {});
-        auto before = cells(root, plan);
-        for (const auto& p : plan.pieces) retained.push_back(p.source);
-        resident.insert(child(root, 1));
-        plan = planCoverage(root, on, retained);
-        auto after = cells(root, plan);
-        for (std::size_t i = 0; i < before.size(); ++i) require(after[i] >= before[i], "stationary child arrival lost coverage");
-        retained.clear();
-        for (const auto& p : plan.pieces) retained.push_back(p.source);
-        resident.insert(root.parent());
-        plan = planCoverage(root, on, retained);
-        after = cells(root, plan);
-        for (auto v : after) require(v == 1, "parent must fill all remaining holes");
-        require(std::any_of(plan.pieces.begin(), plan.pieces.end(), [&](const auto& p) { return p.source == deep; }),
-                "parent arrival erased committed detail");
-        resident.insert(root); // includes valid empty data: residency is successful content, not nonzero geometry
-        plan = planCoverage(root, on, retained);
-        require(plan.pieces.size() == 1 && plan.pieces[0].source == root && plan.missing.empty(), "exact empty is ready");
-        const auto otherLayer = [](const TileKey&) { return false; };
-        require(planCoverage(root, otherLayer, retained).pieces.empty(), "layer/revision lookup isolation");
-        resident.clear(); resident.insert(deep);
-        plan = planCoverage(root.parent().parent(), on, {deep});
-        require(plan.pieces.size() == 1 && plan.pieces[0].source == deep, "zoom-out discarded committed fine coverage");
-        // Joint lookup: base/road/detail arrive in any order, but an incomplete family never replaces complete coverage.
-        // Invocation: same production selector with complete-family residency; valid-empty siblings count as ready.
-        // Verification: every intermediate arrival keeps exactly one full cover and commits together on the final bit.
-        std::array<std::set<TileKey>,3> layers;
-        for(auto& layer:layers)layer.insert(root.parent());
-        const auto together=[&](const TileKey& k){return std::all_of(layers.begin(),layers.end(),[&](const auto& layer){return layer.count(k)!=0;});};
-        for(unsigned i=0;i<3;++i){layers[i].insert(root);const auto family=planCoverage(root,together,{root.parent()});
-            require(family.missing.empty()&&family.pieces.size()==1,"joint family lost complete fallback");
-            require(family.pieces[0].source==(i==2?root:root.parent()),"partial sibling arrival reached screen");}
-        // Invocation: production family filter. Contract: fallback cannot introduce an unrequested layer.
-        // Verification: source73's Apple minimum12, including both sides and an empty demand.
-        struct Source { unsigned layer;TileKey key; };
-        const TileKey coarse{11,602,769},fine=child(coarse,0);
-        const std::vector<Source> wanted={{0,coarse},{1,coarse},{2,coarse},{4,coarse}};
-        const std::vector<Source> fineIds={{0,fine},{1,fine},{2,fine},{3,fine},{4,fine}};
-        const auto filtered=requestedFamily(fineIds,wanted);
-        require(filtered.size()==4&&std::none_of(filtered.begin(),filtered.end(),[](auto id){return id.layer==3;}),
-                "unrequested building source survived below its advertised zoom");
-        require(requestedFamily(fineIds,fineIds).size()==5,"available building sibling was removed");
-        require(requestedFamily(fineIds,std::vector<Source>{}).empty(),"empty demand gained fallback content");
-        std::cout << "coverage: mixed arrivals, five-level parent, empty, isolation, zoom-out and source availability passed\n";
+        require(argc==4,"usage: coverage_check manifest.pb logcat4.txt tour-pid");
+        std::ifstream mf(argv[1],std::ios::binary);
+        std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(mf)),{});
+        require(!bytes.empty(),"captured manifest absent");
+        const auto manifest=apple::readManifest(bytes.data(),bytes.size());
+        std::ifstream log(argv[2]);require(bool(log),"real tour log absent");
+        const std::map<std::string,std::uint8_t> layers={{"base",0},{"roads",1},{"detail",2},{"buildings",3},{"pois",4}};
+        const std::regex prefix(R"(^\S+\s+\S+\s+(\d+)\s+\d+\s+\S+\s+iosmapscore\s*:\s*(.*)$)");
+        const std::regex upload(R"(vk upload tile (\d+)/(\d+)/(\d+) (base|roads|detail|buildings|pois) .*revision=(\d+))");
+        const std::regex evicted(R"(evicted=([1-9][0-9]*))");
+        std::map<unsigned,Process> processes;
+        std::string line;std::smatch match;
+        while(std::getline(log,line)) if(std::regex_match(line,match,prefix)) {
+            auto& process=processes[std::stoul(match[1])];const std::string body=match[2];
+            if(body.find("session start ")!=std::string::npos)++process.starts;
+            if(std::regex_search(body,evicted))process.evicted=true;
+            if(std::regex_search(body,match,upload))process.uploads.push_back({
+                {layers.at(match[4]),{std::stoi(match[1]),std::uint32_t(std::stoul(match[2])),std::uint32_t(std::stoul(match[3]))}},std::stoull(match[5])});
+        }
+        const auto chosen=processes.find(std::stoul(argv[3]));
+        require(chosen!=processes.end()&&!chosen->second.uploads.empty(),"no real GPU uploads parsed");
+        const auto& process=chosen->second;
+        require(!process.evicted&&process.starts<=1,"trace residency needs eviction/restart reconciliation");
+        const auto revision=process.uploads.front().revision;
+        std::set<TileKey> roadRegions;
+        for(const auto& event:process.uploads) {
+            require(event.revision==revision,"mixed generations cannot share a residency snapshot");
+            if(event.source.layer==1)roadRegions.insert(event.source.key);
+        }
+        require(!roadRegions.empty(),"no actual road region");
+        std::array<std::set<TileKey>,coverageLayers> resident;
+        struct Previous { std::vector<CoverageSource> sources; double area=0; };
+        std::map<TileKey,Previous> previousRegions;
+        std::size_t checks=0,publishedWithoutOptional=0,mixedLod=0;
+        CoverageMask required;required.set(0);required.set(1);
+        const auto check=[&](TileKey region,const std::vector<CoverageSource>& previous) {
+            const auto wanted=demands(manifest,region);
+            const auto on=[&](const CoverageSource& source){return resident[source.layer].count(source.key)!=0;};
+            auto plan=planCoverage(region,wanted,required,on,previous);
+            for(std::size_t i=0;i<plan.pieces.size();++i) {
+                const auto& piece=plan.pieces[i];
+                require(on(piece.source),"published source not uploaded in this process/generation");
+                require(coverageContains(region,piece.region)&&coverageContains(piece.source.key,piece.region),"source/region clip escaped");
+                for(std::size_t j=0;j<i;++j) if(plan.pieces[j].source.layer==piece.source.layer)
+                    require(!coverageContains(piece.region,plan.pieces[j].region)&&!coverageContains(plan.pieces[j].region,piece.region),"same-layer regions overlap");
+                for(unsigned layer=0;layer<2;++layer) if(!wanted[layer].empty()) {
+                    const auto partner=std::find_if(plan.pieces.begin(),plan.pieces.end(),[&](const auto& p){return p.source.layer==layer&&p.region==piece.region;});
+                    require(partner!=plan.pieces.end(),"region admitted without required geometry");
+                    mixedLod+=partner->source.key.z!=piece.source.key.z;
+                }
+            }
+            if(!plan.pieces.empty()) for(unsigned layer=2;layer<coverageLayers;++layer)
+                if(!wanted[layer].empty()&&std::none_of(plan.pieces.begin(),plan.pieces.end(),[&](const auto& p){return p.source.layer==layer;}))++publishedWithoutOptional;
+            ++checks;return plan;
+        };
+        for(const auto& event:process.uploads) {
+            resident[event.source.layer].insert(event.source.key);
+            for(const auto& region:roadRegions) {
+                auto& previous=previousRegions[region];
+                const auto plan=check(region,previous.sources);
+                std::vector<CoverageSource> selected;
+                double covered=0;
+                for(const auto& piece:plan.pieces) {
+                    if(piece.source.layer==0)covered+=area(piece.region);
+                    if(std::find(selected.begin(),selected.end(),piece.source)==selected.end())selected.push_back(piece.source);
+                }
+                require(covered+area(region)*1e-10>=previous.area,"actual upload prefix lost stationary structural coverage");
+                previous.sources=std::move(selected);previous.area=covered;
+            }
+        }
+        require(publishedWithoutOptional>0,"capture did not exercise optional-independent publication");
+        require(mixedLod>0,"capture did not exercise distinct actual resource LODs");
+        std::cout<<"real regional coverage: pid="<<chosen->first<<" uploads="<<process.uploads.size()<<" checks="<<checks
+                 <<" road regions="<<roadRegions.size()<<" optional-independent="<<publishedWithoutOptional<<" mixed-LOD="<<mixedLod<<'\n';
         return 0;
-    } catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
+    } catch(const std::exception& e) {std::cerr<<e.what()<<'\n';return 1;}
 }

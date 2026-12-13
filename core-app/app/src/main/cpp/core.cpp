@@ -713,11 +713,12 @@ const char* coverName(Cover c) {
     switch (c) { case Cover::Exact: return "exact"; case Cover::Fallback: return "fallback"; case Cover::Partial: return "partial";
                  default: return "blank"; }
 }
-struct Coverage { std::size_t exact = 0, descendants = 0, ancestorRegions = 0, blankRegions = 0; std::vector<std::string> blankNames; };
-// Purpose: share the reference app's source73 z15-child policy between scheduling and complete-family readiness.
+struct Coverage { std::size_t exact = 0, descendants = 0, ancestorRegions = 0, blankRegions = 0; std::vector<std::string> blankNames;
+    std::vector<CoverageGap> gaps; };
+// Purpose: share the working source73 z15-child policy between scheduling and regional readiness.
 // Invocation:3D demand at camera15+, including coarse retained cells. Contract: enumerate only the visible cell/view
 // intersection, require advertised exactz15 resources, otherwise retain normal resourceTile semantics; no huge child fanout.
-// Verification: Actions3D captures and complete-family coverage/cache counters.
+// Verification: Actions3D captures and regional coverage/cache counters.
 std::vector<TileKey> sourceKeys(const apple::Tileset& set,std::uint8_t layer,const TileKey& cell,const CameraState& cam) {
     std::vector<TileKey> out;
     if(layer==3&&cam.oblique&&cam.zoom>=15&&cell.z<15&&set.covers(15)) {
@@ -733,39 +734,33 @@ std::vector<TileKey> sourceKeys(const apple::Tileset& set,std::uint8_t layer,con
     }
     int z;std::uint32_t x,y;if(apple::resourceTile(set,cell.z,cell.x,cell.y,z,x,y))out.push_back({z,x,y});return out;
 }
-// Purpose: publish a place's complete source family together, replacing independent layer arrival on screen.
-// Invocation: demanded frame after uploads. Contract: existing disjoint coverage selector with joint-residency lookup;
-// empty successful tiles are ready. Complete fallback remains while siblings load, no fade/timer/whole-view barrier.
-// Verification: Actions delayed siblings, stationary coverage, full-content tour and uploaded phone telemetry.
+// Purpose: adapt native typed regional admission to the app's five resource bundles.
+// Invocation: demanded frame after uploads. Contract: ground/roads required, detail/buildings/POIs optional;
+// this adapter is not the native83-type enumeration. Actual source coordinates, content revision,
+// valid-empty residency and disjoint geographic clips survive sparse manifest LODs and retained coverage.
+// Existing compositor owns fades; available optional content never blocks structural admission.
+// Verification: captured-manifest/upload regression, stationary coverage and Actions UI tour.
 void addPlaceItems(const TileKey& key,const CameraState& cam,const VkRenderer& renderer,const apple::Manifest& svc,
-                   std::uint64_t revision,const std::vector<TileKey>& retained,std::vector<TileKey>& selected,
+                   std::uint64_t revision,const std::vector<CoverageSource>& retained,std::vector<CoverageSource>& selected,
                    std::vector<VkRenderer::DrawItem>& items,Coverage& cov) {
-    const auto sourceIds=[&](const TileKey& k){
-        std::vector<TileId> ids;
-        for(std::uint8_t layer=0;layer<kMeshLayers;++layer)for(const auto& source:sourceKeys(tilesetFor(svc,layer),layer,k,cam))
-            ids.push_back({layer,source,revision});
-        return ids;
-    };
-    const auto wanted=sourceIds(key);
-    const auto sources=[&](const TileKey& k){return requestedFamily(sourceIds(k),wanted);};
-    const auto plan=planCoverage(key,[&](const TileKey& k){const auto ids=sources(k);
-        return !ids.empty()&&std::all_of(ids.begin(),ids.end(),[&](const auto& id){return renderer.hasTile(id);});},retained);
+    std::array<std::vector<TileKey>,coverageLayers> wanted;
+    for(std::uint8_t layer=0;layer<kMeshLayers;++layer)wanted[layer]=sourceKeys(tilesetFor(svc,layer),layer,key,cam);
+    CoverageMask required;required.set(0);required.set(1);
+    const auto plan=planCoverage(key,wanted,required,[&](const CoverageSource& source){
+        return renderer.hasTile({source.layer,source.key,revision});},retained);
     for(const auto& p:plan.pieces){
         if(std::find(selected.begin(),selected.end(),p.source)==selected.end())selected.push_back(p.source);
-        for(const auto& id:sources(p.source)){
-            VkRenderer::DrawItem item{};item.id=id;item.family=p.source;item.region=id.key.z>p.region.z?id.key:p.region;tileTransform(cam,id.key,item.transform);
-            tileScreenRect(cam,p.region,item.rect);
-            if(id.key.z>p.region.z){float sourceRect[4];tileScreenRect(cam,id.key,sourceRect);
-                item.rect[0]=std::max(item.rect[0],sourceRect[0]);item.rect[1]=std::max(item.rect[1],sourceRect[1]);
-                item.rect[2]=std::min(item.rect[2],sourceRect[2]);item.rect[3]=std::min(item.rect[3],sourceRect[3]);}
-            // Exact dyadic intersection owns fade retention too; off-region source73 children contribute nothing.
-            if(item.rect[0]>=item.rect[2]||item.rect[1]>=item.rect[3])continue;
-            item.clip=true;items.push_back(item);
-            if(std::find(wanted.begin(),wanted.end(),id)!=wanted.end())++cov.exact;
-            else if(p.source.z>key.z)++cov.descendants;else++cov.ancestorRegions;
-        }
+        const TileId id{p.source.layer,p.source.key,revision};
+        VkRenderer::DrawItem item{};item.id=id;item.family=p.family;item.region=p.region;
+        tileTransform(cam,id.key,item.transform);tileScreenRect(cam,p.region,item.rect);
+        if(item.rect[0]>=item.rect[2]||item.rect[1]>=item.rect[3])continue;
+        item.clip=true;items.push_back(item);
+        const auto& demand=wanted[id.layer];
+        if(std::find(demand.begin(),demand.end(),id.key)!=demand.end())++cov.exact;
+        else if(id.key.z>key.z)++cov.descendants;else++cov.ancestorRegions;
     }
     cov.blankRegions+=plan.missing.size();
+    cov.gaps.insert(cov.gaps.end(),plan.missing.begin(),plan.missing.end());
 }
 // Purpose: measure actual presented-source coverage, rather than counting a resident prefetched tile as displayed.
 // Invocation: joint scene and drop/timing observations. Contract: disjoint logical rectangles, view-clipped demand.
@@ -899,7 +894,7 @@ void renderLoop() {
     FadeTotals fadeTotals; // session lifetime exceeds Surface/device replacement
     std::vector<VkRenderer::DrawItem> frameItems;
     bool refreshFadeScene=true;
-    std::vector<TileKey> committedPlaces; // last presented complete families, independent of each source's level
+    std::vector<CoverageSource> committedPlaces; // actual sources from the last successful presentation
     std::uint64_t committedRevision = 0;
     using Rect = std::array<double, 4>;
     std::vector<Rect> previousRects[kMeshLayers];
@@ -1097,7 +1092,7 @@ void renderLoop() {
         }
         // Coverage first (render thread only reads its own renderer): what each wanted tile draws this frame.
         std::vector<VkRenderer::DrawItem> fallback;
-        std::vector<TileKey> selectedPlaces;
+        std::vector<CoverageSource> selectedPlaces;
         Coverage cov;
         std::map<TileId, Cover> nowCover;
         if(svc)for(const auto& key:data)addPlaceItems(key,cam,*renderer,*svc,revision,committedPlaces,selectedPlaces,fallback,cov);
@@ -1109,15 +1104,17 @@ void renderLoop() {
         const std::size_t fallbackCount = cov.descendants + cov.ancestorRegions;
         std::set<TileId> pins;
         for (const auto& item : fallback) pins.insert(item.id);
-        // Prepared siblings are also in use until their complete family can replace its fallback.
+        // Exact resources remain pinned while their required regional partners are loading.
         for(std::uint8_t layer=0;layer<kMeshLayers;++layer)for(const auto& key:wanted[layer])pins.insert({layer,key,revision});
-        // One coarse resource per visible group is requested before fine detail only when there is a hole. Two levels
-        // is OUR policy, mapped through Apple's sparse manifest coverage. Keep the prepared coarse resources resident.
+        // Purpose: prefetch coarse resources only for missing required geometry, not delayed optional content.
+        // Invocation: demanded scene with uncovered regions. Contract: two parent levels are OUR policy, mapped
+        // through sparse manifest coverage; pin prepared dependencies. Verification: regional trace/UI tour.
         std::vector<TileKey> coarse[kMeshLayers];
         if (svc && cov.blankRegions) for (std::uint8_t layer = 0; layer < kMeshLayers; ++layer) {
             const auto& set = tilesetFor(*svc, layer);
-            for (const auto& k : data) {
-                TileKey up = k;
+            for (const auto& gap : cov.gaps) {
+                if(!gap.requiredMissing.test(layer))continue;
+                TileKey up = gap.region;
                 for (int n = 0; n < 2 && up.z > 1; ++n) up = up.parent();
                 int z; std::uint32_t x, y;
                 if (apple::resourceTile(set, up.z, up.x, up.y, z, x, y)) {

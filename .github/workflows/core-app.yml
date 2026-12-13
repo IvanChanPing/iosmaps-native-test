@@ -111,8 +111,8 @@ jobs:
           g++ $FLAGS -I"$C" core-app/hostcheck/job_queue_check.cpp -o "$H/job_queue_check"
           "$H/job_queue_check" | tee capture/hostcheck/job-queue-check.txt
           # Production coverage and mesh owners: regression checks run only on this runner.
-          g++ $FLAGS -I"$C" core-app/hostcheck/coverage_check.cpp -o "$H/coverage_check"
-          "$H/coverage_check" | tee capture/hostcheck/coverage-check.txt
+          # Compile now; run after the Android tour supplies this run's actual GPU residency trace.
+          g++ $FLAGS -I"$C" core-app/hostcheck/coverage_check.cpp "$C/apple_tiles.cpp" -lcrypto -o "$H/coverage_check"
           # Production VectorKit glyph buckets/LRU and generic AA distance transform, on Actions only.
           cc -std=c99 -O2 -c "$C/third_party/edtaa3/edtaa3func.c" -o "$H/edtaa3.o"
           g++ $FLAGS -I"$C" core-app/hostcheck/glyph_check.cpp "$H/edtaa3.o" -o "$H/glyph_check"
@@ -367,6 +367,16 @@ jobs:
           REQUIRE_CORE_FADES: "1"
           REQUIRE_CORE_TEXT_SIZE: "1"
         run: python3 .github/scripts/core_session_report.py capture
+
+      # Purpose: check admission against this Android run's actual manifest and GPU uploads.
+      # Contract: reuse the session report's tour PID, one generation; no cross-process superset.
+      # Verification: sources, required masks, disjoint clips and upload-prefix continuity.
+      - name: Check regional admission on the real tour
+        if: ${{ !cancelled() && hashFiles('capture/results.json') != '' }}
+        run: |
+          set -euo pipefail
+          PID=$(python3 -c 'import json; print(json.load(open("capture/results.json"))["pid"])')
+          "$RUNNER_TEMP/hostcheck/coverage_check" capture/hostcheck/manifest.pb capture/logcat4.txt "$PID" | tee capture/hostcheck/coverage-check.txt
 
       # Purpose: make pictures visible from the summary without searching log files.
       # Contract: append only this run's report assets to its unique release; never replace any existing asset/release.
