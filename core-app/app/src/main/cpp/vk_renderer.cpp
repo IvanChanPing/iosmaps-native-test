@@ -73,15 +73,20 @@ void colorOf(std::uint32_t argb, float out[4]) {
 struct VkRenderer::Live { const GpuTile* tile;const DrawItem* item;VkRect2D scissor;const std::vector<DrawBatch>* batches;const DrawCullingGrid* visibility; };
 VkRenderer::VkRenderer(ANativeWindow*window,FadeTotals& fades):window_(window),fades_(fades){}
 
+// Purpose: retire the render session, including lazy group resources. Invocation: render-owner destruction.
+// Contract: wait idle, release group framebuffer before borrowed stencil, then pipelines before device.
+// Verification: host lifecycle review and group extent/pipeline destruction test; Android recovery uses this owner.
 VkRenderer::~VkRenderer() {
     if (device_) {
         vkDeviceWaitIdle(device_);
         labels_.reset(); // atlas/buffers die only after this renderer's submitted frames finish
         destroySwapchain();
+        composite_.reset();
         for (auto& [id, t] : tiles_) retire(t.buffer, t.memory, 0);
         tiles_.clear();
         destroyRetired(true);   // after vkDeviceWaitIdle: nothing is in flight
         for (VkPipeline p : {stencilPipe_, coverPipe_, linePipe_, lineMaskPipe_,solidPipe_}) if (p) vkDestroyPipeline(device_, p, nullptr);
+        for(auto p:groupPipes_)if(p)vkDestroyPipeline(device_,p,nullptr);
         if (layout_) vkDestroyPipelineLayout(device_, layout_, nullptr);
         if (renderPass_) vkDestroyRenderPass(device_, renderPass_, nullptr);
         for (auto& f : frames_) {
@@ -247,32 +252,11 @@ bool VkRenderer::createSwapchain(std::string& error) {
     if ((r = vkCreateImageView(device_, &sv, nullptr, &stencilView_)) != VK_SUCCESS) { error = vkError("stencil view", r); return false; }
 
     if (!renderPass_) {
-        VkAttachmentDescription a[2]{};
-        a[0].format = colorFormat_; a[0].samples = VK_SAMPLE_COUNT_1_BIT;
-        a[0].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; a[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-        a[0].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE; a[0].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-        a[0].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED; a[0].finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
-        a[1].format = stencilFormat_; a[1].samples = VK_SAMPLE_COUNT_1_BIT;
-        a[1].loadOp = a[1].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-        a[1].storeOp = a[1].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-        a[1].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED; a[1].finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
-        VkAttachmentReference colorRef{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
-        VkAttachmentReference stencilRef{1, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
-        VkSubpassDescription sub{}; sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
-        sub.colorAttachmentCount = 1; sub.pColorAttachments = &colorRef; sub.pDepthStencilAttachment = &stencilRef;
-        // Khronos synchronization examples ("swapchain image" + "depth attachment"): wait for the acquire at colour output,
-        // and for the previous frame's stencil writes before this frame clears/writes the shared stencil image.
-        VkSubpassDependency dep[2]{};
-        dep[0].srcSubpass = VK_SUBPASS_EXTERNAL; dep[0].dstSubpass = 0;
-        dep[0].srcStageMask = dep[0].dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-        dep[0].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-        dep[1].srcSubpass = VK_SUBPASS_EXTERNAL; dep[1].dstSubpass = 0;
-        dep[1].srcStageMask = dep[1].dstStageMask = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
-        dep[1].srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-        dep[1].dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-        VkRenderPassCreateInfo rp{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
-        rp.attachmentCount = 2; rp.pAttachments = a; rp.subpassCount = 1; rp.pSubpasses = &sub; rp.dependencyCount = 2; rp.pDependencies = dep;
-        if ((r = vkCreateRenderPass(device_, &rp, nullptr, &renderPass_)) != VK_SUCCESS) { error = vkError("vkCreateRenderPass", r); return false; }
+        // Purpose: share compatible attachments/dependencies between direct and isolated map drawing.
+        // Invocation: initial surface. Contract: destination clears only once; LOAD continuations preserve it.
+        // Verification: production TileComposite Vulkan pixel checks and existing surface-recovery tests.
+        if(!makeMapPass(device_,colorFormat_,stencilFormat_,VK_ATTACHMENT_LOAD_OP_CLEAR,VK_IMAGE_LAYOUT_UNDEFINED,
+                        VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,renderPass_,error))return false;
     }
     views_.resize(images_.size()); framebuffers_.resize(images_.size()); rendered_.resize(images_.size());
     for (std::size_t i = 0; i < images_.size(); ++i) {
@@ -293,7 +277,11 @@ bool VkRenderer::createSwapchain(std::string& error) {
     return true;
 }
 
+// Purpose: release only surface-size resources while retaining source geometry. Invocation: idle detach/resize.
+// Contract: compositor framebuffer must die before its borrowed stencil view; pipelines survive a new extent.
+// Verification: group extent recreation pixel test and existing surface-recovery route.
 void VkRenderer::destroySwapchain() {
+    if(composite_)composite_->releaseExtent(); // callers waited idle; its framebuffer references stencilView_
     for (auto s : rendered_) if (s) vkDestroySemaphore(device_, s, nullptr);
     for (auto f : framebuffers_) if (f) vkDestroyFramebuffer(device_, f, nullptr);
     for (auto v : views_) if (v) vkDestroyImageView(device_, v, nullptr);
@@ -337,7 +325,11 @@ bool VkRenderer::attachSurface(ANativeWindow* window,std::string& error) {
     diag::log("vk surface attached retained tiles=%zu",tiles_.size());return true;
 }
 
-bool VkRenderer::createPipelines(std::string& error) {
+// Purpose: create direct map pipelines and their grouped colour/opacity variants from the same shaders.
+// Invocation: init for direct drawing, first fractional cohort for grouped drawing. Contract: shared Push ABI;
+// identical blend states on both grouped outputs avoid optional independentBlend; failures stay render-owned.
+// Verification: full renderer host syntax and actual map/solid shader GPU pixel regression.
+bool VkRenderer::createPipelines(std::string& error,bool grouped) {
     // Shader modules are local: destroyed on every exit path (the destructor does not own them).
     struct Modules {
         VkDevice device; VkShaderModule m[4]{};
@@ -352,7 +344,7 @@ bool VkRenderer::createPipelines(std::string& error) {
     }
     VkPushConstantRange range{VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(Push)};
     VkPipelineLayoutCreateInfo li{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO}; li.pushConstantRangeCount = 1; li.pPushConstantRanges = &range;
-    VkResult r = vkCreatePipelineLayout(device_, &li, nullptr, &layout_);
+    VkResult r = layout_?VK_SUCCESS:vkCreatePipelineLayout(device_, &li, nullptr, &layout_);
     if (r != VK_SUCCESS) { error = vkError("vkCreatePipelineLayout", r); return false; }
 
     VkPipelineShaderStageCreateInfo stages[2]{};
@@ -414,24 +406,25 @@ bool VkRenderer::createPipelines(std::string& error) {
             blend.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
             blend.alphaBlendOp = VK_BLEND_OP_ADD;
         }
-        VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO}; cb.attachmentCount = 1; cb.pAttachments = &blend;
+        const VkPipelineColorBlendAttachmentState blends[]={blend,blend};
+        VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO}; cb.attachmentCount = grouped?2:1; cb.pAttachments = blends;
         VkGraphicsPipelineCreateInfo pi{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
         pi.stageCount = 2; pi.pStages = stages; pi.pVertexInputState = &vin; pi.pInputAssemblyState = &ia; pi.pViewportState = &vp;
         pi.pRasterizationState = &rs; pi.pMultisampleState = &ms; pi.pDepthStencilState = &dss; pi.pColorBlendState = &cb;
-        pi.pDynamicState = &ds; pi.layout = layout_; pi.renderPass = renderPass_; pi.subpass = 0;
+        pi.pDynamicState = &ds; pi.layout = layout_; pi.renderPass = grouped?composite_->groupPass():renderPass_; pi.subpass = 0;
         return vkCreateGraphicsPipelines(device_, VK_NULL_HANDLE, 1, &pi, nullptr, out);
     };
-    r = make(0, &stencilPipe_);
-    if (r == VK_SUCCESS) r = make(1, &coverPipe_);
-    if (r == VK_SUCCESS) r = make(2, &linePipe_);
-    if (r == VK_SUCCESS) r = make(3, &lineMaskPipe_);
+    r = make(0, grouped?&groupPipes_[0]:&stencilPipe_);
+    if (r == VK_SUCCESS) r = make(1, grouped?&groupPipes_[1]:&coverPipe_);
+    if (r == VK_SUCCESS) r = make(2, grouped?&groupPipes_[2]:&linePipe_);
+    if (r == VK_SUCCESS) r = make(3, grouped?&groupPipes_[3]:&lineMaskPipe_);
     // Same attachment/layout ownership; only the immutable solid vertex domain and depth policy differ.
     binding.stride=sizeof(SolidVertex);
     VkVertexInputAttributeDescription solidAttrs[]={{0,0,VK_FORMAT_R16G16_SNORM,0},{1,0,VK_FORMAT_R16_SNORM,4},
         {2,0,VK_FORMAT_R8G8_SNORM,6},{3,0,VK_FORMAT_R8G8B8A8_UNORM,8}};
     vin.vertexAttributeDescriptionCount=4;vin.pVertexAttributeDescriptions=solidAttrs;
     stages[0].module=modules.m[2];stages[1].module=modules.m[3];
-    if(r==VK_SUCCESS)r=make(4,&solidPipe_);
+    if(r==VK_SUCCESS)r=make(4,grouped?&groupPipes_[4]:&solidPipe_);
     if (r != VK_SUCCESS) { error = vkError("vkCreateGraphicsPipelines", r); return false; }
     return true;
 }
@@ -712,6 +705,7 @@ VkRenderer::Result VkRenderer::drawTiles(const std::vector<DrawItem>& items, int
             ++stats.tiles;
         }
         const Live* current = nullptr;
+        bool isolated=false;
         const auto use = [&](const Live& l) {
             if (current == &l) return;
             current = &l;push.line[3]=l.item->opacity;
@@ -739,11 +733,12 @@ VkRenderer::Result VkRenderer::drawTiles(const std::vector<DrawItem>& items, int
                 VkRect2D scissor;if(rect[0]>=rect[2]||rect[1]>=rect[3]||!physicalScissor(rect,scissor))return false;
                 vkCmdSetScissor(f.cmd,0,1,&scissor);
             }
-            const VkPipeline pipe = b.kind == DrawBatch::Kind::Stencil ? stencilPipe_ :
-                b.kind == DrawBatch::Kind::Cover || b.kind == DrawBatch::Kind::LineCover ? coverPipe_ :
-                b.kind == DrawBatch::Kind::LineMask ? lineMaskPipe_ : linePipe_;
+            const auto mode=b.kind==DrawBatch::Kind::Stencil?0:
+                b.kind==DrawBatch::Kind::Cover||b.kind==DrawBatch::Kind::LineCover?1:b.kind==DrawBatch::Kind::LineMask?3:2;
+            const VkPipeline direct[]={stencilPipe_,coverPipe_,linePipe_,lineMaskPipe_};
+            const VkPipeline pipe=isolated?groupPipes_[mode]:direct[mode];
             if (pipe != bound) { vkCmdBindPipeline(f.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe); bound = pipe; }
-            colorOf(b.argb, push.color);push.color[3]*=current->item->opacity;
+            colorOf(b.argb, push.color);if(!isolated)push.color[3]*=current->item->opacity;
             const bool line = b.kind == DrawBatch::Kind::Line || b.kind == DrawBatch::Kind::LineMask || b.kind == DrawBatch::Kind::LineCover;
             // Purpose: reuse the flat shader for metre-width lane paint and source-mapped crosswalk stripes.
             // Invocation: each retained batch. Contract: tile-local width scales with its original tile, including
@@ -780,12 +775,27 @@ VkRenderer::Result VkRenderer::drawTiles(const std::vector<DrawItem>& items, int
         };
         // Purpose: source terrain sits below base land-use fills, exactly as MapFlatLayers orders the flat reference.
         // Contract: independent resource clips; all geometry stays retained. Verification: Actions park/street captures.
-        // Purpose: painter-order geographic cohorts over actual previous content, with shared shader alpha.
-        // Invocation: acquired frames. Contract: clear only depth between cohorts; never colour or a fade rectangle.
-        // Verification: Actions bidirectional fallback/midpoint/flat-colour toggle gates.
+        // Purpose: preserve land/road occlusion while tile groups cross-fade over actual previous content.
+        // Invocation: acquired frames. Contract: fractional cohorts render at intrinsic opacity into one reused
+        // colour/opacity pair, then composite once per pixel with the visible family's alpha. This includes
+        // projected solid buildings outside their source tile rectangles. Opaque cohorts keep the direct path.
+        // Existing physical scissors/paint order, source geometry and label fades remain their own owners.
+        // Verification: tile_composite_check actual Vulkan road-colour/overlap/reuse pixels; existing UI tour.
         for(std::size_t stageBegin=0;stageBegin<live.size();){
             const auto paintStage=live[stageBegin].item->paintStage;
             std::size_t stageEnd=stageBegin;while(stageEnd<live.size()&&live[stageEnd].item->paintStage==paintStage)++stageEnd;
+            const auto first=live.begin()+stageBegin,last=live.begin()+stageEnd;
+            if(std::none_of(first,last,[](const auto& l){return l.item->opacity>0;})){stageBegin=stageEnd;continue;}
+            isolated=std::any_of(first,last,[](const auto& l){return l.item->opacity<1;});
+            if(isolated){
+                if(!composite_){auto created=std::make_unique<TileComposite>(physical_,device_,colorFormat_,stencilFormat_);
+                    if(!created->init(renderPass_,VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,error))return Result::Failed;composite_=std::move(created);
+                    if(!createPipelines(error,true))return Result::Failed;}
+                const auto before=composite_->bytes();if(!composite_->ensure(extent_,stencilView_,error))return Result::Failed;
+                if(before!=composite_->bytes())diag::log("tile compositor scratch bytes=%llu extent=%ux%u images=2 opacityFormat=%d",
+                    static_cast<unsigned long long>(composite_->bytes()),extent_.width,extent_.height,int(composite_->maskFormat()));
+                vkCmdEndRenderPass(f.cmd);composite_->begin(f.cmd);
+            }
             if(stageBegin){VkClearAttachment depth{};depth.aspectMask=VK_IMAGE_ASPECT_DEPTH_BIT;depth.clearValue.depthStencil={1,0};
                 VkClearRect rectangle{full,0,1};vkCmdClearAttachments(f.cmd,1,&depth,1,&rectangle);}
             current=nullptr;bound=VK_NULL_HANDLE;
@@ -855,7 +865,7 @@ VkRenderer::Result VkRenderer::drawTiles(const std::vector<DrawItem>& items, int
                 const double metres=40075016.686/n/std::cosh(3.141592653589793*(1-2*(id.key.y+0.5)/n));
                 return camera_.pixelsPerWorld()/n/metres;};
             for(const auto& l:live)if(l.item->paintStage==paintStage&&l.item->id.layer==3)depthRange=std::max(depthRange,l.tile->heightScale*pixelsPerMetre(l.item->id)*4);
-            vkCmdBindPipeline(f.cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,solidPipe_);vkCmdSetScissor(f.cmd,0,1,&full);
+            vkCmdBindPipeline(f.cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,isolated?groupPipes_[4]:solidPipe_);vkCmdSetScissor(f.cmd,0,1,&full);
             for(const auto& l:live)if(l.item->paintStage==paintStage&&l.item->id.layer==3&&l.tile->solidIndexCount&&std::find(drawn.begin(),drawn.end(),l.item->id)==drawn.end()){
                 drawn.push_back(l.item->id);use(l);vkCmdSetScissor(f.cmd,0,1,&full);
                 vkCmdBindVertexBuffers(f.cmd,0,1,&l.tile->buffer,&l.tile->solidVertexOffset);
@@ -863,10 +873,15 @@ VkRenderer::Result VkRenderer::drawTiles(const std::vector<DrawItem>& items, int
                 push.view[2]=static_cast<float>(l.tile->heightScale*pixelsPerMetre(l.item->id));push.view[3]=static_cast<float>(1/depthRange);
                 std::uint32_t color=0xffd8d5cfu;
                 for(const auto& b:*l.batches)if(b.kind==DrawBatch::Kind::Cover){color=b.argb;break;}
-                colorOf(color,push.color);vkCmdPushConstants(f.cmd,layout_,VK_SHADER_STAGE_VERTEX_BIT|VK_SHADER_STAGE_FRAGMENT_BIT,0,sizeof push,&push);
+                colorOf(color,push.color);push.color[3]=isolated?1.f:l.item->opacity;
+                vkCmdPushConstants(f.cmd,layout_,VK_SHADER_STAGE_VERTEX_BIT|VK_SHADER_STAGE_FRAGMENT_BIT,0,sizeof push,&push);
                 for(const auto& c:l.tile->solidChunks){vkCmdDrawIndexed(f.cmd,c.count,1,c.first,static_cast<std::int32_t>(c.vertexOffset),0);++stats.batches;stats.vertices+=c.count;stats.solidTriangles+=c.count/3;}
             }
         }
+            if(isolated){
+                composite_->end(f.cmd);composite_->resume(f.cmd,framebuffers_[index]);
+                composite_->draw(f.cmd);
+            }
             stageBegin=stageEnd;
         }
     }

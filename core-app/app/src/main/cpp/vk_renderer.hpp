@@ -10,6 +10,7 @@
 #include "scene.hpp"
 #include "label_gpu.hpp"
 #include "tile_fade.hpp"
+#include "tile_composite.hpp"
 #include "draw_culling.hpp"
 #include <android/native_window.h>
 #include <volk.h>
@@ -106,7 +107,7 @@ public:
 private:
     bool createSwapchain(std::string& error);
     void destroySwapchain();
-    bool createPipelines(std::string& error);
+    bool createPipelines(std::string& error,bool grouped=false);
     std::uint32_t memoryType(std::uint32_t bits, VkMemoryPropertyFlags flags) const;
     void retire(VkBuffer buffer, VkDeviceMemory memory, std::uint64_t lastFrame);
     void destroyRetired(bool all);
@@ -152,6 +153,9 @@ private:
     VkPipeline stencilPipe_ = VK_NULL_HANDLE, coverPipe_ = VK_NULL_HANDLE, linePipe_ = VK_NULL_HANDLE,
                lineMaskPipe_ = VK_NULL_HANDLE,solidPipe_ = VK_NULL_HANDLE;
     std::unique_ptr<VkLabels> labels_;
+    // Lazy shared colour/opacity pair; extent resources release with the swapchain after the existing idle gate.
+    std::unique_ptr<TileComposite> composite_;
+    std::array<VkPipeline,5> groupPipes_{}; // same map shaders/layout; two identical colour blend attachments
     struct Frame { VkCommandPool pool = VK_NULL_HANDLE; VkCommandBuffer cmd = VK_NULL_HANDLE; VkSemaphore acquired = VK_NULL_HANDLE; VkFence fence = VK_NULL_HANDLE; };
     Frame frames_[2];
     std::uint32_t frame_ = 0;

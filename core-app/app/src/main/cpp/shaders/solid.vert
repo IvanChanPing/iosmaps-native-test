@@ -11,6 +11,8 @@ layout(location=1) in float elevation;
 layout(location=2) in vec2 normal;
 layout(location=3) in vec4 rgb;
 layout(location=0) out vec4 faceColor;
+// Source opacity follows projected/depth-tested roofs beyond tile clips; grouped intrinsic alpha stays one.
+layout(location=1) out float tileOpacity;
 void main() {
     vec2 p=position*pc.transform.xy+pc.transform.zw;
     float height=elevation*pc.view.z;
@@ -20,5 +22,6 @@ void main() {
     p.y=p.y*pc.view.x-height*pc.line.y*pc.view.y;
     gl_Position=vec4(pc.rotation.x*p.x+pc.rotation.y*p.y,pc.rotation.z*p.x+pc.rotation.w*p.y,depth,1.0);
     float shade=dot(normal,normal)<0.001?1.08:0.62+0.22*abs(normal.y)-0.08*normal.x;
-    faceColor=vec4(clamp((rgb.a>0.5?rgb.rgb:pc.color.rgb)*shade,0.0,1.0),pc.line.w);
+    faceColor=vec4(clamp((rgb.a>0.5?rgb.rgb:pc.color.rgb)*shade,0.0,1.0),pc.color.a);
+    tileOpacity=pc.line.w;
 }
