@@ -2,8 +2,8 @@
 // Purpose: retain the actual presented world pieces beneath joint source-family fades in either zoom direction.
 // Invocation: renderer scene changes, then scalar advance on acquired frames and commit only after present.
 // Contract: no substitute parent lookup, extra colour clear, whole-view hold or animation-only allocation.
-// The0.5-second linear tile policy is OUR choice, using iOS's detail-mode-switch duration; VectorKit
-// has no established time-based vector-tile fade. Existing geographic resource clips remain world pieces.
+// Admitted sources appear at full opacity at once, as in iOS VectorKit 24B156 (no time-based 2D tile fade;
+// labels and buildings fade separately). Earlier pieces remain only where no admitted source covers them yet.
 // Verification: Actions production transition fixture and presented midpoint/count/elapsed receipts.
 #include "camera.hpp"
 #include "fade_state.hpp"
@@ -22,7 +22,6 @@ template<class Item> class TileFades {
     std::vector<Paint> paint_,shown_;
     std::uint64_t stage_=0;
     bool haveShown_=false;
-    double completedMs_=0;
     static bool same(const Item& a,const Item& b){return a.id==b.id&&a.family==b.family&&a.region==b.region;}
     static bool inView(const TileKey& key,const CameraState& camera){float r[4];tileScreenRect(camera,key,r);
         return r[2]>0&&r[0]<camera.widthPx&&r[3]>camera.groundTop()&&r[1]<camera.heightPx-camera.groundTop();}
@@ -83,16 +82,14 @@ public:
         std::stable_sort(paint_.begin(),paint_.end(),[](const auto& a,const auto& b){return a.item.paintStage<b.item.paintStage;});
         shown_.reserve(paint_.size());
     }
-    std::size_t advance(const CameraState& camera,double now){
+    std::size_t advance(const CameraState& camera,double /*now*/){
         std::size_t completed=0;
-        for(auto& g:groups_){const auto previous=g.alpha;g.alpha=std::min(1.f,float((now-g.started)/.5));
-            if(previous<1&&g.alpha>=1){++completed;completedMs_=(now-g.started)*1000;}}
+        for(auto& g:groups_)if(g.alpha<1){g.alpha=1;++completed;}
         for(auto& p:paint_){p.enabled=p.coveredBy==none||groups_[p.coveredBy].alpha<1;
             p.item.opacity=p.group==none?p.frozen:groups_[p.group].alpha;
             tileTransform(camera,p.item.id.key,p.item.transform);tileScreenRect(camera,p.item.region,p.item.rect);p.item.clip=true;}
         return completed;
     }
-    double completedMs()const{return completedMs_;}
     template<class Visit> void each(Visit visit)const{for(const auto& p:paint_)if(p.enabled)visit(p.item);}
     float opacity(TileKey family,std::uint64_t revision)const{for(const auto& g:groups_)if(g.family==family&&g.revision==revision)return g.alpha;return 1;}
     std::size_t active()const{std::size_t count=0;for(const auto& g:groups_)if(g.alpha<1)++count;return count;}

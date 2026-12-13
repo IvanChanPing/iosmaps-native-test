@@ -35,16 +35,14 @@ int main(){try{
     TileFades<Item> tiles;auto coarse=source(parent),fine=source(child);
     tiles.select({coarse},camera,0,totals);tiles.advance(camera,.5);tiles.presented();
     const auto count=totals.tiles;tiles.select({coarse},camera,.6,totals);require(totals.tiles==count,"identical reupload restarted fade");
-    tiles.select({fine},camera,1,totals);tiles.advance(camera,1.25);
-    bool old=false,newMid=false;tiles.each([&](const Item& item){old|=item.id.key==parent&&item.opacity==1;
-        newMid|=item.id.key==child&&std::abs(item.opacity-.5f)<.0001f;});
-    require(old&&newMid,"child failed to retain actual presented parent");tiles.presented();
-    tiles.select({coarse},camera,1.3,totals);tiles.advance(camera,1.55);
-    bool childRetained=false,parentMid=false;tiles.each([&](const Item& item){childRetained|=item.id.key==child&&std::abs(item.opacity-.5f)<.0001f;
-        parentMid|=item.id.key==parent&&std::abs(item.opacity-.5f)<.0001f;});
-    require(childRetained&&parentMid,"zoom-out lost actual interrupted mixture");
-    tiles.advance(camera,1.81);require(!tiles.active(),"tile clock stayed active");
-    tiles.each([&](const Item& item){require(item.id.key==parent&&item.opacity==1,"completed fade retained covered content");});
+    // iOS VectorKit has no time-based 2D tile fade: an admitted source is drawn at full opacity at once and the
+    // presented parent is no longer submitted where it is covered (it stays only where nothing covers it yet).
+    tiles.select({fine},camera,1,totals);tiles.advance(camera,1);
+    bool parentUnderChild=false,childFull=false;tiles.each([&](const Item& item){parentUnderChild|=item.id.key==parent&&item.region==child;
+        childFull|=item.id.key==child&&item.opacity==1;});
+    require(childFull&&!parentUnderChild,"child did not replace the covered parent at once");tiles.presented();
+    tiles.select({coarse},camera,1.3,totals);tiles.advance(camera,1.3);require(!tiles.active(),"tile clock stayed active");
+    tiles.each([&](const Item& item){require(item.id.key==parent&&item.opacity==1,"zoom-out kept covered child or faded the parent");});
     // Continuing a still-fading parent under a split clip must not submit that parent twice there.
     TileFades<Item> split;split.select({coarse},camera,0,totals);split.advance(camera,.25);split.presented();
     auto remaining=coarse;remaining.region={4,9,8};split.select({remaining,fine},camera,.25,totals);split.advance(camera,.3);
@@ -54,8 +52,7 @@ int main(){try{
     TileFades<Item> changed;changed.select({coarse},camera,0,totals);changed.advance(camera,.5);changed.presented();
     auto building=fine;building.family=parent;
     changed.select({coarse,building},camera,1,totals);changed.advance(camera,1.25);
-    bool retainedBase=false,fadingBase=false;changed.each([&](const Item& item){
-        if(item.id.key==parent){retainedBase|=item.opacity==1;fadingBase|=std::abs(item.opacity-.5f)<.0001f;}});
-    require(retainedBase&&fadingBase,"changed family blanked its unchanged base layer");
-    std::cout<<"production fades: clamps, easing, reversals, zoom cutoff,500ms, identical source, retained refinement/coarsening passed\n";return 0;
+    bool base=false;changed.each([&](const Item& item){base|=item.id.key==parent&&item.opacity==1;});
+    require(base,"changed family blanked its unchanged base layer");
+    std::cout<<"production fades: clamps, easing, reversals, zoom cutoff, instant tile arrival, identical source, retained refinement/coarsening passed\n";return 0;
 }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}

@@ -5,7 +5,7 @@ layout(push_constant) uniform Push {
     vec4 transform;   // xy = scale, zw = offset: logical clip = pos * scale + offset (tile -> clip, y flipped)
     vec4 rotation;    // 2x2 pre-rotation for the surface transform: clip.x = r.x*x + r.y*y, clip.y = r.z*x + r.w*y
     vec4 color;       // fragment colour (also read by map.frag)
-    vec4 line;        // xy = 2/logical width, 2/logical height; z = half line width in pixels; w = source-family opacity
+    vec4 line;        // xy = 2/logical width, 2/logical height; z = half line width in pixels; w = unused
     vec4 stripe;      // source affine crosswalk mapping, transformed to packed position coordinates
     vec4 view;        // cos/sin oblique pitch, solid-only height/depth scale
 } pc;

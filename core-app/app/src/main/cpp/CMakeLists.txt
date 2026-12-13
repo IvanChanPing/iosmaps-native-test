@@ -82,8 +82,7 @@ unset(CMAKE_VISIBILITY_INLINES_HIDDEN)
 # --- shaders (offline SPIR-V, embedded as C words) -------------------------------------------------------------------
 find_program(IOSMAPS_GLSLC NAMES glslc HINTS "${CMAKE_ANDROID_NDK}/shader-tools/linux-x86_64" REQUIRED)
 set(IOSMAPS_SHADER_OUT "${CMAKE_CURRENT_BINARY_DIR}/shaders")
-# The tile group is flattened with the existing offline shader compiler; no runtime shader work.
-foreach(program map label solid composite)
+foreach(program map label solid)
  foreach(stage vert frag)
   set(output "${IOSMAPS_SHADER_OUT}/${program}.${stage}.inc")
   add_custom_command(OUTPUT "${output}"
@@ -102,7 +101,7 @@ add_custom_target(iosmaps_core_shaders DEPENDS ${IOSMAPS_SHADERS})
 # Verification: detail_check uses these same sources before the Android build.
 set(IOSMAPS_RENDERER "${CMAKE_CURRENT_SOURCE_DIR}/../../../../../renderer-core")
 add_library(iosmapscore SHARED
-    core_jni.cpp core.cpp camera.cpp diag.cpp net.cpp vmp4.cpp scene.cpp mesh.cpp solid_mesh.cpp vk_renderer.cpp vertex_pool.cpp apple_tiles.cpp style.cpp text_engine.cpp label_gpu.cpp tile_composite.cpp
+    core_jni.cpp core.cpp camera.cpp diag.cpp net.cpp vmp4.cpp scene.cpp mesh.cpp solid_mesh.cpp vk_renderer.cpp vertex_pool.cpp apple_tiles.cpp style.cpp text_engine.cpp label_gpu.cpp
     third_party/libtess2/Source/bucketalloc.c third_party/libtess2/Source/dict.c third_party/libtess2/Source/geom.c
     third_party/libtess2/Source/mesh.c third_party/libtess2/Source/priorityq.c third_party/libtess2/Source/sweep.c third_party/libtess2/Source/tess.c
     third_party/volk/volk.c third_party/edtaa3/edtaa3func.c third_party/meshoptimizer/indexgenerator.cpp third_party/meshoptimizer/allocator.cpp

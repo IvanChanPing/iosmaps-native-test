@@ -26,9 +26,8 @@ class ReportTest(unittest.TestCase):
         messages=[line("TOUR_START", tag="coreci"),
             line("TOUR_BEGIN first revisit=0 rect=0,0,100,100", tag="coreci"),
             line("fade sample label alpha=0.36 elapsedMs=40 configuredMs=400"),
-            line("fade sample tile alpha=0.5 configuredMs=500"),
             line("label fade completed direction=show elapsedMs=240 configuredMs=400"),
-            line("tile fade completed count=1 elapsedMs=516 configuredMs=500"),
+            line("tile shown count=1 fadeMs=0"),
             line("fade session shows=2 hides=1 tiles=4 peak=3 zoomCuts=1 midLabels=1 midTiles=1 active=0")]
         for kind in ("poi","road","place"):
             messages.append(line(f"label look class={kind} type=5 style=48 z=15 pt=11 density=3 px=33 fill=ff333333 halo=ccffffff haloPt=1.2 font=8 width=1"))
@@ -59,11 +58,13 @@ class ReportTest(unittest.TestCase):
     def test_presented_fade_evidence_cannot_pass_without_midpoints_or_completion(self):
         missing=fade_evidence(["fade session shows=2 hides=1 tiles=4 peak=3 zoomCuts=0 midLabels=0 midTiles=0 active=0"])
         self.assertIn("no successfully presented label midpoint alpha",missing["errors"])
-        self.assertIn("joint tile fade lacks a completed500ms presentation interval",missing["errors"])
+        self.assertIn("no presented instant tile arrival",missing["errors"])
         complete=fade_evidence(["fade sample label alpha=0.36 elapsedMs=40 configuredMs=400",
-            "fade sample tile alpha=0.5 configuredMs=500", "label fade completed direction=show elapsedMs=240 configuredMs=400", "tile fade completed count=1 elapsedMs=516 configuredMs=500",
-            "fade session shows=2 hides=1 tiles=4 peak=3 zoomCuts=1 midLabels=1 midTiles=1 active=0"])
+            "label fade completed direction=show elapsedMs=240 configuredMs=400", "tile shown count=1 fadeMs=0",
+            "fade session shows=2 hides=1 tiles=4 peak=3 zoomCuts=1 midLabels=1 midTiles=0 active=0"])
         self.assertEqual(complete["errors"],[])
+        timed=fade_evidence(["fade sample tile alpha=0.5 configuredMs=500"])
+        self.assertIn("tile arrival was time-faded; iOS shows admitted tiles at once",timed["errors"])
 
     def test_label_density_and_city_style_regressions_are_rejected(self):
         rows=[f"label look class={kind} type=5 style=48 z=15 pt=11 density=3 px=33 fill=ff333333 halo=ccffffff haloPt=1.2 font=8 width=1" for kind in ("poi","road","place")]

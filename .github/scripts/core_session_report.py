@@ -163,13 +163,13 @@ def metrics(messages):
 def fade_evidence(messages):
     """Purpose: require successful-presentation opacity evidence, never timer or queued-only counters.
     Invocation: tour acceptance; Contract:400ms is native configured duration; the0.9/0.1 snaps finish earlier.
-    Tile completion reports actual500ms linear elapsed time. Verification: production native policy fixture/tour.
+    Tiles appear at once like iOS (no timed tile fade). Verification: production native policy fixture/tour.
     """
     sessions = [dict((key, int(value)) for key, value in re.findall(r"(\w+)=(\d+)", msg))
                 for msg in messages if msg.startswith("fade session ")]
     labels = [float(m[1]) for msg in messages for m in [re.match(r"fade sample label alpha=([\d.]+)", msg)] if m]
     tiles = [float(m[1]) for msg in messages for m in [re.match(r"fade sample tile alpha=([\d.]+)", msg)] if m]
-    durations = [float(m[1]) for msg in messages for m in [re.match(r"tile fade completed count=\d+ elapsedMs=([\d.]+)", msg)] if m]
+    shown = [int(m[1]) for msg in messages for m in [re.match(r"tile shown count=(\d+) fadeMs=0", msg)] if m]
     label_durations = [{"direction": m[1], "elapsed_ms": float(m[2])} for msg in messages
                        for m in [re.match(r"label fade completed direction=(show|hide) elapsedMs=([\d.]+)", msg)] if m]
     summary = {key: max((row.get(key, 0) for row in sessions), default=0)
@@ -180,15 +180,15 @@ def fade_evidence(messages):
             errors.append(f"fade evidence missing: {key}")
     if not any(.15 <= alpha <= .85 for alpha in labels):
         errors.append("no successfully presented label midpoint alpha")
-    if not any(.15 <= alpha <= .85 for alpha in tiles):
-        errors.append("no successfully presented tile midpoint alpha")
+    if tiles:
+        errors.append("tile arrival was time-faded; iOS shows admitted tiles at once")
     if not any(row["elapsed_ms"] > 0 for row in label_durations):
         errors.append("no successfully presented label completion duration")
-    if not durations or min(durations) < 495:
-        errors.append("joint tile fade lacks a completed500ms presentation interval")
+    if not shown:
+        errors.append("no presented instant tile arrival")
     if not sessions or sessions[-1].get("active") != 0:
         errors.append("fade clock did not become idle")
-    return {**summary, "label_alphas": labels, "tile_alphas": tiles, "tile_elapsed_ms": durations, "label_elapsed": label_durations, "errors": errors}
+    return {**summary, "label_alphas": labels, "tile_alphas": tiles, "tiles_shown": shown, "label_elapsed": label_durations, "errors": errors}
 
 
 def label_look_evidence(messages):
@@ -441,8 +441,8 @@ def render(report, directory):
     if report.get("fades"):
         fade = report["fades"]
         lines.extend(["", "## Fades", "", f"Shows {fade['shows']}; hides {fade['hides']}; tile families {fade['tiles']}; zoom cuts {fade['zoomCuts']}; peak active {fade['peak']}.",
-                      f"Presented label alpha samples: {fade['label_alphas']}; tile samples: {fade['tile_alphas']}.",
-                      f"Joint tile elapsed ms: {fade['tile_elapsed_ms']}; label completions: {fade['label_elapsed']}. Labels use native400ms QuadOut/QuadIn with the native0.9/0.1 completion snaps (show can finish near234ms)."])
+                      f"Presented label alpha samples: {fade['label_alphas']}; timed tile samples (must be none): {fade['tile_alphas']}.",
+                      f"Tiles shown at once: {sum(fade['tiles_shown'])}; label completions: {fade['label_elapsed']}. Labels use native400ms QuadOut/QuadIn with the native0.9/0.1 completion snaps (show can finish near234ms)."])
     lines.extend(["", "## Label costs", "", "| Phase | Shaped/rasterised words | New native bytes | Uploaded bytes (cumulative) | Cached words/looks | Cached bytes | Shields |",
                   "|---|---:|---:|---:|---:|---:|---:|"])
     for row in report["phases"]:

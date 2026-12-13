@@ -4,6 +4,7 @@ Fresh C++ + Compose map app (applicationId com.iosmaps.core). Branch codex/nativ
 projects/iosmaps-core/JOURNAL.md on the build box. Times UTC.
 
 ## 2026-12-13
+- 2026-12-13 21:35 — Map tiles now appear at once, the way iOS does it (iOS has no timed tile fade; names, icons and buildings keep their own fades). The full-screen fade copy is gone: up to 22.5 MB of graphics memory and an extra drawing pass while tiles faded. CI now fails if a timed tile fade comes back. Android build and tour pending.
 - 2026-12-13 20:51 — Source candidate prepares font variants only for demanded zoom rows while sharing visited shapes, reuses ranked label candidates/interpolation storage, batches compatible name/icon ranges across units without reordering, refines building culling, and shares identical draw/bounds/grid payloads across four retained zoom keys. Actual captured-building host verifier passed41,184cases; candidate visits19,859,040->630,720 and tested draw payload466,752->116,688bytes. Canonical CI includes this real-source check. Android build/UI/phone timing comparison pending; no new APK.
 
 ## 2026-12-12
