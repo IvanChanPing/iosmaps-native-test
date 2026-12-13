@@ -80,3 +80,5 @@
 
 - 3D mode uses much less memory: once a tile's 3D buildings and streets are on the GPU, the app drops its own copy and reloads it from the saved copy only if needed again.
 - Adds decode_material_raster for the iOS ground material raster (chapter 155) so 3D ground can take per-pixel material colours; it matches the python reference on host checks but has not been tested on a device.
+
+- 2026-12-13 12:07: Build47 road-compositor correction accepted in the Android emulator: GitHub Actions 49104092730 attempt 2 passed text, gesture, tour and all four map collection scenarios. Public HTTPS APK delivered and top-level copy hash-checked (SHA256 53d944bbd80a6f4bce39059b2928435324f1520098edba6f5ba91ff936ef02d0; source 01f6283). Attempt 1 failure evidence retained; phone flicker and smoothness acceptance remains open.
