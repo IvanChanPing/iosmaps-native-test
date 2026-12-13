@@ -47,6 +47,13 @@ private:
     std::array<QuadSlot,4096> quads_{};
     FreeLabelSlots<4096> freeSlots_; // rebuilt from quads_.used once per layout; preserves lowest-index allocation
     std::map<std::string,Unit> units_;
+    // Purpose: reuse rank ordering across camera-only layouts without retaining pointers into a frame's Tile vector.
+    // Invocation: prepare layout; Contract: rebuild on ordered source/payload changes, resolve tile indices each frame.
+    // Verification: source identity/rank immutability audit and existing collision/tour gates.
+    struct Candidate { std::size_t tile,index;unsigned rank; };
+    std::vector<Candidate> candidates_;
+    std::vector<const MeshStyle*> candidateSources_;
+    std::vector<std::weak_ptr<const LabelData>> candidateTexts_; // expires on source removal; prevents allocator-address reuse
     CameraState camera_;
     FrameClock* clock_=nullptr;FadeTotals* totals_=nullptr;
     std::uint32_t memoryType(std::uint32_t,VkMemoryPropertyFlags);

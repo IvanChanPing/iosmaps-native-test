@@ -126,7 +126,10 @@ struct Entry {
     std::uint32_t builds = 0;        // geometry builds of this tile in this process (should never exceed 1)
 };
 std::map<TileId, Entry> store;
-struct Job { TileId id; Work work; int zoom; std::shared_ptr<const MeshStyle> style; };
+// Purpose: capture immutable visited font variants on the render thread, never read a mutable text slot on a worker.
+// Invocation: text admission below; Contract: one owner claim serializes extensions; other jobs leave text empty.
+// Verification: syntax/caller audit and existing upload-before-text trace gate.
+struct Job { TileId id; Work work; int zoom; std::shared_ptr<const MeshStyle> style; std::shared_ptr<const LabelData> text{}; };
 std::vector<Job> netJobs, localJobs;   // downloads / disk loads + builds + restyles
 // Purpose: isolate optional lettering from required geometry using the existing two local workers.
 // Invocation: render-thread admission for resident sources; one local worker owns each role.
@@ -615,7 +618,7 @@ void localWorker(bool textOnly) {
         const auto t0 = Clock::now();
         try {
             if (job.work == Work::Text) {
-                auto data = prepareLabels(*job.style, svc->stylesheetSha1, tileName(job.id));
+                auto data = prepareLabels(*job.style, svc->stylesheetSha1, tileName(job.id), job.zoom, job.text);
                 {
                     std::lock_guard<std::mutex> l(mutex);
                     readyText.push_back({job.id, job.style, std::move(data), {}});
@@ -986,11 +989,12 @@ void renderLoop() {
             // Purpose: one writer publishes optional label payloads without changing drawable geometry.
             // Invocation: render admission, before every surface/lifecycle branch. Contract: job owner
             // identity plus revision fences late results; workers never read/write these mutable slots.
-            // Completed payloads survive pause and need no GPU context; failed text preserves the map/cache.
+            // Completed payloads survive pause and need no GPU context; a failed row extension also
+            // retains previously prepared rows, so returning to a visited zoom keeps its valid lettering.
             // Verification: actual upload-before-text order and surface/recovery tour; errors auto-upload and show here.
             for (auto& result : readyText) {
                 if (result.id.revision == serviceRevision) {
-                    result.owner->text = std::move(result.data);
+                    if(result.data)result.owner->text = std::move(result.data);
                     result.owner->textFailed = !result.error.empty();
                     if (!result.error.empty()) { errorLine = "labels: " + result.error; publishStatusLocked(); }
                 }
@@ -1246,8 +1250,11 @@ void renderLoop() {
                     e.rank = i;
                     const bool onGpu = renderer->hasTile(id);
                     if (onGpu) {
-                        if (auto owner = renderer->styleOf(id); owner && !owner->labels.empty() && !owner->text && !owner->textFailed && textPending.insert(owner.get()).second) {
-                            textJobs.push_back({id, Work::Text, targetZoom, std::move(owner)});
+                        const int labelZoom=std::clamp(int(std::floor(cam.zoom)),0,23);
+                        if (auto owner = renderer->styleOf(id); owner && !owner->labels.empty() &&
+                            (!owner->text||!(owner->text->preparedZooms&(std::uint32_t{1}<<labelZoom))) &&
+                            !owner->textFailed && textPending.insert(owner.get()).second) {
+                            textJobs.push_back({id, Work::Text, labelZoom, owner, owner->text});
                             queued = true;
                         }
                         // On screen: only its colours/widths for a new style zoom may be missing - restyle, never rebuild.

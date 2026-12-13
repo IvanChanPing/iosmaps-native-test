@@ -6,11 +6,25 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <memory>
+#include <map>
+#include <tuple>
 #include <utility>
 #include <vector>
 
 namespace iosmaps::core {
 using CullRect = std::array<float, 4>;
+
+// Purpose: refine native quarter-tile candidates before per-batch projection/scissor work.
+// Invocation: flat building pass and real-source host verifier. Contract: use the conservatively
+// padded inverse view; invalid/unbounded metadata remains drawable. Inclusive edges preserve order.
+// Verification: compare against full real-batch bounds traversal; final pixel scissor remains authoritative.
+inline bool buildingIntersects(const DrawBatch& batch,const CullRect& view){
+    const auto& r=batch.bounds;
+    return !batch.bounded||r[0]>r[2]||r[1]>r[3]||
+        !std::all_of(r.begin(),r.end(),[](float v){return std::isfinite(v);})||
+        !(r[0]>view[2]||r[2]<view[0]||r[1]>view[3]||r[3]<view[1]);
+}
 
 // Purpose: select the same quarter-tile cells as VectorKit's flat-building view test.
 // Invocation: retained building batches on upload/restyle, then each acquired map frame.
@@ -115,4 +129,17 @@ struct PreparedBatches {
         if (buildings) visibility.build(batches);
     }
 };
+// Purpose: share identical draw ranges, bounds and their culling index across retained style zooms.
+// Invocation: upload/restyle on render thread; Contract: compare every semantic field, never struct padding.
+// No cross-tile interning or global cache; existing nearest-four-zoom pruning owns lifetime.
+// Verification: real source building/style checks and exact field equality; geometry/disk format unchanged.
+inline std::shared_ptr<const PreparedBatches> sharePreparedBatches(std::vector<DrawBatch> input,bool buildings,
+        const std::map<int,std::shared_ptr<const PreparedBatches>>& retained){
+    const auto fields=[](const DrawBatch& b){return std::tie(b.kind,b.first,b.count,b.argb,b.halfWidthPt,b.order,
+        b.pass,b.stripe,b.widthInTileUnits,b.bounds,b.bounded);};
+    for(const auto& entry:retained){const auto& old=entry.second->batches;
+        if(input.size()==old.size()&&std::equal(input.begin(),input.end(),old.begin(),
+                [&](const auto& a,const auto& b){return fields(a)==fields(b);}))return entry.second;}
+    return std::make_shared<const PreparedBatches>(std::move(input),buildings);
+}
 }

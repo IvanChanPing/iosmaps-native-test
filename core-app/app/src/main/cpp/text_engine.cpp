@@ -278,11 +278,16 @@ std::shared_ptr<GlyphCell> requestGlyph(const Word& run,PositionedGlyph glyph,in
 // digest/count gate, immutable input/shared appearances/words, immutable returned payload. The render
 // thread alone publishes the result; geometry/cache bytes stay unchanged. No GPU or UI-thread work.
 // Verification: actual upload-before-text trace gate, platform contracts and real UI tour.
-std::shared_ptr<const LabelData> prepareLabels(const MeshStyle& mesh,const std::array<std::uint8_t,20>& digest,const std::string& tileId){
+std::shared_ptr<const LabelData> prepareLabels(const MeshStyle& mesh,const std::array<std::uint8_t,20>& digest,const std::string& tileId,
+                                             int zoom,std::shared_ptr<const LabelData> previous){
     static constexpr std::array<std::uint8_t,20> expected={0x6c,0xa4,0x2c,0x4a,0xf1,0xf1,0xc5,0x2e,0xa3,0xcf,0xb4,0x9c,0xa5,0xfe,0xb8,0x6c,0x47,0xf8,0xb6,0xd4};
     if(mesh.labels.empty())return {};
     if(digest!=expected||!mesh.sheet||mesh.sheet->styleCount()!=std::size_t(sourceStyleCount))throw std::runtime_error("label stylesheet identity/count");
     Environment attachment;auto* e=attachment.env;auto ready=std::make_shared<LabelData>();ready->labels.resize(mesh.labels.size());ready->tileId=tileId;
+    if(zoom<0||zoom>23)throw std::runtime_error("label demand zoom");
+    if(previous){if(previous->labels.size()!=mesh.labels.size())throw std::runtime_error("label snapshot count");
+        ready->labels=previous->labels;ready->preparedZooms=previous->preparedZooms;}
+    ready->preparedZooms|=std::uint32_t{1}<<zoom;
     if(e->PushLocalFrame(64)!=JNI_OK){checked(e,"tile text local frame");throw std::runtime_error("tile text local frame");}
     struct Locals { JNIEnv* env;~Locals(){env->PopLocalFrame(nullptr);} } locals{e};
     std::set<const Word*> distinct;std::size_t shaped=0,bytes=0,styleMisses=0;
@@ -301,7 +306,7 @@ std::shared_ptr<const LabelData> prepareLabels(const MeshStyle& mesh,const std::
                 dest.looks=appearances.get("shield:"+std::to_string(recipe->background),[&](){
                     auto rows=std::make_shared<TextLooks>();rows->haloWidth.fill(1.5f);for(auto& row:*rows)row={recipe->font,1,recipe->height,recipe->fill,recipe->halo};++lookCount;return rows;
                 },made);
-                dest.variants.push_back({recipe->font,1,retain(recipe->font,1,source.text,0)});
+                if(dest.variants.empty())dest.variants.push_back({recipe->font,1,retain(recipe->font,1,source.text,0)});
             }
             continue;
         }
@@ -321,7 +326,10 @@ std::shared_ptr<const LabelData> prepareLabels(const MeshStyle& mesh,const std::
             for(const auto& [key,value]:textAttrs)observed+=(observed.empty()?"":",")+std::to_string(key)+"="+std::to_string(value);
             diag::log("text style miss tile=%s kind=%u type=%u attrs=%s",tileId.c_str(),unsigned(mesh.kind),source.type,observed.c_str());}
         dest.looks=looks(e,*mesh.sheet,dest.resolvedStyle,textAttrs,source.point?(source.type?source.type:3):0,source.rank,mesh.kind);
-        for(int z=0;z<24;++z){const auto& row=(*dest.looks)[z];
+        // Purpose: demand optical variants by camera row, retaining already visited shapes by shared ownership.
+        // Invocation: optional label worker; Contract: no render-thread shaping or speculative future rows.
+        // Verification: preparedZooms admission plus existing source appearance/optical contracts.
+        for(int z=zoom;z<=zoom;++z){const auto& row=(*dest.looks)[z];
             if(z<dest.minZoom||z>=dest.endZoom||row.height<=0||!(row.fill>>24))continue;
             // Prepare only integer neighbours reachable between this source look and its next zoom row.
             // VectorKit FontTrackingCache clamps the lower bucket7..23 and measures its upper neighbour.
@@ -333,6 +341,7 @@ std::shared_ptr<const LabelData> prepareLabels(const MeshStyle& mesh,const std::
                 bool exists=false;for(const auto& v:dest.variants)if(v.font==row.font&&v.stretch==row.stretch&&v.trackingBucket==bucket){exists=true;break;}
                 if(!exists)dest.variants.push_back({row.font,row.stretch,retain(row.font,row.stretch,source.text,0,source.type==2||source.type==187,bucket),bucket});}}
     }
+    for(const auto& label:ready->labels)for(const auto& variant:label.variants)if(variant.word)distinct.insert(variant.word.get());
     ready->distinctWords=distinct.size();ready->shaped=shaped;ready->nativeBytes=bytes;
     diag::log("text tile id=%s kind=%u labels=%zu words=%zu shaped=%zu rasterised=%zu nativeBytes=%zu shapeRunsTotal=%zu cacheLooks=%zu cacheBytes=%zu cacheArtwork=%zu styleMisses=%zu",
         tileId.c_str(),unsigned(mesh.kind),mesh.labels.size(),distinct.size(),shaped,std::size_t(0),bytes,wordCount.load(),lookCount.load(),retainedBytes.load(),artworkCount.load(),styleMisses);

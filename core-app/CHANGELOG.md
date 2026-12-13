@@ -3,6 +3,9 @@
 Fresh C++ + Compose map app (applicationId com.iosmaps.core). Branch codex/native-map-build2-vulkan. Task journal:
 projects/iosmaps-core/JOURNAL.md on the build box. Times UTC.
 
+## 2026-12-13
+- 2026-12-13 20:51 — Source candidate prepares font variants only for demanded zoom rows while sharing visited shapes, reuses ranked label candidates/interpolation storage, batches compatible name/icon ranges across units without reordering, refines building culling, and shares identical draw/bounds/grid payloads across four retained zoom keys. Actual captured-building host verifier passed41,184cases; candidate visits19,859,040->630,720 and tested draw payload466,752->116,688bytes. Canonical CI includes this real-source check. Android build/UI/phone timing comparison pending; no new APK.
+
 ## 2026-12-12
 - 2026-12-12 21:12 UTC — Replace repeated road-prefix scans with cumulative-distance upper_bound; preserve exact road layout across6825cases including42captured paths. Long-road host stress262141us to31281.9us; existing content checks pass. Host results only; Android/phone execution awaits build authorization, Build45 unchanged.
 

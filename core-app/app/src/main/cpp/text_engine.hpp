@@ -46,6 +46,7 @@ struct PreparedLabel {
 };
 struct LabelData {
     std::vector<PreparedLabel> labels;
+    std::uint32_t preparedZooms=0; // source rows already shaped; visited rows retain their immutable variants
     std::string tileId;
     std::size_t distinctWords=0,shaped=0,nativeBytes=0;
     mutable std::atomic<bool> reported{false}; // first successful presentation cost receipt only
@@ -55,6 +56,9 @@ void initializeTextWorker(); // assets/fonts on core-load before manifest public
 // Purpose: prepare optional lettering independently of drawable geometry/cache publication.
 // Invocation: core's label-role worker after the source reaches the GPU. Contract: immutable input,
 // immutable returned payload; render-thread result admission owns MeshStyle.text. No source mutation.
+// Only the demanded camera row and its reachable optical neighbours are shaped. Previous visited rows
+// share their Word objects; the worker receives that immutable snapshot instead of reading MeshStyle.text.
 // Verification: CI actual upload-before-text ordering, existing text contracts and UI tour.
-std::shared_ptr<const LabelData> prepareLabels(const MeshStyle&,const std::array<std::uint8_t,20>&,const std::string& tileId);
+std::shared_ptr<const LabelData> prepareLabels(const MeshStyle&,const std::array<std::uint8_t,20>&,const std::string& tileId,
+                                             int zoom,std::shared_ptr<const LabelData> previous);
 }

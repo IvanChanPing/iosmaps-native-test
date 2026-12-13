@@ -10,7 +10,6 @@
 #include "scene.hpp"
 #include "label_gpu.hpp"
 #include "tile_fade.hpp"
-#include "tile_composite.hpp"
 #include "draw_culling.hpp"
 #include <android/native_window.h>
 #include <volk.h>
@@ -107,7 +106,7 @@ public:
 private:
     bool createSwapchain(std::string& error);
     void destroySwapchain();
-    bool createPipelines(std::string& error,bool grouped=false);
+    bool createPipelines(std::string& error);
     std::uint32_t memoryType(std::uint32_t bits, VkMemoryPropertyFlags flags) const;
     void retire(VkBuffer buffer, VkDeviceMemory memory, std::uint64_t lastFrame);
     void destroyRetired(bool all);
@@ -128,7 +127,7 @@ private:
     std::vector<std::size_t> buildingSelection_; // render-owned scratch; grid order is restored before submission
     std::vector<TileId> solidDrawn_;
     CameraState layoutCamera_;
-    bool labelRetry_=true,fadeWasActive_=false;double lastMidTile_=-1;
+    bool labelRetry_=true,fadeWasActive_=false;
     bool markingsVisible_ = true; // render-owned display option; skips only style58 lane/crosswalk passes
     VkInstance instance_ = VK_NULL_HANDLE;
     VkSurfaceKHR surface_ = VK_NULL_HANDLE;
@@ -153,9 +152,6 @@ private:
     VkPipeline stencilPipe_ = VK_NULL_HANDLE, coverPipe_ = VK_NULL_HANDLE, linePipe_ = VK_NULL_HANDLE,
                lineMaskPipe_ = VK_NULL_HANDLE,solidPipe_ = VK_NULL_HANDLE;
     std::unique_ptr<VkLabels> labels_;
-    // Lazy shared colour/opacity pair; extent resources release with the swapchain after the existing idle gate.
-    std::unique_ptr<TileComposite> composite_;
-    std::array<VkPipeline,5> groupPipes_{}; // same map shaders/layout; two identical colour blend attachments
     struct Frame { VkCommandPool pool = VK_NULL_HANDLE; VkCommandBuffer cmd = VK_NULL_HANDLE; VkSemaphore acquired = VK_NULL_HANDLE; VkFence fence = VK_NULL_HANDLE; };
     Frame frames_[2];
     std::uint32_t frame_ = 0;
@@ -171,7 +167,7 @@ private:
         VkDeviceSize solidVertexOffset=0,solidIndexOffset=0;
         std::size_t solidIndexCount=0;
         float heightScale=1;
-        std::map<int, PreparedBatches> styled;   // exact style zoom -> retained batches and visibility; at most4 kept
+        std::map<int, std::shared_ptr<const PreparedBatches>> styled; // exact zoom; identical draws share bounds/index, at most4 keys
         std::size_t vertexCount = 0, indexCount = 0;
         std::uint64_t lastFrame = 0;                // frame number that last drew it (set at upload: protected 2 frames)
     };

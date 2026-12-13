@@ -202,10 +202,13 @@ bool VkLabels::prepare(VkCommandBuffer cmd,unsigned slot,std::uint64_t frame,con
     freeSlots_.reset([&](unsigned index){return quads_[index].used;});
     const float boundedZoom=std::clamp(cameraZoom,0.f,23.f);
     const int zoom=int(std::floor(boundedZoom));const float zoomFraction=boundedZoom-zoom;
-    struct Candidate { const Tile* tile;std::size_t index;unsigned rank; };
-    std::vector<Candidate> candidates;
-    for(const auto& t:tiles)if(t.style->text)for(std::size_t i=0;i<t.style->labels.size();++i)candidates.push_back({&t,i,t.style->labels[i].rank});
-    std::stable_sort(candidates.begin(),candidates.end(),[](auto& a,auto& b){return a.rank<b.rank;});
+    bool sameSources=candidateSources_.size()==tiles.size();
+    for(std::size_t i=0;sameSources&&i<tiles.size();++i)sameSources=candidateSources_[i]==tiles[i].style&&
+        candidateTexts_[i].lock().get()==tiles[i].style->text.get();
+    if(!sameSources){candidateSources_.clear();candidateTexts_.clear();candidates_.clear();
+        for(std::size_t t=0;t<tiles.size();++t){candidateSources_.push_back(tiles[t].style);candidateTexts_.push_back(tiles[t].style->text);
+            for(std::size_t i=0;i<tiles[t].style->labels.size();++i)candidates_.push_back({t,i,tiles[t].style->labels[i].rank});}
+        std::stable_sort(candidates_.begin(),candidates_.end(),[](auto& a,auto& b){return a.rank<b.rank;});}
     LabelCollision collision;collision.reset(12*density,int(width),int(height));
     struct Quad { float x[4],y[4],u0,u1,v0,v1;const Word* image;float edge; };
     auto vertex=[&](float x,float y,float u,float v){
@@ -223,14 +226,17 @@ bool VkLabels::prepare(VkCommandBuffer cmd,unsigned slot,std::uint64_t frame,con
     std::vector<Quad> quads;
     std::vector<std::shared_ptr<GlyphCell>> held;
     std::vector<Region> regions;
-    for(const auto& candidate:candidates){const auto& t=*candidate.tile;const auto& source=t.style->labels[candidate.index];const auto& ready=t.style->text->labels[candidate.index];
+    Word tracked; // reuse interpolation vector capacity across candidates in this layout
+    for(const auto& candidate:candidates_){const auto& t=tiles[candidate.tile];if(!t.style->text)continue;
+        const auto& source=t.style->labels[candidate.index];const auto& ready=t.style->text->labels[candidate.index];
+        tracked.cuts.clear();tracked.glyphs.clear();
         path.clear();letters.clear();quads.clear();held.clear();regions.clear();
         if(float(zoom)<std::max(float(source.minZoom),ready.minZoom)||float(zoom)>=ready.endZoom||source.path.start+std::uint64_t(source.path.count)>t.style->labelPoints.size()||!source.path.count)continue;
         path.reserve(source.path.count);
         for(unsigned j=0;j<source.path.count;++j){const auto p=t.style->labelPoints[source.path.start+j];
             path.push_back({((p.x/32767.f*t.quant[0]+t.quant[2])*t.transform[0]+t.transform[2]+1)*width/2,
                             ((p.y/32767.f*t.quant[1]+t.quant[3])*t.transform[1]+t.transform[3]+1)*height/2});}
-        TextLook look;std::shared_ptr<const Word> lowerRun,upperRun;Word tracked;const Word* run=nullptr;
+        TextLook look;std::shared_ptr<const Word> lowerRun,upperRun;const Word* run=nullptr;
         if(ready.looks){look=(*ready.looks)[zoom];look.height+=((*ready.looks)[std::min(23,zoom+1)].height-look.height)*zoomFraction;
             const int lower=source.isShield?12:std::clamp(int(std::floor(look.height)),7,23);
             if(look.height>0&&(look.fill>>24))for(const auto& v:ready.variants)if(v.font==look.font&&v.stretch==look.stretch){
@@ -391,7 +397,8 @@ bool VkLabels::prepare(VkCommandBuffer cmd,unsigned slot,std::uint64_t frame,con
 // Purpose: submit retained quads with one premultiplied alpha per label unit.
 // Invocation: after geometry, same frame clock. Contract: no allocation or vertex rewrite; hidden labels
 // retain their ground-camera position under pan/pitch/surface rotation. Adjacent equal-material quads share
-// one indexed draw; no merging across unit alpha/camera boundaries. Zero combined alpha has no colour/depth
+// one indexed draw, including across units only when all push constants and material state agree exactly.
+// No reordering, buffer rewrite or merging across unequal alpha/camera boundaries. Zero combined alpha has no colour/depth
 // effect in this depth-disabled pass and submits nothing. Verification: range equivalence/fade/tour image gates.
 std::size_t VkLabels::activeCount()const{std::size_t count=0;for(const auto& [key,unit]:units_)if(unit.fade.active())++count;return count;}
 bool VkLabels::fading()const{return activeCount()!=0;}
@@ -400,6 +407,11 @@ void VkLabels::draw(VkCommandBuffer cmd,unsigned slot,const float rotation[4],St
     if(units_.empty()||camera_.widthPx<=0||camera_.heightPx<=0)return;
     vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,pipeline_);VkDeviceSize offset=0;
     vkCmdBindVertexBuffers(cmd,0,1,&vertices_[slot].buffer,&offset);vkCmdBindIndexBuffer(cmd,indices_.buffer,0,VK_INDEX_TYPE_UINT16);
+    Batch pending{};Push pendingPush{};bool hasPending=false;
+    const auto flush=[&]{if(!hasPending)return;
+        vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,layout_,0,1,&pages_[pending.page].set,0,nullptr);
+        vkCmdPushConstants(cmd,layout_,VK_SHADER_STAGE_VERTEX_BIT|VK_SHADER_STAGE_FRAGMENT_BIT,0,sizeof pendingPush,&pendingPush);
+        vkCmdDrawIndexed(cmd,pending.count,1,pending.first,0,0);++stats.drawCalls;hasPending=false;};
     for(const auto& [key,unit]:units_){const float alpha=unit.fade.alpha*unit.tileAlpha;if(alpha<=0)continue;
         const auto& old=unit.camera;
         const double worldX=old.cx+(unit.anchorX-old.widthPx/2)/old.pixelsPerWorld();
@@ -412,14 +424,21 @@ void VkLabels::draw(VkCommandBuffer cmd,unsigned slot,const float rotation[4],St
         base.retained[0]=old.widthPx/camera_.widthPx;base.retained[1]=old.heightPx/camera_.heightPx;
         base.retained[2]=float((anchorX-unit.anchorX)*2/camera_.widthPx+(old.widthPx-camera_.widthPx)/camera_.widthPx);
         base.retained[3]=float((anchorY-unit.anchorY)*2/camera_.heightPx+(old.heightPx-camera_.heightPx)/camera_.heightPx);
+        // Same camera has exactly the identity transform. Avoid inverse/forward rounding differences
+        // becoming false batching boundaries between stationary names with different world anchors.
+        if(old.cx==camera_.cx&&old.cy==camera_.cy&&old.zoom==camera_.zoom&&old.density==camera_.density&&
+           old.widthPx==camera_.widthPx&&old.heightPx==camera_.heightPx&&old.oblique==camera_.oblique)
+            base.retained[2]=base.retained[3]=0;
         stats.submittedQuads+=unit.quads.size();
-        stats.drawCalls+=drawLabelRanges(unit.quads,[&](unsigned index)->const Batch&{return quads_[index].batch;},[&](const Batch& b){
+        drawLabelRanges(unit.quads,[&](unsigned index)->const Batch&{return quads_[index].batch;},[&](const Batch& b){
             Push push=base;rgba(b.fill,push.fill);rgba(b.halo,push.halo);push.sdf[0]=b.haloEdge;
             if(b.artwork)push.fill[3]=-1;
-            vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,layout_,0,1,&pages_[b.page].set,0,nullptr);
-            vkCmdPushConstants(cmd,layout_,VK_SHADER_STAGE_VERTEX_BIT|VK_SHADER_STAGE_FRAGMENT_BIT,0,sizeof push,&push);vkCmdDrawIndexed(cmd,b.count,1,b.first,0,0);
+            if(hasPending&&b.first==pending.first+pending.count&&b.page==pending.page&&
+               std::memcmp(&push,&pendingPush,sizeof push)==0)pending.count+=b.count;
+            else {flush();pending=b;pendingPush=push;hasPending=true;}
         });
     }
+    flush();
 }
 void VkLabels::presented(){
     if(clock_->now-lastCompletionSample_>=1&&(completedShowMs_>=0||completedHideMs_>=0)){
