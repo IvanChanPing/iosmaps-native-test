@@ -171,10 +171,11 @@ class TextContractTest {
         val water=MapTextPlatform.appearance(6632,intArrayOf(),3,0).order(ByteOrder.LITTLE_ENDIAN)
         water.position(13*20);water.int;water.float;assertEquals(12f,water.float,.001f)
         assertEquals(0xff4892d4.toInt(),water.int)
-        for((original,upper) in listOf("New York" to "NEW YORK","Straße" to "STRASSE")) {
-            assertArrayEquals(bytes(metadata(requireNotNull(MapTextPlatform.shape(-1,1f,upper,false)))),
-                bytes(metadata(requireNotNull(MapTextPlatform.shape(-1,1f,original,true)))))
-        }
+        // PID111 "capitals" keeps the source characters and draws them as small caps (2026-12-14): the flagged run has
+        // the plain run's glyph count and is not the upper-cased text's glyphs.
+        val capsRun=glyphs(requireNotNull(MapTextPlatform.shape(14,1f,"New York",true,18))).map { it[1] }
+        assertEquals(glyphs(requireNotNull(MapTextPlatform.shape(14,1f,"New York",false,18))).size,capsRun.size)
+        assertNotEquals(glyphs(requireNotNull(MapTextPlatform.shape(14,1f,"NEW YORK",false,18))).map { it[1] },capsRun)
         var colour=false
         for(text in listOf("Broadway","A\u0301venue","شارع 12","רחוב 5","\uD83C\uDF0D")) {
             val run=requireNotNull(MapTextPlatform.shape(-1,1f,text,false))

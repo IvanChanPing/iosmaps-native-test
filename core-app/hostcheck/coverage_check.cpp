@@ -1,6 +1,7 @@
 // Purpose: check production admission using real Android GPU uploads and the actual manifest.
 // Invocation: coverage_check manifest.pb logcat4.txt tour-pid [--geometry-first] after the tour or on its capture.
-// Contract: use the canonical session report's tour PID; require one generation and no eviction/restart.
+// Contract: use the canonical session report's tour PID; require one generation and no restart. Evictions are replayed
+// in log order from the per-tile "vk evict tile" lines (far/budget/trim); every counted pipeline eviction needs one.
 // Replay every actual upload prefix independently at every actually uploaded road region, including
 // final residency. This checks planner inputs, not reconstructed camera frames. No fabricated availability.
 // Verification: source provenance, required masks, optional independence, sparse LOD, disjoint clips
@@ -18,8 +19,9 @@ using namespace iosmaps::core;
 namespace {
 void require(bool ok, const char* message) { if (!ok) throw std::runtime_error(message); }
 struct Upload { CoverageSource source; std::uint64_t revision; };
-struct Process { std::vector<Upload> uploads; std::array<std::set<TileKey>,coverageLayers> uploaded;
-    bool evicted=false; unsigned starts=0,textPrepared=0,textBeforeGeometry=0; };
+struct Eviction { std::size_t before; CoverageSource source; std::uint64_t revision; };
+struct Process { std::vector<Upload> uploads; std::vector<Eviction> evictions; std::array<std::set<TileKey>,coverageLayers> uploaded;
+    std::size_t countedEvictions=0,trimEvictions=0; unsigned starts=0,textPrepared=0,textBeforeGeometry=0; };
 double area(TileKey key) { return std::ldexp(1.0, -2 * key.z); }
 std::array<std::vector<TileKey>,coverageLayers> demands(const apple::Manifest& manifest, TileKey region) {
     std::array<std::vector<TileKey>,coverageLayers> out;
@@ -44,12 +46,17 @@ int main(int argc,char** argv) {
         const std::regex upload(R"(vk upload tile (\d+)/(\d+)/(\d+) (base|roads|detail|buildings|pois) .*revision=(\d+))");
         const std::regex text(R"(text tile id=(\d+)/(\d+)/(\d+) (base|roads|detail|buildings|pois) kind=)");
         const std::regex evicted(R"(evicted=([1-9][0-9]*))");
+        const std::regex evictTile(R"(vk evict tile (\d+)/(\d+)/(\d+) (base|roads|detail|buildings|pois) revision=(\d+) bytes=\d+ reason=(far|budget|trim))");
         std::map<unsigned,Process> processes;
         std::string line;std::smatch match;
         while(std::getline(log,line)) if(std::regex_match(line,match,prefix)) {
             auto& process=processes[std::stoul(match[1])];const std::string body=match[2];
             if(body.find("session start ")!=std::string::npos)++process.starts;
-            if(std::regex_search(body,evicted))process.evicted=true;
+            if(std::regex_search(body,match,evicted))process.countedEvictions+=std::stoull(match[1]);
+            if(std::regex_search(body,match,evictTile)) {
+                process.evictions.push_back({process.uploads.size(),{layers.at(match[4]),{std::stoi(match[1]),std::uint32_t(std::stoul(match[2])),std::uint32_t(std::stoul(match[3]))}},std::stoull(match[5])});
+                if(match[6]=="trim")++process.trimEvictions;
+            }
             if(std::regex_search(body,match,upload)) {
                 const Upload event{{layers.at(match[4]),{std::stoi(match[1]),std::uint32_t(std::stoul(match[2])),std::uint32_t(std::stoul(match[3]))}},std::stoull(match[5])};
                 process.uploads.push_back(event);process.uploaded[event.source.layer].insert(event.source.key);
@@ -62,7 +69,8 @@ int main(int argc,char** argv) {
         const auto chosen=processes.find(std::stoul(argv[3]));
         require(chosen!=processes.end()&&!chosen->second.uploads.empty(),"no real GPU uploads parsed");
         const auto& process=chosen->second;
-        require(!process.evicted&&process.starts<=1,"trace residency needs eviction/restart reconciliation");
+        require(process.starts<=1,"trace residency needs restart reconciliation");
+        require(process.evictions.size()-process.trimEvictions>=process.countedEvictions,"pipeline evictions without per-tile evict lines");
         // Purpose: catch the actual worker/publication gate that held a built coarse tile for font shaping.
         // Invocation: new-build Actions trace. Contract: real text preparations must follow their actual GPU
         // upload in the same process/generation; old captures deliberately fail this additional ordering gate.
@@ -109,7 +117,26 @@ int main(int argc,char** argv) {
                 if(!wanted[layer].empty()&&std::none_of(plan.pieces.begin(),plan.pieces.end(),[&](const auto& p){return p.source.layer==layer;}))++publishedWithoutOptional;
             ++checks;return plan;
         };
-        for(const auto& event:process.uploads) {
+        // Purpose: replay GPU evictions between uploads (owner memory item 1 made far/over-budget tiles leave the GPU).
+        // Contract: an evicted source stops being resident; a region whose previous selection used it restarts its
+        // stationary-continuity baseline (the camera moved away, so losing it is intended). Verification: CI tour trace.
+        std::size_t nextEviction=0,evictionsApplied=0,continuityResets=0;
+        const auto applyEvictions=[&](std::size_t before) {
+            while(nextEviction<process.evictions.size()&&process.evictions[nextEviction].before<=before) {
+                const auto& ev=process.evictions[nextEviction++];
+                require(ev.revision==revision,"eviction from another generation");
+                const bool wasResident=resident[ev.source.layer].erase(ev.source.key)==1;
+                require(wasResident||process.starts==0,"evicted tile was never uploaded in this process");
+                for(auto& entry:previousRegions)
+                    if(std::find(entry.second.sources.begin(),entry.second.sources.end(),ev.source)!=entry.second.sources.end()) {
+                        entry.second.sources.clear();entry.second.area=0;++continuityResets;
+                    }
+                ++evictionsApplied;
+            }
+        };
+        for(std::size_t i=0;i<process.uploads.size();++i) {
+            applyEvictions(i);
+            const auto& event=process.uploads[i];
             resident[event.source.layer].insert(event.source.key);
             for(const auto& region:roadRegions) {
                 auto& previous=previousRegions[region];
@@ -124,11 +151,13 @@ int main(int argc,char** argv) {
                 previous.sources=std::move(selected);previous.area=covered;
             }
         }
+        applyEvictions(process.uploads.size());
         require(publishedWithoutOptional>0,"capture did not exercise optional-independent publication");
         require(mixedLod>0,"capture did not exercise distinct actual resource LODs");
         std::cout<<"real regional coverage: pid="<<chosen->first<<" uploads="<<process.uploads.size()<<" checks="<<checks
                  <<" road regions="<<roadRegions.size()<<" optional-independent="<<publishedWithoutOptional<<" mixed-LOD="<<mixedLod
-                 <<" text prepared="<<process.textPrepared<<" text-before-geometry="<<process.textBeforeGeometry<<'\n';
+                 <<" evictions="<<evictionsApplied<<" (trim "<<process.trimEvictions<<", counted "<<process.countedEvictions
+                 <<") continuity resets="<<continuityResets<<" text prepared="<<process.textPrepared<<" text-before-geometry="<<process.textBeforeGeometry<<'\n';
         return 0;
     } catch(const std::exception& e) {std::cerr<<e.what()<<'\n';return 1;}
 }

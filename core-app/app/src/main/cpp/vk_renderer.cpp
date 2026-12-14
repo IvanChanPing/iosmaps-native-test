@@ -633,6 +633,10 @@ std::vector<VkRenderer::Evicted> VkRenderer::evict(std::size_t keep, const std::
         auto it = tiles_.find(c.id);
         layerBytes_[c.id.layer] -= std::min<std::size_t>(layerBytes_[c.id.layer], it->second.allocBytes);
         out.push_back({c.id, static_cast<std::size_t>(it->second.allocBytes), c.far});
+        // One line per dropped tile so a trace can replay residency (coverage_check reconciles these in log order).
+        diag::log("vk evict tile %d/%u/%u %s revision=%llu bytes=%llu reason=%s", c.id.key.z, c.id.key.x, c.id.key.y,
+                  kMeshLayerNames[c.id.layer], static_cast<unsigned long long>(c.id.revision),
+                  static_cast<unsigned long long>(it->second.allocBytes), c.far ? "far" : "budget");
         retire(it->second.buffer, it->second.memory, it->second.lastFrame);
         tiles_.erase(it);
     }
@@ -647,6 +651,9 @@ VkRenderer::Trimmed VkRenderer::trimMemory(bool all) {
         if (!all && pinned_.count(it->first)) { ++it; continue; }
         layerBytes_[it->first.layer] -= std::min<std::size_t>(layerBytes_[it->first.layer], it->second.allocBytes);
         out.tileBytes += it->second.allocBytes; ++out.tiles;
+        diag::log("vk evict tile %d/%u/%u %s revision=%llu bytes=%llu reason=trim", it->first.key.z, it->first.key.x,
+                  it->first.key.y, kMeshLayerNames[it->first.layer], static_cast<unsigned long long>(it->first.revision),
+                  static_cast<unsigned long long>(it->second.allocBytes));
         retire(it->second.buffer, it->second.memory, it->second.lastFrame);
         it = tiles_.erase(it);
     }
