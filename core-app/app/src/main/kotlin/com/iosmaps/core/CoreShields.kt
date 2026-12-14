@@ -1,8 +1,7 @@
 package com.iosmaps.core
 
 import android.content.res.AssetManager
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
+import android.graphics.BitmapRegionDecoder
 import android.graphics.Typeface
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -19,7 +18,9 @@ internal object CoreShields {
     private data class Caption(val font: Int, val size: Float, val ink: Int,
         val stroke: Float, val outline: Int, val x: Float, val baseline: Float)
     private data class Style(val id: Int, val background: IntArray, val captions: List<Caption>)
-    private data class Source(val index: JSONObject, val pages: List<Bitmap>, val styles: Map<Long, Style>, val faces: List<Typeface>)
+    // Pages stay compressed in region decoders (~1.5 MB of PNG bytes instead of ~7.6 MB decoded); a background is decoded
+    // on its first use and kept by the native artwork cache, like CoreArtwork's icons.
+    private data class Source(val index: JSONObject, val pages: List<BitmapRegionDecoder>, val styles: Map<Long, Style>, val faces: List<Typeface>)
     private data class Layout(val source: Source, val style: Style, val text: String, val width: Int, val height: Int)
     @Volatile private var source: Source? = null
     private val unavailable = HashSet<String>()
@@ -39,14 +40,13 @@ internal object CoreShields {
                 Typeface.createFromAsset(assets, path)
             }
         }
-        val pages = ArrayList<Bitmap>()
+        val pages = ArrayList<BitmapRegionDecoder>()
         try {
             val backgrounds = index.getJSONArray("backgrounds")
             for (i in 0 until backgrounds.length()) {
                 val row = backgrounds.getJSONObject(i)
                 val bytes = CoreArtwork.readAsset(assets, row.getString("file"))
-                val bitmap = requireNotNull(BitmapFactory.decodeByteArray(bytes, 0, bytes.size,
-                    BitmapFactory.Options().apply { inScaled = false })) { "shield background PNG" }
+                val bitmap = BitmapRegionDecoder.newInstance(bytes, 0, bytes.size)
                 pages.add(bitmap)
                 require(bitmap.width == row.getInt("width") && bitmap.height == row.getInt("height"))
             }
@@ -158,6 +158,9 @@ internal object CoreShields {
             putFloat(caption?.x ?: 0f); putFloat(caption?.baseline ?: 0f); putInt(if(caption == null) 0 else 1); flip()
         }
     }
+    /** Page, x, y, width, height of a background (test access: TextContractTest crop identity). */
+    fun rect(id: Int): IntArray = requireNotNull(requireNotNull(source).styles[id.toLong()]).background.copyOf()
+    fun ids(): List<Int> = requireNotNull(source).styles.keys.map { it.toInt() }
     fun face(index: Int): Typeface = requireNotNull(source).faces[index-10000]
     fun measure(id: Int): FloatArray {
         val r = requireNotNull(requireNotNull(source).styles[id.toLong()]).background
@@ -168,7 +171,7 @@ internal object CoreShields {
     fun pixels(id: Int): ByteArray {
         val current = requireNotNull(source); val r = requireNotNull(current.styles[id.toLong()]).background
         val colors = IntArray(r[3]*r[4])
-        current.pages[r[0]].getPixels(colors,0,r[3],r[1],r[2],r[3],r[4])
+        CoreArtwork.decodeRegion(current.pages[r[0]],r[1],r[2],r[3],r[4],colors,"shield id=$id")
         return ByteArray(colors.size*4).also { out -> for(i in colors.indices) {
             val c = colors[i]; out[i*4]=(c ushr 16).toByte(); out[i*4+1]=(c ushr 8).toByte()
             out[i*4+2]=c.toByte(); out[i*4+3]=(c ushr 24).toByte()

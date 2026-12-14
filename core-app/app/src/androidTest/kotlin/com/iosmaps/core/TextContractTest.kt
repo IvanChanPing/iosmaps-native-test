@@ -1,6 +1,7 @@
 package com.iosmaps.core
 
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Paint
 import android.graphics.text.TextRunShaper
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -48,6 +49,27 @@ class TextContractTest {
             assertTrue(bytes(data).any { it.toInt()!=0 });return false
         }
     }
+    /** Purpose: on-demand region decoding must give exactly the pixels the old whole-page decode gave.
+     * Invocation: platform contract after boot. Contract: every POI icon and every shield background, byte for byte. */
+    private fun assertRegionsMatchFullDecode(assets: android.content.res.AssetManager) {
+        fun page(name: String) = requireNotNull(assets.open(name).use {
+            BitmapFactory.decodeStream(it, null, BitmapFactory.Options().apply { inScaled = false }) })
+        fun rgba(bitmap: Bitmap, x: Int, y: Int, w: Int, h: Int): ByteArray {
+            val c = IntArray(w * h); bitmap.getPixels(c, 0, w, x, y, w, h)
+            return ByteArray(c.size * 4).also { o -> for (i in c.indices) { val v = c[i]
+                o[i*4]=(v ushr 16).toByte(); o[i*4+1]=(v ushr 8).toByte(); o[i*4+2]=v.toByte(); o[i*4+3]=(v ushr 24).toByte() } }
+        }
+        val sheet = page("poi-icons-ios-light.png")
+        val types = CoreArtwork.types(); assertEquals(365, types.size)
+        for (type in types) { val r = CoreArtwork.rect(type)
+            assertArrayEquals("poi type $type", rgba(sheet, r[0], r[1], r[2], r[3]), CoreArtwork.pixels(type)) }
+        sheet.recycle()
+        val pages = listOf(page("shield-backgrounds-0.png"), page("shield-backgrounds-1.png"))
+        val ids = CoreShields.ids(); assertEquals(890, ids.size)
+        for (id in ids) { val r = CoreShields.rect(id)
+            assertArrayEquals("shield $id", rgba(pages[r[0]], r[1], r[2], r[3], r[4]), CoreShields.pixels(id)) }
+        pages.forEach { it.recycle() }
+    }
     @Test fun platformTextAndAppleArtwork() {
         val assets=InstrumentationRegistry.getInstrumentation().targetContext.assets
         // Purpose: catch compressed-font packaging at the actual installed-APK boundary before text boot.
@@ -55,6 +77,7 @@ class TextContractTest {
         // Contract: unchanged source font bytes are directly mappable. Verification: this assertion plus boot below.
         assets.openFd("map-fonts/SFUI.ttf").use { assertEquals(7872452L,it.declaredLength) }
         assertEquals(11572,MapTextPlatform.boot(assets))
+        assertRegionsMatchFullDecode(assets)
         // Purpose: catch substituted or geometrically squeezed default place fonts at Android's shaping boundary.
         // Invocation: existing platform contract test. Contract: actual asset Font has wdth60/wght600; scale stays1.
         // Verification: TextRunShaper must return the configured variation axes for the Latin place name.
