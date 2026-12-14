@@ -36,7 +36,7 @@ public:
     bool detachSurface(std::string& error);
     bool attachSurface(ANativeWindow* window, std::string& error);
     bool hasSurface() const { return swapchain_ != VK_NULL_HANDLE; }
-    bool fading() const { return tileFades_.active()||(labels_&&labels_->fading()); }
+    bool fading() const { return tileFades_.active()||(labels_&&labels_->fading())||layerFades_[0].active()||layerFades_[1].active(); }
     void pauseFades() { clock_.pause(); }
     void setMarkingsVisible(bool visible) { markingsVisible_ = visible; }
     void setCamera(const CameraState& camera) { camera_=camera; }
@@ -97,6 +97,8 @@ public:
         std::size_t footprints=0,solidTriangles=0;
         // Actual colour submissions, not decoded features or stencil masks; reported at the existing summary cadence.
         std::size_t detailSurfaces = 0, detailLanes = 0, detailCrosswalks = 0;
+        // Map-pass command counts (labels count their own): issued vs identical repeats skipped.
+        std::size_t pushes = 0, scissors = 0, commandsSkipped = 0;
     };
     // Areas tile by tile, then road casing and road fill, each pass stable-sorted by Apple order over all drawn tiles.
     // Each tile draws with its batches for `styleZoom`, or the nearest style zoom it has until the restyle arrives.
@@ -120,6 +122,12 @@ private:
     FrameClock clock_;FadeTotals& fades_;FadeTotals loggedFades_;
     TileFades<DrawItem> tileFades_;
     std::vector<DrawItem> paintItems_;
+    // Owner-designed 0.5 s fades of [0] flat detail streets (layer 2) and [1] buildings (layer 3); the last drawn items of a
+    // layer are kept so a fade-out can keep drawing them (re-placed for the current camera) after core stops sending them.
+    std::array<LayerFade,2> layerFades_{};
+    std::array<std::vector<DrawItem>,2> layerRetained_;
+    std::array<bool,2> layerFadeWasActive_{};
+    std::array<std::size_t,6> commandCounts_{}; // per-second: map pushes, scissors, skipped; label binds, pushes, skipped
     std::vector<VkLabels::Tile> textTiles_;
     struct Live;
     std::vector<Live> live_;

@@ -672,6 +672,28 @@ VkRenderer::Result VkRenderer::drawTiles(const std::vector<DrawItem>& items, int
     const auto completedTiles=tileFades_.advance(camera_,clock_.now);
     paintItems_.clear();paintItems_.reserve(tileFades_.size());
     tileFades_.each([&](const DrawItem& item){paintItems_.push_back(item);});
+    // Purpose: OWNER DESIGN 2026-12-14 (not iOS): detail streets (layer 2) and buildings (layer 3) fade in when they start
+    // drawing and out when they stop, linear 0.5 s (fade_state.hpp LayerFade). Invocation: every acquired frame.
+    // Contract: present = an item of the layer whose GPU tile can draw. While present, its items are kept (capacity reused);
+    // while fading out they are drawn again at the current camera (same tileTransform/tileScreenRect as TileFades) in the
+    // last paint stage. Their tiles stay resident: drawing updates lastFrame, which evict() protects for 2 frames.
+    // Verification: "layer fade" start/done receipts in the auto-uploaded log; Actions tour zooms across both limits.
+    for(std::size_t k=0;k<2;++k){
+        const std::uint8_t layer=k?3:2;auto& fade=layerFades_[k];auto& kept=layerRetained_[k];
+        const auto drawable=[&](const DrawItem& item){if(item.id.layer!=layer||item.opacity<=0)return false;
+            const auto t=tiles_.find(item.id);return t!=tiles_.end()&&t->second.buffer&&!t->second.styled.empty();};
+        const bool present=std::any_of(paintItems_.begin(),paintItems_.end(),drawable);
+        if(const int begun=fade.step(present,clock_.dt,clock_.now))
+            diag::log("layer fade start layer=%s direction=%s alpha=%.3f configuredMs=500",kMeshLayerNames[layer],begun>0?"in":"out",fade.alpha);
+        if(present){kept.clear();
+            for(auto& item:paintItems_)if(item.id.layer==layer){kept.push_back(item);item.opacity*=fade.alpha;}}
+        else if(fade.alpha>0){const auto stage=paintItems_.empty()?std::uint64_t(0):paintItems_.back().paintStage;
+            for(auto item:kept){tileTransform(camera_,item.id.key,item.transform);tileScreenRect(camera_,item.region,item.rect);
+                item.clip=true;item.paintStage=stage;item.opacity*=fade.alpha;paintItems_.push_back(item);}}
+        if(layerFadeWasActive_[k]&&!fade.active())
+            diag::log("layer fade done layer=%s direction=%s elapsedMs=%.1f configuredMs=500",kMeshLayerNames[layer],fade.present?"in":"out",(clock_.now-fade.started)*1000);
+        layerFadeWasActive_[k]=fade.active();
+    }
     const bool cameraChanged=layoutCamera_.cx!=camera_.cx||layoutCamera_.cy!=camera_.cy||layoutCamera_.zoom!=camera_.zoom||
         layoutCamera_.widthPx!=camera_.widthPx||layoutCamera_.heightPx!=camera_.heightPx||layoutCamera_.oblique!=camera_.oblique;
     const bool layoutChanged=sceneChanged||selectionChanged||cameraChanged||labelRetry_;
@@ -707,6 +729,15 @@ VkRenderer::Result VkRenderer::drawTiles(const std::vector<DrawItem>& items, int
         push.line[0] = 2.f / w; push.line[1] = 2.f / h;
         push.view[0]=camera_.groundCos();push.view[1]=camera_.oblique?0.7071067811865475f:0.f;
         VkPipeline bound = VK_NULL_HANDLE;
+        // Owner request 2026-12-14: fewer per-frame commands (the emulator's gfxstream driver mallocs per vkCmd*;
+        // heapprofd r49181857836: pushes 364 MB, scissors 128 MB of tour churn). An identical repeat is skipped: dynamic
+        // scissor and push values stay set across binds of these pipelines (all from make(): scissor dynamic, layout_;
+        // Vulkan Guide dynamic-state and push-constant lifetime). Tracking is per command buffer, reset every frame.
+        VkRect2D scissorSet{};bool haveScissor=false;Push pushed{};bool havePush=false;
+        const auto setScissor=[&](const VkRect2D& s){
+            if(haveScissor&&s.offset.x==scissorSet.offset.x&&s.offset.y==scissorSet.offset.y&&
+               s.extent.width==scissorSet.extent.width&&s.extent.height==scissorSet.extent.height){++stats.commandsSkipped;return;}
+            vkCmdSetScissor(f.cmd,0,1,&s);scissorSet=s;haveScissor=true;++stats.scissors;};
         // Resolve each item to its GPU tile once; items whose tile is not on the GPU (or whose clip is empty) are skipped.
         // Each item uses its tile's batches for this style zoom, or the nearest style zoom it has (restyle still on its way):
         // a tile never disappears because its colours for the new zoom are not computed yet.
@@ -734,7 +765,7 @@ VkRenderer::Result VkRenderer::drawTiles(const std::vector<DrawItem>& items, int
             VkDeviceSize offset = 0;
             vkCmdBindVertexBuffers(f.cmd, 0, 1, &l.tile->buffer, &offset);
             vkCmdBindIndexBuffer(f.cmd, l.tile->buffer, l.tile->indexOffset, l.tile->indexType);
-            vkCmdSetScissor(f.cmd, 0, 1, &l.scissor);
+            setScissor(l.scissor);
             // Mesh positions are q in [-1, 1] per axis: tile = q * quant.xy + quant.zw, clip = tile * t.xy + t.zw.
             const float* t = l.item->transform;
             const float* q = l.tile->quant;
@@ -753,7 +784,7 @@ VkRenderer::Result VkRenderer::drawTiles(const std::vector<DrawItem>& items, int
                 if(current->item->clip){rect[0]=std::max(rect[0],current->item->rect[0]);rect[1]=std::max(rect[1],current->item->rect[1]);
                     rect[2]=std::min(rect[2],current->item->rect[2]);rect[3]=std::min(rect[3],current->item->rect[3]);}
                 VkRect2D scissor;if(rect[0]>=rect[2]||rect[1]>=rect[3]||!physicalScissor(rect,scissor))return false;
-                vkCmdSetScissor(f.cmd,0,1,&scissor);
+                setScissor(scissor);
             }
             const auto mode=b.kind==DrawBatch::Kind::Stencil?0:
                 b.kind==DrawBatch::Kind::Cover||b.kind==DrawBatch::Kind::LineCover?1:b.kind==DrawBatch::Kind::LineMask?3:2;
@@ -772,7 +803,9 @@ VkRenderer::Result VkRenderer::drawTiles(const std::vector<DrawItem>& items, int
             push.stripe[0] = b.stripe[0] * q[0]; push.stripe[1] = b.stripe[1] * q[1];
             push.stripe[2] = b.stripe[0] * q[2] + b.stripe[1] * q[3] + b.stripe[2];
             push.stripe[3] = b.kind == DrawBatch::Kind::LineMask || b.kind == DrawBatch::Kind::Stencil ? 0 : b.stripe[3];
-            vkCmdPushConstants(f.cmd, layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof push, &push);
+            if (havePush && std::memcmp(&push, &pushed, sizeof push) == 0) ++stats.commandsSkipped;
+            else { vkCmdPushConstants(f.cmd, layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof push, &push);
+                   pushed = push; havePush = true; ++stats.pushes; }
             // Purpose: split a material range across immutable UInt16 domains without changing stencil/pass order.
             // Invocation: every indexed batch; contract: all chunks share one buffer and a per-draw vertex base.
             // Verification: CI reconstructs oversized mesh triangles and exercises this path in the emulator.
@@ -878,16 +911,17 @@ VkRenderer::Result VkRenderer::drawTiles(const std::vector<DrawItem>& items, int
                 const double metres=40075016.686/n/std::cosh(3.141592653589793*(1-2*(id.key.y+0.5)/n));
                 return camera_.pixelsPerWorld()/n/metres;};
             for(const auto& l:live)if(l.item->paintStage==paintStage&&l.item->id.layer==3)depthRange=std::max(depthRange,l.tile->heightScale*pixelsPerMetre(l.item->id)*4);
-            vkCmdBindPipeline(f.cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,solidPipe_);vkCmdSetScissor(f.cmd,0,1,&full);
+            vkCmdBindPipeline(f.cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,solidPipe_);setScissor(full);
             for(const auto& l:live)if(l.item->paintStage==paintStage&&l.item->id.layer==3&&l.tile->solidIndexCount&&std::find(drawn.begin(),drawn.end(),l.item->id)==drawn.end()){
-                drawn.push_back(l.item->id);use(l);vkCmdSetScissor(f.cmd,0,1,&full);
+                drawn.push_back(l.item->id);use(l);setScissor(full);
                 vkCmdBindVertexBuffers(f.cmd,0,1,&l.tile->buffer,&l.tile->solidVertexOffset);
                 vkCmdBindIndexBuffer(f.cmd,l.tile->buffer,l.tile->solidIndexOffset,VK_INDEX_TYPE_UINT16);
                 push.view[2]=static_cast<float>(l.tile->heightScale*pixelsPerMetre(l.item->id));push.view[3]=static_cast<float>(1/depthRange);
                 std::uint32_t color=0xffd8d5cfu;
                 for(const auto& b:*l.batches)if(b.kind==DrawBatch::Kind::Cover){color=b.argb;break;}
                 colorOf(color,push.color);push.color[3]=l.item->opacity;
-                vkCmdPushConstants(f.cmd,layout_,VK_SHADER_STAGE_VERTEX_BIT|VK_SHADER_STAGE_FRAGMENT_BIT,0,sizeof push,&push);
+                if(havePush&&std::memcmp(&push,&pushed,sizeof push)==0)++stats.commandsSkipped;
+                else{vkCmdPushConstants(f.cmd,layout_,VK_SHADER_STAGE_VERTEX_BIT|VK_SHADER_STAGE_FRAGMENT_BIT,0,sizeof push,&push);pushed=push;havePush=true;++stats.pushes;}
                 for(const auto& c:l.tile->solidChunks){vkCmdDrawIndexed(f.cmd,c.count,1,c.first,static_cast<std::int32_t>(c.vertexOffset),0);++stats.batches;stats.vertices+=c.count;stats.solidTriangles+=c.count/3;}
             }
         }
@@ -921,6 +955,8 @@ VkRenderer::Result VkRenderer::drawTiles(const std::vector<DrawItem>& items, int
     // Contract: numeric timing data only; no new thread, timer, permission, endpoint or per-frame log.
     // Verification: review both callers and report reset; delivery uses the already observed diag sink.
     ++recordSamples_;
+    commandCounts_[0] += stats.pushes; commandCounts_[1] += stats.scissors; commandCounts_[2] += stats.commandsSkipped;
+    commandCounts_[3] += stats.labels.descriptorBinds; commandCounts_[4] += stats.labels.pushes; commandCounts_[5] += stats.labels.commandsSkipped;
     if (stats.wallStages[2] >= worstRecordMs_) {
         worstRecordMs_ = stats.wallStages[2];
         worstRecordParts_ = recordParts;
@@ -933,6 +969,10 @@ VkRenderer::Result VkRenderer::drawTiles(const std::vector<DrawItem>& items, int
                   recordSamples_, worstRecordMs_, worstRecordParts_[0], worstRecordParts_[1],
                   worstRecordParts_[2], worstRecordParts_[3], worstRecordLayout_ ? 1 : 0,
                   worstBuildingWork_[0], worstBuildingWork_[1]);
+        // Command totals for this second (issued vs identical repeats skipped), map pass then label pass.
+        diag::log("vk commands per second map pushes=%zu scissors=%zu skipped=%zu labels binds=%zu pushes=%zu skipped=%zu",
+                  commandCounts_[0], commandCounts_[1], commandCounts_[2], commandCounts_[3], commandCounts_[4], commandCounts_[5]);
+        commandCounts_.fill(0);
         recordSamples_ = 0;
         worstRecordMs_ = 0;
         worstRecordParts_.fill(0);

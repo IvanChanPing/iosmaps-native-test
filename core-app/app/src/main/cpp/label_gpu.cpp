@@ -403,14 +403,21 @@ bool VkLabels::prepare(VkCommandBuffer cmd,unsigned slot,std::uint64_t frame,con
 std::size_t VkLabels::activeCount()const{std::size_t count=0;for(const auto& [key,unit]:units_)if(unit.fade.active())++count;return count;}
 bool VkLabels::fading()const{return activeCount()!=0;}
 void VkLabels::draw(VkCommandBuffer cmd,unsigned slot,const float rotation[4],Stats& stats){
-    stats.drawCalls=stats.submittedQuads=0;
+    stats.drawCalls=stats.submittedQuads=stats.descriptorBinds=stats.pushes=stats.commandsSkipped=0;
     if(units_.empty()||camera_.widthPx<=0||camera_.heightPx<=0)return;
     vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,pipeline_);VkDeviceSize offset=0;
     vkCmdBindVertexBuffers(cmd,0,1,&vertices_[slot].buffer,&offset);vkCmdBindIndexBuffer(cmd,indices_.buffer,0,VK_INDEX_TYPE_UINT16);
     Batch pending{};Push pendingPush{};bool hasPending=false;
+    // Owner request 2026-12-14: skip an identical atlas bind / push repeat (the emulator driver mallocs per command;
+    // heapprofd r49181857836 label_gpu.cpp:412-413). Bound sets and push values stay valid across these draws: one
+    // pipeline and layout for the whole label pass (Vulkan Guide push-constant lifetime). Tracking is per draw() call.
+    unsigned boundPage=~0u;Push pushed{};bool havePush=false;
     const auto flush=[&]{if(!hasPending)return;
-        vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,layout_,0,1,&pages_[pending.page].set,0,nullptr);
-        vkCmdPushConstants(cmd,layout_,VK_SHADER_STAGE_VERTEX_BIT|VK_SHADER_STAGE_FRAGMENT_BIT,0,sizeof pendingPush,&pendingPush);
+        if(pending.page!=boundPage){vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,layout_,0,1,&pages_[pending.page].set,0,nullptr);
+            boundPage=pending.page;++stats.descriptorBinds;}else ++stats.commandsSkipped;
+        if(!havePush||std::memcmp(&pendingPush,&pushed,sizeof pushed)!=0){
+            vkCmdPushConstants(cmd,layout_,VK_SHADER_STAGE_VERTEX_BIT|VK_SHADER_STAGE_FRAGMENT_BIT,0,sizeof pendingPush,&pendingPush);
+            pushed=pendingPush;havePush=true;++stats.pushes;}else ++stats.commandsSkipped;
         vkCmdDrawIndexed(cmd,pending.count,1,pending.first,0,0);++stats.drawCalls;hasPending=false;};
     for(const auto& [key,unit]:units_){const float alpha=unit.fade.alpha*unit.tileAlpha;if(alpha<=0)continue;
         const auto& old=unit.camera;

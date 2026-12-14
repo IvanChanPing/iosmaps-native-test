@@ -41,4 +41,19 @@ struct LabelFade {
         }
     }
 };
+// Purpose: OWNER DESIGN 2026-12-14, not from iOS (VectorKit 24B156 has no such fade): the flat detail-street layer and
+// the building layer fade in when they start drawing and out when they stop, linearly over 0.5 s (iOS's
+// daVinciTransitionDuration value, reused as the timing). Invocation: VkRenderer::drawTiles once per acquired frame.
+// Contract: alpha moves linearly from where it is (a reversal continues, no jump); step() returns +1/-1 when a
+// fade-in/out starts. Verification: Actions "layer fade" receipts in the tour log.
+struct LayerFade {
+    float alpha=0;bool present=false;double started=0;
+    int step(bool visible,double dt,double now,float duration=.5f){
+        int begun=0;
+        if(visible!=present){present=visible;started=now;begun=visible?1:-1;}
+        alpha=std::clamp(alpha+(present?1.f:-1.f)*float(dt)/duration,0.f,1.f);
+        return begun;
+    }
+    bool active()const{return present?alpha<1:alpha>0;}
+};
 } // namespace iosmaps::core

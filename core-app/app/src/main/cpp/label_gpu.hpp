@@ -21,7 +21,7 @@ class VkLabels {
 public:
     struct Tile { const MeshStyle* style;std::array<float,4> quant,transform,clip;TileKey family,source;std::uint64_t revision=0;float opacity=1; };
     struct Stats { std::size_t roads=0,places=0,pois=0,shields=0,pending=0,quads=0,atlasBytes=0,gpuBytes=0,uploadedBytes=0,
-        glyphs=0,evictions=0,rasters=0,glyphBytes=0,drawCalls=0,submittedQuads=0;bool retry=false; };
+        glyphs=0,evictions=0,rasters=0,glyphBytes=0,drawCalls=0,submittedQuads=0,descriptorBinds=0,pushes=0,commandsSkipped=0;bool retry=false; };
     VkLabels(VkPhysicalDevice physical,VkDevice device,VkRenderPass pass):physical_(physical),device_(device),pass_(pass),lastRasterCount_(glyphRasterCount()){}
     ~VkLabels();
     bool init(std::string&);
