@@ -211,7 +211,7 @@ int main(int argc,char** argv){try{
     require(eligible>0,"all real road names hidden by native eligibility");
     checkRoadSearch(*roadMesh.style);
     // Real Apple point source exercises metadata-only tile allocation and the exact durable label extension.
-    // Invocation: this runner's source13 fixture; no hand-seeded POIs or alternate category art.
+    // Invocation: this runner's source68 (VECTOR_POI_V2) fixture; no hand-seeded POIs or alternate category art.
     const auto poiBytes=bytes(argv[5]);const auto poiSource=decodeVectorTile(poiBytes.data(),poiBytes.size(),15);
     const auto poiMesh=buildPointMesh(poiSource,sheet);require(!poiMesh.style->labels.empty(),"real POI source lost");
     require(poiMesh.gpuBytes()==0&&poiMesh.style->kind==4,"per-point tile GPU expansion");

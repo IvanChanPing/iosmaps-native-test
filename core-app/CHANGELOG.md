@@ -4,6 +4,7 @@ Fresh C++ + Compose map app (applicationId com.iosmaps.core). Branch codex/nativ
 projects/iosmaps-core/JOURNAL.md on the build box. Times UTC.
 
 ## 2026-12-14
+- 2026-12-14 04:11 — Place names now get their iOS look for real: the app loads places from Apple's newer place tiles (the ones iOS uses), which carry each place's kind and popularity. With them, place names match the iOS map styles, so the icon-coloured names and two-line wrapping from the previous change finally apply (before, no place name matched any style and all stayed grey on one line). Android build and tour pending.
 - 2026-12-14 03:18 — POI names now look like iOS: each place name takes its ink from its icon (orange for food, blue for transit and so on, darkened the way iOS does), street and neighbourhood names are in capitals where the iOS map style says so, and long place names wrap onto two balanced lines ("230 Fifth / Rooftop Bar"). Android build and tour pending.
 - 2026-12-14 02:39 — Less memory churn while the map loads, done the iOS way. Map text is now drawn into the same reused buffers every time (like iOS does) instead of fresh ones per letter, using the iOS distance method for letter edges, and roof shapes reuse one memory pool per worker. The last profile showed about 14 GB of throwaway allocations per tour, mostly from these two. Android build and memory re-profile pending.
 

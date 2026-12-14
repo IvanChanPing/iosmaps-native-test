@@ -264,7 +264,8 @@ Manifest readManifest(const std::uint8_t* data, std::size_t size) {
     if (m.resourceBase.empty() || m.resourceBase.back() != '/') throw ServiceError("manifest: resource base URL missing");
     m.stylesheetUrl = check.endpoint;
 
-    bool haveBase = false, haveRoads = false, haveDetail = false, haveBuildings = false, havePois = false;
+    bool haveBase = false, haveRoads = false, haveDetail = false, haveBuildings = false, havePois = false, havePoisV1 = false;
+    Tileset poisV1;
     for (const Field& field : records) {
         const Record rec = readRecord(field);
         if (rec.scale != 0 || rec.tileSize != 2) continue;
@@ -273,8 +274,15 @@ Manifest readManifest(const std::uint8_t* data, std::size_t size) {
         // Same first-record rule as NativeTileClient/engineManifest, retaining advertised spatial coverage.
         else if (!haveDetail && rec.style == 58) { m.detail = tilesetFrom(rec, 58, token); haveDetail = true; }
         else if (!haveBuildings && rec.style == 73) { m.buildings = tilesetFrom(rec, 73, token); haveBuildings = true; }
-        else if (!havePois && rec.style == 13) { m.pois = tilesetFrom(rec, 13, token); havePois = true; }
+        // POIs: VECTOR_POI_V2 (68). VectorKit 24B156 builds a LabelLayerDataSource for MapDataType 24, which
+        // mapDataTypeToLabelResourceType 0x1b6dc461c maps to resource 40 = the style-68 fetcher (0x1b6886190 @0x1b6887cb0).
+        // Only style-68 points carry PoiClass(82)/Relevance(89)/LabelMinZoom(85) (gss::to_string 0x1b7618bc4), which the
+        // stylesheet's POI styles (Ground-Business.Relevancy-*, Ground-Landmark) require; style-13 points match no style.
+        // Our choice (not from iOS): fall back to style 13 only when a manifest has no style-68 record.
+        else if (!havePois && rec.style == 68) { m.pois = tilesetFrom(rec, 68, token); havePois = true; }
+        else if (!havePoisV1 && rec.style == 13) { poisV1 = tilesetFrom(rec, 13, token); havePoisV1 = true; }
     }
+    if (!havePois && havePoisV1) m.pois = poisV1;
     if (!haveBase) throw ServiceError("manifest: no style-1 base tileset");
     if (!haveRoads) throw ServiceError("manifest: no style-20 roads tileset");
     return m;
