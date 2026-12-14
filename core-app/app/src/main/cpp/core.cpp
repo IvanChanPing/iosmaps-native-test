@@ -362,7 +362,8 @@ std::string meshPath(const TileId& id, const apple::Manifest& svc) {
     // Invocation: both base/road disk identities; detail caches and immutable GPU geometry format stay unchanged.
     if (id.layer < 2) key += ":labels-v3-shields";
     if (id.layer == 2) key += ":flat-detail-v1";
-    if (id.layer == 3) key += ":buildings-v3-solid";
+    // v4 (2026-12-14): zero-height real buildings are kept (buildingSliver), so cached v3 tiles that dropped them rebuild.
+    if (id.layer == 3) key += ":buildings-v4-solid";
     if (id.layer == 4) key += ":poi-points-v1";
     char name[128];
     std::snprintf(name, sizeof name, "/%s-%d-%u-%u-%016llx.imc", layerName(id.layer), id.key.z, id.key.x, id.key.y,

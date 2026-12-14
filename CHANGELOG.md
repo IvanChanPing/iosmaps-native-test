@@ -1,5 +1,6 @@
 # Changelog
 
+- 2026-12-14 13:41 — Buildings show again in low-lying areas (for example around Norfolk and Virginia Beach). Apple's data gives buildings there a ground height of exactly 0, and the app was treating that as broken data and dropping every building. Now only tiny 1 m stray fragments are dropped. Buildings already saved on the phone are rebuilt once. Android build and tour pending.
 - 2026-12-14 11:37 — Detailed street markings (lanes, crosswalks, street surfaces) and buildings now fade in over half a second when they first appear as you zoom in, and fade out the same way when they go away. iOS doesn't do this; it was asked for. Android build and tour pending.
 - 2026-12-14 11:37 — The map sends fewer drawing commands per frame: it no longer repeats a setting the graphics chip already has. On the test emulator each command cost a memory allocation in its driver. Android build and tour pending.
 - 2026-12-14 05:16 — Less memory held at startup, done the iOS way: the place-icon sheet and the road-shield pictures now stay compressed (about 2.3 MB) instead of being fully unpacked (about 22 MB), and each icon or shield is unpacked only the first time it is drawn, as iOS does with its icon pack. A new check makes sure every icon and shield comes out exactly as before. Android build and tour pending.

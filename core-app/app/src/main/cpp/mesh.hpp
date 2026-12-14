@@ -119,6 +119,13 @@ struct TileMesh {
 void partitionMesh(TileMesh& mesh);
 void partitionMesh(SolidMesh& mesh);
 SolidMesh buildSolidMesh(const iosmaps::BuildingTopology&,const float quant[4]);
+// Purpose: drop only the zero-height sliver parts seen in Central Park (s73 15/9651/12312: five 3-point parts, outline 32 raw
+// units^2 = 4.8e-7 tile^2, roof 61 m), never real buildings whose ring heights are all 0: sea-level Virginia tiles
+// (15/9451/12770, 15/9450/12771) carry 948 such parts, smallest outline 1133 raw^2 = 1.7e-5 tile^2, 3-26 m tall. The old rule
+// (drop every part with all ring z == 0) removed all of them (owner report 2026-12-14, "Not loadin buildins").
+// OUR rule from that data (area sliver test, as GIS sliver checks use area), not an iOS-confirmed rule.
+// Invocation: buildFootprintMesh and buildSolidMesh per part. Contract: outerAreaTiles = |outer ring area| in tile units^2.
+inline bool buildingSliver(bool anyZ,double outerAreaTiles){return !anyZ&&outerAreaTiles<=1e-6;}
 
 // orderZoom: the zoom whose Apple draw order (PID 104) sorts the index list, so equal-looking neighbours stay adjacent and
 // merge into one draw (the tile's own z). Throws style::StyleError like the stylesheet does.

@@ -133,7 +133,8 @@ jobs:
           g++ $FLAGS -I"$C" core-app/hostcheck/content_check.cpp "$C/style.cpp" "$C/mesh.cpp" $MESH_DECODE $MESHOPT \
             renderer-core/bldg142.cpp -lz -o "$H/content_check"
           "$H/content_check" "$H/sheet.styl" capture/hostcheck/tile-s73-15-9651-12312.vmp4 "$H/content.imc" \
-            capture/hostcheck/tile-s20-15-9651-12311.vmp4 capture/hostcheck/tile-s68-15-9649-12314.vmp4 capture/hostcheck/tile-s20-12-1206-1539.vmp4 | tee capture/hostcheck/content-check.txt
+            capture/hostcheck/tile-s20-15-9651-12311.vmp4 capture/hostcheck/tile-s68-15-9649-12314.vmp4 capture/hostcheck/tile-s20-12-1206-1539.vmp4 \
+            capture/hostcheck/tile-s73-15-9451-12770.vmp4 | tee capture/hostcheck/content-check.txt
           # Purpose: gate shared zoom draw metadata and precise building culling on captured source73.
           # Invocation: canonical host step; Contract: same sheet/decoder/mesh as the app, no generated geometry.
           # Verification: ordered real-batch equality, actual broad/refined visits and retained payload bytes.

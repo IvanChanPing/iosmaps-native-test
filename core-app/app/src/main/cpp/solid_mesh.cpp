@@ -52,7 +52,7 @@ SolidMesh buildSolidMesh(const iosmaps::BuildingTopology& t,const float quant[4]
     const double xy=1.0/double(std::uint64_t{1}<<(t.xyScaleBits-1));
     const double metres=double(t.zMax-t.zMin)/double(std::uint64_t{1}<<(t.zScaleBits-1));
     struct Point {float x,y;std::int32_t z;};
-    struct Part {std::int32_t roof,ground=INT32_MAX;std::vector<std::vector<Point>> rings;bool anyZ=false;};
+    struct Part {std::int32_t roof,ground=INT32_MAX;std::vector<std::vector<Point>> rings;bool anyZ=false;double outerArea=0;};
     struct Building {std::vector<Part> parts;std::int32_t ground=INT32_MAX;std::uint64_t material=0;std::uint8_t rgb[4]{};};
     std::vector<Building> buildings;std::size_t at=0,number=0;
     auto need=[&](std::size_t n){if(n>t.stream.size()-at)throw DecodeError("solid topology truncated");};
@@ -76,12 +76,13 @@ SolidMesh buildSolidMesh(const iosmaps::BuildingTopology& t,const float quant[4]
                 }
                 if(ring.size()>1&&ring.front().x==ring.back().x&&ring.front().y==ring.back().y)ring.pop_back();
                 double area=0;for(std::size_t v=0;v<ring.size();++v){const auto& a=ring[v];const auto& c=ring[(v+1)%ring.size()];area+=double(a.x)*c.y-double(c.x)*a.y;}
+                if(r==0)part.outerArea=std::abs(area)/2;
                 if((r==0&&area<0)||(r!=0&&area>0))std::reverse(ring.begin(),ring.end());
                 part.rings.push_back(std::move(ring));
             }
             b.parts.push_back(std::move(part));
         }
-        if(b.ground!=INT32_MAX)for(const auto& part:b.parts)if(part.anyZ&&part.roof>part.ground)
+        if(b.ground!=INT32_MAX)for(const auto& part:b.parts)if(!buildingSliver(part.anyZ,part.outerArea)&&part.roof>part.ground)
             maximum=std::max(maximum,(double(part.roof)-b.ground)*metres);
         buildings.push_back(std::move(b));
     }
@@ -97,7 +98,7 @@ SolidMesh buildSolidMesh(const iosmaps::BuildingTopology& t,const float quant[4]
     for(const auto& b:buildings) {
         const auto first=static_cast<std::uint32_t>(out.indices.size());
         for(const auto& part:b.parts) {
-            if(!part.anyZ||part.roof<=part.ground||part.rings.empty()||part.rings.front().size()<3)continue;
+            if(buildingSliver(part.anyZ,part.outerArea)||part.roof<=part.ground||part.rings.empty()||part.rings.front().size()<3)continue;
             const double roof=(double(part.roof)-b.ground)*metres;
             thread_local TessPool pool;pool.reset(); // previous roof's tesselator is already deleted
             auto alloc=pool.alloc();

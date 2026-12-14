@@ -504,7 +504,7 @@ TileMesh buildFootprintMesh(const iosmaps::BuildingTopology& t,std::shared_ptr<c
     while(at<s.size()){
         need(6);const auto count=s[at];at+=6;++m.featuresIn;
         for(std::uint32_t p=0;p<count;++p){need(4);const auto holes=s[at];const auto roof=static_cast<std::int32_t>(s[at+2]);at+=4;
-            const auto first=static_cast<std::uint32_t>(rings.shapes.size());std::int32_t ground=INT32_MAX;bool anyZ=false;
+            const auto first=static_cast<std::uint32_t>(rings.shapes.size());std::int32_t ground=INT32_MAX;bool anyZ=false;double outerArea=0;
             for(std::uint32_t r=0;r<=holes;++r){need(1);const auto count=s[at++];need(std::size_t{count}*3);
                 std::vector<std::array<float,2>> points;points.reserve(count);
                 for(std::uint32_t i=0;i<count;++i){
@@ -515,12 +515,13 @@ TileMesh buildFootprintMesh(const iosmaps::BuildingTopology& t,std::shared_ptr<c
                 }
                 if(points.size()>1&&points.front()==points.back())points.pop_back();
                 double area=0;for(std::size_t i=0;i<points.size();++i){const auto& a=points[i];const auto& b=points[(i+1)%points.size()];area+=double(a[0])*b[1]-double(b[0])*a[1];}
+                if(r==0)outerArea=std::abs(area)/2;
                 if((r==0&&area<0)||(r!=0&&area>0))std::reverse(points.begin(),points.end());
                 ShapeRange range{static_cast<std::uint32_t>(rings.xy.size()/2),static_cast<std::uint32_t>(points.size())};
                 for(const auto& v:points){rings.xy.push_back(v[0]);rings.xy.push_back(v[1]);}
                 rings.shapes.push_back(range);rings.shapeAttrs.push_back(1);
             }
-            if(anyZ&&roof>ground)parts.push_back({first,holes+1});
+            if(!buildingSliver(anyZ,outerArea)&&roof>ground)parts.push_back({first,holes+1});
         }
     }
     setQuant(m,rings.xy);const float quad[]={0,0,1,0,1,1,0,1};

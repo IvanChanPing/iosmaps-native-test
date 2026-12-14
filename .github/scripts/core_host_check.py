@@ -397,6 +397,15 @@ def main():
     with open(path, "wb") as target:
         target.write(body)
     say(f"building tile15/9651/12312: {len(body)} B sha256={hashlib.sha256(body).hexdigest()}")
+    # Purpose: sea-level building source whose ring heights are all 0 (Tidewater VA, owner report 2026-12-14): content_check
+    # requires its buildings to survive the zero-height sliver filter. Contract: same manifest/auth, HTTP200.
+    endpoint, headers = expected_request(building_token, building_url, building_version, 15, 9451, 12770, 73)
+    status, body = get(endpoint, dict(headers))
+    if status != 200:
+        raise SystemExit(f"sea-level building fixture HTTP{status}")
+    with open(os.path.join(outdir, "tile-s73-15-9451-12770.vmp4"), "wb") as target:
+        target.write(body)
+    say(f"sea-level building tile15/9451/12770: {len(body)} B sha256={hashlib.sha256(body).hexdigest()}")
     # Purpose: retain the real point source used by the app's artwork pipeline, with the same signed request owner.
     # Invocation: Actions host step. Contract: source68 (VECTOR_POI_V2) advertised z15, exact request equality and HTTP200 required.
     # Verification: content_check preserves every actual named/unnamed point and its cache identity.

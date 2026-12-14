@@ -170,7 +170,7 @@ void checkBuildingVisibility(const TileMesh& mesh,bool requireReduction) {
 }
 }
 int main(int argc,char** argv){try{
-    require(argc==7,"usage: content_check live.styl style73 output style20 style13 shield-style20");
+    require(argc==8,"usage: content_check live.styl style73 output style20 style68 shield-style20 sea-level-style73");
     const auto sheetBytes=bytes(argv[1]);std::shared_ptr<const style::Sheet> sheet=style::Sheet::parse(sheetBytes.data(),sheetBytes.size());
     iosmaps::BuildingTopology source;source.xyScaleBits=15;source.zScaleBits=8;source.zMin=0;source.zMax=128;
     source.stream={1,0,0,0,0,0, 1,0,100,0, 4,0,0,10,16384,0,10,16384,16384,10,0,16384,10,
@@ -203,6 +203,12 @@ int main(int argc,char** argv){try{
     const auto topology=iosmaps::building_topology(chapter.data(),chapter.size());const auto real=buildFootprintMesh(topology,sheet);
     require(real.rings>0&&real.segments>0,"real footprint content missing");roundtrip(real,argv[3]);
     checkBuildingVisibility(mesh,false);checkBuildingVisibility(real,true);
+    // Sea-level source (all ring heights 0, 2026-12-14 owner report): real buildings must survive buildingSliver; the old
+    // all-z-zero rule dropped every one of its 641 parts. Data can change server-side, so only a floor is required.
+    {const auto low=bytes(argv[7]);const auto ch=readTileChapter(low.data(),low.size(),142);require(!ch.empty(),"sea-level building chapter missing");
+     const auto lowMesh=buildFootprintMesh(iosmaps::building_topology(ch.data(),ch.size()),sheet);
+     require(lowMesh.rings>=100&&!lowMesh.solid.indices.empty(),"sea-level zero-height buildings dropped");
+     std::cout<<"content: sea-level zero-height buildings rings="<<lowMesh.rings<<" solid indices="<<lowMesh.solid.indices.size()<<"\n";}
     // Actual source roads must pass the native absent=true/interval/component-rank owner used by label workers.
     const auto roadBytes=bytes(argv[4]);const auto roadSource=decodeVectorTile(roadBytes.data(),roadBytes.size(),15);
     const auto roadMesh=buildRoadMesh(roadSource,sheet,15);unsigned eligible=0;
