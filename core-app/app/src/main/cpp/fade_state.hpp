@@ -51,7 +51,10 @@ struct LayerFade {
     int step(bool visible,double dt,double now,float duration=.5f){
         int begun=0;
         if(visible!=present){present=visible;started=now;begun=visible?1:-1;}
-        alpha=std::clamp(alpha+(present?1.f:-1.f)*float(dt)/duration,0.f,1.f);
+        // CI 49277431496: after an idle map the first frame's dt is the whole idle gap, so fades began at alpha 0.9-1.0
+        // (or ended at 0) on their first frame. A fade therefore starts without that frame's dt, and one frame advances
+        // at most 0.1 s (Unity maximumDeltaTime practice, 1/10..1/3 s) so a slow frame cannot skip the 0.5 s fade.
+        if(!begun)alpha=std::clamp(alpha+(present?1.f:-1.f)*float(std::min(dt,.1))/duration,0.f,1.f);
         return begun;
     }
     bool active()const{return present?alpha<1:alpha>0;}
