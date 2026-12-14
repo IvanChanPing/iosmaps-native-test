@@ -49,5 +49,10 @@ public:
         return count;
     }
     template<class Visit> void each(Visit visit) const {for(const auto& item:lru_)visit(item.key,item.value);}
+    // Memory list items 2/6 (2026-12-14): drop one entry (its CPU pixels were released and its atlas slot is gone, so
+    // it must be rasterised again) or every entry (Android onTrimMemory). The caller owns atlas-slot retirement.
+    bool erase(const std::string& key){auto found=index_.find(key);if(found==index_.end())return false;
+        lru_.erase(found->second);index_.erase(found);return true;}
+    void clear(){index_.clear();lru_.clear();}
 };
 }

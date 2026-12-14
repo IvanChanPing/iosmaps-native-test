@@ -91,7 +91,31 @@ bool VkLabels::init(std::string& error){
 }
 bool VkLabels::makePage(int channels,std::string& error){
     Page p;p.channels=channels;
-    auto cleanup=[&](){if(p.view)vkDestroyImageView(device_,p.view,nullptr);if(p.image)vkDestroyImage(device_,p.image,nullptr);if(p.memory)vkFreeMemory(device_,p.memory,nullptr);};
+    if(!createPageImage(p,error))return false;
+    pages_.push_back(p);return true;
+}
+// Purpose: free one empty atlas page (memory list item 4, 2026-12-14). Before this, pages were created up to 4 RG8 + 2
+// RGBA8 (16 MiB) and destroyed only at teardown. Invocation: end of prepare when the page has no live or retiring region
+// and was last used >2 frames ago (no in-flight frame samples it), and VkLabels::trim. Contract: the descriptor set is
+// kept (pool has no free flag) and rewritten by createPageImage when the slot is used again.
+void VkLabels::releasePage(Page& p){
+    if(p.view)vkDestroyImageView(device_,p.view,nullptr);if(p.image)vkDestroyImage(device_,p.image,nullptr);if(p.memory)vkFreeMemory(device_,p.memory,nullptr);
+    p.view=VK_NULL_HANDLE;p.image=VK_NULL_HANDLE;p.memory=VK_NULL_HANDLE;p.bytes=0;p.initialized=false;p.clear=true;p.last=0;
+    p.free={{0,0,1024,1024}};
+}
+VkLabels::TrimStats VkLabels::trim(){
+    TrimStats out;out.glyphs=glyphs_.size();
+    glyphs_.clear();regions_.clear();retired_.clear();units_.clear();
+    for(auto& q:quads_){q.used=false;q.dirty=3;}
+    candidates_.clear();candidateSources_.clear();candidateTexts_.clear();
+    for(auto& slot:staging_){for(auto& b:slot)release(b);slot.clear();}
+    for(auto& p:pages_)if(p.image){out.bytes+=p.bytes;++out.pages;releasePage(p);}
+    return out;
+}
+bool VkLabels::createPageImage(Page& p,std::string& error){
+    const int channels=p.channels;
+    auto cleanup=[&](){if(p.view)vkDestroyImageView(device_,p.view,nullptr);if(p.image)vkDestroyImage(device_,p.image,nullptr);if(p.memory)vkFreeMemory(device_,p.memory,nullptr);
+        p.view=VK_NULL_HANDLE;p.image=VK_NULL_HANDLE;p.memory=VK_NULL_HANDLE;};
     VkImageCreateInfo image{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};image.imageType=VK_IMAGE_TYPE_2D;image.format=channels==2?VK_FORMAT_R8G8_UNORM:VK_FORMAT_R8G8B8A8_UNORM;
     image.extent={1024,1024,1};image.mipLevels=image.arrayLayers=1;image.samples=VK_SAMPLE_COUNT_1_BIT;image.tiling=VK_IMAGE_TILING_OPTIMAL;
     image.usage=VK_IMAGE_USAGE_TRANSFER_DST_BIT|VK_IMAGE_USAGE_SAMPLED_BIT;
@@ -101,10 +125,11 @@ bool VkLabels::makePage(int channels,std::string& error){
     VkImageViewCreateInfo view{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};view.image=p.image;view.viewType=VK_IMAGE_VIEW_TYPE_2D;view.format=image.format;view.subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1};
     if(!ok(vkCreateImageView(device_,&view,nullptr,&p.view),"label atlas view",error)){cleanup();return false;}
     VkDescriptorSetAllocateInfo sets{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};sets.descriptorPool=pool_;sets.descriptorSetCount=1;sets.pSetLayouts=&descriptors_;
-    if(!ok(vkAllocateDescriptorSets(device_,&sets,&p.set),"label atlas set",error)){cleanup();return false;}
+    // A released slot keeps its set (the pool cannot free single sets); it is rewritten here before any draw binds it.
+    if(!p.set&&!ok(vkAllocateDescriptorSets(device_,&sets,&p.set),"label atlas set",error)){cleanup();return false;}
     VkDescriptorImageInfo info{sampler_,p.view,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
     write.dstSet=p.set;write.dstBinding=0;write.descriptorCount=1;write.descriptorType=VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;write.pImageInfo=&info;
-    vkUpdateDescriptorSets(device_,1,&write,0,nullptr);pages_.push_back(p);return true;
+    vkUpdateDescriptorSets(device_,1,&write,0,nullptr);return true;
 }
 // Purpose: upload admitted glyphs/artwork into shared pages, with individually reusable slots.
 // Invocation: frame preparation after its slot fence. Contract: one transparent border per allocation;
@@ -118,9 +143,12 @@ bool VkLabels::upload(VkCommandBuffer cmd,unsigned slot,std::uint64_t frame,cons
     unsigned selected=unsigned(pages_.size());std::size_t freeIndex=0;
     auto fits=[&](Page& p){for(std::size_t i=0;i<p.free.size();++i)if(p.free[i][2]>=w&&p.free[i][3]>=h){freeIndex=i;return true;}return false;};
     unsigned count=0;
-    for(unsigned i=0;i<pages_.size();++i)if(pages_[i].channels==word.channels){++count;if(selected==pages_.size()&&fits(pages_[i]))selected=i;}
+    for(unsigned i=0;i<pages_.size();++i)if(pages_[i].channels==word.channels){++count;if(selected==pages_.size()&&pages_[i].image&&fits(pages_[i]))selected=i;}
     if(selected==pages_.size()){
-        if(count<unsigned(word.channels==2?4:2)){if(!makePage(word.channels,error))return false;selected=unsigned(pages_.size()-1);}
+        unsigned spare=unsigned(pages_.size()); // a released slot (memory list item 4) is reused before a new one
+        for(unsigned i=0;i<pages_.size();++i)if(pages_[i].channels==word.channels&&!pages_[i].image){spare=i;break;}
+        if(spare!=pages_.size()){if(!createPageImage(pages_[spare],error))return false;selected=spare;}
+        else if(count<unsigned(word.channels==2?4:2)){if(!makePage(word.channels,error))return false;selected=unsigned(pages_.size()-1);}
         else {for(unsigned i=0;i<pages_.size();++i)if(pages_[i].channels==word.channels&&pages_[i].last+2<frame){selected=i;break;}
             if(selected==pages_.size()){retirementPending_=true;++stats.pending;return false;}
             auto& p=pages_[selected];p.free={{0,0,1024,1024}};p.clear=true;
@@ -306,6 +334,10 @@ bool VkLabels::prepare(VkCommandBuffer cmd,unsigned slot,std::uint64_t frame,con
             const float edge=std::max(1.f/255.f,.5f-(haloPoints*density/pixelScale)/(2*std::max(1,glyphPadding())));
             for(const auto& glyph:run->glyphs){const auto key=glyphKey(*run,glyph,bucket);
                 auto cell=glyphs_.use(key,frame,[&]{return requestGlyph(*run,glyph,bucket);});
+                // Memory list item 6: a cell whose CPU pixels were dropped after upload and whose atlas slot was then
+                // recycled has nothing to upload; drop it and rasterise the glyph again (same key, same raster path).
+                if(cell&&cell->state.load(std::memory_order_acquire)==1&&cell->image.pixels.empty()&&!regions_.count(key)){
+                    glyphs_.erase(key);cell=glyphs_.use(key,frame,[&]{return requestGlyph(*run,glyph,bucket);});}
                 if(!cell||cell->state.load(std::memory_order_acquire)==0){++stats.pending;pending=true;continue;}
                 if(cell->state.load(std::memory_order_acquire)!=1){pending=true;continue;}
                 held.push_back(cell);const auto& image=cell->image;
@@ -340,6 +372,10 @@ bool VkLabels::prepare(VkCommandBuffer cmd,unsigned slot,std::uint64_t frame,con
         for(const auto& q:quads){Region region{};
             if(!upload(cmd,slot,frame,*q.image,region,stats,error)){if(!error.empty())return false;uploaded=false;break;}regions.push_back(region);}
         if(!uploaded)continue;
+        // Memory list item 6 (2026-12-14): the atlas now holds every glyph of this label, so the CPU copy of each glyph
+        // image is dropped (4.7 MB held in heapprofd r49289087627). Metrics stay; the pixels come back only if the
+        // glyph's page is recycled (re-raster above). Artwork words are shared process images and are kept.
+        for(const auto& cell:held)if(!cell->image.pixels.empty()&&regions_.count(cell->image.key))std::vector<std::uint8_t>().swap(cell->image.pixels);
         auto found=units_.find(identity);
         if(freeSlots_.size()+(found==units_.end()?0:found->second.quads.size())<quads.size()){if(fading())stats.retry=true;continue;}
         auto [unitIt,created]=units_.try_emplace(identity);auto& unit=unitIt->second;
@@ -388,6 +424,15 @@ bool VkLabels::prepare(VkCommandBuffer cmd,unsigned slot,std::uint64_t frame,con
     glyphs_.each([&](const auto&,const auto& cell){if(cell->state.load(std::memory_order_acquire)==1)stats.glyphBytes+=cell->image.pixels.size();});
     const auto rasters=glyphRasterCount();stats.rasters=rasters-lastRasterCount_;lastRasterCount_=rasters;
     if(stats.evictions||stats.rasters)diag::log("glyph frame=%llu size=%zu evictions=%zu rasters=%zu bytes=%zu",static_cast<unsigned long long>(frame),stats.glyphs,stats.evictions,stats.rasters,stats.glyphBytes);
+    // Memory list item 4 (2026-12-14): free every atlas page that holds no live or retiring region and that no in-flight
+    // frame can sample (last use > 2 frames ago). Pages were previously never freed (phone sat at 16.5 MB of text memory).
+    {std::vector<std::size_t> live(pages_.size(),0);
+        for(const auto& [key,r]:regions_)++live[r.page];
+        for(const auto& r:retired_)++live[r.region.page];
+        std::size_t freedPages=0,freedBytes=0;
+        for(std::size_t i=0;i<pages_.size();++i){auto& p=pages_[i];
+            if(p.image&&!live[i]&&p.last+2<frame){freedBytes+=p.bytes;++freedPages;releasePage(p);}}
+        if(freedPages)diag::log("label atlas pages released=%zu MB=%.2f",freedPages,freedBytes/1048576.0);}
     if(retirementPending_&&std::any_of(pages_.begin(),pages_.end(),[&](const auto& p){return p.last<frame;}))stats.retry=true;
     uploadedTotal_+=stats.uploadedBytes;stats.uploadedBytes=uploadedTotal_;
     for(auto& p:pages_)stats.atlasBytes+=p.bytes;stats.gpuBytes=stats.atlasBytes+indices_.bytes;

@@ -71,8 +71,18 @@ public:
     // Called AFTER drawTiles: drops least recently drawn tiles while the count exceeds `keep` or a layer exceeds its byte
     // budget. Never a pinned dependency (including empty content), tile drawn this frame or uploaded in the last 2 frames; buffers are destroyed after
     // their fence. Returns what it dropped (core logs it).
-    struct Evicted { TileId id; std::size_t bytes; };
+    // Owner request 2026-12-14 (memory list item 1, OUR policy, not iOS): besides the count/budget, a tile whose centre is
+    // more than kFarHalfScreens view half-sizes from the camera centre, or more than 2 levels from every level that layer
+    // currently has pinned,
+    // is "far" and dropped even under budget; each layer's byte limit is min(budget, max(4 MB, 3 x bytes drawn in the last
+    // 2 frames)); candidates go farthest first. Dropped tiles reload from the built-tile disk cache, not the network.
+    struct Evicted { TileId id; std::size_t bytes; bool far = false; };
     std::vector<Evicted> evict(std::size_t keep, const std::size_t budget[kMeshLayers]);
+    // Purpose: Android onTrimMemory (memory list item 2). Invocation: render thread, while no frame is being recorded.
+    // Contract: waits for the GPU, drops every tile (all=true, TRIM_MEMORY_BACKGROUND) or every tile not pinned by the last
+    // view (all=false, TRIM_MEMORY_UI_HIDDEN), and releases the label atlas, glyph cache and label units. Logged by core.
+    struct Trimmed { std::size_t tiles = 0, tileBytes = 0, atlasPages = 0, atlasBytes = 0, glyphs = 0; };
+    Trimmed trimMemory(bool all);
     // Purpose: protect selected coverage including valid-empty tiles before byte-budget eviction.
     // Invocation: core sets the complete frame dependency set; verification: CI coverage/gesture checks.
     void pin(std::set<TileId> ids) { pinned_ = std::move(ids); }

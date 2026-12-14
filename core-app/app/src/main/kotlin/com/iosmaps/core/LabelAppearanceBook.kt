@@ -35,9 +35,18 @@ internal class LabelAppearanceBook(assets: AssetManager) {
     // Verification: TextContractTest compares real shaped fonts' source IDs across different width axes.
     private val sourceFont = Font.Builder(assets, "map-fonts/SFUI.ttf")
         .setWeight(400).setSlant(FontStyle.FONT_SLANT_UPRIGHT).build()
-    private val sourceFaces = HashMap<Pair<Int, Float>, Face>()
-    private val roadDefault = sourceUprightFace(400, 100f)
-    private val placeDefault = sourceUprightFace(500, 90f)
+    // iOS draws "italic" descriptors with the system italic face (FontKey italic -> CTFontSymbolicTraits bit0), which is
+    // SFUIItalic.ttf from the same 24B156 Fonts/Core folder as SFUI.ttf (axes opsz 17..28, wght; no wdth).
+    private val italicFont = Font.Builder(assets, "map-fonts/SFUIItalic.ttf")
+        .setWeight(400).setSlant(FontStyle.FONT_SLANT_ITALIC).build()
+    /** One SF face request: italic file or upright file, resolved wght axis value and wdth (upright only). */
+    private data class SfSpec(val italic: Boolean, val weight: Float, val width: Float)
+    private val sourceFaces = java.util.concurrent.ConcurrentHashMap<Pair<SfSpec, Float>, Face>()
+    private val roadSpec = SfSpec(false, 400f, 100f)
+    private val placeSpec = SfSpec(false, 500f, 90f)
+    private val roadDefault = sourceFace(roadSpec, CANONICAL_OPSZ)
+    private val placeDefault = sourceFace(placeSpec, CANONICAL_OPSZ)
+    private val specs: Array<SfSpec?>
     val faces: List<Face>
     val styleCount: Int get() = bases.size
     private val small: Int
@@ -49,15 +58,15 @@ internal class LabelAppearanceBook(assets: AssetManager) {
         require(source.getInt("version") == 2 && source.getString("source_sha256") ==
             "bf7ac8fa4471dd352d1aadc0fb8e71b7d9753fefe0dbe4f75005b8f51d5daa44") { "label appearance identity" }
         val names = source.getJSONArray("fonts")
+        specs = Array(names.length()) { sfSpec(names.getString(it)) }
         faces = List(names.length()) { index ->
+            specs[index]?.let { return@List sourceFace(it, CANONICAL_OPSZ) }
             val name = names.getString(index).lowercase(java.util.Locale.ROOT)
             val weight = when { "black" in name -> 900; "heavy" in name -> 800; "semibold" in name -> 600; "bold" in name -> 700; "medium" in name -> 500; else -> 400 }
             val family = when { "rounded" in name -> "sans-serif-rounded"; "%\$compact" in name -> "sans-serif-condensed"; else -> "sans-serif" }
             val width = if("width=" in name) name.substringAfter("width=").substringBefore(',').toFloat()/100 else 1f
             require(width.isFinite() && width > 0) { "font width" }
-            if (name.startsWith("%\$default") && "italic" !in name && "rounded" !in name)
-                sourceUprightFace(weight, width * 100)
-            else Face(Typeface.create(Typeface.create(family, Typeface.NORMAL), weight, "italic" in name), width)
+            Face(Typeface.create(Typeface.create(family, Typeface.NORMAL), weight, "italic" in name), width)
         }
         // Descriptors with different source suffixes can select the same Android face/stretch. Canonical IDs
         // ensure that equivalent faces share a process word rather than causing duplicate shaping/rasterisation.
@@ -124,28 +133,77 @@ internal class LabelAppearanceBook(assets: AssetManager) {
         } ?: error("required small-street profile missing")
     }
 
-    /** Purpose: render upright default map labels with the retained iOS SF UI outlines and designed width axis.
-     * Invocation: startup worker constructs immutable faces; shaping and raster workers share those faces.
-     * Contract: SFUI.ttf from24B156; all variants clone one Font data owner and identical(weight,width)
-     * descriptors reuse one Face. wght/width remain resolved values, opsz32 is the canonical shaping size;
-     * sans-serif remains the system fallback. Named/italic/rounded routes remain separate.
-     * Visual: narrow place labels keep designed stroke proportions rather than squeezing an Android font.
-     * Verification: retained font axes/advance probes and Android TextContractTest checks the shaping font axes. */
-    private fun sourceUprightFace(weight: Int, width: Float): Face {
-        require(width in 30f..150f)
-        return sourceFaces.getOrPut(weight to width) {
-            val font = Font.Builder(sourceFont).setWeight(weight).setSlant(FontStyle.FONT_SLANT_UPRIGHT)
-                .setFontVariationSettings("'wght' $weight, 'wdth' $width, 'opsz' 32").build()
+    /** Purpose: one SF face per (descriptor, optical size), the way VectorKit grl::FontManager::fontForKey builds it.
+     * Invocation: startup (canonical representatives) and tile-worker shaping (per point bucket); thread-safe cache.
+     * Contract (REA 24B156, evidence font-fontforkey/font-fontkey-init 2026-12-14): wght = resolved axis value,
+     * wdth = descriptor width (upright file only), opsz = the font size the key was made with (clamped to the file's
+     * axis range). Italic descriptors use SFUIItalic.ttf. All variants clone one Font data owner per file.
+     * Visual: the shaped Font object carries these axes, so glyph rasters (PlatformGlyphs.raster) draw the same outlines.
+     * Verification: TextContractTest checks the shaped run's opsz/wght/wdth axes and the italic file. */
+    private fun sourceFace(spec: SfSpec, points: Float): Face {
+        require(spec.width in 30f..150f && spec.weight in 1f..1000f)
+        val opsz = points.coerceIn(17f, if (spec.italic) 28f else 96f)
+        return sourceFaces.computeIfAbsent(spec to opsz) {
+            val slant = if (spec.italic) FontStyle.FONT_SLANT_ITALIC else FontStyle.FONT_SLANT_UPRIGHT
+            val axes = if (spec.italic) "'wght' ${spec.weight}, 'opsz' $opsz"
+                else "'wght' ${spec.weight}, 'wdth' ${spec.width}, 'opsz' $opsz"
+            val weight = spec.weight.toInt().coerceIn(1, 1000)
+            val font = Font.Builder(if (spec.italic) italicFont else sourceFont).setWeight(weight).setSlant(slant)
+                .setFontVariationSettings(axes).build()
             val face = Typeface.CustomFallbackBuilder(FontFamily.Builder(font).build())
-                .setStyle(FontStyle(weight, FontStyle.FONT_SLANT_UPRIGHT)).setSystemFallback("sans-serif").build()
+                .setStyle(FontStyle(weight, slant)).setSystemFallback("sans-serif").build()
             Face(face, 1f)
         }
+    }
+
+    /** Purpose: port of esl::FontKey::initialize + esl::toFontWeight + toFontWeightAxisValue (REA 24B156 2026-12-14).
+     * Contract: "%$" system descriptors only; tokens are lower-cased (FontKey::tokenize); weight word with optional
+     * "-gN" (N clamped 1..4) moves the wght axis N/5 of the way to the next weight enum (not for black); no weight
+     * word = medium (grl::FontKey passes FontWeight 4); "width=" sets wdth; italic picks the italic file.
+     * rounded/compact/condensed are separate SF designs not bundled here -> null keeps the Android route (they only
+     * appear in dark/offline/Munin styles). styl-alt/lower-case features are not applied (not used by light labels). */
+    private fun sfSpec(descriptor: String): SfSpec? {
+        if (!descriptor.startsWith("%\$")) return null
+        var weight = 4; var grade = 0; var width = 100f; var italic = false
+        for (raw in descriptor.substring(2).split(',')) {
+            val token = raw.filterNot { it.isWhitespace() }.lowercase(java.util.Locale.ROOT)
+            when {
+                token == "italic" -> italic = true
+                token == "rounded" || token == "compact" || token == "condensed" -> return null
+                token == "default" || token.isEmpty() -> {}
+                "width=" in token -> token.substringAfterLast('=').toFloatOrNull()?.let { if (it != 0f) width = it }
+                "styl-alt=" in token || "lower-case=" in token -> {}
+                else -> {
+                    val g = token.indexOf("-g")
+                    val w = WEIGHT_NAMES.indexOf(if (g < 0) token else token.substring(0, g))
+                    if (w >= 0) { weight = w; if (g >= 0) grade = (token.getOrNull(g + 2)?.digitToIntOrNull() ?: 0).coerceIn(1, 4) }
+                }
+            }
+        }
+        var axis = WEIGHT_AXIS[weight]
+        if (grade > 0 && weight != 8) axis += (WEIGHT_AXIS[weight + 1] - axis) * grade / 5f
+        return SfSpec(italic, axis, if (italic) 100f else width)
     }
 
     fun face(index: Int): Face = when (index) {
         -1 -> roadDefault
         -2 -> placeDefault
         else -> faces[index]
+    }
+
+    /** Shaping face for a label at [points] (the integer source-point bucket): SF descriptors get opsz = points,
+     * like VectorKit (fontForKey sets opsz to the key's font size). Other faces are size independent. */
+    fun face(index: Int, points: Int): Face {
+        val spec = when (index) { -1 -> roadSpec; -2 -> placeSpec; else -> specs.getOrNull(index) }
+        return if (spec == null) face(index) else sourceFace(spec, points.toFloat())
+    }
+
+    companion object {
+        /** Representative optical size for the startup faces (identity / tests); shaping uses the point size. */
+        private const val CANONICAL_OPSZ = 32f
+        // esl::toFontWeight enum order and esl::toFontWeightAxisValue values (REA 24B156 0x1b68f6ecc / 0x1b69c6970).
+        private val WEIGHT_NAMES = listOf("ultralight", "light", "thin", "regular", "medium", "semibold", "bold", "heavy", "black")
+        private val WEIGHT_AXIS = floatArrayOf(200f, 300f, 100f, 400f, 500f, 600f, 700f, 800f, 900f)
     }
 
     /** Native-framed 24 x {font:i32,stretch:f32,height:f32,fill:ARGB32,halo:ARGB32}; little endian.

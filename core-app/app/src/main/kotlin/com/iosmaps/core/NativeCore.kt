@@ -62,6 +62,8 @@ object NativeCore {
     external fun networkChanged()
     /** MainActivity onResume (true) / onPause (false): network retries only start while the activity is resumed. */
     external fun setResumed(resumed: Boolean)
+    /** Android onTrimMemory level (20 = UI hidden, 40 = background); the render thread frees tiles, atlas and caches. */
+    external fun trimMemory(level: Int)
     /** Short multi-line status for the on-screen text. */
     external fun status(): String
     /** Map-surface touch: MotionEvent.actionMasked + the pointers still down after it (raw pixels). Gestures are native. */

@@ -165,6 +165,7 @@ Clock::time_point startClock = Clock::now();   // set again in start(); "tile fr
 constexpr int kTileRefusalsBeforeNewManifest = 4;
 std::uint64_t networkEpoch = 0;   // bumped by networkChanged(); wakes getWithRetry's back-off (guarded by mutex)
 bool resumed = false;             // MainActivity between onResume and onPause; requests only start while true (guarded by mutex)
+int trimRequest = 0;              // highest Android onTrimMemory level not yet handled by the render thread (guarded by mutex)
 std::uint64_t traceSeq = 0;       // orders lifecycle changes and request admissions in the log (guarded by mutex)
 
 // Purpose: publish the small status overlay only when its source changes, without a UI timer or JNI callback.
@@ -937,6 +938,7 @@ void renderLoop() {
     double gapMax = 0;
     int hitches = 0, dropLogs = 0, slowLogs = 0;
     std::size_t secUploads = 0, secRestyled = 0, secEvicted = 0, secDrops = 0, secDropsStill = 0, secShown = 0, secBlankMax = 0;
+    std::size_t secEvictFar = 0, secEvictBytes = 0;   // memory list item 1: far-tile vs budget drops, bytes freed
     double secUploadMs = 0, secWaitMax = 0;
     Coverage lastCov;
     FadeTotals fadeTotals; // session lifetime exceeds Surface/device replacement
@@ -960,6 +962,7 @@ void renderLoop() {
         ANativeWindow* newWindow = nullptr;
         ANativeWindow* oldWindow = nullptr;   // replaced window; released after the renderer that used it is gone
         bool takeResize = false, takeGone = false,sceneChanged=false;
+        int takeTrim = 0;
         std::uint64_t frameGeneration = 0, frameRedrawTicket = 0;
         {
             std::unique_lock<std::mutex> l(mutex);
@@ -969,7 +972,7 @@ void renderLoop() {
             // resource coverage; this thread alone changes GPU residency, so no frame means it has not changed.
             // No frame counter, camera, coverage baseline, UI status or GPU state is changed by this observation.
             // Paused/no-surface loops wait indefinitely. Verification: unchanged CI hold and whole-view assertions.
-            const auto needsFrame = [&] { return pendingWindow || resized || goneRequested || (resumed&&currentWindow&&(dirty||redraw)); };
+            const auto needsFrame = [&] { return pendingWindow || resized || goneRequested || trimRequest > 0 || (resumed&&currentWindow&&(dirty||redraw)); };
             if (!resumed || !currentWindow){if(renderer)renderer->pauseFades();changed.wait(l,needsFrame);}
             else if (!changed.wait_for(l, std::chrono::seconds(1), needsFrame)) {
                 if (haveLastCam)
@@ -984,6 +987,7 @@ void renderLoop() {
             if (newWindow) { oldWindow = currentWindow; currentWindow = newWindow; }
             takeResize = resized; resized = false;
             takeGone = goneRequested; goneRequested = false;
+            takeTrim = trimRequest; trimRequest = 0;
             sceneChanged=dirty||!built.empty()||!pendingUploads.empty()||takeResize||newWindow||refreshFadeScene;
             refreshFadeScene=false;
             dirty = false;
@@ -1008,6 +1012,29 @@ void renderLoop() {
             built.clear();
         }
         const auto loopStart = Clock::now();
+        if (takeTrim > 0) {
+            // Purpose: free memory while the app is hidden (owner memory list item 2, 2026-12-14). Before this nothing
+            // handled Android's trim signals, so the app held every tile, atlas page and cache in the background.
+            // Invocation: MainActivity.onTrimMemory -> trimMemory(); handled here on the render thread, between frames.
+            // Contract: TRIM_MEMORY_UI_HIDDEN (20) keeps the tiles of the last view (instant resume) and drops the rest;
+            // TRIM_MEMORY_BACKGROUND (40) or higher drops every tile. Both drop the label atlas/glyphs, idle store entries
+            // and the decoded artwork/look caches. Everything reloads from the built-tile disk cache or is rebuilt on demand.
+            // Verification: "memory trim" receipt in the auto-uploaded log (HOME press in the CI tour).
+            const bool all = takeTrim >= 40;
+            VkRenderer::Trimmed t;
+            if (renderer) t = renderer->trimMemory(all);
+            if (all) { committedPlaces.clear(); lastCover.clear(); }
+            std::size_t storeDropped = 0;
+            {
+                std::lock_guard<std::mutex> l(mutex);
+                for (auto it = store.begin(); it != store.end();)
+                    if (it->second.work == Work::None) { it = store.erase(it); ++storeDropped; } else ++it;
+            }
+            const std::size_t caches = trimTextCaches();
+            diag::log("memory trim level=%d all=%d tiles=%zu tile MB=%.2f atlas pages=%zu atlas MB=%.2f glyphs=%zu store=%zu text caches=%zu",
+                      takeTrim, all ? 1 : 0, t.tiles, t.tileBytes / 1048576.0, t.atlasPages, t.atlasBytes / 1048576.0, t.glyphs,
+                      storeDropped, caches);
+        }
         if (takeGone) {
             std::string error;
             if(renderer&&!renderer->detachSurface(error)){fail("surface detach: "+error);renderer.reset();}
@@ -1340,6 +1367,7 @@ void renderLoop() {
         lastEvicted.clear();
         for (const auto& ev : evicted) lastEvicted.insert(ev.id);
         secEvicted += evicted.size();
+        for (const auto& ev : evicted) { if (ev.far) ++secEvictFar; secEvictBytes += ev.bytes; }
 
         ++frames;
         const auto presentedAt = Clock::now();
@@ -1394,6 +1422,9 @@ void renderLoop() {
                       renderer->layerBytes(3)/1048576.0,stats.labels.gpuBytes/1048576.0);
             diag::log("coverage base pct=%.4f roads pct=%.4f lost still px=%.3f revision=%llu pending=%zu touch=%d",
                       coveragePct[0], coveragePct[1], lostPixels, static_cast<unsigned long long>(revision), pending, active ? 1 : 0);
+            if (secEvicted)
+                diag::log("memory evict far=%zu budget=%zu freed MB=%.2f gpu tiles=%zu", secEvictFar, secEvicted - secEvictFar,
+                          secEvictBytes / 1048576.0, renderer->tileCount());
             // Purpose: retain actual colour-draw evidence beside decoded counts, once per existing summary interval.
             // Contract: per-frame maxima; no new timer, UI work or log sink. Verification: tour requires all three kinds.
             diag::log("detail draw surfaces=%zu lanes=%zu crosswalks=%zu", secondDetailDraws[0], secondDetailDraws[1], secondDetailDraws[2]);
@@ -1442,6 +1473,7 @@ void renderLoop() {
             secondFallbackMax = 0;
             gapMax = 0; hitches = 0; dropLogs = 0; slowLogs = 0;
             secUploads = secRestyled = secEvicted = secDrops = secDropsStill = secShown = secBlankMax = 0;
+            secEvictFar = secEvictBytes = 0;
             secUploadMs = secWaitMax = 0;
             lostPixels = 0;
             secondStart = Clock::now();
@@ -1579,6 +1611,17 @@ std::string awaitStatus(const std::string& previous) {
     std::unique_lock<std::mutex> l(mutex);
     statusChanged.wait(l, [&] { return resumed && publishedStatus != previous; });
     return publishedStatus;
+}
+
+// Purpose: Android onTrimMemory -> render thread (memory list item 2). Invocation: UI thread via JNI; only records the
+// highest pending level and wakes the render loop, no GPU or cache work on the caller.
+void trimMemory(int level) {
+    {
+        std::lock_guard<std::mutex> l(mutex);
+        trimRequest = std::max(trimRequest, level);
+    }
+    changed.notify_all();
+    diag::log("memory trim requested level=%d", level);
 }
 
 void setResumed(bool value) {

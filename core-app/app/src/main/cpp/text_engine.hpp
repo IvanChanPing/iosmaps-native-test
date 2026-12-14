@@ -57,6 +57,7 @@ struct LabelData {
 };
 void initTextBridge(JNIEnv*,jobject); // short class/method binding only, on Java startup caller
 void initializeTextWorker(); // assets/fonts on core-load before manifest publication or tile workers
+std::size_t trimTextCaches(); // onTrimMemory: drop decoded artwork + memoised looks (rebuilt on demand)
 // Purpose: prepare optional lettering independently of drawable geometry/cache publication.
 // Invocation: core's label-role worker after the source reaches the GPU. Contract: immutable input,
 // immutable returned payload; render-thread result admission owns MeshStyle.text. No source mutation.

@@ -93,6 +93,14 @@ class MainActivity : ComponentActivity() {
         super.onPause()
     }
 
+    /** Memory list item 2 (2026-12-14): Android's trim signal reaches the map engine. UI_HIDDEN (20) when the app leaves
+     * the screen keeps only the last view's tiles; BACKGROUND (40, still delivered on API 34+) drops all GPU tiles. The
+     * native side only records the level here; its render thread frees and logs "memory trim ..." (auto-uploaded). */
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        NativeCore.trimMemory(level)
+    }
+
     override fun onDestroy() {
         firstMapDraw.close()
         getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(networkWatch)

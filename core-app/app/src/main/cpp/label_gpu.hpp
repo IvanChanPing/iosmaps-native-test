@@ -30,6 +30,10 @@ public:
     std::size_t activeCount() const;
     void draw(VkCommandBuffer,unsigned,const float[4],Stats&);
     void presented(); // called only after successful vkQueuePresentKHR, emits first-visible tile cost receipts
+    // Purpose: Android onTrimMemory (memory list item 2). Invocation: VkRenderer::trimMemory after vkDeviceWaitIdle.
+    // Contract: drops every label unit, glyph cell, atlas region and atlas page image (descriptor sets stay for reuse).
+    struct TrimStats { std::size_t pages=0,bytes=0,glyphs=0; };
+    TrimStats trim();
 private:
     struct Buffer { VkBuffer buffer=VK_NULL_HANDLE;VkDeviceMemory memory=VK_NULL_HANDLE;VkDeviceSize bytes=0;void* mapped=nullptr; };
     struct Page { VkImage image=VK_NULL_HANDLE;VkImageView view=VK_NULL_HANDLE;VkDeviceMemory memory=VK_NULL_HANDLE;VkDescriptorSet set=VK_NULL_HANDLE;
@@ -60,6 +64,8 @@ private:
     bool makeBuffer(Buffer&,VkDeviceSize,VkBufferUsageFlags,const void*,std::string&);
     void release(Buffer&);
     bool makePage(int,std::string&);
+    bool createPageImage(Page&,std::string&); // image/memory/view for a new or released page slot (memory list item 4)
+    void releasePage(Page&);                  // frees the page image; the slot and its descriptor set are reused later
     bool upload(VkCommandBuffer,unsigned,std::uint64_t,const Word&,Region&,Stats&,std::string&);
     VkPhysicalDevice physical_;VkDevice device_;VkRenderPass pass_;
     VkDescriptorSetLayout descriptors_=VK_NULL_HANDLE;VkDescriptorPool pool_=VK_NULL_HANDLE;VkSampler sampler_=VK_NULL_HANDLE;

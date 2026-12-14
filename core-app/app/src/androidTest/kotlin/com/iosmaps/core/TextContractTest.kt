@@ -97,6 +97,31 @@ class TextContractTest {
         assertEquals(sourceRun.getFont(0).sourceIdentifier,widerRun.getFont(0).sourceIdentifier)
         assertEquals(90f,requireNotNull(widerRun.getFont(0).axes).first { it.tag=="wdth" }.styleValue,.001f)
         assertTrue("source width axis must still change advance",widerRun.advance>sourceRun.advance)
+        // 2026-12-14 owner "Font is wron": VectorKit fontForKey sets opsz = the key's font size (clamped to the file's
+        // 17..96 range); the fixed opsz 32 gave display-size spacing. REA evidence font-fontforkey.
+        fun axis(face: LabelAppearanceBook.Face,tag: String,text: String="East Village"): Float {
+            val chars=text.toCharArray()
+            val run=TextRunShaper.shapeTextRun(chars,0,chars.size,0,chars.size,0f,0f,false,Paint(sourcePaint).apply { typeface=face.typeface })
+            return requireNotNull(run.getFont(0).axes).first { it.tag==tag }.styleValue
+        }
+        assertEquals(18f,axis(sourceBook.face(14,18),"opsz"),.001f)
+        assertEquals(17f,axis(sourceBook.face(14,9),"opsz"),.001f)
+        assertEquals(600f,axis(sourceBook.face(14,9),"wght"),.001f)
+        // "-gN" moves wght N/5 toward the next weight: medium-G4 (descriptor 15, width 60) = 500 + 0.8*100.
+        assertEquals(580f,axis(sourceBook.face(15,13),"wght"),.001f)
+        // Italic water names ("%$default,medium,italic", descriptor 24) use Apple's SFUIItalic, not Android Roboto.
+        val italicChars="The Lake".toCharArray()
+        val italicRun=TextRunShaper.shapeTextRun(italicChars,0,italicChars.size,0,italicChars.size,0f,0f,false,
+            Paint(sourcePaint).apply { typeface=sourceBook.face(24,12).typeface })
+        assertEquals(android.graphics.fonts.FontStyle.FONT_SLANT_ITALIC,italicRun.getFont(0).style.slant)
+        assertEquals(500f,requireNotNull(italicRun.getFont(0).axes).first { it.tag=="wght" }.styleValue,.001f)
+        assertNotEquals(sourceRun.getFont(0).sourceIdentifier,italicRun.getFont(0).sourceIdentifier)
+        // Apple PID111 "capitals" = small caps (smcp + c2sc), not upper-cased text: every glyph, including the capital G,
+        // must be a different (small-cap) glyph than the plain run.
+        val plainIds=glyphs(requireNotNull(MapTextPlatform.shape(14,1f,"Gramercy",false,18))).map { it[1] }
+        val capsIds=glyphs(requireNotNull(MapTextPlatform.shape(14,1f,"Gramercy",true,18))).map { it[1] }
+        assertEquals(plainIds.size,capsIds.size)
+        for(i in plainIds.indices) assertNotEquals("small-cap glyph $i",plainIds[i],capsIds[i])
         assertEquals(.034f,SfProTracking.em(1f),.000001f)
         assertEquals(.009f,SfProTracking.em(10.5f),.000001f)
         assertEquals(-.026f,SfProTracking.em(17f),.000001f)

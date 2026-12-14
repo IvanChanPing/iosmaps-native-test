@@ -28,6 +28,8 @@ void networkChanged();   // the default network became usable: a load waiting to
 // Contract: release publication precedes wake, no polling/UI/tile work. Verification: Actions still-frame tour.
 void textRasterReady();
 void setResumed(bool resumed);   // activity onResume/onPause: network retries only start while resumed
+// Android onTrimMemory level (20 UI hidden, 40 background): render thread frees tiles/atlas/caches (memory list item 2).
+void trimMemory(int level);
 // Purpose: immediate persisted UI option -> next demanded frame, no tile work. Invocation: NativeCore switch.
 // Contract: atomic display flag and existing bounded uploader; Verification: Actions real UI off/on captures.
 void setMarkingsVisible(bool visible);

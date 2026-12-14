@@ -38,16 +38,21 @@ internal object MapTextPlatform {
     @JvmStatic fun iconTextColours(type: Int): IntArray { worker();return CoreArtwork.textColours(type) }
     @JvmStatic fun shieldStyle(payload: String): ByteBuffer? { worker();return CoreShields.recipe(payload) }
     /** Purpose: shape once per live font/width/case/tracking-bucket key; metadata only.
-     * Invocation: tile workers. Contract: canonical32px outlines, source-point optical tracking exactly
-     * once in Paint; integer neighbours are interpolated by the renderer without platform work on zoom.
-     * Visual: source-size spacing, no extra glyph rasters. Verification: Actions Bidi/tracking/font fixtures. */
+     * Invocation: tile workers. Contract: 32px shaping size; SF optical size = source point bucket (VectorKit
+     * fontForKey opsz = key size); source-point optical tracking exactly once in Paint; integer neighbours are
+     * interpolated by the renderer without platform work on zoom.
+     * "uppercase" (Apple PID111) = SMALL CAPS, not upper-cased text: VectorKit TextDataString::
+     * generateGlyphInfosAndPositions adds CoreText feature type 38 selector 1 for it, and the iOS 26 Midtown shot's
+     * GRAMERCY/KOREATOWN letter positions fit SF smcp+c2sc at opsz 17 within 0.6 px (plain capitals: 5-10 px off).
+     * Visual: iOS spaced small-caps neighbourhood/street names. Verification: TextContractTest small-caps/opsz checks. */
     @JvmStatic fun shape(font: Int,stretch: Float,source: String,uppercase: Boolean,pointBucket: Int=12,wrap: Int=0): ByteBuffer? {
-        worker();val text=if(uppercase) source.uppercase(java.util.Locale.ROOT) else source
+        worker();val text=source
         if(text.isEmpty()) return null
-        val face=if(font>=10000) LabelAppearanceBook.Face(CoreShields.face(font),1f) else book.face(font)
+        val face=if(font>=10000) LabelAppearanceBook.Face(CoreShields.face(font),1f) else book.face(font,pointBucket)
         val paint=Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
             typeface=face.typeface;textSize=32f;textScaleX=stretch;color=Color.WHITE
             letterSpacing=if(font>=10000) 0f else SfProTracking.em(pointBucket.toFloat())
+            if(uppercase) fontFeatureSettings="'smcp', 'c2sc'"
         }
         return PlatformGlyphs.shape(text,paint,wrap)
     }

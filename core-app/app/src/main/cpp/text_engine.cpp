@@ -56,6 +56,9 @@ template<class T> struct Cache {
         if(producer){try{producer->set_value(factory());}catch(...){producer->set_exception(std::current_exception());}}
         return future.get();
     }
+    // Android onTrimMemory (memory list item 2): forget every completed entry; values still referenced by tiles stay alive
+    // through those references and a later miss rebuilds the entry. In-flight producers keep their own future copies.
+    std::size_t clear(){std::size_t n=0;for(auto& shard:shards){std::lock_guard<std::mutex> guard(shard.lock);n+=shard.values.size();shard.values.clear();}return n;}
 };
 Cache<Word> artworkImages;Cache<TextLooks> appearances;Cache<std::array<float,2>> roadIntervals;
 // Purpose: share live shaped metadata without pinning every name visited in the process.
@@ -305,9 +308,12 @@ std::shared_ptr<const LabelData> prepareLabels(const MeshStyle& mesh,const std::
     if(digest!=expected||!mesh.sheet||mesh.sheet->styleCount()!=std::size_t(sourceStyleCount))throw std::runtime_error("label stylesheet identity/count");
     Environment attachment;auto* e=attachment.env;auto ready=std::make_shared<LabelData>();ready->labels.resize(mesh.labels.size());ready->tileId=tileId;
     if(zoom<0||zoom>23)throw std::runtime_error("label demand zoom");
-    if(previous){if(previous->labels.size()!=mesh.labels.size())throw std::runtime_error("label snapshot count");
-        ready->labels=previous->labels;ready->preparedZooms=previous->preparedZooms;}
-    ready->preparedZooms|=std::uint32_t{1}<<zoom;
+    // Memory list item 3 (owner 2026-12-14): keep shaped text for the CURRENT zoom row only. Before, every visited row's
+    // variants were carried forward (prepareLabels held 20.4 MB in heapprofd r49289087627). The previous payload stays on
+    // the tile until this one replaces it, and its words stay in the shared run cache while it lives, so re-shaping a
+    // row that is still in view is a cache hit; returning to a row that was dropped shapes it again.
+    if(previous&&previous->labels.size()!=mesh.labels.size())throw std::runtime_error("label snapshot count");
+    ready->preparedZooms=std::uint32_t{1}<<zoom;
     if(e->PushLocalFrame(64)!=JNI_OK){checked(e,"tile text local frame");throw std::runtime_error("tile text local frame");}
     struct Locals { JNIEnv* env;~Locals(){env->PopLocalFrame(nullptr);} } locals{e};
     std::set<const Word*> distinct;std::size_t shaped=0,bytes=0,styleMisses=0;
@@ -367,4 +373,8 @@ std::shared_ptr<const LabelData> prepareLabels(const MeshStyle& mesh,const std::
         tileId.c_str(),unsigned(mesh.kind),mesh.labels.size(),distinct.size(),shaped,std::size_t(0),bytes,wordCount.load(),lookCount.load(),retainedBytes.load(),artworkCount.load(),styleMisses,iconInkRows.load());
     return ready;
 }
+// Purpose: Android onTrimMemory (memory list item 2, 2026-12-14). Invocation: core render thread on a trim signal.
+// Contract: drops the process-wide decoded artwork images and memoised looks/road intervals (rebuilt on the next miss);
+// shaped-run entries are weak and follow their tiles. Returns the entry count dropped, for the trim log.
+std::size_t trimTextCaches(){return artworkImages.clear()+appearances.clear()+roadIntervals.clear();}
 }

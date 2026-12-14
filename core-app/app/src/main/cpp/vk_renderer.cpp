@@ -264,11 +264,20 @@ bool VkRenderer::createSwapchain(std::string& error) {
     VkImageCreateInfo ii{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     ii.imageType = VK_IMAGE_TYPE_2D; ii.format = stencilFormat_; ii.extent = {extent_.width, extent_.height, 1};
     ii.mipLevels = 1; ii.arrayLayers = 1; ii.samples = VK_SAMPLE_COUNT_1_BIT; ii.tiling = VK_IMAGE_TILING_OPTIMAL;
-    ii.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT; ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    // Memory list item 7 (2026-12-14): the stencil lives only inside the one map render pass (loadOp CLEAR, storeOp
+    // DONT_CARE, the only vkCmdBeginRenderPass), so it is a TRANSIENT attachment and, where the GPU offers
+    // LAZILY_ALLOCATED memory (tile-based GPUs), it needs no physical backing (Vulkan render_passes sample; Android
+    // Vulkan design notes). Falls back to plain device-local memory. The choice is logged once per swapchain.
+    ii.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT;
+    ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     if ((r = vkCreateImage(device_, &ii, nullptr, &stencilImage_)) != VK_SUCCESS) { error = vkError("stencil image", r); return false; }
     VkMemoryRequirements req; vkGetImageMemoryRequirements(device_, stencilImage_, &req);
-    std::uint32_t type = memoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    std::uint32_t type = memoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT);
+    const bool lazy = type != UINT32_MAX;
+    if (type == UINT32_MAX) type = memoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     if (type == UINT32_MAX) type = memoryType(req.memoryTypeBits, 0);
+    diag::log("stencil memory lazy=%d type=%u bytes=%llu extent=%ux%u", lazy ? 1 : 0, type,
+              static_cast<unsigned long long>(req.size), extent_.width, extent_.height);
     VkMemoryAllocateInfo mi{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO}; mi.allocationSize = req.size; mi.memoryTypeIndex = type;
     if (type == UINT32_MAX) { error = "no memory type for the stencil image"; return false; }
     if ((r = vkAllocateMemory(device_, &mi, nullptr, &stencilMemory_)) != VK_SUCCESS) { error = vkError("stencil memory", r); return false; }
@@ -578,27 +587,74 @@ bool VkRenderer::uploadTile(const TileId& id, std::shared_ptr<TileMesh> mesh, in
 
 std::vector<VkRenderer::Evicted> VkRenderer::evict(std::size_t keep, const std::size_t budget[kMeshLayers]) {
     std::vector<Evicted> out;
-    const auto over = [&](std::uint8_t layer) { return tiles_.size() > keep || layerBytes_[layer] > budget[layer]; };
-    // Purpose: apply the existing pin/fence/LRU policy independently to every content layer.
-    // Invocation: post-present trim; contract: detail never aliases the base byte counter. Actions tour checks totals.
-    const auto anyOver = [&] {
-        for (std::uint8_t layer = 0; layer < kMeshLayers; ++layer) if (over(layer)) return true;
-        return false;
+    // Purpose: drop tiles far from the screen and keep each layer near what the view actually draws (owner memory list
+    // item 1, 2026-12-14; OUR policy). Before this the count (715 tile-layers) and the 208 MB budgets never triggered on
+    // the phone (0 evictions, GPU only grew). Invocation: post-present trim. Contract: pinned coverage, fading tiles and
+    // tiles drawn/uploaded in the last 2 frames are never candidates; a dropped tile frees its GPU buffer and its MeshStyle
+    // (labels/text/styled batches); it reloads from the built-tile disk cache. Verification: "memory evict" receipts.
+    constexpr double kFarHalfScreens = 3.0;              // centre > 1 screen beyond the view edge
+    constexpr std::size_t kLayerFloorBytes = 4u << 20;   // never squeeze a layer below 4 MB
+    const double ppw = camera_.pixelsPerWorld();
+    const double halfW = ppw > 0 ? camera_.widthPx / ppw / 2 : 0, halfH = ppw > 0 ? camera_.groundHeight() / ppw / 2 : 0;
+    // Zoom staleness is judged against the levels this layer currently needs (its pinned tiles), not the camera's data
+    // level: sparse tilesets (e.g. roads stop at their manifest's top level) keep resident levels below the camera's.
+    std::set<int> pinnedLevels[kMeshLayers];
+    for (const auto& id : pinned_) pinnedLevels[id.layer].insert(id.key.z);
+    const auto levelFar = [&](const TileId& id) {
+        const auto& levels = pinnedLevels[id.layer];
+        if (levels.empty()) return false;
+        int nearest = 99;
+        for (int z : levels) nearest = std::min(nearest, std::abs(z - id.key.z));
+        return nearest > 2;
     };
-    if (!anyOver()) return out;
-    std::vector<std::pair<std::uint64_t, TileId>> order;
+    const auto distance = [&](const TileId& id) {
+        const double n = std::ldexp(1.0, id.key.z);
+        const double dx = std::abs((id.key.x + .5) / n - camera_.cx), dy = std::abs((id.key.y + .5) / n - camera_.cy);
+        return std::max(halfW > 0 ? dx / halfW : 0., halfH > 0 ? dy / halfH : 0.);
+    };
+    std::size_t drawn[kMeshLayers] = {}, limit[kMeshLayers] = {};
+    for (const auto& [id, t] : tiles_) if (t.lastFrame + 2 > frameNumber_) drawn[id.layer] += t.allocBytes;
+    for (std::uint8_t layer = 0; layer < kMeshLayers; ++layer)
+        limit[layer] = std::min(budget[layer], std::max(kLayerFloorBytes, 3 * drawn[layer]));
+    const auto over = [&](std::uint8_t layer) { return tiles_.size() > keep || layerBytes_[layer] > limit[layer]; };
+    struct Candidate { bool far; double distance; TileId id; };
+    std::vector<Candidate> order;
     for (const auto& [id, t] : tiles_)
-        if (!pinned_.count(id) && !tileFades_.retains(id) && t.lastFrame + 2 <= frameNumber_) order.push_back({t.lastFrame, id});
-    std::sort(order.begin(), order.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
-    for (const auto& [frame, id] : order) {
-        if (!anyOver()) break;
-        if (!over(id.layer)) continue;   // this layer is within count and bytes: keep its tiles
-        auto it = tiles_.find(id);
-        layerBytes_[id.layer] -= std::min<std::size_t>(layerBytes_[id.layer], it->second.allocBytes);
-        out.push_back({id, static_cast<std::size_t>(it->second.allocBytes)});
+        if (!pinned_.count(id) && !tileFades_.retains(id) && t.lastFrame + 2 <= frameNumber_) {
+            const double d = distance(id);
+            order.push_back({d > kFarHalfScreens || levelFar(id), d, id});
+        }
+    if (order.empty()) return out;
+    std::sort(order.begin(), order.end(), [](const Candidate& a, const Candidate& b) {
+        return a.far != b.far ? a.far : a.distance > b.distance;   // far tiles first, then farthest first
+    });
+    for (const auto& c : order) {
+        if (!c.far && !over(c.id.layer)) continue;   // near tile in a layer within count and bytes: keep it
+        auto it = tiles_.find(c.id);
+        layerBytes_[c.id.layer] -= std::min<std::size_t>(layerBytes_[c.id.layer], it->second.allocBytes);
+        out.push_back({c.id, static_cast<std::size_t>(it->second.allocBytes), c.far});
         retire(it->second.buffer, it->second.memory, it->second.lastFrame);
         tiles_.erase(it);
     }
+    return out;
+}
+
+VkRenderer::Trimmed VkRenderer::trimMemory(bool all) {
+    Trimmed out;
+    if (!device_) return out;
+    vkDeviceWaitIdle(device_);   // nothing recorded may still use a buffer, atlas page or descriptor
+    for (auto it = tiles_.begin(); it != tiles_.end();) {
+        if (!all && pinned_.count(it->first)) { ++it; continue; }
+        layerBytes_[it->first.layer] -= std::min<std::size_t>(layerBytes_[it->first.layer], it->second.allocBytes);
+        out.tileBytes += it->second.allocBytes; ++out.tiles;
+        retire(it->second.buffer, it->second.memory, it->second.lastFrame);
+        it = tiles_.erase(it);
+    }
+    if (all) pinned_.clear();
+    for (auto& kept : layerRetained_) kept.clear();   // fade-out copies must not name dropped tiles
+    destroyRetired(true);
+    if (labels_) { const auto l = labels_->trim(); out.atlasPages = l.pages; out.atlasBytes = l.bytes; out.glyphs = l.glyphs; }
+    labelRetry_ = true;   // the next frame lays labels out again from scratch
     return out;
 }
 

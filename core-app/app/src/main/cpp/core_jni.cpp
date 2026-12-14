@@ -47,6 +47,11 @@ extern "C" JNIEXPORT void JNICALL Java_com_iosmaps_core_NativeCore_networkChange
     iosmaps::core::networkChanged();
 }
 
+// Purpose: Android onTrimMemory level -> core (memory list item 2). Contract: records the level only; render thread frees.
+extern "C" JNIEXPORT void JNICALL Java_com_iosmaps_core_NativeCore_trimMemory(JNIEnv*, jobject, jint level) {
+    iosmaps::core::trimMemory(level);
+}
+
 extern "C" JNIEXPORT void JNICALL Java_com_iosmaps_core_NativeCore_setResumed(JNIEnv*, jobject, jboolean resumed) {
     iosmaps::core::setResumed(resumed == JNI_TRUE);
 }
