@@ -216,7 +216,7 @@ struct BitmapLock {
     }
     ~BitmapLock(){if(data)AndroidBitmap_unlockPixels(env,bitmap);}
 };
-void rasterGlyph(JNIEnv* e,float stretch,PositionedGlyph glyph,int bucket,Word& image){
+void rasterGlyph(JNIEnv* e,float stretch,PositionedGlyph glyph,int bucket,Word& image,SdfScratch& sdf){
     if(rasterPadding==0)throw std::runtime_error("glyph renderer not configured");
     const int ss=4; // VectorKit24B156 LabelManagerC2,0x1b68a8204 stores4 at renderer+0x68.
     auto packet=e->CallStaticObjectMethod(platform,glyphMethod,int(glyph.font),int(glyph.id),bucket,stretch,ss,rasterPadding);
@@ -245,8 +245,10 @@ void rasterGlyph(JNIEnv* e,float stretch,PositionedGlyph glyph,int bucket,Word& 
         // Same initializer exponent and truncation as VectorKit call_once proxy0x1b754e060.
         static const auto gamma=[](){std::array<std::uint8_t,256> table{};float exponent;const std::uint32_t raw=0x3f0e38e4;std::memcpy(&exponent,&raw,4);
             for(unsigned i=0;i<256;++i)table[i]=std::uint8_t(std::pow(float(i)*(1.f/255.f),exponent)*255.f);return table;}();
-        image.channels=2;image.pixels=glyphSdf(static_cast<const std::uint8_t*>(coverage.data),coverage.info.stride,
+        const auto before=sdf.distance.capacity();
+        image.channels=2;image.pixels=glyphSdf(sdf,static_cast<const std::uint8_t*>(coverage.data),coverage.info.stride,
             static_cast<const std::uint8_t*>(supersampled.data),supersampled.info.stride,image.width,image.height,ss,rasterPadding,gamma);
+        if(sdf.distance.capacity()>before)diag::log("glyph sdf scratch grew px=%zu",sdf.distance.capacity()); // grow-only, rare
     }
     ++rasterCount;
 }
@@ -257,10 +259,11 @@ void rasterGlyph(JNIEnv* e,float stretch,PositionedGlyph glyph,int bucket,Word& 
 struct GlyphWorker {
     struct Job { std::shared_ptr<GlyphCell> cell;float stretch;PositionedGlyph glyph;int bucket; };
     std::mutex mutex;std::condition_variable wake;std::deque<Job> jobs;
+    SdfScratch sdf; // reused by every glyph on this one thread, as VectorKit keeps its SDF buffers on the renderer
     GlyphWorker(){std::thread([this]{Environment attachment;auto* e=attachment.env;
         for(;;){Job job;{std::unique_lock<std::mutex> guard(mutex);wake.wait(guard,[&]{return !jobs.empty();});job=std::move(jobs.front());jobs.pop_front();}
             if(e->PushLocalFrame(16)!=JNI_OK){if(e->ExceptionCheck())e->ExceptionClear();job.cell->state.store(2,std::memory_order_release);textRasterReady();continue;}
-            try{rasterGlyph(e,job.stretch,job.glyph,job.bucket,job.cell->image);job.cell->state.store(1,std::memory_order_release);}
+            try{rasterGlyph(e,job.stretch,job.glyph,job.bucket,job.cell->image,sdf);job.cell->state.store(1,std::memory_order_release);}
             catch(const std::exception& failure){if(e->ExceptionCheck()){e->ExceptionDescribe();e->ExceptionClear();}
                 diag::log("glyph raster failed bucket=%d reason=%s",job.bucket,failure.what());job.cell->state.store(2,std::memory_order_release);}
             e->PopLocalFrame(nullptr);textRasterReady();

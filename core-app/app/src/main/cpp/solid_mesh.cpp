@@ -8,9 +8,43 @@
 #include <algorithm>
 #include <cmath>
 #include <climits>
+#include <cstring>
 #include <memory>
+#include <vector>
 
 namespace iosmaps::core {
+namespace {
+// Purpose: give libtess2 one reusable memory pool per local worker. libtess2 builds fresh edge/vertex/face/dict/region
+// buckets (about 0.2 MB) for every tessTesselate and frees them after, which was 2.7-4.9 GB of malloc churn per tour.
+// VectorKit 24B156 triangulates roofs with geo::Triangulator nodes from a geo::Pool slab allocator for the same reason;
+// we keep libtess2's NONZERO output and only route its memory through a pool (libtess2 Example/example.c's USE_POOL
+// pattern: free does nothing, the pool is reset between polygons). Blocks are kept and reused, never returned.
+// Invocation: buildSolidMesh on each local worker thread (thread_local). Contract: reset only when no tesselator is live.
+// Verification: Actions mesh/content/style checks (same roofs), heapprofd tour (CreateBucket churn gone).
+class TessPool {
+public:
+    TESSalloc alloc() { TESSalloc a{};a.memalloc=&TessPool::take;a.memrealloc=&TessPool::grow;a.memfree=&TessPool::drop;a.userData=this;return a; }
+    void reset() { block_=0;used_=0; }
+private:
+    static constexpr std::size_t kHeader=16,kBlock=256*1024;
+    struct Block { std::unique_ptr<unsigned char[]> data;std::size_t size; };
+    std::vector<Block> blocks_;std::size_t block_=0,used_=0;
+    void* allocate(std::size_t size) {
+        const std::size_t need=kHeader+((size+15)&~std::size_t{15});
+        while(block_<blocks_.size()&&used_+need>blocks_[block_].size){++block_;used_=0;}
+        if(block_==blocks_.size()){const auto bytes=std::max(kBlock,need);blocks_.push_back({std::unique_ptr<unsigned char[]>(new unsigned char[bytes]),bytes});used_=0;}
+        auto* at=blocks_[block_].data.get()+used_;used_+=need;
+        std::memcpy(at,&size,sizeof size);return at+kHeader;
+    }
+    static void* take(void* self,unsigned int size) { return static_cast<TessPool*>(self)->allocate(size); }
+    static void* grow(void* self,void* old,unsigned int size) {
+        void* fresh=static_cast<TessPool*>(self)->allocate(size);
+        if(old){std::size_t before;std::memcpy(&before,static_cast<unsigned char*>(old)-kHeader,sizeof before);std::memcpy(fresh,old,std::min<std::size_t>(before,size));}
+        return fresh;
+    }
+    static void drop(void*,void*) {}
+};
+}
 SolidMesh buildSolidMesh(const iosmaps::BuildingTopology& t,const float quant[4]) {
     SolidMesh out;if(t.stream.empty())return out;
     if(t.xyScaleBits<1||t.xyScaleBits>32||t.zScaleBits<1||t.zScaleBits>32||t.zMax<=t.zMin)
@@ -65,7 +99,9 @@ SolidMesh buildSolidMesh(const iosmaps::BuildingTopology& t,const float quant[4]
         for(const auto& part:b.parts) {
             if(!part.anyZ||part.roof<=part.ground||part.rings.empty()||part.rings.front().size()<3)continue;
             const double roof=(double(part.roof)-b.ground)*metres;
-            std::unique_ptr<TESStesselator,decltype(&tessDeleteTess)> tess(tessNewTess(nullptr),tessDeleteTess);
+            thread_local TessPool pool;pool.reset(); // previous roof's tesselator is already deleted
+            auto alloc=pool.alloc();
+            std::unique_ptr<TESStesselator,decltype(&tessDeleteTess)> tess(tessNewTess(&alloc),tessDeleteTess);
             if(!tess)throw DecodeError("roof tessellator allocation");
             for(const auto& ring:part.rings)if(ring.size()>=3)tessAddContour(tess.get(),2,ring.data(),sizeof(Point),static_cast<int>(ring.size()));
             const TESSreal normal[]={0,0,1};

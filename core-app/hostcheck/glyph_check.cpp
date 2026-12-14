@@ -4,6 +4,7 @@
 #include "glyph_policy.hpp"
 #include "glyph_sdf.hpp"
 #include "label_slots.hpp"
+#include <cmath>
 #include <iostream>
 #include <stdexcept>
 using namespace iosmaps::core;
@@ -55,11 +56,23 @@ int main(){try{
     for(int y=0;y<height;++y)for(int x=0;x<width;++x)low[y*lowStride+x]=(x>=4&&x<12&&y>=2&&y<6)?255:0;
     for(int y=0;y<height*ss;++y)for(int x=0;x<width*ss;++x)high[y*highStride+x]=(x>=4*ss&&x<12*ss&&y>=2*ss&&y<6*ss)?255:0;
     std::array<std::uint8_t,256> gamma{};for(unsigned i=0;i<256;++i)gamma[i]=std::uint8_t(i);
-    auto image=glyphSdf(low.data(),lowStride,high.data(),highStride,width,height,ss,pad,gamma);
+    // VectorKit _hypotCache as shipped: exact entries, plus the diagonal slot that the next row overwrites (a+1).
+    require(sdfSeedDistance(4,3,0)==5.f&&sdfSeedDistance(3,3,0)==4.f&&sdfSeedDistance(0,0,0)==1.f&&
+        sdfSeedDistance(255,255,0)==std::sqrt(float(2*255*255))&&sdfSeedDistance(300,0,0)==300.f,"VectorKit hypot table");
+    // Scratch reuse: a larger glyph first must not change a later smaller glyph's bytes.
+    SdfScratch scratch;{std::vector<std::uint8_t> big((width*2)*(height*2),0),bigHigh((width*2*ss)*(height*2*ss),255);
+        glyphSdf(scratch,big.data(),width*2,bigHigh.data(),width*2*ss,width*2,height*2,ss,pad,gamma);}
+    const auto capacity=scratch.distance.capacity();
+    auto image=glyphSdf(scratch,low.data(),lowStride,high.data(),highStride,width,height,ss,pad,gamma);
+    SdfScratch fresh;
+    require(image==glyphSdf(fresh,low.data(),lowStride,high.data(),highStride,width,height,ss,pad,gamma),"SDF scratch reuse");
+    require(scratch.distance.capacity()==capacity,"SDF scratch reallocated for a smaller glyph");
     require(image.size()==width*height*2,"RG8 size");
     const auto sample=[&](int x,int y,int c){return image[(y*width+x)*2+c];};
     require(sample(8,4,0)==255&&sample(0,0,0)==0,"coverage channel or stride");
     require(sample(8,4,1)>127&&sample(0,0,1)==0,"SDF inside sign or clamp");
     require(sample(2,4,1)<sample(3,4,1)&&sample(3,4,1)<sample(4,4,1),"SDF outside-to-inside ordering");
-    std::cout<<"glyph policy/SDF: buckets, shared identity, MRU,256/1023/200/500, slot callbacks, RG8/stride/sign/clamp passed\n";return 0;
+    // Edge at supersample x=16: block averages -5.5,-1.5,+1.5 px -> (int)(v*127.5/8+127.5).
+    require(sample(2,4,1)==39&&sample(3,4,1)==103&&sample(4,4,1)==151,"VectorKit SDF block average/truncation");
+    std::cout<<"glyph policy/SDF: buckets, shared identity, MRU,256/1023/200/500, slot callbacks, RG8/stride/sign/clamp, VectorKit hypot/average, scratch reuse passed\n";return 0;
 }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}

@@ -27,6 +27,22 @@ internal object PlatformGlyphs {
     private val colour = ConcurrentHashMap<Int, Boolean>()
     private data class Glyph(val font: Int, val id: Int, val x: Float, val y: Float)
     private data class Run(val start: Int, val count: Int, val level: Int)
+    /** Grow-only bitmaps that one raster thread draws every glyph into (VectorKit renders into renderer-owned
+     * buffers the same way), so a glyph no longer allocates two fresh bitmaps. ThreadLocal: the native glyph worker
+     * and a test thread never share one. */
+    private class RasterTargets { var alpha: Bitmap?=null;var colour: Bitmap?=null;var high: Bitmap?=null }
+    private val targets=ThreadLocal.withInitial { RasterTargets() }
+    private fun target(current: Bitmap?,width: Int,height: Int,config: Bitmap.Config): Bitmap {
+        val bytes=width.toLong()*height*(if(config==Bitmap.Config.ARGB_8888) 4 else 1)
+        val bitmap=if(current!=null&&current.allocationByteCount>=bytes) {
+            try { current.reconfigure(width,height,config);current }
+            catch(tooSmall: IllegalArgumentException) { current.recycle();Bitmap.createBitmap(width,height,config) } // row padding
+        } else {
+            current?.recycle()
+            Bitmap.createBitmap(width,height,config) // grows to the largest glyph seen on this thread, then stays
+        }
+        bitmap.eraseColor(Color.TRANSPARENT);return bitmap
+    }
 
     /** Purpose: honour source-authored paragraphs before shaping, including VectorKit's U+001E.
      * Invocation: tile-worker shape. Contract: one Bidi paragraph per source segment; each segment is
@@ -78,8 +94,8 @@ internal object PlatformGlyphs {
     }
 
     /** Purpose: render a single glyph at an iOS-selected bucket; both masks are FILL renders of the same glyph.
-     * Invocation: native glyph worker, not UI/render threads. Contract: return live bitmap buffers for one native
-     * interleave/SDF operation; caller closes them after native locks are released. No per-word pixel storage.
+     * Invocation: native glyph worker, not UI/render threads. Contract: return this thread's reused bitmap buffers for
+     * one native interleave/SDF operation; they are overwritten by the next raster on the same thread. No per-word pixel storage.
      * Supersample/padding are explicit renderer parameters from the source-verified configuration.
      * Verification: Actions glyph masks/SDF test, actual shared glyph raster counters and colour-glyph tour. */
     fun raster(fontId: Int, glyphId: Int, bucket: Int, stretch: Float, supersample: Int, padding: Int): GlyphBitmap {
@@ -94,21 +110,21 @@ internal object PlatformGlyphs {
         val height=maxOf(1,ceil(bounds.bottom).toInt()-top+padding)
         require(width<=1022&&height<=512)
         val colored=colour.computeIfAbsent(fontId) { hasColourTables(font) }
-        val low=Bitmap.createBitmap(width,height,if(colored) Bitmap.Config.ARGB_8888 else Bitmap.Config.ALPHA_8)
+        val reuse=targets.get()
+        val low=if(colored) target(reuse.colour,width,height,Bitmap.Config.ARGB_8888).also { reuse.colour=it }
+            else target(reuse.alpha,width,height,Bitmap.Config.ALPHA_8).also { reuse.alpha=it }
         var high: Bitmap?=null
-        try {
-            val ids=intArrayOf(glyphId);val xy=floatArrayOf(-left.toFloat(),-top.toFloat())
-            Canvas(low).drawGlyphs(ids,0,xy,0,1,font,paint)
-            if(!colored) {
-                val supersampled=Bitmap.createBitmap(width*supersample,height*supersample,Bitmap.Config.ALPHA_8)
-                high=supersampled
-                Canvas(supersampled).apply {
-                    scale(supersample.toFloat(),supersample.toFloat())
-                    drawGlyphs(ids,0,xy,0,1,font,paint)
-                }
+        val ids=intArrayOf(glyphId);val xy=floatArrayOf(-left.toFloat(),-top.toFloat())
+        Canvas(low).drawGlyphs(ids,0,xy,0,1,font,paint)
+        if(!colored) {
+            val supersampled=target(reuse.high,width*supersample,height*supersample,Bitmap.Config.ALPHA_8).also { reuse.high=it }
+            high=supersampled
+            Canvas(supersampled).apply {
+                scale(supersample.toFloat(),supersample.toFloat())
+                drawGlyphs(ids,0,xy,0,1,font,paint)
             }
-            return GlyphBitmap(low,high,floatArrayOf(advance,left.toFloat(),top.toFloat(),bucket.toFloat(),padding.toFloat(),supersample.toFloat()))
-        } catch(failure: Exception) { low.recycle();high?.recycle();throw failure }
+        }
+        return GlyphBitmap(low,high,floatArrayOf(advance,left.toFloat(),top.toFloat(),bucket.toFloat(),padding.toFloat(),supersample.toFloat()))
     }
 
     // OpenType font directory, including TTC offsets; table tags identify colour data without filename heuristics.
@@ -130,9 +146,9 @@ internal object PlatformGlyphs {
     }
 }
 
-/** Direct bitmap-buffer ownership across JNI. Invocation: glyph worker.
- * Contract: native locks/read only until close; deterministic recycling after the single native output write.
- * Verification: Actions stride/pixel/SDF assertions and app glyph pipeline. */
+/** Direct bitmap-buffer view across JNI. Invocation: glyph worker.
+ * Contract: native locks/reads only until close; the bitmaps belong to the raster thread's reused targets, so close
+ * releases nothing and the next raster on that thread redraws them. Verification: Actions stride/pixel/SDF assertions. */
 internal class GlyphBitmap(@JvmField val low: Bitmap,@JvmField val high: Bitmap?,@JvmField val metrics: FloatArray) : AutoCloseable {
-    override fun close() { low.recycle();high?.recycle() }
+    override fun close() {}
 }
