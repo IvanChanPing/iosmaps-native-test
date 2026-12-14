@@ -17,6 +17,45 @@ internal object SourceLineBreaks {
     private val japaneseFollowing = "\u0021\uff70\u201d\u3049\u0025\uff9e\uff09\u3063\u0029\uff9f\u3015\u3083\u002c\u3001\uff3d\u3085\u002e\u3002\uff5d\u3087\u003f\uff0c\u3009\u308e\u005d\uff0e\u300b\u30a1\u007d\u30fb\u300d\u30a3\uff61\uff1a\u300f\u30a5\uff63\uff1b\u3011\u30a7\uff64\uff1f\u00b0\u30a9\uff65\uff01\u2032\u30c3\uff67\u309b\u2033\u30e3\uff68\u309c\u2103\u30e5\uff69\u30fd\uffe0\u30e7\uff6a\u30fe\uff05\u30ee\uff6b\u309d\u2030\u30f5\uff6c\u309e\u3041\u30f6\uff6d\u3005\u3043\uff6e\u30fc\u3045\uff6f\u2019\u3047"
     private val otherFollowing = "\u0026\u002d\u002f\u2010\u2013\u2014"
     fun paragraphs(text: String): List<String> = text.split('\u001e','\n')
+    /** Purpose: VectorKit point-caption wrapping (HorizontalTextLabelPart::breakLine 0x1b69c80b8 + mergeWordsToLines
+     * 0x1b69c89fc). Words split at whitespace (flag bit8); a word starting with a "following" character (flag bit2 clear,
+     * e.g. & - /) joins the previous word. Lines take words greedily while the span from the line's first word start
+     * to the current word end stays <= limit, but a line shorter than 4 never breaks; then the smallest limit in
+     * [3, limit-1] that keeps the same line count is used, which balances the lines.
+     * Contract: units are UTF-16 characters (iOS counts glyphs; identical for unligated Latin text); neutral mode 0;
+     * right-to-left paragraphs are left unwrapped here (iOS reverses word order first; not ported).
+     * Verification: Actions TextContractTest fixtures from the iOS reference screenshot ("230 Fifth / Rooftop Bar"). */
+    fun wrap(paragraph: String, limit: Int): List<String> {
+        if(limit<=0||paragraph.length<=limit||java.text.Bidi.requiresBidi(paragraph.toCharArray(),0,paragraph.length)) return listOf(paragraph)
+        val starts=ArrayList<Int>();val counts=ArrayList<Int>();var start=0;var count=0
+        for(i in paragraph.indices) {
+            if(flags(paragraph[i],null,0) and 8!=0) { starts.add(start);counts.add(count);start=i+1;count=0 } else ++count
+        }
+        if(count!=0) { starts.add(start);counts.add(count) }
+        for(k in 1 until starts.size) if(counts[k]!=0&&flags(paragraph[starts[k]],null,0) and 2==0) {
+            counts[k-1]=starts[k]+counts[k]-starts[k-1];counts[k]=0
+        }
+        val words=starts.indices.filter { counts[it]!=0 }.map { intArrayOf(starts[it],starts[it]+counts[it]) }
+        if(words.isEmpty()) return listOf(paragraph)
+        fun lines(max: Int): List<IntArray> {
+            val out=ArrayList<IntArray>();var i=0
+            while(i<words.size) {
+                var end=words.size;var previous=0
+                for(j in i until words.size) {
+                    val length=words[j][1]-words[i][0]
+                    if((previous>=4||previous==0)&&length>max) { end=j;break }
+                    previous=length
+                }
+                val last=maxOf(i,end-1);out.add(intArrayOf(words[i][0],words[last][1]));i=last+1
+            }
+            return out
+        }
+        var best=lines(limit)
+        if(best.size>1) { var low=3;var high=limit-1
+            while(low<=high) { val mid=(low+high) ushr 1;val tried=lines(mid)
+                if(tried.size<=best.size) { best=tried;high=mid-1 } else low=mid+1 } }
+        return best.map { paragraph.substring(it[0],it[1]) }
+    }
     fun flags(character: Char, previous: Char?, mode: Int): Int {
         val leading=when(mode) { 1 -> simplifiedLeading; 2 -> japaneseLeading; 3 -> traditionalLeading; else -> "" }
         val following=when(mode) { 1 -> simplifiedFollowing; 2 -> japaneseFollowing; 3 -> traditionalFollowing; else -> otherFollowing }

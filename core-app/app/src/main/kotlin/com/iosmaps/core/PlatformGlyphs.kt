@@ -49,9 +49,10 @@ internal object PlatformGlyphs {
      * centred in the widest advance, with shared line metrics and baseline-relative glyph positions.
      * No invented wrap width or line-count limit. Visual: authored caption lines stay together around
      * one anchor. Verification: Actions paragraph/Bidi/colour-glyph metadata assertions. */
-    fun shape(text: String, paint: Paint): ByteBuffer? {
+    fun shape(text: String, paint: Paint, wrap: Int = 0): ByteBuffer? {
         if(text.isEmpty()) return null
-        val paragraphs=SourceLineBreaks.paragraphs(text)
+        // Authored U+001E paragraphs first, then VectorKit's caption wrapping inside each (wrap glyph limit, 0 = none).
+        val paragraphs=SourceLineBreaks.paragraphs(text).flatMap { SourceLineBreaks.wrap(it,wrap) }
         val glyphs=ArrayList<Glyph>();val widths=FloatArray(paragraphs.size);val starts=IntArray(paragraphs.size)
         var ascent=paint.fontMetrics.ascent;var descent=paint.fontMetrics.descent
         for((line,paragraph) in paragraphs.withIndex()) {

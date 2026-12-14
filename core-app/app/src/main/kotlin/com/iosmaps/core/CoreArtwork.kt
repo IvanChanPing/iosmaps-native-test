@@ -13,7 +13,7 @@ import org.json.JSONObject
  * Verification: Actions metadata/type/PNG identity checks and actual POI tour captures. */
 internal object CoreArtwork {
     private data class Row(val x: Int, val y: Int, val width: Int, val height: Int, val visual: Float)
-    private data class Atlas(val bitmap: Bitmap, val rows: Map<Int, Row>)
+    private data class Atlas(val bitmap: Bitmap, val rows: Map<Int, Row>, val textColours: Map<Int, IntArray>)
     @Volatile private var atlas: Atlas? = null // publish immutable bitmap/table together to the independent raster worker
 
     /** Purpose: bounded asset loading only; integrity is checked by core_artwork_check.py before packaging.
@@ -32,11 +32,19 @@ internal object CoreArtwork {
         val metadata = JSONObject(readAsset(assets, "poi-ios-light-style.json").toString(Charsets.UTF_8))
         require(metadata.getInt("raster_scale") == 2 && metadata.getJSONArray("omitted_types").length() == 0)
         val visual = HashMap<Int, Float>()
+        // Per-icon caption ink from Apple's icon pack (core_poi_text_colours.py): [source5, source6] ARGB, 0 = none.
+        val textColours = HashMap<Int, IntArray>()
         val records = metadata.getJSONArray("records")
         require(records.length() == 365)
         for (i in 0 until records.length()) {
             val r = records.getJSONObject(i)
             require(visual.put(r.getInt("type"), r.getDouble("visual_points").toFloat()) == null)
+            val ink = r.optJSONArray("icon_text_rgba")
+            textColours[r.getInt("type")] = IntArray(2) { source ->
+                val c = ink?.optJSONArray(source) ?: return@IntArray 0
+                require(c.length() == 4)
+                (c.getInt(3) shl 24) or (c.getInt(0) shl 16) or (c.getInt(1) shl 8) or c.getInt(2)
+            }
         }
         val image = requireNotNull(BitmapFactory.decodeByteArray(pixels, 0, pixels.size,
             BitmapFactory.Options().apply { inScaled = false })) { "artwork PNG" }
@@ -56,7 +64,7 @@ internal object CoreArtwork {
                 }
                 require(input.read() == -1 && found.containsKey(-1))
             }
-            atlas = Atlas(image, found)
+            atlas = Atlas(image, found, textColours)
         } catch (failure: Exception) {
             image.recycle()
             throw failure
@@ -66,6 +74,13 @@ internal object CoreArtwork {
     private fun row(type: Int): Row {
         val source = requireNotNull(atlas) { "artwork not initialized" }
         return requireNotNull(source.rows[type] ?: source.rows[-1])
+    }
+
+    /** iOS iconPackColor input for the icon this type draws (same generic fallback as the artwork).
+     * Invocation: native look-cache miss for POI captions. Contract: [LabelColorSource 5, 6] as ARGB, 0 = no colour. */
+    fun textColours(type: Int): IntArray {
+        val source = requireNotNull(atlas) { "artwork not initialized" }
+        return (source.textColours[type] ?: requireNotNull(source.textColours[-1])).copyOf()
     }
 
     /** Canonical metrics retain the shadow crop; advance carries the visible badge diameter at2x for collision. */

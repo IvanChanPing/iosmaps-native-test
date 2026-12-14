@@ -34,12 +34,14 @@ internal object MapTextPlatform {
     @JvmStatic fun appearance(style: Int,attrs: IntArray,type: Int,rank: Int,kind: Int = 0): ByteBuffer {
         worker();return book.resolve(style,attrs,type,rank,kind == 4)
     }
+    /** POI caption ink sources from the icon (VectorKit iconPackColor); [source5, source6] ARGB, 0 = none. */
+    @JvmStatic fun iconTextColours(type: Int): IntArray { worker();return CoreArtwork.textColours(type) }
     @JvmStatic fun shieldStyle(payload: String): ByteBuffer? { worker();return CoreShields.recipe(payload) }
     /** Purpose: shape once per live font/width/case/tracking-bucket key; metadata only.
      * Invocation: tile workers. Contract: canonical32px outlines, source-point optical tracking exactly
      * once in Paint; integer neighbours are interpolated by the renderer without platform work on zoom.
      * Visual: source-size spacing, no extra glyph rasters. Verification: Actions Bidi/tracking/font fixtures. */
-    @JvmStatic fun shape(font: Int,stretch: Float,source: String,uppercase: Boolean,pointBucket: Int=12): ByteBuffer? {
+    @JvmStatic fun shape(font: Int,stretch: Float,source: String,uppercase: Boolean,pointBucket: Int=12,wrap: Int=0): ByteBuffer? {
         worker();val text=if(uppercase) source.uppercase(java.util.Locale.ROOT) else source
         if(text.isEmpty()) return null
         val face=if(font>=10000) LabelAppearanceBook.Face(CoreShields.face(font),1f) else book.face(font)
@@ -47,7 +49,7 @@ internal object MapTextPlatform {
             typeface=face.typeface;textSize=32f;textScaleX=stretch;color=Color.WHITE
             letterSpacing=if(font>=10000) 0f else SfProTracking.em(pointBucket.toFloat())
         }
-        return PlatformGlyphs.shape(text,paint)
+        return PlatformGlyphs.shape(text,paint,wrap)
     }
     /** Raster-worker boundary: FILL bitmaps, no stroked halo or Java pixel-array copies.
      * Native locks both buffers, writes RG8 once, then closes the owner. Font/glyph identity owns the

@@ -2,6 +2,7 @@
 #include "diag.hpp"
 #include "core.hpp"
 #include "glyph_sdf.hpp"
+#include "label_colour.hpp"
 #include <android/bitmap.h>
 #include <condition_variable>
 #include <deque>
@@ -21,12 +22,12 @@ namespace iosmaps::core {
 namespace {
 JavaVM* vm=nullptr; jclass platform=nullptr;jobject textAssets=nullptr;
 jmethodID bootMethod=nullptr,appearanceMethod=nullptr,rasterMethod=nullptr,shieldMethod=nullptr;
-jmethodID shapeMethod=nullptr,glyphMethod=nullptr,bitmapClose=nullptr;
+jmethodID shapeMethod=nullptr,glyphMethod=nullptr,bitmapClose=nullptr,iconColourMethod=nullptr;
 jfieldID bitmapLow=nullptr,bitmapHigh=nullptr,bitmapMetrics=nullptr;
 int sourceStyleCount=0;
 int rasterPadding=0;
 std::atomic<std::size_t> rasterCount{0};
-std::atomic<std::size_t> wordCount{0},artworkCount{0},lookCount{0},retainedBytes{0};
+std::atomic<std::size_t> wordCount{0},artworkCount{0},lookCount{0},retainedBytes{0},iconInkRows{0};
 struct Environment {
     JNIEnv* env=nullptr;bool attached=false;
     Environment(){if(vm->GetEnv(reinterpret_cast<void**>(&env),JNI_VERSION_1_6)!=JNI_OK){
@@ -83,9 +84,9 @@ struct Runs {
     }
 } runs;
 
-std::shared_ptr<const Word> shapeRun(JNIEnv* e,const std::string& key,int font,float stretch,const std::string& text,bool upper,int pointBucket,bool& made){
+std::shared_ptr<const Word> shapeRun(JNIEnv* e,const std::string& key,int font,float stretch,const std::string& text,bool upper,int pointBucket,int wrap,bool& made){
     return runs.get(key,[&]()->std::shared_ptr<const Word>{
-        auto input=managed(e,text);auto packet=e->CallStaticObjectMethod(platform,shapeMethod,font,stretch,input,upper?JNI_TRUE:JNI_FALSE,pointBucket);
+        auto input=managed(e,text);auto packet=e->CallStaticObjectMethod(platform,shapeMethod,font,stretch,input,upper?JNI_TRUE:JNI_FALSE,pointBucket,wrap);
         e->DeleteLocalRef(input);checked(e,"platform shape run");if(!packet)return {};
         const auto size=e->GetDirectBufferCapacity(packet);const auto* data=static_cast<const std::uint8_t*>(e->GetDirectBufferAddress(packet));
         if(!data||size<32)throw std::runtime_error("run metadata header");
@@ -121,9 +122,9 @@ std::shared_ptr<const ShieldRecipe> shieldRecipe(JNIEnv* e,const std::string& pa
 }
 std::uint32_t bits(float f){std::uint32_t v;std::memcpy(&v,&f,4);return v;}
 // Case and optical point bucket belong to the run key; only its worker producer enters Kotlin.
-std::shared_ptr<const Word> word(JNIEnv* e,int font,float stretch,const std::string& text,int kind,bool& made,bool uppercase,int pointBucket){
-    const std::string key=std::to_string(kind)+":"+std::to_string(font)+":"+std::to_string(bits(stretch))+":"+std::to_string(pointBucket)+":"+(uppercase?"upper:":"source:")+text;
-    if(kind==0)return shapeRun(e,key,font,stretch,text,uppercase,pointBucket,made);
+std::shared_ptr<const Word> word(JNIEnv* e,int font,float stretch,const std::string& text,int kind,bool& made,bool uppercase,int pointBucket,int wrap=0){
+    const std::string key=std::to_string(kind)+":"+std::to_string(font)+":"+std::to_string(bits(stretch))+":"+std::to_string(pointBucket)+":w"+std::to_string(wrap)+":"+(uppercase?"upper:":"source:")+text;
+    if(kind==0)return shapeRun(e,key,font,stretch,text,uppercase,pointBucket,wrap,made);
     return artworkImages.get(key,[&]()->std::shared_ptr<const Word>{
         jstring input=managed(e,text);
         jobject packet=e->CallStaticObjectMethod(platform,rasterMethod,font,stretch,input,kind,uppercase?JNI_TRUE:JNI_FALSE);e->DeleteLocalRef(input);checked(e,"platform word raster");
@@ -156,6 +157,12 @@ std::shared_ptr<const TextLooks> looks(JNIEnv* e,const style::Sheet& sheet,int s
         const auto* data=static_cast<const std::uint8_t*>(e->GetDirectBufferAddress(packet));
         if(!data||e->GetDirectBufferCapacity(packet)!=480)throw std::runtime_error("appearance packet");
         auto out=std::make_shared<TextLooks>();
+        // VectorKit PointLabelFeature::textColor: POI captions whose source (PID213) is 5/6 take the icon's ink.
+        std::array<std::uint32_t,2> iconInk{};
+        if(kind==4){auto ink=static_cast<jintArray>(e->CallStaticObjectMethod(platform,iconColourMethod,int(type)));checked(e,"icon text colours");
+            if(!ink||e->GetArrayLength(ink)!=2)throw std::runtime_error("icon text colour packet");
+            jint v[2];e->GetIntArrayRegion(ink,0,2,v);e->DeleteLocalRef(ink);checked(e,"icon text colour values");
+            iconInk={std::uint32_t(v[0]),std::uint32_t(v[1])};}
         for(unsigned z=0;z<24;++z){auto& row=(*out)[z];const auto* p=data+20*z;
             std::memcpy(&row.font,p,4);std::memcpy(&row.stretch,p+4,4);std::memcpy(&row.height,p+8,4);
             std::memcpy(&row.fill,p+12,4);std::memcpy(&row.halo,p+16,4);
@@ -164,7 +171,16 @@ std::shared_ptr<const TextLooks> looks(JNIEnv* e,const style::Sheet& sheet,int s
             // remains shared; only the threshold uses this source radius in points, not another raster.
             float radius=1.5f;const auto values=sheet.resolve(styleIndex,attrs,int(z));
             values.number(109,radius);if(!std::isfinite(radius)||radius<0)throw std::runtime_error("source halo radius");
+            const auto source=values.has(213)?values.integer(213):0u;
+            if((source==5||source==6)&&iconInk[source-5]){float shift=0;values.number(482,shift);
+                if(!std::isfinite(shift))throw std::runtime_error("label colour shift");
+                row.fill=iosIconTextColour(iconInk[source-5],shift);++iconInkRows;}
             out->haloWidth[z]=radius;
+            // Unmatched place points keep the previous type rule (2/187); every matched style decides by PID111.
+            out->uppercase[z]=styleIndex>=0?values.integer(111)!=0:(type==2||type==187);
+            // HorizontalTextLabelPart::updateWithStyle 0x1b67c8698 <- LabelPointStyleGroup+0xc <- PID112 (0x70);
+            // 1 selects the part's default 18 glyphs (0x12), 0 disables wrapping. Point captions only (curved road text never wraps).
+            if(type!=0&&styleIndex>=0&&values.has(112)){const auto limit=values.integer(112);out->wrapGlyphs[z]=std::uint8_t(limit==1?18:std::min(limit,255u));}
         }
         e->DeleteLocalRef(packet);++lookCount;return out;
     },made);
@@ -180,13 +196,14 @@ void initTextBridge(JNIEnv* e,jobject assets){
     bootMethod=e->GetStaticMethodID(platform,"boot","(Landroid/content/res/AssetManager;)I");
     appearanceMethod=e->GetStaticMethodID(platform,"appearance","(I[IIII)Ljava/nio/ByteBuffer;");
     rasterMethod=e->GetStaticMethodID(platform,"raster","(IFLjava/lang/String;IZ)Ljava/nio/ByteBuffer;");checked(e,"text method signatures");
-    shapeMethod=e->GetStaticMethodID(platform,"shape","(IFLjava/lang/String;ZI)Ljava/nio/ByteBuffer;");
+    shapeMethod=e->GetStaticMethodID(platform,"shape","(IFLjava/lang/String;ZII)Ljava/nio/ByteBuffer;");
     glyphMethod=e->GetStaticMethodID(platform,"rasterGlyph","(IIIFII)Lcom/iosmaps/core/GlyphBitmap;");
     auto bitmapClass=e->FindClass("com/iosmaps/core/GlyphBitmap");checked(e,"glyph bitmap class");
     bitmapLow=e->GetFieldID(bitmapClass,"low","Landroid/graphics/Bitmap;");bitmapHigh=e->GetFieldID(bitmapClass,"high","Landroid/graphics/Bitmap;");
     bitmapMetrics=e->GetFieldID(bitmapClass,"metrics","[F");bitmapClose=e->GetMethodID(bitmapClass,"close","()V");
     e->DeleteLocalRef(bitmapClass);checked(e,"glyph bridge signatures");
     shieldMethod=e->GetStaticMethodID(platform,"shieldStyle","(Ljava/lang/String;)Ljava/nio/ByteBuffer;");checked(e,"shield recipe signature");
+    iconColourMethod=e->GetStaticMethodID(platform,"iconTextColours","(I)[I");checked(e,"icon text colour signature");
     textAssets=e->NewGlobalRef(assets);checked(e,"text assets reference");
 }
 void initializeTextWorker(){
@@ -297,7 +314,7 @@ std::shared_ptr<const LabelData> prepareLabels(const MeshStyle& mesh,const std::
     for(std::size_t i=0;i<mesh.labels.size();++i){const auto& source=mesh.labels[i];auto& dest=ready->labels[i];
         if(source.attrs>=mesh.attrs.size())throw std::runtime_error("label attrs range");
         const auto& attrs=mesh.attrs[source.attrs];
-        auto retain=[&](int font,float stretch,const std::string& text,int kind,bool uppercase=false,int pointBucket=12){bool made=false;auto w=word(e,font,stretch,text,kind,made,uppercase,pointBucket);
+        auto retain=[&](int font,float stretch,const std::string& text,int kind,bool uppercase=false,int pointBucket=12,int wrap=0){bool made=false;auto w=word(e,font,stretch,text,kind,made,uppercase,pointBucket,wrap);
             if(w){if(kind==0)distinct.insert(w.get());if(made){if(kind==0)++shaped;bytes+=w->pixels.size();}}return w;};
         if(source.isShield){
             const auto recipe=shieldRecipe(e,std::to_string(source.shield)+"\n"+source.text);
@@ -342,12 +359,12 @@ std::shared_ptr<const LabelData> prepareLabels(const MeshStyle& mesh,const std::
             const int last=std::clamp(int(std::floor(std::max(row.height,nextHeight))),7,23)+1;
             for(int bucket=first;bucket<=last;++bucket){
                 bool exists=false;for(const auto& v:dest.variants)if(v.font==row.font&&v.stretch==row.stretch&&v.trackingBucket==bucket){exists=true;break;}
-                if(!exists)dest.variants.push_back({row.font,row.stretch,retain(row.font,row.stretch,source.text,0,source.type==2||source.type==187,bucket),bucket});}}
+                if(!exists)dest.variants.push_back({row.font,row.stretch,retain(row.font,row.stretch,source.text,0,(*dest.looks).uppercase[z],bucket,(*dest.looks).wrapGlyphs[z]),bucket});}}
     }
     for(const auto& label:ready->labels)for(const auto& variant:label.variants)if(variant.word)distinct.insert(variant.word.get());
     ready->distinctWords=distinct.size();ready->shaped=shaped;ready->nativeBytes=bytes;
-    diag::log("text tile id=%s kind=%u labels=%zu words=%zu shaped=%zu rasterised=%zu nativeBytes=%zu shapeRunsTotal=%zu cacheLooks=%zu cacheBytes=%zu cacheArtwork=%zu styleMisses=%zu",
-        tileId.c_str(),unsigned(mesh.kind),mesh.labels.size(),distinct.size(),shaped,std::size_t(0),bytes,wordCount.load(),lookCount.load(),retainedBytes.load(),artworkCount.load(),styleMisses);
+    diag::log("text tile id=%s kind=%u labels=%zu words=%zu shaped=%zu rasterised=%zu nativeBytes=%zu shapeRunsTotal=%zu cacheLooks=%zu cacheBytes=%zu cacheArtwork=%zu styleMisses=%zu iconInkRows=%zu",
+        tileId.c_str(),unsigned(mesh.kind),mesh.labels.size(),distinct.size(),shaped,std::size_t(0),bytes,wordCount.load(),lookCount.load(),retainedBytes.load(),artworkCount.load(),styleMisses,iconInkRows.load());
     return ready;
 }
 }

@@ -85,6 +85,12 @@ class TextContractTest {
         assertEquals(0,SourceLineBreaks.flags('(',null,1) and 1)
         assertEquals(0,SourceLineBreaks.flags('\u3001',null,2) and 2)
         assertTrue(SourceLineBreaks.flags('A','\u6f22',2) and 4 != 0)
+        // VectorKit caption wrapping (breakLine/mergeWordsToLines), checked against the iOS 26 Midtown reference shot.
+        assertEquals(listOf("230 Fifth","Rooftop Bar"),SourceLineBreaks.wrap("230 Fifth Rooftop Bar",16))
+        assertEquals(listOf("Madison","Square Park"),SourceLineBreaks.wrap("Madison Square Park",18))
+        assertEquals(listOf("The Morgan","Library & Museum"),SourceLineBreaks.wrap("The Morgan Library & Museum",16))
+        assertEquals(listOf("Oscar Wilde"),SourceLineBreaks.wrap("Oscar Wilde",16))
+        assertEquals(listOf("Oscar Wilde Bar"),SourceLineBreaks.wrap("Oscar Wilde Bar",0))
         assertEquals(0,SourceLineBreaks.flags('A','\u6f22',0) and 4)
         assertEquals(listOf("A","","B"),SourceLineBreaks.paragraphs("A\u001e\u001eB"))
         val tight=metadata(requireNotNull(MapTextPlatform.shape(-1,1f,"BROADWAY",false,17)))

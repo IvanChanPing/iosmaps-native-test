@@ -45,5 +45,5 @@ for name, path in index["fonts"].items():
     checked(path, index["font_hashes"][path.rsplit("/", 1)[-1]])
 checked("poi-icons-ios-light.png", "6c63457746b277f6a4e65429b64983f27d89856e92b177d753197fabf7479356")
 checked("poi-icons-ios-light.bin", "930184179f55089d73835e31bdde3febfdb478a6b10456bf5f21d43ffed63bbb")
-checked("poi-ios-light-style.json", "654367440d6ed9713ae9497761192cd75db7862e59d35c524af70024de665790")
+checked("poi-ios-light-style.json", "f80290dc0ca7b437c9832e757d8a62cc01ccce40bdef6a079485be3058a23ac3")
 print("Apple artwork: 2673 kinds, 18 overrides, 890 selected IDs, 761 original backgrounds; hashes/crops/fonts passed")

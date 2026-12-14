@@ -3,6 +3,7 @@
 // GPU/SDF/actual text are exercised by the Android platform test and real map tour, not simulated here.
 #include "glyph_policy.hpp"
 #include "glyph_sdf.hpp"
+#include "label_colour.hpp"
 #include "label_slots.hpp"
 #include <cmath>
 #include <iostream>
@@ -74,5 +75,10 @@ int main(){try{
     require(sample(2,4,1)<sample(3,4,1)&&sample(3,4,1)<sample(4,4,1),"SDF outside-to-inside ordering");
     // Edge at supersample x=16: block averages -5.5,-1.5,+1.5 px -> (int)(v*127.5/8+127.5).
     require(sample(2,4,1)==39&&sample(3,4,1)==103&&sample(4,4,1)==151,"VectorKit SDF block average/truncation");
-    std::cout<<"glyph policy/SDF: buckets, shared identity, MRU,256/1023/200/500, slot callbacks, RG8/stride/sign/clamp, VectorKit hypot/average, scratch reuse passed\n";return 0;
+    // VectorKit iconPackColor: no shift = linear byte round trip; -15 L in HSLuv darkens food ink #de7e34 (values from
+    // an independent double-precision port of the same decompiled formulas; float may differ by a step).
+    const auto near=[](std::uint32_t a,std::uint32_t b){for(int k=0;k<32;k+=8)if(std::abs(int(a>>k&255)-int(b>>k&255))>2)return false;return true;};
+    require(near(iosIconTextColour(0xffde7e34u,0),0xffde7e32u),"icon ink identity");
+    require(near(iosIconTextColour(0xffde7e34u,-15),0xffa75d22u)&&near(iosIconTextColour(0xff4085e0u,-10),0xff326cb6u),"icon ink HSLuv lightness shift");
+    std::cout<<"glyph policy/SDF: buckets, shared identity, MRU,256/1023/200/500, slot callbacks, RG8/stride/sign/clamp, VectorKit hypot/average, scratch reuse, icon ink passed\n";return 0;
 }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}

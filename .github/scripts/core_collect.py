@@ -68,8 +68,10 @@ def collect():
     try:
         for index, (name, commands) in enumerate(scenarios.items(), 1):
             try:
+                # The Manhattan tour needs ~840-900 s on GitHub emulators (runs 49166305984 / 49199944395); 900 s cut a
+                # tour whose app CPU had dropped, so the cap leaves headroom for runner variance. Job limit stays 60 min.
                 for text, output in commands:
-                    command(text, output, timeout=900 if "am instrument" in text else 240)
+                    command(text, output, timeout=1200 if "am instrument" in text else 240)
                 outcomes[name] = {"status": "success"}
             except (RuntimeError, subprocess.TimeoutExpired) as failure:
                 outcomes[name] = {"status": "failure", "error": str(failure)}

@@ -14,7 +14,11 @@ namespace iosmaps::core {
 struct TextLook { int font=-1; float stretch=1,height=0; std::uint32_t fill=0,halo=0; };
 static_assert(sizeof(TextLook)==20,"shared appearance row ABI");
 // Halo radius stays separate from the20-byte platform row ABI; it comes from the same parsed Apple sheet.
-struct TextLooks : std::array<TextLook,24> { std::array<float,24> haloWidth{}; };
+// uppercase: VectorKit LabelTextStyleGroup::update reads PID111 (bool) per zoom into +0x6d; set on Roads-*, SubMunicipal,
+// regions and landmarks, clear on POI/water/ferry styles, matching iOS's capitalised street and neighbourhood names.
+struct TextLooks : std::array<TextLook,24> { std::array<float,24> haloWidth{}; std::array<bool,24> uppercase{};
+    // wrapGlyphs: point-caption line limit per zoom (PID112; 1 = VectorKit default 18, 0 = no wrap), see SourceLineBreaks.wrap.
+    std::array<std::uint8_t,24> wrapGlyphs{}; };
 struct PositionedGlyph { std::uint32_t font=0,id=0;float x=0,y=0; };
 struct Word {
     std::string key;
