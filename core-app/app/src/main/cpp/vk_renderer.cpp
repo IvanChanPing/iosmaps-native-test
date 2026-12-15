@@ -1,5 +1,6 @@
 // vk_renderer.cpp — see vk_renderer.hpp.
 #include "vk_renderer.hpp"
+#include "fade_pass.hpp"
 #include "diag.hpp"
 #include <algorithm>
 #include <chrono>
@@ -68,36 +69,6 @@ void colorOf(std::uint32_t argb, float out[4]) {
     out[0] = ((argb >> 16) & 255) / 255.f; out[1] = ((argb >> 8) & 255) / 255.f;
     out[2] = (argb & 255) / 255.f; out[3] = ((argb >> 24) & 255) / 255.f;
 }
-// Purpose: the map render pass: swapchain colour (cleared once, presented) plus the shared depth/stencil.
-// Invocation: createSwapchain. Contract: one subpass, dependencies on earlier frames' colour and depth/stencil.
-// Verification: Actions build and tour (same pass as before, without the removed fade-copy attachment).
-bool makeMapPass(VkDevice device,VkFormat color,VkFormat stencil,VkRenderPass& pass,std::string& error){
-    VkAttachmentDescription a[2]{};
-    a[0].format=color;a[0].samples=VK_SAMPLE_COUNT_1_BIT;a[0].loadOp=VK_ATTACHMENT_LOAD_OP_CLEAR;a[0].storeOp=VK_ATTACHMENT_STORE_OP_STORE;
-    a[0].stencilLoadOp=VK_ATTACHMENT_LOAD_OP_DONT_CARE;a[0].stencilStoreOp=VK_ATTACHMENT_STORE_OP_DONT_CARE;
-    a[0].initialLayout=VK_IMAGE_LAYOUT_UNDEFINED;a[0].finalLayout=VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
-    a[1].format=stencil;a[1].samples=VK_SAMPLE_COUNT_1_BIT;
-    a[1].loadOp=a[1].stencilLoadOp=VK_ATTACHMENT_LOAD_OP_CLEAR;
-    a[1].storeOp=a[1].stencilStoreOp=VK_ATTACHMENT_STORE_OP_DONT_CARE;
-    a[1].initialLayout=VK_IMAGE_LAYOUT_UNDEFINED;a[1].finalLayout=VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
-    VkAttachmentReference cr{0,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
-    VkAttachmentReference sr{1,VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
-    VkSubpassDescription sub{};sub.pipelineBindPoint=VK_PIPELINE_BIND_POINT_GRAPHICS;
-    sub.colorAttachmentCount=1;sub.pColorAttachments=&cr;sub.pDepthStencilAttachment=&sr;
-    VkSubpassDependency dep[2]{};
-    dep[0].srcSubpass=dep[1].srcSubpass=VK_SUBPASS_EXTERNAL;dep[0].dstSubpass=dep[1].dstSubpass=0;
-    dep[0].srcStageMask=dep[0].dstStageMask=VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-    dep[0].srcAccessMask=VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-    dep[0].dstAccessMask=VK_ACCESS_COLOR_ATTACHMENT_READ_BIT|VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-    dep[1].srcStageMask=dep[1].dstStageMask=VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT|VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
-    dep[1].srcAccessMask=VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-    dep[1].dstAccessMask=VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT|VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-    VkRenderPassCreateInfo info{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
-    info.attachmentCount=2;info.pAttachments=a;info.subpassCount=1;info.pSubpasses=&sub;info.dependencyCount=2;info.pDependencies=dep;
-    const VkResult r=vkCreateRenderPass(device,&info,nullptr,&pass);
-    if(r!=VK_SUCCESS){error=vkError("map render pass",r);return false;}
-    return true;
-}
 }  // namespace
 
 struct VkRenderer::Live { const GpuTile* tile;const DrawItem* item;VkRect2D scissor;const std::vector<DrawBatch>* batches;const DrawCullingGrid* visibility; };
@@ -114,7 +85,7 @@ VkRenderer::~VkRenderer() {
         for (auto& [id, t] : tiles_) retire(t.buffer, t.memory, 0);
         tiles_.clear();
         destroyRetired(true);   // after vkDeviceWaitIdle: nothing is in flight
-        for (VkPipeline p : {stencilPipe_, coverPipe_, linePipe_, lineMaskPipe_,solidPipe_}) if (p) vkDestroyPipeline(device_, p, nullptr);
+        for (VkPipeline p : {stencilPipe_, coverPipe_, linePipe_, lineMaskPipe_,solidPipe_,fadeSurfacePipe_}) if (p) vkDestroyPipeline(device_, p, nullptr);
         if (layout_) vkDestroyPipelineLayout(device_, layout_, nullptr);
         if (renderPass_) vkDestroyRenderPass(device_, renderPass_, nullptr);
         for (auto& f : frames_) {
@@ -426,11 +397,12 @@ bool VkRenderer::createPipelines(std::string& error) {
             dss.front = dss.back = s;
         }
         VkPipelineColorBlendAttachmentState blend{};
+        if(mode==5)claimFadeSample(dss);
         blend.colorWriteMask = mode == 0 || mode == 3 ? 0 : (VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT);
         // Apple's style colours carry alpha (state borders #b3009e at 70 %, casing 35 %): standard "over" blending.
         // Without it Vulkan writes the colour unmodified (run 48599350941: opaque magenta border). UNORM swapchain = blend in
         // encoded sRGB values. Shader output is straight RGBA; alpha itself uses ONE, preserving opaque destination alpha.
-        if (mode == 1 || mode == 2 || mode == 4) {
+        if (mode == 1 || mode == 2 || mode == 4 || mode == 5) {
             blend.blendEnable = VK_TRUE;
             blend.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
             blend.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
@@ -450,6 +422,7 @@ bool VkRenderer::createPipelines(std::string& error) {
     if (r == VK_SUCCESS) r = make(1, &coverPipe_);
     if (r == VK_SUCCESS) r = make(2, &linePipe_);
     if (r == VK_SUCCESS) r = make(3, &lineMaskPipe_);
+    if (r == VK_SUCCESS) r = make(5, &fadeSurfacePipe_);
     // Same attachment/layout ownership; only the immutable solid vertex domain and depth policy differ.
     binding.stride=sizeof(SolidVertex);
     VkVertexInputAttributeDescription solidAttrs[]={{0,0,VK_FORMAT_R16G16_SNORM,0},{1,0,VK_FORMAT_R16_SNORM,4},
@@ -835,7 +808,7 @@ VkRenderer::Result VkRenderer::drawTiles(const std::vector<DrawItem>& items, int
             push.transform[0] = t[0] * q[0]; push.transform[1] = t[1] * q[1];
             push.transform[2] = t[0] * q[2] + t[2]; push.transform[3] = t[1] * q[3] + t[3];
         };
-        const auto drawBatch = [&](const DrawBatch& b) {
+        const auto drawBatch = [&](const DrawBatch& b,bool claim=false) {
             if(b.bounded){
                 // Reuse stencil-then-bounded-cover: avoid thousands of full-tile cover rasters and offscreen draws.
                 // Bounds include one packed-position quantum plus stroke/miter and pixel rounding, in logical pixels.
@@ -852,9 +825,9 @@ VkRenderer::Result VkRenderer::drawTiles(const std::vector<DrawItem>& items, int
             const auto mode=b.kind==DrawBatch::Kind::Stencil?0:
                 b.kind==DrawBatch::Kind::Cover||b.kind==DrawBatch::Kind::LineCover?1:b.kind==DrawBatch::Kind::LineMask?3:2;
             const VkPipeline direct[]={stencilPipe_,coverPipe_,linePipe_,lineMaskPipe_};
-            const VkPipeline pipe=direct[mode];
+            const VkPipeline pipe=claim?fadeSurfacePipe_:direct[mode];
             if (pipe != bound) { vkCmdBindPipeline(f.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe); bound = pipe; }
-            colorOf(b.argb, push.color);push.color[3]*=current->item->opacity;
+            colorOf(b.argb, push.color);push.line[3]=current->item->opacity;
             const bool line = b.kind == DrawBatch::Kind::Line || b.kind == DrawBatch::Kind::LineMask || b.kind == DrawBatch::Kind::LineCover;
             // Purpose: reuse the flat shader for metre-width lane paint and source-mapped crosswalk stripes.
             // Invocation: each retained batch. Contract: tile-local width scales with its original tile, including
@@ -963,7 +936,22 @@ VkRenderer::Result VkRenderer::drawTiles(const std::vector<DrawItem>& items, int
             std::sort(run.begin(),run.end(),[](const auto& a,const auto& b){
                 if(a.second->order!=b.second->order)return a.second->order<b.second->order;
                 return a.first!=b.first?a.first<b.first:a.second<b.second;});
-            for (const auto& [l, b] : run) { use(*l); drawBatch(*b); }
+            // Purpose: avoid applying the same layer fade twice at road joins.
+            // Invocation: sorted road surfaces during a detail transition. Contract: draw each
+            // contiguous opaque-material run topmost first. Preserve intrinsic translucency and
+            // mask/cover order as boundaries. Reset stencil before returning to ordinary paint.
+            // Visual: overlapping road beds retain their colour. Verification: Vulkan pixel check.
+            const auto fadingSurface=[&](const auto& entry){
+                return pass==3 && entry.first->item->opacity<1 && entry.second->kind==DrawBatch::Kind::Line &&
+                       (entry.second->argb>>24)==255;
+            };
+            for(auto it=run.begin();it!=run.end();){
+                if(!fadingSurface(*it)){use(*it->first);drawBatch(*it->second);++it;continue;}
+                auto end=std::find_if_not(it,run.end(),fadingSurface);
+                for(auto back=end;back!=it;){--back;use(*back->first);drawBatch(*back->second,true);}
+                resetFadeSamples(f.cmd,full);
+                it=end;
+            }
         }
         // Purpose: draw whole border buildings once per retained source, after streets and before billboard names.
         // Invocation:3D frame. Contract: one existing tile buffer, depth-tested roofs/walls, no upload/style/tessellation;
@@ -982,7 +970,7 @@ VkRenderer::Result VkRenderer::drawTiles(const std::vector<DrawItem>& items, int
                 push.view[2]=static_cast<float>(l.tile->heightScale*pixelsPerMetre(l.item->id));push.view[3]=static_cast<float>(1/depthRange);
                 std::uint32_t color=0xffd8d5cfu;
                 for(const auto& b:*l.batches)if(b.kind==DrawBatch::Kind::Cover){color=b.argb;break;}
-                colorOf(color,push.color);push.color[3]=l.item->opacity;
+                colorOf(color,push.color);push.color[3]=1.f;push.line[3]=l.item->opacity;
                 if(havePush&&std::memcmp(&push,&pushed,sizeof push)==0)++stats.commandsSkipped;
                 else{vkCmdPushConstants(f.cmd,layout_,VK_SHADER_STAGE_VERTEX_BIT|VK_SHADER_STAGE_FRAGMENT_BIT,0,sizeof push,&push);pushed=push;havePush=true;++stats.pushes;}
                 for(const auto& c:l.tile->solidChunks){vkCmdDrawIndexed(f.cmd,c.count,1,c.first,static_cast<std::int32_t>(c.vertexOffset),0);++stats.batches;stats.vertices+=c.count;stats.solidTriangles+=c.count/3;}

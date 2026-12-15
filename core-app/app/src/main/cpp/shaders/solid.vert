@@ -20,5 +20,7 @@ void main() {
     p.y=p.y*pc.view.x-height*pc.line.y*pc.view.y;
     gl_Position=vec4(pc.rotation.x*p.x+pc.rotation.y*p.y,pc.rotation.z*p.x+pc.rotation.w*p.y,depth,1.0);
     float shade=dot(normal,normal)<0.001?1.08:0.62+0.22*abs(normal.y)-0.08*normal.x;
-    faceColor=vec4(clamp((rgb.a>0.5?rgb.rgb:pc.color.rgb)*shade,0.0,1.0),pc.color.a);
+    // Purpose: fade projected roofs and walls with their source, even outside the ground clip.
+    // Invocation: solid draw. Contract: depth and shading unchanged. Verification: Vulkan spill pixels.
+    faceColor=vec4(clamp((rgb.a>0.5?rgb.rgb:pc.color.rgb)*shade,0.0,1.0),pc.color.a*pc.line.w);
 }

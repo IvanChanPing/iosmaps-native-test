@@ -15,5 +15,7 @@ layout(location = 0) out vec4 outColor;
 // Visual: source-aligned alternating white bars. Verification: shader compilation and tour screenshots on Actions.
 void main() {
     if (pc.stripe.w != 0.0 && fract(stripePhase) >= 0.5) discard;
-    outColor = pc.color;
+    // Purpose: apply family opacity after stripe rejection. Invocation: every map draw.
+    // Contract: straight alpha with intrinsic material coverage. Verification: Vulkan road pixel check.
+    outColor = vec4(pc.color.rgb,pc.color.a * pc.line.w);
 }
