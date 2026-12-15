@@ -34,6 +34,15 @@ struct Environment {
         if(vm->AttachCurrentThread(&env,nullptr)!=JNI_OK)throw std::runtime_error("text JNI attach");attached=true;}}
     ~Environment(){if(attached)vm->DetachCurrentThread();}
 };
+// Purpose: avoid detaching the label worker between tiles while ART is sampling methods.
+// Invocation: first JNI use on each load, label or glyph thread, after initTextBridge.
+// Contract: each thread owns its JNIEnv. Only attachments made here detach at thread exit.
+// Tile and glyph local frames still release references after each job, including failures.
+// Verification: TourTest.sampleMainThread must reach PROFILE_END without the Build 68 abort.
+JNIEnv* workerEnv(){
+    thread_local Environment attachment;
+    return attachment.env;
+}
 void checked(JNIEnv* e,const char* operation){if(e->ExceptionCheck()){e->ExceptionDescribe();e->ExceptionClear();throw std::runtime_error(operation);}}
 jstring managed(JNIEnv* e,const std::string& value){
     const auto utf16=std::wstring_convert<std::codecvt_utf8_utf16<char16_t>,char16_t>{}.from_bytes(value);
@@ -210,7 +219,7 @@ void initTextBridge(JNIEnv* e,jobject assets){
     textAssets=e->NewGlobalRef(assets);checked(e,"text assets reference");
 }
 void initializeTextWorker(){
-    Environment attachment;auto* e=attachment.env;
+    auto* e=workerEnv();
     sourceStyleCount=e->CallStaticIntMethod(platform,bootMethod,textAssets);checked(e,"text assets initialization");
     diag::log("text engine ready styles=%d textFormat=RG8 artworkFormat=RGBA8",sourceStyleCount);
 }
@@ -280,7 +289,7 @@ struct GlyphWorker {
     struct Job { std::shared_ptr<GlyphCell> cell;float stretch;PositionedGlyph glyph;int bucket; };
     std::mutex mutex;std::condition_variable wake;std::deque<Job> jobs;
     SdfScratch sdf; // reused by every glyph on this one thread, as VectorKit keeps its SDF buffers on the renderer
-    GlyphWorker(){std::thread([this]{Environment attachment;auto* e=attachment.env;
+    GlyphWorker(){std::thread([this]{auto* e=workerEnv();
         for(;;){Job job;{std::unique_lock<std::mutex> guard(mutex);wake.wait(guard,[&]{return !jobs.empty();});job=std::move(jobs.front());jobs.pop_front();}
             if(e->PushLocalFrame(16)!=JNI_OK){if(e->ExceptionCheck())e->ExceptionClear();job.cell->state.store(2,std::memory_order_release);textRasterReady();continue;}
             try{rasterGlyph(e,job.stretch,job.glyph,job.bucket,job.cell->image,sdf);job.cell->state.store(1,std::memory_order_release);}
@@ -306,7 +315,7 @@ std::shared_ptr<const LabelData> prepareLabels(const MeshStyle& mesh,const std::
     static constexpr std::array<std::uint8_t,20> expected={0x6c,0xa4,0x2c,0x4a,0xf1,0xf1,0xc5,0x2e,0xa3,0xcf,0xb4,0x9c,0xa5,0xfe,0xb8,0x6c,0x47,0xf8,0xb6,0xd4};
     if(mesh.labels.empty())return {};
     if(digest!=expected||!mesh.sheet||mesh.sheet->styleCount()!=std::size_t(sourceStyleCount))throw std::runtime_error("label stylesheet identity/count");
-    Environment attachment;auto* e=attachment.env;auto ready=std::make_shared<LabelData>();ready->labels.resize(mesh.labels.size());ready->tileId=tileId;
+    auto* e=workerEnv();auto ready=std::make_shared<LabelData>();ready->labels.resize(mesh.labels.size());ready->tileId=tileId;
     if(zoom<0||zoom>23)throw std::runtime_error("label demand zoom");
     // Memory list item 3 (owner 2026-12-14): keep shaped text for the CURRENT zoom row only. Before, every visited row's
     // variants were carried forward (prepareLabels held 20.4 MB in heapprofd r49289087627). The previous payload stays on
