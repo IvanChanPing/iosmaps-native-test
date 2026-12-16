@@ -1,5 +1,6 @@
 # Changelog
 
+- 2026-12-16 04:12 — Fixed a crash while zooming and panning: the app no longer throws away its own copy of each letter after putting it on the graphics chip, because a letter could be needed again after its slot was reused (this undoes one of yesterday's memory savings, about 4.7 MB).
 - 2026-12-15 18:51 — Fixed a crash in the automatic test: the threads that prepare map names now connect to Android's Java side once and stay connected, instead of connecting and disconnecting for every tile. Disconnecting while Android was recording a performance profile crashed the app.
 - 2026-12-15 16:28 — While streets fade in or out (the half-second fade when zooming), road junctions should no longer turn darker than the rest of the road: where two road pieces overlap, only the top one is drawn, so the whole road fades as one sheet. Base map tiles still appear at once, and nothing changes when no fade is running.
 - 2026-12-14 17:00 — Test checks updated for the memory and lettering changes: the app now writes a line for every map piece it drops from graphics memory, so the automatic map-coverage check can follow which pieces are still loaded instead of refusing any run where pieces were dropped; the lettering test now checks small capitals instead of the old plain-capitals rule.

@@ -334,10 +334,6 @@ bool VkLabels::prepare(VkCommandBuffer cmd,unsigned slot,std::uint64_t frame,con
             const float edge=std::max(1.f/255.f,.5f-(haloPoints*density/pixelScale)/(2*std::max(1,glyphPadding())));
             for(const auto& glyph:run->glyphs){const auto key=glyphKey(*run,glyph,bucket);
                 auto cell=glyphs_.use(key,frame,[&]{return requestGlyph(*run,glyph,bucket);});
-                // Memory list item 6: a cell whose CPU pixels were dropped after upload and whose atlas slot was then
-                // recycled has nothing to upload; drop it and rasterise the glyph again (same key, same raster path).
-                if(cell&&cell->state.load(std::memory_order_acquire)==1&&cell->image.pixels.empty()&&!regions_.count(key)){
-                    glyphs_.erase(key);cell=glyphs_.use(key,frame,[&]{return requestGlyph(*run,glyph,bucket);});}
                 if(!cell||cell->state.load(std::memory_order_acquire)==0){++stats.pending;pending=true;continue;}
                 if(cell->state.load(std::memory_order_acquire)!=1){pending=true;continue;}
                 held.push_back(cell);const auto& image=cell->image;
@@ -372,10 +368,6 @@ bool VkLabels::prepare(VkCommandBuffer cmd,unsigned slot,std::uint64_t frame,con
         for(const auto& q:quads){Region region{};
             if(!upload(cmd,slot,frame,*q.image,region,stats,error)){if(!error.empty())return false;uploaded=false;break;}regions.push_back(region);}
         if(!uploaded)continue;
-        // Memory list item 6 (2026-12-14): the atlas now holds every glyph of this label, so the CPU copy of each glyph
-        // image is dropped (4.7 MB held in heapprofd r49289087627). Metrics stay; the pixels come back only if the
-        // glyph's page is recycled (re-raster above). Artwork words are shared process images and are kept.
-        for(const auto& cell:held)if(!cell->image.pixels.empty()&&regions_.count(cell->image.key))std::vector<std::uint8_t>().swap(cell->image.pixels);
         auto found=units_.find(identity);
         if(freeSlots_.size()+(found==units_.end()?0:found->second.quads.size())<quads.size()){if(fading())stats.retry=true;continue;}
         auto [unitIt,created]=units_.try_emplace(identity);auto& unit=unitIt->second;
